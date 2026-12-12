@@ -76,6 +76,9 @@
 //! - a miss inserts an empty once-cell under the shard's write lock, drops
 //!   the lock, and rasterizes once. workers can wait on the cell. foreground
 //!   callers use [`Atlas::try_glyph_entry`] to get a receipt instead.
+//! - each shard keeps callbacks only for cells with interested windows.
+//!   publication takes that cell's callbacks, a reset invalidates the old
+//!   epoch's callbacks. both wake the windows after releasing all locks.
 //! - packing and copying into the open batch happen under one `core` mutex,
 //!   after the rasterizer has finished. That section stages one bitmap and
 //!   may widen an existing run. A renderer's own section is a handful of
@@ -333,7 +336,11 @@ pub enum ReadyGlyph {
 /// Apple silicon) so that threads hitting different shards do not
 /// contend on a shared line.
 #[repr(align(128))]
-struct Shard(RwLock<FxHashMap<GlyphKey, Arc<glyph::Cell>>>);
+#[derive(Default)]
+struct Shard {
+    cells: RwLock<FxHashMap<GlyphKey, Arc<glyph::Cell>>>,
+    waiting: Mutex<FxHashMap<(usize, u64), glyph::Interests>>,
+}
 
 struct Shelf {
     y: u32,
@@ -370,7 +377,6 @@ struct Inner {
     /// dropped.
     epoch: AtomicU64,
     shards: [Shard; SHARDS],
-    waiting: Mutex<Vec<glyph::Interest>>,
     core: Mutex<Core>,
     pool: Mutex<Vec<Bitmap>>,
     /// Batches a renderer finished with, for the next ones. Never held
@@ -433,8 +439,7 @@ impl Atlas {
                 page_size,
                 max_pages,
                 epoch: AtomicU64::new(0),
-                shards: std::array::from_fn(|_| Shard(RwLock::new(FxHashMap::default()))),
-                waiting: Mutex::new(Vec::new()),
+                shards: std::array::from_fn(|_| Shard::default()),
                 core: Mutex::new(Core::default()),
                 pool: Mutex::new(Vec::new()),
                 spent: Mutex::new(Vec::new()),
@@ -508,7 +513,7 @@ impl Atlas {
         self.inner.seal_if_full(&mut core);
         if epoch != core.epoch {
             drop(core);
-            self.notify_glyphs();
+            self.notify_reset();
         }
         slot
     }
@@ -697,12 +702,13 @@ struct Placed<'a> {
 }
 
 impl Inner {
-    /// Rasterizes into a pooled buffer, then packs it.
+    /// Rasterizes into a pooled buffer, then packs it. report a reset to
+    /// the producer so it can wake old interests after publishing.
     fn produce(
         &self,
         producer: &glyph::Producer,
         rasterize: &mut dyn FnMut(&mut Bitmap),
-    ) -> Resolved {
+    ) -> (Resolved, bool) {
         let mut bitmap = self.pool.lock().pop().unwrap_or_default();
         bitmap.reset();
         rasterize(&mut bitmap);
@@ -714,12 +720,16 @@ impl Inner {
             // a late bitmap must not displace a new epoch's pixels.
             drop(core);
             self.pool.lock().push(bitmap);
-            return Resolved {
-                slot: EXHAUSTED,
-                entry: SlotEntry::default(),
-                unplaceable: true,
-            };
+            return (
+                Resolved {
+                    slot: EXHAUSTED,
+                    entry: SlotEntry::default(),
+                    unplaceable: true,
+                },
+                false,
+            );
         }
+        let epoch = core.epoch;
         let entry = if bitmap.is_complete() {
             self.place(
                 &mut core,
@@ -740,16 +750,20 @@ impl Inner {
         };
         let slot = core.push_entry(entry);
         self.seal_if_full(&mut core);
+        let reset = epoch != core.epoch;
         let unplaceable = bitmap.width != 0
             && bitmap.height != 0
             && (entry.w == 0 || entry.h == 0 || slot == EXHAUSTED);
         drop(core);
         self.pool.lock().push(bitmap);
-        Resolved {
-            slot,
-            entry,
-            unplaceable,
-        }
+        (
+            Resolved {
+                slot,
+                entry,
+                unplaceable,
+            },
+            reset,
+        )
     }
 }
 
@@ -799,7 +813,7 @@ impl Inner {
     /// reader that still sees the old one is stale by the time it is done.
     fn new_epoch(&self, core: &mut Core) {
         for shard in &self.shards {
-            shard.0.write().clear();
+            shard.cells.write().clear();
         }
         core.base = core
             .base
@@ -1051,6 +1065,34 @@ mod tests {
         let atlas = Atlas::new(64);
         let at = |i: usize| &raw const atlas.inner.shards[i] as usize;
         assert!(at(1) - at(0) >= 128);
+    }
+
+    #[test]
+    fn a_busy_interest_shard_does_not_block_unrelated_windows_or_publication() {
+        let atlas = Atlas::new(64);
+        let (published, done) = std::sync::mpsc::channel();
+        let busy = shard_of(&key(1));
+        assert_ne!(busy, shard_of(&key(2)));
+        assert_ne!(busy, shard_of(&key(3)));
+        std::thread::scope(|scope| {
+            let held = atlas.inner.shards[busy].waiting.lock();
+            scope.spawn(|| {
+                let wake: Arc<dyn Fn() + Send + Sync> =
+                    Arc::new(move || published.send(()).unwrap());
+                atlas.glyph(key(2), &mut |_| {
+                    let Err(GlyphMiss::Pending(receipt)) =
+                        atlas.try_glyph_entry(key(2), &mut 0, &mut |_| unreachable!())
+                    else {
+                        panic!("expected a pending glyph");
+                    };
+                    receipt.wake_when_ready(&wake);
+                    atlas.glyph(key(3), &mut |_| {});
+                });
+            });
+            let result = done.recv_timeout(Duration::from_secs(3));
+            drop(held);
+            result.expect("independent glyphs shared a registration lock");
+        });
     }
 
     #[test]

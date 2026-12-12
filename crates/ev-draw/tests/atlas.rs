@@ -300,3 +300,42 @@ fn a_reset_wakes_waiters_and_late_work_cannot_evict_the_new_epoch() {
     assert_eq!(atlas.entry(current.unwrap()).w, 8);
     assert!(rx.try_recv().is_err());
 }
+
+#[test]
+fn stale_publication_cannot_take_the_new_producers_interests() {
+    let atlas = Atlas::with_page_limit(8, 1);
+    let (started, entered) = std::sync::mpsc::channel();
+    let (resume, release) = std::sync::mpsc::channel();
+    let worker = {
+        let atlas = atlas.clone();
+        std::thread::spawn(move || {
+            atlas.glyph(key(1), &mut |_| {
+                started.send(()).unwrap();
+                release.recv_timeout(Duration::from_secs(5)).unwrap();
+            });
+        })
+    };
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || tx.send(()).unwrap());
+    pending(&atlas).wake_when_ready(&wake);
+    let late = pending(&atlas);
+    for _ in 0..2 {
+        atlas.image(8, 8, &[0; 8 * 8 * 4]);
+    }
+    rx.try_recv()
+        .expect("the reset must invalidate the old receipt");
+    late.wake_when_ready(&wake);
+    rx.try_recv()
+        .expect("registration after reset must retry immediately");
+    let mut old = Some(worker);
+    atlas.glyph(key(1), &mut |_| {
+        pending(&atlas).wake_when_ready(&wake);
+        resume.send(()).unwrap();
+        old.take().unwrap().join().unwrap();
+        assert!(rx.try_recv().is_err(), "the replacement is still pending");
+    });
+    rx.try_recv()
+        .expect("the new producer must wake its subscriber");
+    assert!(rx.try_recv().is_err());
+}

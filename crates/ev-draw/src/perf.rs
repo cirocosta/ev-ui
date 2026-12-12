@@ -25,6 +25,8 @@ use crate::instance::Instance;
 use crate::render::{NullRenderer, Renderer};
 use crate::text::{FixedShaper, FontId, Lines, ShapeCache, Shaped, StyleRun, TextStyle, shape};
 
+mod interests;
+
 /// The cases of this crate, with p95 budgets in microseconds.
 pub const CASES: &[Case] = &[
     Case::new("draw.frame.steady", 50, frame_steady).zero_alloc(),
@@ -35,6 +37,24 @@ pub const CASES: &[Case] = &[
     Case::new("draw.atlas.hit", 20, atlas_hit::<false>).zero_alloc(),
     Case::new("draw.atlas.foreground.hit", 20, atlas_hit::<true>).zero_alloc(),
     Case::new("draw.atlas.foreground.pending", 40, atlas_pending).zero_alloc(),
+    Case::new(
+        "draw.atlas.foreground.register",
+        0,
+        interests::windows::<false, false>,
+    )
+    .report_only(),
+    Case::new(
+        "draw.atlas.foreground.shared",
+        0,
+        interests::windows::<true, false>,
+    )
+    .report_only(),
+    Case::new(
+        "draw.atlas.foreground.unrelated",
+        0,
+        interests::windows::<false, true>,
+    )
+    .report_only(),
     #[cfg(target_os = "macos")]
     Case::new("draw.atlas.foreground.cold", 0, coretext::atlas_cold).report_only(),
     Case::new("draw.atlas.hit_mt", 400, atlas_hit_mt),
