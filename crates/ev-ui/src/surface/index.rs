@@ -600,6 +600,10 @@ impl<T> HeightIndex<T> {
         self.next(cursor, Walk::Unmeasured(key))
     }
 
+    pub(super) fn has_failed_measurements(&self) -> bool {
+        self.tree.root().failed
+    }
+
     /// a failed measurement can outlive its turn in the bounded job map.
     /// leaving the window or folding a chunk expires the attempt.
     pub(super) fn failed_in(
@@ -625,7 +629,7 @@ impl<T> HeightIndex<T> {
         mut budget: usize,
         current: impl Fn(RowRef<'_, T>) -> bool,
     ) -> bool {
-        if !self.tree.root().failed || span.is_empty() {
+        if !self.has_failed_measurements() || span.is_empty() {
             *active = span.clone();
             return false;
         }

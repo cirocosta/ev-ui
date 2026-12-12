@@ -456,6 +456,11 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
         let (Some(first), Some(last)) = (view.rows.first(), view.rows.last()) else {
             return;
         };
+        // a skipped row moving into overscan can have its only failure
+        // record in the previous measurement window. visit it before
+        // that window advances, even if visible jobs filled the queue.
+        let track_failures = !self.failed.is_empty()
+            || (!self.previous_measurements.is_empty() && self.index.has_failed_measurements());
         let (mut above, mut below) = (first.cursor, last.cursor);
         let mut top = first.top;
         let mut bottom = last.top + f64::from(self.index.row(&below).height);
@@ -463,8 +468,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
         let mut remaining = OVERSCAN_ROWS;
         for k in 1..=OVERSCAN_ROWS {
             for favored in [true, false] {
-                if remaining == 0 || (self.wanted >= JOBS && self.failed.is_empty()) || !(up || dn)
-                {
+                if remaining == 0 || (self.wanted >= JOBS && !track_failures) || !(up || dn) {
                     return;
                 }
                 let at = if favored == down {

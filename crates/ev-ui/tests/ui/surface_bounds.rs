@@ -1527,6 +1527,59 @@ fn expanding_the_view_keeps_a_failed_row_beyond_the_first_measurement_batch() {
 }
 
 #[test]
+fn a_full_visible_batch_keeps_a_skipped_failure_in_overscan() {
+    use crate::surface_support::{everything, rows};
+    struct FailOne(Heights, u64);
+    impl Prepare for FailOne {
+        type Row = R;
+        fn estimate(&self, row: &R, width: f32) -> f32 {
+            self.0.estimate(row, width)
+        }
+        fn allow_inline(&self, _: &R) -> bool {
+            false
+        }
+        fn prepare(&self, row: &R, cx: &mut PrepareCx<'_>) -> Prepared {
+            assert_ne!(row.id, self.1, "deliberate failed estimate");
+            self.0.prepare(row, cx)
+        }
+    }
+
+    // move a skipped row into overscan above or below 512 cold rows.
+    for (dense, failed, first, next, above, below) in [
+        (0..768, 767, 1, 769, 1.0, 0.0),
+        (512..1280, 514, 513, 1, 0.0, 1.0),
+    ] {
+        let pool = Rig::new().inline_pool();
+        let mut heights = vec![1.0; 1280];
+        heights[dense].fill(0.125);
+        let mut surface = Surface::new(Arc::new(FailOne(Heights(heights), failed)), &pool);
+        let list = rows(1280);
+        surface.set_rows(list.clone(), &everything(&list));
+        surface.set_reach(0.0, 0.0, 0.0);
+        let anchor = |id| Anchor::Row { id, offset: 0.0 };
+        surface.scroll_to(anchor(first));
+        drain(&pool, &mut surface, VIEW);
+        assert!(!surface.shown_rows().any(|row| row.id == failed));
+        assert_eq!(surface.stats().failed_prepares, 1);
+
+        let full = Rect { h: 512.0, ..VIEW };
+        surface.set_reach(above, below, 1.0);
+        surface.scroll_to(anchor(next));
+        let layout = surface.layout(full, Scale(1.0), BUDGET);
+        assert_eq!(layout.placeholders, 512);
+        assert_eq!(pool.run_pending(usize::MAX), 512);
+        drain(&pool, &mut surface, full);
+        assert_eq!(surface.stats().failed_prepares, 1);
+
+        surface.set_reach(0.0, 0.0, 0.0);
+        drain(&pool, &mut surface, full);
+        surface.scroll_to(anchor(first));
+        drain(&pool, &mut surface, VIEW);
+        assert_eq!(surface.stats().failed_prepares, 2);
+    }
+}
+
+#[test]
 fn deferred_measurement_expansion_keeps_a_failed_overscan_row() {
     use crate::surface_support::{everything, rows};
     struct Failures;
