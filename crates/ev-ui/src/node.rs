@@ -578,9 +578,17 @@ pub(crate) enum UnitKind {
     /// A clipping subtree: its own decoration is painted by the parent
     /// unit, its children into a chunk that a slot clips and offsets.
     Clip,
+    /// a clipping field viewport with independently retained text blocks.
+    Field,
 }
 
-/// A subtree painted into one retained chunk.
+impl UnitKind {
+    pub fn clips(self) -> bool {
+        matches!(self, Self::Clip | Self::Field)
+    }
+}
+
+/// a subtree sharing a paint origin and a clip.
 pub(crate) struct Unit {
     pub root: u32,
     pub id: Id,

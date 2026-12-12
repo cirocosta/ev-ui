@@ -563,9 +563,9 @@ impl Layout {
         &self,
         range: Range<usize>,
         visible: Range<usize>,
+        viewport: Range<f32>,
         newline: f32,
         out: &mut Vec<Rect>,
-        one: &mut Vec<Rect>,
     ) {
         out.clear();
         if range.is_empty() {
@@ -578,9 +578,15 @@ impl Layout {
             }
             let lo = p.shaped_at(range.start.max(p.start) - p.start);
             let hi = p.shaped_at(range.end.min(end) - p.start);
-            p.lines.selection(&p.shaped, lo..hi, one);
-            out.extend(one.iter().map(|r| Rect::new(r.x, r.y + p.top, r.w, r.h)));
-            if range.end > end && range.start <= end {
+            let lines = &p.lines.lines;
+            let nearby = super::nearby_lines(lines, viewport.start - p.top..viewport.end - p.top);
+            for line in &lines[nearby.clone()] {
+                if let Some(mut rect) = line.selection(&p.shaped, lo..hi) {
+                    rect.y += p.top;
+                    out.push(rect);
+                }
+            }
+            if range.end > end && nearby.end == lines.len() {
                 let last = p
                     .lines
                     .caret(&p.shaped, p.shaped_at(p.len), Affinity::Downstream);

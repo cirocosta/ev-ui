@@ -1,0 +1,137 @@
+//! compare actual CoreText and Metal pixels with full paragraph paint.
+//! no window or app event loop is required.
+
+use std::sync::Arc;
+
+use ev_draw::arena::Arena;
+use ev_draw::atlas::Atlas;
+use ev_draw::metal::{MetalBlocks, MetalRenderer};
+use ev_draw::text::CoreTextShaper;
+use ev_host::{Modifiers, Script, WindowOptions};
+
+use crate::node::UnitKind;
+use crate::{
+    App, Capture, Driver, Id, MetalPresenter, PaintCx, TextFieldState, TextFieldStyle, Theme, Ui,
+};
+
+#[allow(dead_code)]
+#[path = "../../tests/ui/common/events.rs"]
+mod events;
+
+struct Field {
+    state: TextFieldState,
+    style: TextFieldStyle,
+    full: bool,
+    pixels: Vec<u8>,
+}
+
+impl App for Field {
+    fn build(&mut self, ui: &mut Ui) {
+        ui.text_field(Id::new("field"), &mut self.state, "", &self.style);
+        if self.full && !self.state.is_empty() {
+            // the old path draws a single chunk and lets the GPU clip it.
+            let t = &mut ui.core.table;
+            t.units.last_mut().unwrap().kind = UnitKind::Clip;
+            let (shaped, lines) = ui.core.texts.parts(t.labels[0].slot);
+            let (a, b) = self.state.selection();
+            let selection = u32::try_from(a.min(b)).unwrap()..u32::try_from(a.max(b)).unwrap();
+            let inter = &mut ui.core.inter;
+            lines.selection(shaped, selection, &mut inter.overlay_rects);
+            inter.overlays[0].rects = 0..u32::try_from(inter.overlay_rects.len()).unwrap();
+        }
+    }
+
+    fn paint(&mut self, cx: &mut PaintCx) {
+        cx.capture(1);
+    }
+
+    fn captured(&mut self, _: u64, capture: &Capture) {
+        self.pixels.clone_from(&capture.bgra);
+    }
+}
+
+fn render(full: bool) -> Vec<Vec<u8>> {
+    let device = MetalRenderer::system_device().unwrap();
+    let blocks = Arc::new(MetalBlocks::new(device.clone()));
+    let arena = Arena::new(blocks.clone(), 1 << 16);
+    let atlas = Atlas::default();
+    let shaper = Arc::new(CoreTextShaper::new());
+    let renderer =
+        MetalRenderer::new(device.clone(), arena.clone(), blocks, atlas.clone()).unwrap();
+    let presenter = MetalPresenter::offscreen(device, renderer, 600, 400).unwrap();
+    let theme = Theme::dark(&*shaper);
+    let mut style = TextFieldStyle::from_theme(&theme);
+    style.max_lines = 4;
+    style.text.line_height = 12.5;
+    style.text.underline = true;
+    style.text.strike = true;
+    style.text.background = Some(theme.background);
+    let app = Field {
+        state: TextFieldState::new(),
+        style,
+        full,
+        pixels: Vec::new(),
+    };
+    let driver = Driver::new(
+        app,
+        presenter,
+        shaper,
+        atlas,
+        arena,
+        WindowOptions::default(),
+        theme,
+    );
+    let mut script = Script::new(driver);
+    let window = script.windows()[0];
+    let text = "glyphs gjpq e\u{301} 日本語 office \u{1f642} wrapped ".repeat(180);
+    let mut frames = Vec::new();
+    for event in [
+        events::resized(300.0, 200.0, 1.0),
+        events::pointer_down(14.0, 12.0),
+        events::pointer_up(14.0, 12.0),
+        events::text_commit(&text),
+        events::scroll(40.0, 22.0, 0.0, 137.5),
+        events::pointer_down(84.0, 25.0),
+        events::pointer_up(84.0, 25.0),
+        events::text_commit("x"),
+        events::key_char('a', Modifiers::META),
+        events::scroll(40.0, 22.0, 0.0, 99.5),
+        events::resized(253.0, 200.0, 1.5),
+        events::resized(253.0, 200.0, 2.0),
+        events::scroll(40.0, 22.0, 0.0, 1200.25),
+        events::scroll(40.0, 22.0, 0.0, -88.5),
+        events::scroll(40.0, 22.0, 0.0, 1e6),
+    ] {
+        script.send(window, event);
+        let mut n = 0;
+        while script.frame(window) {
+            n += 1;
+            assert!(n < 8);
+            let app = script.handler_mut().app_mut();
+            let pixels = std::mem::take(&mut app.pixels);
+            assert_ne!(pixels.len(), 0);
+            frames.push(pixels);
+        }
+    }
+    let app = script.handler_mut().app_mut();
+    assert_eq!(app.state.text().len(), text.len() + 1);
+    assert_eq!(app.state.selected_text().len(), text.len() + 1);
+    assert!(app.state.scroll_offset() < f32::EPSILON);
+    frames
+}
+
+#[test]
+fn field_blocks_match_full_paint_on_metal() {
+    if MetalRenderer::system_device().is_none() {
+        eprintln!("no Metal device");
+        return;
+    }
+    let expected = render(true);
+    let actual = render(false);
+    assert_eq!(actual.len(), expected.len());
+    for (index, (a, b)) in actual.iter().zip(expected).enumerate() {
+        assert_eq!(a.len(), b.len());
+        let difference = a.iter().zip(&b).position(|(left, right)| left != right);
+        assert_eq!(difference, None, "first differing byte on frame {index}");
+    }
+}

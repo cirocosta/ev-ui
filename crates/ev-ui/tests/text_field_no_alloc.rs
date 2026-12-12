@@ -136,3 +136,26 @@ fn a_steady_masked_frame_allocates_nothing() {
         assert_eq!(n, 0);
     }
 }
+
+#[test]
+fn scrolling_a_warm_long_paragraph_reuses_blocks_and_allocates_only_for_input() {
+    for focused in [false, true] {
+        let mut f = Field::new();
+        if focused {
+            f.focus();
+        }
+        f.set(&"word ".repeat(2048), 0, 0);
+        for round in 0..64 {
+            let dy = if round % 2 == 0 { -LINE } else { LINE };
+            f.rig.send(common::events::scroll(30.0, 15.0, 0.0, dy));
+            let (count, drawn) = allocations(|| f.rig.frame());
+            assert!(drawn);
+            if round >= 32 {
+                // a focused caret moves in window coordinates. only the
+                // host's new TextInput and the driver's copy can allocate.
+                assert!(count <= if focused { 2 } else { 0 }, "{count} allocations");
+                assert_eq!(f.rig.stats().layers_rebuilt, 0);
+            }
+        }
+    }
+}
