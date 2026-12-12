@@ -198,6 +198,45 @@ fn a_shorter_page_keeps_the_caret_in_view_until_the_resize_reverses() {
 }
 
 #[test]
+fn changing_line_height_uses_the_last_full_row_and_restores_the_caret() {
+    check_line_limit(Some(2.0 * LINE));
+}
+
+#[test]
+fn a_new_line_limit_keeps_the_caret_visible_without_rewrapping() {
+    check_line_limit(None);
+}
+
+fn check_line_limit(line: Option<f32>) {
+    for n in [32, 512] {
+        let state = Rc::new(RefCell::new(TextFieldState::new()));
+        state.borrow_mut().set_text(&"a\n".repeat(n));
+        state.borrow_mut().select(24, 24);
+        let draft = state.clone();
+        let mut rig = Rig::new(300.0, 400.0, 1.0, move |ui| {
+            let mut style = style();
+            if ui.input().size.h > 400.0 {
+                style.max_lines = 2;
+                style.text.line_height = line.unwrap_or(LINE);
+            }
+            ui.text_field(FIELD, &mut draft.borrow_mut(), "", &style);
+        });
+        let caret = || state.borrow().multiline_caret().unwrap().y;
+        assert_eq!(caret(), 3.0 * LINE);
+        for (height, y) in [(401.0, line.unwrap_or(LINE)), (400.0, 3.0 * LINE)] {
+            rig.send(resized(300.0, height, 1.0));
+            assert!(rig.frame());
+            assert_eq!(caret(), y);
+            if line.is_none() {
+                assert_eq!(rig.stats().texts_wrapped, 0);
+            }
+            rig.settle();
+            assert_eq!(caret(), y);
+        }
+    }
+}
+
+#[test]
 fn the_first_resize_frame_wraps_newly_visible_rows_when_a_field_grows() {
     let paragraph = "abcdefghijklmnopqrstuvwxyz0123456789\n";
     let mut state = TextFieldState::new();
@@ -849,6 +888,43 @@ fn dragging_near_the_end_of_an_unwrapped_line_selects_the_exact_bytes() {
 }
 
 #[test]
+fn a_row_keeps_the_displayed_byte_before_its_wrap_width_is_known() {
+    use ev_ui::{Sizing, Style};
+
+    for n in [4096, 32] {
+        let state = Rc::new(RefCell::new(TextFieldState::new()));
+        state.borrow_mut().set_text(&"a\n".repeat(n));
+        state.borrow_mut().select(24, 24);
+        let draft = state.clone();
+        let row = Style::row().size(Sizing::GROW, Sizing::GROW);
+        let driver = common::driver(
+            Box::new(move |ui| {
+                ui.container(Id::new("row"), &row, |ui| {
+                    ui.text_field(FIELD, &mut draft.borrow_mut(), "", &style());
+                });
+            }),
+            300.0,
+            400.0,
+        );
+        let mut script = ev_host::Script::new(driver);
+        let window = script.windows()[0];
+        script.send(window, resized(300.0, 400.0, 1.0));
+        assert!(script.frame(window));
+        assert_eq!(state.borrow().scroll_offset(), 9.0 * LINE);
+
+        state.borrow_mut().select(0, 0);
+        state.borrow_mut().insert("b\n");
+        script.send(
+            window,
+            common::events::pointer_down(Field::x_of(1), Field::y_of(0)),
+        );
+        assert!(script.frame(window));
+        // byte 18 was first on the page. the inserted line moved it by two.
+        assert_eq!(state.borrow().selection(), (21, 21), "{n} lines");
+    }
+}
+
+#[test]
 fn the_first_frame_before_wrap_width_is_known_bounds_glyphs() {
     use ev_ui::{Sizing, Style};
 
@@ -1318,6 +1394,30 @@ fn a_wheel_step_during_a_long_wrap_changes_the_anchor() {
     assert_eq!(f.state.borrow().scroll_offset(), 36.0 * LINE + 3.0);
     f.send(resized(300.0, 400.0, 1.0));
     assert_eq!(f.state.borrow().scroll_offset(), 21.0 * LINE + 3.0);
+}
+
+#[test]
+fn a_nonfinite_font_size_cannot_restart_draft_measurement_forever() {
+    for (size, line, expected) in [
+        (f32::NAN, 0.0, 1.0),
+        (f32::NAN, LINE, LINE),
+        (f32::INFINITY, 0.0, 1.0),
+        (f32::NEG_INFINITY, 0.0, 1.0),
+    ] {
+        let mut style = style();
+        style.text.size = size;
+        style.text.line_height = line;
+        let mut f = Field::with(style, 1.0, false);
+        f.state.borrow_mut().set_text(&"\n".repeat(512));
+        f.rig.send(Event::Visibility(true));
+        for _ in 0..10 {
+            if !f.rig.frame() {
+                break;
+            }
+        }
+        assert!(!f.rig.wants_frame(), "still measuring at size {size}");
+        assert_eq!(height_of(&f), 4.0 * expected + 2.0 * PAD);
+    }
 }
 
 #[test]

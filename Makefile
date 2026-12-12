@@ -11,8 +11,7 @@ check:
 test:
 	cargo test --locked --workspace --all-features --exclude ev-host
 	cargo test --locked --all-features -p ev-host --lib
-	cargo test --locked --all-features -p ev-ui --example profiler
-	cargo test --locked --all-features -p ev-ui --example frame_pacing
+	cargo test --locked --all-features -p ev-ui --example profiler --example window_open --example frame_pacing
 
 native:
 	cargo test --locked -p ev-host --all-features --test mac_window

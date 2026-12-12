@@ -107,6 +107,10 @@ impl Shaper for CoreTextShaper {
         self.fonts.glyph_bounds(size_q)
     }
 
+    fn glyph_ink_bounds(&self, key: GlyphKey) -> Rect {
+        raster::ink_bounds(&self.fonts, key)
+    }
+
     fn rasterize(&self, key: GlyphKey, out: &mut Bitmap) {
         raster::rasterize(&self.fonts, key, out);
     }

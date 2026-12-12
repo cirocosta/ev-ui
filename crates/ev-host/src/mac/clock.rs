@@ -5,7 +5,9 @@
 //! - With no request the display link is paused and nothing runs. The
 //!   callback that delivers a frame pauses the link when the handler did
 //!   not ask for another, so there is no extra tick.
-//! - A request while the link is paused delivers an `Immediate` frame as
+//! - An explicit clock request resumes a paused link for one tick if
+//!   the view can receive it. Otherwise it follows ordinary scheduling.
+//! - An ordinary request on a paused link delivers an `Immediate` frame as
 //!   soon as the running callback and the events queued behind it are done,
 //!   and resumes the link if the handler asks again. Overdue wheel
 //!   bursts and input that arrives after a submission for that refresh
@@ -13,8 +15,9 @@
 //! - A request while the link runs waits for its tick. With a frame lead
 //!   the tick arms a timer for `target - lead`. Overdue wheel bursts draw
 //!   at the tick to give the input a full refresh to catch up.
-//! - External size changes wait for the display link, including during
-//!   live resize. `AppKit` can update the edge without waiting for Metal.
+//! - Initial geometry and external size changes wait for the display
+//!   link, including during live resize. `AppKit` can update the edge
+//!   without waiting for Metal.
 //!   A resize without a usable display link presents in a transaction.
 //! - A submitted immediate frame owns its refresh, even across a new
 //!   request. A drawable that blocked through the target can own the
@@ -30,12 +33,13 @@ use std::time::Duration;
 
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::MainThreadMarker;
-use objc2_app_kit::{NSScreen, NSView, NSWindow};
+use objc2_app_kit::{NSScreen, NSWindow};
 use objc2_quartz_core::CADisplayLink;
 
 use super::app::{Fallback, Queued, post};
 use super::host::{media_time, now};
 use super::link::Link;
+use super::view::EvView;
 use super::window::WindowShared;
 use crate::{Event, FrameKind, FrameTime, Scroll, ScrollPhase, Time};
 
@@ -91,6 +95,8 @@ fn wheel_waits_for_clock(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Deferred {
+    /// attachment reports geometry before a display link can exist.
+    Opening,
     /// The resize waits for the clock even when an immediate frame was queued earlier.
     Resize,
     /// an overdue wheel burst or new input for a refresh that already
@@ -102,6 +108,9 @@ enum Deferred {
 pub(super) struct Clock {
     /// A frame was asked for and not yet started.
     requested: Cell<bool>,
+    /// The request joined an earlier request for the same frame.
+    requests_coalesced: Cell<bool>,
+    pub(super) current_coalesced: Cell<Option<bool>>,
     /// The link ticks.
     running: Cell<bool>,
     link: RefCell<Option<Link>>,
@@ -134,6 +143,8 @@ impl Clock {
     pub(super) fn new() -> Self {
         Self {
             requested: Cell::new(false),
+            requests_coalesced: Cell::new(false),
+            current_coalesced: Cell::new(None),
             running: Cell::new(false),
             link: RefCell::new(None),
             live_resize: Cell::new(false),
@@ -346,9 +357,14 @@ impl WindowShared {
         clock.feedback.set(feedback);
     }
 
-    /// Makes the display link and the timer, paused. Call once, after the
-    /// view joined its window.
-    pub(super) fn install_clock(self: &Rc<Self>, mtm: MainThreadMarker, view: &NSView) {
+    /// reserve one initial frame before `AppKit` can report geometry.
+    pub(super) fn begin_opening(&self) {
+        self.clock.requested.set(true);
+        self.clock.deferred.set(Some(Deferred::Opening));
+    }
+
+    /// attach the display link after the view joins its window.
+    pub(super) fn install_clock(self: &Rc<Self>, mtm: MainThreadMarker, view: &EvView) {
         let window = view.window();
         let clock = &self.clock;
         let rate = max_rate(mtm, window.as_deref());
@@ -356,8 +372,21 @@ impl WindowShared {
             clock.refresh.set((Time::default(), nanos));
         }
         *clock.link.borrow_mut() = Link::new(mtm, view, Rc::downgrade(self), rate);
-        if clock.link.borrow().is_none() {
+        let linked = clock.link.borrow().is_some();
+        if !linked {
             eprintln!("ev-host: window {}: no frame clock (no timer)", self.id.0);
+        }
+        self.finish_opening(linked && self.is_visible() && view.display_link_can_tick());
+    }
+
+    fn finish_opening(&self, can_tick: bool) {
+        // transfer the pending request to the resize path. asking for a
+        // second frame here would count one opening as two requests.
+        self.clock.deferred.set(Some(Deferred::Resize));
+        if can_tick {
+            self.resume();
+        } else {
+            self.release_deferred_frame();
         }
     }
 
@@ -380,6 +409,7 @@ impl WindowShared {
     pub(super) fn request_frame(&self, defer_input: impl FnOnce() -> bool) {
         let clock = &self.clock;
         let pending = clock.requested.replace(true);
+        clock.requests_coalesced.set(pending);
         if clock.in_frame.get() {
             // asked from inside a frame: `end_frame` resumes the link.
             return;
@@ -483,11 +513,14 @@ impl WindowShared {
     /// before sending `Resized`, so the handler cannot draw in the callback.
     pub(super) fn defer_resize_frame(&self, displayed: bool) -> bool {
         let clock = &self.clock;
+        if clock.deferred.get() == Some(Deferred::Opening) {
+            return true;
+        }
         if !displayed || clock.link.borrow().is_none() {
             return false;
         }
         clock.deferred.set(Some(Deferred::Resize));
-        clock.requested.set(true);
+        clock.requests_coalesced.set(clock.requested.replace(true));
         clock.last_immediate.set(None);
         if !clock.running.get() && !clock.in_frame.get() {
             self.resume();
@@ -569,6 +602,9 @@ impl WindowShared {
         clock
             .last_immediate
             .set((frame.kind == FrameKind::Immediate).then_some((frame.now, frame.target)));
+        clock
+            .current_coalesced
+            .set(Some(clock.requests_coalesced.take()));
         clock.in_frame.set(true);
         true
     }
@@ -578,6 +614,7 @@ impl WindowShared {
     pub(super) fn end_frame(&self) {
         let clock = &self.clock;
         clock.in_frame.set(false);
+        clock.current_coalesced.set(None);
         // during a drag a fallback can still be inside AppKit's transaction.
         if !clock.live_resize.get() {
             self.layer.setPresentsWithTransaction(false);
@@ -672,6 +709,35 @@ impl WindowShared {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initial_size_waits_for_clock_installation() {
+        use objc2_quartz_core::CAMetalLayer;
+
+        let shared = WindowShared::new(crate::WindowId(1), CAMetalLayer::new());
+        assert!(!shared.clock.requested.get());
+        shared.begin_opening();
+        // attachment and ordering can both report geometry before the
+        // display link exists. neither should queue a transaction yet.
+        assert!(shared.defer_resize_frame(false));
+        shared.release_deferred_frame();
+        assert!(shared.defer_resize_frame(true));
+        // a handler asking for a frame while the fallback is queued
+        // should find the opening demand already pending.
+        let clock = &shared.clock;
+        assert!(clock.requested.get());
+        assert!(!clock.running.get());
+        shared.finish_opening(false);
+        assert!(clock.deferred.get().is_none());
+        assert!(clock.requested.get());
+        assert!(!shared.defer_resize_frame(true));
+        assert!(!shared.defer_resize_frame(false));
+        let frame = FrameTime::new(Time::default(), Time::default(), DEFAULT_INTERVAL);
+        assert!(shared.begin_frame(frame.with_kind(FrameKind::Resize)));
+        shared.end_frame();
+        assert!(!clock.requested.get());
+        assert!(!shared.begin_frame(frame)); // a late tick has no work left.
+    }
 
     #[test]
     fn an_overdue_wheel_burst_waits_for_the_clock_until_quiet() {
@@ -973,6 +1039,29 @@ mod tests {
             assert_eq!(clock.suppress_tick(ms(12), ms(16), 16_000_000), !fresh);
             assert!(!clock.suppress_tick(ms(13), ms(16), 16_000_000));
         }
+    }
+
+    #[test]
+    fn coalescing_is_scoped_to_the_delivered_frame() {
+        use objc2_quartz_core::CAMetalLayer;
+
+        let shared = WindowShared::new(crate::WindowId(1), CAMetalLayer::new());
+        let clock = &shared.clock;
+        // a running link, without scheduling any callbacks.
+        clock.running.set(true);
+        let tick = FrameTime::new(Time::default(), Time::default(), 16_000_000);
+        shared.request_frame(|| false);
+        shared.request_frame(|| false);
+        assert!(shared.begin_frame(tick));
+        assert_eq!(clock.current_coalesced.get(), Some(true));
+        shared.request_frame(|| false);
+        assert_eq!(clock.current_coalesced.get(), Some(true));
+        shared.end_frame();
+        assert_eq!(clock.current_coalesced.get(), None);
+        assert!(shared.begin_frame(tick));
+        assert_eq!(clock.current_coalesced.get(), Some(false));
+        shared.end_frame();
+        assert!(!shared.begin_frame(tick));
     }
 
     #[test]

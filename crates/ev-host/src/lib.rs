@@ -59,6 +59,8 @@ pub trait Handler {
 pub trait Host {
     /// Opens a window and returns its id at once. The window's first
     /// [`Event::Resized`] arrives after the current callback returns.
+    /// on macOS the initial size schedules a frame on the display clock
+    /// when available. requests before that tick coalesce with it.
     fn open_window(&mut self, options: WindowOptions) -> WindowId;
     /// Closes a window. No event follows; the handler already knows.
     fn close_window(&mut self, window: WindowId);
@@ -148,6 +150,19 @@ pub trait Window {
     /// resize, a request at a held size resumes the clock instead of
     /// delivering an immediate frame.
     fn request_frame(&mut self);
+    /// Asks for one [`Event::Frame`] on the next display tick, even if
+    /// the clock is idle. An existing request keeps its timing. Hosts
+    /// without a usable clock fall back to [`Self::request_frame`].
+    fn request_clock_frame(&mut self) {
+        self.request_frame();
+    }
+    /// During [`Event::Frame`], whether the host combined multiple requests
+    /// for this frame, including [`Self::request_clock_frame`]. Requests
+    /// made inside the callback count toward the next frame. Returns
+    /// `None` outside the callback or if the host cannot tell.
+    fn frame_requests_coalesced(&self) -> Option<bool> {
+        None
+    }
     /// Sets the display's vertical sync: on (the default) a frame waits for
     /// the next refresh, off (`displaySyncEnabled = false` on macOS) it
     /// goes to the screen as soon as it is ready. Off trades tearing for

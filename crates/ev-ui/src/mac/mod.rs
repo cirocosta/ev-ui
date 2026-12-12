@@ -9,7 +9,6 @@
 //! [`Driver`], then runs the host loop.
 
 use std::cell::Cell;
-use std::num::{NonZeroU32, NonZeroUsize};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,7 +33,8 @@ use ev_host::{
 use crate::context::Context;
 use crate::present::{Capture, Presentation, Presenter};
 use crate::surface::Pool;
-use crate::{App, Driver, Theme};
+use crate::window::register_fonts;
+use crate::{App, Driver, Theme, WindowConfig};
 
 /// How long `capture` waits for the GPU before it gives up.
 const CAPTURE_WAIT: Duration = Duration::from_secs(3);
@@ -256,6 +256,14 @@ impl Presenter for MetalPresenter {
         self.renderer.was_dropped(serial)
     }
 
+    fn wake_on_drop(&mut self, signal: Option<&Arc<dyn Fn() + Send + Sync>>) -> bool {
+        if self.offscreen.is_some() {
+            return false;
+        }
+        self.renderer.wake_on_drop(signal);
+        signal.is_some()
+    }
+
     fn gpu_time(&self) -> Option<Duration> {
         self.renderer.last_gpu_time()
     }
@@ -296,57 +304,11 @@ struct Setup<F, T> {
     config: WindowConfig,
 }
 
-/// Startup settings for one Metal window. The renderer never reads these
-/// settings during a frame. Keep a separate driver for each open window.
-#[derive(Clone, Debug)]
-pub struct WindowConfig {
-    /// Title, dimensions, drawable count and frame pacing.
-    pub options: WindowOptions,
-    /// TrueType or OpenType files registered in order before app creation.
-    /// Registration failures fall back to system fonts.
-    pub fonts: Vec<&'static [u8]>,
-    /// Instances per arena block. Large retained chunks span blocks.
-    /// Each instance takes 32 bytes. More blocks are allocated on demand.
-    /// the default block holds 4,194,304 instances. preparation workers
-    /// [help reclaim](Arena::with_worker_uploads) up to 65,536 proven ranges
-    /// per upload. a longer backlog can still require another block.
-    pub arena_block_instances: NonZeroU32,
-    /// Background workers for preparing surface rows in this window.
-    pub prepare_threads: NonZeroUsize,
-}
-
-impl Default for WindowConfig {
-    fn default() -> Self {
-        Self {
-            options: WindowOptions::default(),
-            fonts: Vec::new(),
-            arena_block_instances: NonZeroU32::new(1 << 22).unwrap(),
-            prepare_threads: NonZeroUsize::new(pool_threads()).unwrap(),
-        }
-    }
-}
-
-/// Registers `fonts` with `shaper`, each once, before a font is requested.
-/// A file the backend refuses is reported and skipped: text then draws in
-/// the system font, which is a worse window and not a reason to stop.
-fn register_fonts(shaper: &dyn Shaper, fonts: &[&'static [u8]]) {
-    for (n, bytes) in fonts.iter().enumerate() {
-        if let Err(error) = shaper.register(bytes) {
-            eprintln!("ev-ui: font {n} not registered: {error}");
-        }
-    }
-}
-
 /// Builds the stack when the host starts, then forwards to the driver.
 struct Launcher<A: App, F, T> {
     setup: Option<Setup<F, T>>,
     startup: Rc<Cell<Option<Result<(), String>>>>,
     driver: Option<Driver<A, MetalPresenter>>,
-}
-
-fn pool_threads() -> usize {
-    let cores = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
-    (cores / 2).saturating_sub(1).max(2)
 }
 
 impl<A, F, T> Launcher<A, F, T>
@@ -398,6 +360,11 @@ impl WindowConfig {
     /// the application on an unhandled close. Call [`Driver::cancel_frame_timer`]
     /// before parking the driver or closing the window.
     /// Each factory runs once, after font registration and scale discovery.
+    ///
+    /// opening a window runs synchronously on the main thread. if another
+    /// window is animating, open just after forwarding its [`Event::Frame`]
+    /// to its driver to leave more time before the next refresh. avoid
+    /// waiting for a frame from an idle or hidden window.
     ///
     /// # Errors
     /// Returns a startup error before opening the window or invoking either
@@ -459,6 +426,7 @@ impl WindowConfig {
         let theme = theme(&cx);
         let presenter = MetalPresenter::new(device, renderer);
         let mut driver = Driver::new(app, presenter, shaper, atlas, arena, options, theme);
+        driver.draft_pool = Some(cx.pool);
         driver.adopt_window(window);
         Ok((window, driver))
     }

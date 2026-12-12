@@ -90,9 +90,11 @@ impl Shaper for FixedShaper {
     }
 
     fn glyph_bounds(&self, size_q: u16) -> Rect {
-        let size = f32::from(size_q) / 4.0;
-        let top = (ASCENT * size - 1e-3).ceil();
-        Rect::new(0.0, -top, pixels(WIDE * size), pixels(size))
+        bounds(size_q, WIDE)
+    }
+
+    fn glyph_ink_bounds(&self, key: GlyphKey) -> Rect {
+        placement(key).map_or_else(Rect::default, |(_, rect)| rect)
     }
 
     #[allow(
@@ -101,17 +103,10 @@ impl Shaper for FixedShaper {
         clippy::cast_precision_loss
     )] // sizes are small positive pixel counts
     fn rasterize(&self, key: GlyphKey, out: &mut Bitmap) {
-        let Some(c) = char::from_u32(key.glyph) else {
+        let Some((c, bounds)) = placement(key) else {
             return;
         };
-        let width = char_width(c);
-        if width == 0 || c.is_whitespace() {
-            return;
-        }
-        let size = f32::from(key.size_q) / 4.0;
-        let advance = if width >= 2 { WIDE } else { NARROW } * size;
-        out.width = pixels(advance) as u16;
-        let bounds = self.glyph_bounds(key.size_q);
+        out.width = bounds.w as u16;
         out.height = bounds.h as u16;
         out.left = 0;
         out.top = -bounds.y as i16;
@@ -120,6 +115,22 @@ impl Shaper for FixedShaper {
         out.data
             .resize(pixels * if out.color { 4 } else { 1 }, 0xFF);
     }
+}
+
+fn placement(key: GlyphKey) -> Option<(char, Rect)> {
+    let c = char::from_u32(key.glyph)?;
+    let width = char_width(c);
+    if width == 0 || c.is_whitespace() {
+        return None;
+    }
+    let advance = if width >= 2 { WIDE } else { NARROW };
+    Some((c, bounds(key.size_q, advance)))
+}
+
+fn bounds(size_q: u16, advance: f32) -> Rect {
+    let size = f32::from(size_q) / 4.0;
+    let top = (ASCENT * size - 1e-3).ceil();
+    Rect::new(0.0, -top, pixels(advance * size), pixels(size))
 }
 
 fn pixels(extent: f32) -> f32 {
@@ -171,6 +182,10 @@ mod tests {
         let mut bm = Bitmap::default();
         FixedShaper.rasterize(key(u32::from('a')), &mut bm);
         assert_eq!((bm.width, bm.height, bm.top), (6, 10, 8));
+        assert_eq!(
+            FixedShaper.glyph_ink_bounds(key(u32::from('a'))),
+            Rect::new(0.0, -8.0, 6.0, 10.0)
+        );
         assert_eq!(bm.data.len(), 60);
         let mut empty = Bitmap::default();
         FixedShaper.rasterize(key(u32::from(' ')), &mut empty);

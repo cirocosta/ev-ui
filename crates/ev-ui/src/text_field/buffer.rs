@@ -32,6 +32,9 @@ pub(crate) struct Buffer {
     pub(super) replacements: Vec<(usize, Range<usize>)>,
     /// bytes at each end untouched since the last layout
     pub(super) unchanged: Option<Unchanged>,
+    /// first visible byte and its screen offset at the start of a batch.
+    /// an edit above it moves the byte along with the text.
+    pub(super) visible: Option<(usize, f32)>,
 }
 
 /// Common ends compose across a batch without keeping an edit history.
@@ -170,6 +173,19 @@ impl Buffer {
     /// Replaces `range` with `with` and moves nothing else: the caller
     /// sets the selection.
     pub fn splice(&mut self, range: Range<usize>, with: &str) {
+        // an insertion at the first visible byte belongs on that row.
+        // a full replacement has no old viewport to preserve.
+        if range.start == 0 && range.end == self.len() {
+            self.visible = None;
+        } else if let Some((at, _)) = &mut self.visible
+            && range.start < *at
+        {
+            *at = if range.end <= *at {
+                *at - range.len() + with.len()
+            } else {
+                range.start
+            };
+        }
         // keep insertions at either edge outside the named bytes. an edit
         // inside them makes the original range ambiguous, so drop it.
         self.replacements.retain_mut(|(_, named)| {

@@ -205,7 +205,7 @@ fn a_steady_frame_allocates_nothing() {
 
 #[test]
 fn tracking_and_draining_delayed_presentation_reports_allocates_nothing() {
-    use std::sync::Arc;
+    use std::sync::{Arc, Weak};
 
     use common::events::{at, scroll};
     use ev_draw::arena::{Arena, HeapBlocks};
@@ -226,8 +226,15 @@ fn tracking_and_draining_delayed_presentation_reports_allocates_nothing() {
     struct Delayed {
         serial: u64,
         ready: bool,
+        drop_now: bool,
+        signal: Option<Weak<dyn Fn() + Send + Sync>>,
     }
     impl Presenter for Delayed {
+        fn wake_on_drop(&mut self, signal: Option<&Arc<dyn Fn() + Send + Sync>>) -> bool {
+            self.signal = signal.map(Arc::downgrade);
+            signal.is_some()
+        }
+
         fn present(
             &mut self,
             _: &Frame,
@@ -237,6 +244,11 @@ fn tracking_and_draining_delayed_presentation_reports_allocates_nothing() {
         ) -> RenderStats {
             self.ready = false;
             self.serial += 1;
+            if self.drop_now
+                && let Some(signal) = self.signal.take().and_then(|s| s.upgrade())
+            {
+                signal();
+            }
             RenderStats::default()
         }
 
@@ -249,7 +261,7 @@ fn tracking_and_draining_delayed_presentation_reports_allocates_nothing() {
         }
 
         fn was_dropped(&self, serial: u64) -> bool {
-            self.ready && !serial.is_multiple_of(2)
+            self.drop_now || (self.ready && !serial.is_multiple_of(2))
         }
     }
 
@@ -282,6 +294,18 @@ fn tracking_and_draining_delayed_presentation_reports_allocates_nothing() {
         assert_eq!(counts.evicted, batch * 2);
         assert_eq!(counts.pending, 0);
         assert_eq!(u64::from(summary.samples), counts.presented.min(256));
+    }
+    script.handler_mut().presenter_mut().drop_now = true;
+    for _ in 0..32 {
+        let (count, ()) = allocations(|| {
+            script.send(window, Event::Visibility(true));
+            assert!(script.frame(window));
+            assert!(script.wake_pending());
+            assert!(script.frame(window));
+            assert!(!script.wake_pending());
+            assert!(!script.frame(window));
+        });
+        assert_eq!(count, 0);
     }
 }
 
@@ -359,12 +383,11 @@ fn a_press_and_release_allocate_nothing() {
     assert_eq!(count, 0);
 }
 
-/// What re-shaping one label allocates, counted frame by frame: the
-/// shaper's four vectors (runs, glyphs, paragraphs, break flags), the
-/// `Arc<Shaped>`, the lines vector and its `Arc<Lines>`, and the `Box` of
-/// placed texts of the rebuilt chunk. The old chunk's instances go back to
-/// the arena, and the label's string buffer is reused.
-const RESHAPE: u64 = 8;
+/// a reshape allocates the shaper's four vectors (runs, glyphs, paragraphs,
+/// break flags), the `Arc<Shaped>`, the lines vector and its `Arc<Lines>`.
+/// the label's layout lives in the text cache, so painting the line slice
+/// needs no additional box of placed texts in the retained chunk.
+const RESHAPE: u64 = 7;
 
 #[test]
 fn a_changed_label_allocates_only_what_the_reshape_needs() {
@@ -400,7 +423,7 @@ fn a_changed_label_allocates_only_what_the_reshape_needs() {
 #[test]
 fn a_resize_shapes_nothing() {
     // texts here do not wrap, so a resize changes rectangles and rebuilds
-    // chunks (which allocates their boxes) but must not shape anything
+    // chunks but must not shape anything
     let (mut rig, _) = chrome_rig();
     let sizes = [(1100.0, 800.0), (1280.0, 800.0)];
     for _ in 0..3 {

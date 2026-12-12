@@ -1,6 +1,8 @@
 //! `GridView`: the state the application owns for one grid, its input,
 //! and its painting.
 
+use std::collections::hash_map::Entry;
+use std::sync::Arc;
 use std::time::Duration;
 
 use ev_draw::arena::Arena;
@@ -16,7 +18,6 @@ use ev_host::{
     ScrollUnit, TextEvent, Time,
 };
 use rustc_hash::FxHashMap;
-use std::sync::Arc;
 
 use super::faces::{Backend, Faces, Metrics};
 use super::lines::{CursorShape, GridCursor, GridLines, LineBuf, LineOrigin};
@@ -787,54 +788,51 @@ impl GridView {
         let total = lines.len();
         let (top, frac) = self.top(lines, rows);
         let shown = (rows + usize::from(frac > 0.0)).min(total.saturating_sub(top));
+        let Some(faces) = self.faces.as_mut() else {
+            return;
+        };
         let mut built = 0u32;
         let colors = self.colors;
         for k in 0..shown {
             let i = top + k;
             let (id, revision) = (lines.id(i), lines.revision(i));
-            let fresh = self.chunks.get_mut(&id).is_some_and(|kept| {
-                let ok = kept.revision == revision && !kept.chunk.is_stale(&self.backend.atlas);
-                if ok {
+            let kept = match self.chunks.entry(id) {
+                Entry::Occupied(entry)
+                    if entry.get().revision == revision
+                        && !entry.get().chunk.is_stale(&self.backend.atlas) =>
+                {
+                    let kept = entry.into_mut();
                     kept.used = self.frame;
+                    kept
                 }
-                ok
-            });
-            if fresh {
-                continue;
-            }
-            let Some(faces) = self.faces.as_mut() else {
-                return;
+                entry => {
+                    self.buf.clear();
+                    lines.fill(i, &mut self.buf);
+                    let chunk = faces.build(&self.backend, &self.buf, &colors, cols);
+                    built += 1;
+                    entry
+                        .insert_entry(Kept {
+                            revision,
+                            used: self.frame,
+                            chunk,
+                        })
+                        .into_mut()
+                }
             };
-            self.buf.clear();
-            lines.fill(i, &mut self.buf);
-            let chunk = faces.build(&self.backend, &self.buf, &colors, cols);
-            built += 1;
-            self.chunks.insert(
-                id,
-                Kept {
-                    revision,
-                    used: self.frame,
-                    chunk,
-                },
-            );
+            // record this row before a later revision of the same id can
+            // replace its chunk. grid chunks contain only glyphs and quads.
+            #[allow(clippy::cast_precision_loss)] // a few hundred rows
+            let y = rect.y + (k as f32 - frac) * m.line_h;
+            let slot = cx
+                .frame()
+                .slot(Slot::new(Point::new(rect.x, y), visible, 1.0));
+            debug_assert_eq!(kept.chunk.images(), []);
+            cx.frame().draw_spans(&kept.chunk, slot);
         }
         self.stats.built_last_frame = built;
         self.stats.built += u64::from(built);
         self.stats.visible = u32::try_from(shown).unwrap_or(u32::MAX);
         self.stats.top = top;
-
-        // the lines
-        for k in 0..shown {
-            let id = lines.id(top + k);
-            if let Some(kept) = self.chunks.get(&id) {
-                #[allow(clippy::cast_precision_loss)] // a few hundred rows
-                let y = rect.y + (k as f32 - frac) * m.line_h;
-                let slot = cx
-                    .frame()
-                    .slot(Slot::new(Point::new(rect.x, y), visible, 1.0));
-                cx.frame().draw(&kept.chunk, slot);
-            }
-        }
 
         // transient: the selection and the cursor
         let clip = cx.frame().slot(Slot::new(Point::default(), visible, 1.0));

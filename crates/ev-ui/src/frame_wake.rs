@@ -21,6 +21,13 @@ pub(crate) struct FrameWake {
     host: Waker,
 }
 
+/// which frame waited for a result, without keeping its host alive.
+#[derive(Clone)]
+pub(crate) struct FrameWait {
+    owner: Weak<AtomicU64>,
+    generation: u64,
+}
+
 impl FrameWakes {
     pub(crate) fn begin(&self, host: Waker) -> FrameWake {
         FrameWake {
@@ -61,6 +68,28 @@ impl FrameWakes {
 }
 
 impl FrameWake {
+    pub(crate) fn wait(&self) -> FrameWait {
+        FrameWait {
+            owner: self.owner.clone(),
+            generation: self.generation,
+        }
+    }
+
+    /// a result can land after begin retired its wake, but before paint
+    /// takes it. only the very next frame of the same window can claim it.
+    pub(crate) fn follows(&self, wait: &FrameWait) -> bool {
+        self.generation == wait.generation.wrapping_add(2)
+            && self.owner.ptr_eq(&wait.owner)
+            && self.current()
+    }
+
+    /// a later build can rearm work still visible in that frame.
+    pub(crate) fn current(&self) -> bool {
+        self.owner
+            .upgrade()
+            .is_some_and(|owner| owner.load(Ordering::Acquire) & !1 == self.generation)
+    }
+
     pub(crate) fn wake(&self) {
         if let Some(owner) = self.owner.upgrade()
             && owner
@@ -84,18 +113,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_the_same_windows_next_visible_frame_can_claim_a_result() {
+        let host = Waker::new(Arc::default(), Arc::new(|| {}));
+        let mut driver = FrameWakes::default();
+        let other = FrameWakes::default();
+        let wait = driver.begin(host.clone()).wait();
+        let other_wait = other.begin(host.clone()).wait();
+        let next = driver.begin(host.clone());
+        assert!(next.follows(&wait));
+        assert!(!next.follows(&other_wait));
+        assert!(!driver.begin(host.clone()).follows(&wait));
+        assert!(!next.follows(&wait));
+        driver.set_visible(false);
+        let hidden = driver.begin(host.clone()).wait();
+        assert!(!driver.begin(host).follows(&hidden));
+    }
+
+    #[test]
     fn only_the_current_frame_can_signal_its_driver_once() {
         let pending = Arc::new(AtomicBool::new(false));
         let host = Waker::new(pending.clone(), Arc::new(|| {}));
         let driver = FrameWakes::default();
         let old = driver.begin(host.clone());
         let current = driver.begin(host.clone());
+        assert!(!old.current());
+        assert!(current.current());
         old.wake();
         assert!(!pending.load(Ordering::Acquire));
         current.wake();
+        assert!(current.current());
         assert!(pending.swap(false, Ordering::AcqRel));
         current.wake();
         assert!(driver.take());
+        assert!(!current.current());
         current.wake();
         assert!(!driver.take());
         assert!(!pending.load(Ordering::Acquire));

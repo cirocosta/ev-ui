@@ -7,8 +7,9 @@ use objc2_core_foundation::{CFRetained, CGPoint};
 use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace, CGContext};
 use objc2_core_text::CTFontOrientation;
 
-use super::fonts::Fonts;
+use super::fonts::{Fonts, Sized};
 use crate::atlas::{Bitmap, GlyphKey};
+use crate::geom::Rect;
 
 /// Glyphs larger than this many pixels on a side are not drawn: they
 /// would not fit an atlas page anyway.
@@ -22,20 +23,27 @@ thread_local! {
     static RGB: Option<CFRetained<CGColorSpace>> = CGColorSpace::new_device_rgb();
 }
 
-/// Draws `key` into `out`, which arrives empty.
+struct Placement {
+    sized: Sized,
+    glyph: u16,
+    origin: CGPoint,
+    left: i16,
+    top: i16,
+    width: u16,
+    height: u16,
+}
+
+// clipping and rasterization must agree down to the last device pixel.
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     clippy::cast_possible_wrap
 )] // bounds are checked against MAX_SIDE before narrowing
-pub(super) fn rasterize(fonts: &Fonts, key: GlyphKey, out: &mut Bitmap) {
-    out.data.clear();
-    let Ok(glyph) = u16::try_from(key.glyph) else {
-        return;
-    };
+fn placement(fonts: &Fonts, key: GlyphKey) -> Option<Placement> {
+    let glyph = u16::try_from(key.glyph).ok()?;
     let size = f32::from(key.size_q) / 4.0;
     if size <= 0.0 {
-        return;
+        return None;
     }
     let sized = fonts.sized(key.font, size);
     let shift = f64::from(key.subpixel.min(3)) / 4.0;
@@ -51,7 +59,7 @@ pub(super) fn rasterize(fonts: &Fonts, key: GlyphKey, out: &mut Bitmap) {
         )
     };
     if ink.size.width <= 0.0 || ink.size.height <= 0.0 {
-        return;
+        return None;
     }
     // whole pixels around the ink moved by the subpixel shift, plus one
     // pixel for antialiasing on every side
@@ -61,13 +69,45 @@ pub(super) fn rasterize(fonts: &Fonts, key: GlyphKey, out: &mut Bitmap) {
     let top = (ink.origin.y + ink.size.height).ceil() as i32 + 1;
     let (width, height) = (right - left, top - bottom);
     if width > MAX_SIDE || height > MAX_SIDE || width <= 0 || height <= 0 {
-        return;
+        return None;
     }
-    let (w, h) = (width as usize, height as usize);
+    Some(Placement {
+        sized,
+        glyph,
+        origin: CGPoint {
+            x: -f64::from(left) + shift,
+            y: -f64::from(bottom),
+        },
+        left: left as i16,
+        top: top as i16,
+        width: width as u16,
+        height: height as u16,
+    })
+}
 
-    let bytes = if sized.color { 4 } else { 1 };
+pub(super) fn ink_bounds(fonts: &Fonts, key: GlyphKey) -> Rect {
+    let Some(p) = placement(fonts, key) else {
+        return Rect::default();
+    };
+    Rect::new(
+        f32::from(p.left),
+        -f32::from(p.top),
+        f32::from(p.width),
+        f32::from(p.height),
+    )
+}
+
+/// Draws `key` into `out`, which arrives empty.
+pub(super) fn rasterize(fonts: &Fonts, key: GlyphKey, out: &mut Bitmap) {
+    out.data.clear();
+    let Some(p) = placement(fonts, key) else {
+        return;
+    };
+    let (w, h) = (usize::from(p.width), usize::from(p.height));
+
+    let bytes = if p.sized.color { 4 } else { 1 };
     out.data.resize(w * h * bytes, 0);
-    let context = if sized.color {
+    let context = if p.sized.color {
         RGB.with(|space| make_context(&mut out.data, w, h, space.as_deref(), PREMULTIPLIED_LAST))
     } else {
         make_context(&mut out.data, w, h, None, ALPHA_ONLY)
@@ -77,23 +117,22 @@ pub(super) fn rasterize(fonts: &Fonts, key: GlyphKey, out: &mut Bitmap) {
         return;
     };
     configure(&context);
-    let origin = CGPoint {
-        x: -f64::from(left) + shift,
-        y: -f64::from(bottom),
-    };
     // SAFETY: one glyph and one position, on the stack, drawn into a live
     // context.
     unsafe {
-        sized
-            .font
-            .draw_glyphs(NonNull::from(&glyph), NonNull::from(&origin), 1, &context);
+        p.sized.font.draw_glyphs(
+            NonNull::from(&p.glyph),
+            NonNull::from(&p.origin),
+            1,
+            &context,
+        );
     }
     drop(context);
-    out.width = width as u16;
-    out.height = height as u16;
-    out.left = left as i16;
-    out.top = top as i16;
-    out.color = sized.color;
+    out.width = p.width;
+    out.height = p.height;
+    out.left = p.left;
+    out.top = p.top;
+    out.color = p.sized.color;
 }
 
 /// A bitmap context drawing into `data`, which holds `w * h` pixels.

@@ -1,5 +1,8 @@
 //! A complete window using only the ev-ui dependency.
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "linux-preview")
+))]
 fn main() -> Result<(), String> {
     use ev_ui::{App, Context, Id, Style, Ui, WindowConfig};
 
@@ -20,10 +23,23 @@ fn main() -> Result<(), String> {
 
     let mut window = WindowConfig::default();
     window.options.title = "Toggle".into();
-    window.run(|_| Toggle(false), Context::system_theme)
+    #[cfg(target_os = "macos")]
+    {
+        window.run(|_| Toggle(false), Context::system_theme)
+    }
+    #[cfg(target_os = "linux")]
+    #[allow(unsafe_code)]
+    // SAFETY: main runs on the initial thread. this example leaves all
+    // Xlib, SDL video and GL access to the launcher from process startup.
+    unsafe {
+        window.run(|_| Toggle(false), Context::system_theme)
+    }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "linux-preview")
+)))]
 fn main() {
-    eprintln!("the native window requires macOS and Metal");
+    eprintln!("run on macOS, or enable linux-preview on X11");
 }

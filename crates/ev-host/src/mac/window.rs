@@ -339,6 +339,7 @@ impl MacWindow {
         // old contents stay put during a resize instead of stretching.
         layer.setContentsGravity(&NSString::from_str("topLeft"));
         let shared = WindowShared::new(id, layer);
+        shared.begin_opening();
 
         let (width, height) = (f64::from(options.size.0), f64::from(options.size.1));
         let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, height));
@@ -382,8 +383,8 @@ impl MacWindow {
         window.makeKeyAndOrderFront(None);
         window.makeFirstResponder(Some(&view));
         shared.clock.set_lead(options.frame_lead);
-        shared.install_clock(mtm, &view);
         view.sync_layer();
+        shared.install_clock(mtm, &view);
         Self {
             shared,
             window,
@@ -521,6 +522,17 @@ impl Window for MacWindow {
         self.shared.programmatic.set(false);
     }
 
+    fn request_clock_frame(&mut self) {
+        // share the deferred frame and its hidden-view fallback with input.
+        self.shared.request_frame(|| {
+            self.shared.is_visible()
+                && try_appkit("clock display availability", || {
+                    self.view.display_link_can_tick()
+                })
+                .unwrap_or(false)
+        });
+    }
+
     fn request_frame(&mut self) {
         let wait = self.shared.clock.wheel_demand_waits();
         self.shared.request_frame(|| {
@@ -532,6 +544,10 @@ impl Window for MacWindow {
                     .unwrap_or(false)
             })
         });
+    }
+
+    fn frame_requests_coalesced(&self) -> Option<bool> {
+        self.shared.clock.current_coalesced.get()
     }
 
     fn set_display_sync(&mut self, enabled: bool) {

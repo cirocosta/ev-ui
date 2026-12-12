@@ -118,6 +118,66 @@ fn frame_arrives_only_on_request_and_advances_the_clock() {
 }
 
 #[test]
+fn a_clock_request_coalesces_and_falls_back_for_a_hidden_window() {
+    let mut script = Script::new(Rec::default());
+    let id = first(&script);
+    // leave the immediate frame from open_window alone.
+    script.host_mut().window(id).unwrap().request_clock_frame();
+    assert!(script.frame(id));
+    assert_eq!(script.host().now(), at(0));
+
+    let window = script.host_mut().window(id).unwrap();
+    window.request_clock_frame();
+    window.request_clock_frame();
+    assert!(script.frame(id));
+    assert_eq!(script.host().now(), at(DEFAULT_INTERVAL));
+    assert!(!script.frame(id));
+
+    script.send(id, Event::Visibility(false));
+    script.host_mut().window(id).unwrap().request_clock_frame();
+    assert!(script.frame(id));
+    assert_eq!(script.host().now(), at(DEFAULT_INTERVAL));
+    assert!(!script.frame(id));
+}
+
+#[test]
+fn requests_inside_a_frame_belong_to_the_next_callback() {
+    let mut script = Script::new(Rec::default());
+    let id = first(&script);
+    script.handler_mut().hook = Some(|rec, host, window, event| {
+        if let Event::Frame(_) = event {
+            let w = host.window(window).unwrap();
+            let joined = w.frame_requests_coalesced().unwrap();
+            rec.log.push(format!("coalesced {joined}"));
+            if joined {
+                w.request_frame();
+                assert_eq!(w.frame_requests_coalesced(), Some(true));
+            }
+        }
+    });
+    // the first clock request joins the initial resize. then reverse
+    // the order and join a clock request with an ordinary one.
+    for initial in [true, false] {
+        let w = script.host_mut().window(id).unwrap();
+        w.request_clock_frame();
+        if !initial {
+            w.request_frame();
+        }
+        assert!(script.frame(id));
+        assert_eq!(script.window(id).unwrap().frame_requests_coalesced(), None);
+        assert!(script.frame(id));
+        assert!(!script.frame(id));
+    }
+    let joined: Vec<_> = script
+        .handler()
+        .log
+        .iter()
+        .filter_map(|entry| entry.strip_prefix("coalesced "))
+        .collect();
+    assert_eq!(joined, ["true", "false", "true", "false"]);
+}
+
+#[test]
 fn frame_times_follow_the_virtual_clock() {
     let mut script = Script::new(Rec::default());
     let id = first(&script);
