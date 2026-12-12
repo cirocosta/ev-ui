@@ -604,17 +604,12 @@ impl Atlas {
         if needed > core.open.first_slot && !core.open.is_empty() {
             self.inner.seal(core);
         }
-        let required = core
-            .sealed
-            .iter()
-            .rposition(|batch| batch.first_slot < needed)
-            .map_or(0, |last| last + 1);
+        // batches are in slot order. stop at the first unneeded batch
+        // so background work cannot extend the time under the atlas lock.
         let mut taken = 0;
-        for _ in 0..required {
-            if let Some(batch) = core.sealed.pop_front() {
-                taken += batch.quota_bytes();
-                out.push(batch);
-            }
+        while let Some(batch) = core.sealed.pop_front_if(|b| b.first_slot < needed) {
+            taken += batch.quota_bytes();
+            out.push(batch);
         }
         // the background share: whatever else is ready, up to the quota
         while taken < quota {

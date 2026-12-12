@@ -98,6 +98,14 @@ impl FrameImages {
     pub fn resolve(&mut self, store: Option<&ImageStore>, frame: &Frame) {
         let started = Instant::now();
         self.begin_frame(store);
+        // layer() already returns an empty slice for missing ranges.
+        if !frame.image_draws().is_empty() {
+            self.resolve_layers(store, frame);
+        }
+        self.nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    }
+
+    fn resolve_layers(&mut self, store: Option<&ImageStore>, frame: &Frame) {
         for layer in frame.layers() {
             let first = self.resolved.len();
             for (draw, slot_id) in layer.images {
@@ -145,7 +153,6 @@ impl FrameImages {
             }
             self.layers.push(first..self.resolved.len());
         }
-        self.nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
     }
 
     /// The resolved draws of layer `index`, in paint order.
