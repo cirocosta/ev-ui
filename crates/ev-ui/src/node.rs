@@ -93,8 +93,7 @@ pub(crate) struct Decl {
 #[derive(Copy, Clone, PartialEq)]
 pub(crate) struct Label {
     pub node: u32,
-    /// The text cache slot, and the revision of its glyphs and lines when
-    /// the label was declared.
+    /// the text cache slot and revision of the current glyphs and lines
     pub slot: u32,
     pub rev: u64,
     /// Natural width, longest unbreakable segment, and height after
@@ -305,23 +304,12 @@ impl Table {
         self.hot.len()
     }
 
-    /// Whether everything layout reads is the same as in `other`, so that
-    /// `other`'s layout results hold for this table too. The declared
-    /// scroll offsets of this table are what the other one applied.
-    pub fn same_inputs(&self, other: &Table) -> bool {
-        self.same_measure_inputs(other)
-            && self
-                .flows
-                .active()
-                .iter()
-                .zip(other.flows.active())
-                .all(|(a, b)| {
-                    a.offset.to_bits() == b.offset.to_bits()
-                        && a.blocks
-                            .iter()
-                            .zip(&b.blocks)
-                            .all(|(l, r)| l.virtual_extent == r.virtual_extent)
-                })
+    /// the same tree has the same scrollers in declaration order
+    pub fn same_offsets(&self, other: &Table) -> bool {
+        self.scrolls
+            .iter()
+            .zip(&other.scrolls)
+            .all(|(a, b)| a.offset.to_bits() == b.offset.to_bits())
     }
 
     pub fn same_measure_inputs(&self, other: &Table) -> bool {
@@ -346,12 +334,26 @@ impl Table {
                 .scrolls
                 .iter()
                 .zip(&other.scrolls)
-                .all(|(a, b)| a.node == b.node && a.offset.to_bits() == b.offset.to_bits())
+                .all(|(a, b)| a.node == b.node)
     }
 
-    /// Takes `other`'s layout results, which hold for this table when
-    /// `same_inputs` is true. `other` is left with this table's old
-    /// results, which nothing reads.
+    /// take the exact sizes for positioning. keep the previous snapped
+    /// geometry available for anchors and the paint hash comparison.
+    pub fn take_measurements(&mut self, other: &mut Table) {
+        std::mem::swap(&mut self.intrinsic, &mut other.intrinsic);
+        std::mem::swap(&mut self.min, &mut other.min);
+        std::mem::swap(&mut self.size, &mut other.xsize);
+        self.resize_geometry();
+    }
+
+    pub fn resize_geometry(&mut self) {
+        let n = self.len();
+        self.xsize.resize(n, [0.0; 2]);
+        self.pos.resize(n, [0.0; 2]);
+        self.clip.resize(n, Rect::default());
+    }
+
+    /// take all layout results when the offsets also match
     pub fn take_layout(&mut self, other: &mut Table) {
         std::mem::swap(&mut self.intrinsic, &mut other.intrinsic);
         std::mem::swap(&mut self.min, &mut other.min);

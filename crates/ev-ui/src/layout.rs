@@ -430,6 +430,8 @@ fn wrap(t: &mut Table, spans: &[Span], texts: &mut TextCache) {
             continue;
         }
         l.h = texts.wrap_to(l.slot, t.size[l.node as usize][0]);
+        // the next declaration sees the revision after wrapping or cutting
+        l.rev = texts.rev(l.slot);
     }
 }
 
@@ -666,9 +668,8 @@ pub(crate) struct Laid {
     reusable: bool,
 }
 
-/// Lays the table out, or takes the results of `prev` when every input
-/// is the same as in the frame that produced them. Returns whether it did
-/// reuse them, which also means every paint hash is the same as before.
+/// reuse measurements across declared scrolls. return true when the painter
+/// can keep every hash, even if some slot origins or clips moved.
 pub(crate) fn layout(
     table: &mut Table,
     prev: &mut Table,
@@ -678,15 +679,21 @@ pub(crate) fn layout(
     laid: &mut Laid,
 ) -> bool {
     let key = Some(([env.window.w, env.window.h], env.scale));
-    let same = laid.reusable && laid.env == key && table.same_inputs(prev);
-    if same {
-        table.take_layout(prev);
-    } else {
-        laid.reusable = !run(table, frozen, texts, env, prev);
-        laid.env = key;
+    if laid.reusable && laid.env == key && table.same_measure_inputs(prev) {
+        if table.same_offsets(prev) {
+            table.take_layout(prev);
+            place_units(table);
+            return true;
+        }
+        table.take_measurements(prev);
+        laid.reusable = !position(table, prev, env);
+        place_units(table);
+        return crate::paint::keep_scroll_hashes(table, prev);
     }
+    laid.reusable = !run(table, frozen, texts, env, prev);
+    laid.env = key;
     place_units(table);
-    same
+    false
 }
 
 /// Runs the three passes and positions every tree. `prev` is the frame on
@@ -701,6 +708,10 @@ pub(crate) fn run(
     prev: &Table,
 ) -> bool {
     measure(table, frozen, texts, env, prev);
+    position(table, prev, env)
+}
+
+fn position(table: &mut Table, prev: &Table, env: Env) -> bool {
     table.pos[0] = [0.0, 0.0];
     table.clip[0] = Rect::new(0.0, 0.0, env.window.w, env.window.h);
     position_tree(table, 0, env.scale);
@@ -719,9 +730,7 @@ fn measure(
     table.intrinsic.resize(n, [0.0; 2]);
     table.min.resize(n, [0.0; 2]);
     table.size.resize(n, [0.0; 2]);
-    table.xsize.resize(n, [0.0; 2]);
-    table.pos.resize(n, [0.0; 2]);
-    table.clip.resize(n, Rect::default());
+    table.resize_geometry();
     frozen.resize(n, false);
     let mut spans = std::mem::take(&mut table.spans);
     copied_ranges(table, prev, &mut spans);
@@ -743,13 +752,15 @@ pub(crate) fn measure_flow(
     laid: &mut Laid,
 ) {
     let key = Some(([env.window.w, env.window.h], env.scale));
-    if laid.env == key && !prev.flows.active().is_empty() && table.same_measure_inputs(prev) {
+    if laid.env == key
+        && !prev.flows.active().is_empty()
+        && table.same_measure_inputs(prev)
+        && table.same_offsets(prev)
+    {
         table.intrinsic.clone_from(&prev.intrinsic);
         table.min.clone_from(&prev.min);
         table.size.clone_from(&prev.xsize);
-        table.xsize.resize(table.len(), [0.0; 2]);
-        table.pos.resize(table.len(), [0.0; 2]);
-        table.clip.resize(table.len(), Rect::default());
+        table.resize_geometry();
         for (a, b) in table.labels.iter_mut().zip(&prev.labels) {
             a.h = b.h;
         }

@@ -56,6 +56,10 @@ use crate::text_cache::TextCache;
 use crate::text_field::CARET;
 use crate::theme::{FocusRing, Theme};
 
+#[cfg(test)]
+#[path = "layout_reuse_tests.rs"]
+mod layout_reuse;
+
 /// The slot of a unit that was not drawn.
 const SKIPPED: SlotId = SlotId(u32::MAX);
 
@@ -164,6 +168,39 @@ fn visit(table: &Table, u: usize, mut f: impl FnMut(usize, bool)) {
             i = table.end(i);
         }
     }
+}
+
+/// scrolling changes slots. snapping across zero or clamping a float can
+/// also change local edges. visit the same nodes as the hash, including a
+/// clipped child's decoration in the parent unit.
+pub(crate) fn keep_scroll_hashes(table: &mut Table, prev: &Table) -> bool {
+    // at fractional scales, subtracting two snapped edges can introduce
+    // noise below the precision of the paint hash
+    let equal = |a: [f32; 2], b: [f32; 2]| {
+        a.map(f32::to_bits) == b.map(f32::to_bits) || pack(a[0], a[1]) == pack(b[0], b[1])
+    };
+    let mut all = true;
+    for u in 0..table.units.len() {
+        let origin = table.units[u].origin;
+        let old = prev.units[u].origin;
+        let mut same = true;
+        visit(table, u, |i, only_decoration| {
+            let local = [table.pos[i][0] - origin.x, table.pos[i][1] - origin.y];
+            let before = [prev.pos[i][0] - old.x, prev.pos[i][1] - old.y];
+            if (!equal(local, before) || !equal(table.size[i], prev.size[i]))
+                && (decorated(table, i) || (!only_decoration && table.has(i, flag::TEXT)))
+            {
+                same = false;
+            }
+        });
+        table.units[u].reuse = if same {
+            u32::try_from(u).unwrap_or(NONE)
+        } else {
+            NONE
+        };
+        all &= same;
+    }
+    all
 }
 
 #[allow(clippy::many_single_char_names)] // the hash chain reads best with short names
