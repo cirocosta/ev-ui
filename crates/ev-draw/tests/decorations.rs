@@ -367,3 +367,73 @@ fn painting_line_slices_keeps_positions_and_decorations_without_retaining_text()
             .collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn sparse_fragments_keep_run_boundaries_and_the_original_hanging_edge() {
+    let mut ink = style(LINK);
+    ink.underline = true;
+    ink.background = Some(CODE);
+    let shaped = shape(
+        &FixedShaper,
+        "a\u{200b}b  cde   ",
+        &[
+            StyleRun { len: 5, style: ink },
+            StyleRun {
+                len: 2,
+                style: style(BODY),
+            },
+            StyleRun { len: 6, style: ink },
+        ],
+    );
+    let mut lines = Lines::default();
+    shaped.wrap(Some(100.0), &mut lines);
+    lines.align(Align::End, 100.0);
+    let line = &lines.lines[0];
+    assert_eq!(line.glyphs, 0..11);
+    assert_eq!(line.width, 84.0);
+    let at = Point::new(0.25, 1.75);
+    let part = |glyphs, dx| ev_draw::text::Line {
+        glyphs,
+        left: at.x + line.left + dx,
+        ..line.clone()
+    };
+    // omit a zero advance, a whole unstyled run and two trailing spaces.
+    // the last fragment still contains one hanging space.
+    let parts = [part(0..1, 0.0), part(2..3, 12.0), part(5..9, 48.0)];
+    let heap = Arc::new(HeapBlocks::new());
+    let arena = Arena::new(heap.clone(), 256);
+    let atlas = Atlas::new(256);
+    let mut builder = ChunkBuilder::new();
+    let scale = Scale(1.5);
+    builder.text_lines(at, &shaped, &lines.lines, &FixedShaper, &atlas, scale);
+    let full = builder.finish(lines.size, &arena);
+    builder.text_fragments(at, &shaped, line, &parts, &FixedShaper, &atlas, scale);
+    let sparse = builder.finish(lines.size, &arena);
+    assert!(sparse.texts().is_empty());
+    assert_eq!(sparse.atlas_epoch(), full.atlas_epoch());
+    assert!(
+        sparse
+            .fore_ranges()
+            .flat_map(|r| heap.read(r))
+            .eq(full.fore_ranges().flat_map(|r| heap.read(r)))
+    );
+    assert!(
+        sparse
+            .back_ranges()
+            .flat_map(|r| heap.read(r))
+            .eq(full.back_ranges().flat_map(|r| heap.read(r)))
+    );
+
+    // text_lines still treats coincident lines as independent placements.
+    builder.text_lines(
+        Point::new(0.0, at.y),
+        &shaped,
+        &parts[..2],
+        &FixedShaper,
+        &atlas,
+        scale,
+    );
+    let separate = builder.finish(lines.size, &arena);
+    let fore: Vec<_> = separate.fore_ranges().flat_map(|r| heap.read(r)).collect();
+    assert_eq!(quads(&fore).len(), 2);
+}
