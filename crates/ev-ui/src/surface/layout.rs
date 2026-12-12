@@ -207,16 +207,90 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         self.last.clone()
     }
 
-    /// Relocates a held presentation if the last mouse-up also moved its node.
-    pub(crate) fn move_presentation(&mut self, rect: Rect) {
+    /// relocate the published layout without disturbing a staged reflow.
+    pub(crate) fn move_presentation(&mut self, rect: Rect, scale: Scale) -> Option<(u32, u32)> {
         let dx = rect.x - self.shown_view.x;
         let dy = rect.y - self.shown_view.y;
+        self.shown_view.x = rect.x;
+        self.shown_view.y = rect.y;
+        if let Some(mut sample) = self.sampled
+            && (dy != 0.0 || sample.grid != scale)
+        {
+            sample.grid = scale;
+            if sample.revision == self.external.index_revision() {
+                sample.fill_gaps = false;
+                self.resample_held(&mut sample, dx);
+                self.sampled = Some(sample);
+                self.dirty = true;
+                let visible = u32::try_from(self.shown.len()).expect("visible row count");
+                return Some((visible, self.shown_placeholders()));
+            }
+            sample.fill_gaps = true;
+            self.sampled = Some(sample);
+        }
         if dx != 0.0 || dy != 0.0 {
-            self.shown_view = self.shown_view.translate(dx, dy);
+            self.dirty = true;
             for row in &mut self.shown {
                 row.rect = row.rect.translate(dx, dy);
             }
         }
+        None
+    }
+
+    /// a held sample can miss every pixel after a scale or origin change.
+    /// reuse the chunks the reader saw. a newly exposed row may only use
+    /// a retained chunk for the published layout, never the staged width.
+    fn resample_held(&mut self, sample: &mut Sampled, dx: f32) {
+        let first = self
+            .shown
+            .first()
+            .expect("a sampled view has a leading row");
+        let cursor = self.index.cursor(first.index);
+        let (x, width) = (first.rect.x + dx, first.rect.w);
+        let epoch = self.atlas_epoch();
+        let mut old = self.shown.iter().peekable();
+        let mut shown = std::mem::take(&mut self.shown_spare);
+        self.sample_rows(
+            self.shown_view,
+            sample.grid,
+            sample.scroll,
+            cursor,
+            |pick| {
+                let index = pick.cursor.index();
+                let row = self.index.row(&pick.cursor);
+                while old.peek().is_some_and(|prior| prior.index < index) {
+                    old.next();
+                }
+                let held = if let Some(prior) = old.next_if(|prior| prior.index == index) {
+                    prior.held.clone()
+                } else if row
+                    .data
+                    .ready(width.to_bits(), sample.scale.0.to_bits(), epoch)
+                {
+                    row.data.held.clone()
+                } else {
+                    // no displayed row can authorize a click in this gap.
+                    sample.fill_gaps = true;
+                    return;
+                };
+                let y = window_y(self.shown_view.y, pick.top, sample.scroll);
+                shown.push(Shown {
+                    id: row.id,
+                    index,
+                    rect: Rect::new(x, y, width, row.height),
+                    held,
+                });
+            },
+        );
+        let mut old = std::mem::replace(&mut self.shown, shown);
+        // repeated moves can run while workers are held. do not queue a
+        // reference for retirement when the index still owns this chunk.
+        old.retain(|row| {
+            let indexed = self.index.get(row.index).and_then(|r| r.data.held.as_ref());
+            !matches!((&row.held, indexed), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
+        });
+        self.retire_shown(old);
+        self.free_spent();
     }
 
     /// Clears an empty presentation without preparing or scheduling rows.
@@ -450,7 +524,13 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
                 break;
             }
             if self.view.rows.len() == WALK_ROWS {
-                self.sample_view(scroll, bottom);
+                self.view.sampled = true;
+                let mut rows = std::mem::take(&mut self.view.rows);
+                rows.clear();
+                self.sample_rows(self.viewport, self.scale, scroll, first, |pick| {
+                    rows.push(pick);
+                });
+                self.view.rows = rows;
                 break;
             }
         }
@@ -492,12 +572,23 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     /// the row covering each device pixel center without altering its
     /// actual position. skip repeated samples inside a tall row.
     #[allow(clippy::cast_possible_truncation)] // sample at a window-space point
-    fn sample_view(&mut self, scroll: f64, bottom: f64) {
-        self.view.sampled = true;
-        self.view.rows.truncate(1);
+    fn sample_rows(
+        &self,
+        viewport: Rect,
+        scale: Scale,
+        scroll: f64,
+        first: Cursor,
+        mut emit: impl FnMut(Pick),
+    ) {
+        let mut last = Pick {
+            cursor: first,
+            top: self.index.top_of(&first),
+        };
+        emit(last);
+        let bottom = (scroll + f64::from(viewport.h)).min(self.index.total());
         // cap the sampling grid at the renderer's longest texture side.
-        let scale = sample_scale(self.scale);
-        let scale = scale.min(f64::from(ev_draw::image::MAX_SIDE) / f64::from(self.viewport.h));
+        let scale = sample_scale(scale);
+        let scale = scale.min(f64::from(ev_draw::image::MAX_SIDE) / f64::from(viewport.h));
         // a center just below an edge in f64 can round onto it in f32.
         let first_center = |y: f32| {
             let pixel = (f64::from(y) * scale - 0.5).ceil() + 0.5;
@@ -507,38 +598,34 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
                 pixel
             }
         };
-        let mut pixel = first_center(self.viewport.y);
+        let mut pixel = first_center(viewport.y);
         for _ in 0..ev_draw::image::MAX_SIDE {
-            let last = self.view.rows.last().expect("first visible row");
             // skip to the next projected top. the current rectangle's
             // rounded bottom can overlap the next row's only center.
             let next = last.top + f64::from(self.index.row(&last.cursor).height);
-            pixel = pixel.max(first_center(window_y(self.viewport.y, next, scroll)));
+            pixel = pixel.max(first_center(window_y(viewport.y, next, scroll)));
             let center = (pixel / scale) as f32;
-            if center >= self.viewport.y + self.viewport.h
-                || center > window_y(self.viewport.y, bottom, scroll)
+            if center >= viewport.y + viewport.h
+                || center > window_y(viewport.y, bottom, scroll)
                 || !pixel.is_finite()
                 || pixel + 1.0 <= pixel
             {
                 break;
             }
-            if center >= self.viewport.y
-                && let Some(pick) = self.sample_pick(self.viewport.y, scroll, center)
+            if center >= viewport.y
+                && let Some(pick) = self.sample_pick(viewport.y, scroll, center)
                 && pick.cursor.index() > last.cursor.index()
             {
-                self.view.rows.push(pick);
+                emit(pick);
+                last = pick;
             }
             pixel += 1.0;
         }
         if let Some(cursor) = self.index.cursor_at(bottom.next_down())
-            && self
-                .view
-                .rows
-                .last()
-                .is_some_and(|last| last.cursor.index() < cursor.index())
+            && last.cursor.index() < cursor.index()
         {
             let top = self.index.top_of(&cursor);
-            self.view.rows.push(Pick { cursor, top });
+            emit(Pick { cursor, top });
         }
     }
 
@@ -791,6 +878,9 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         self.sampled = self.view.sampled.then(|| Sampled {
             revision: self.external.index_revision(),
             scroll: self.view.scroll,
+            scale: self.scale,
+            grid: self.scale,
+            fill_gaps: false,
         });
         let viewport = self.viewport;
         for pick in &self.view.rows {
@@ -838,6 +928,19 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         let viewport = self.shown_view.intersect(clip);
         if viewport.is_empty() {
             return;
+        }
+        // after a move the old index or a published chunk may be gone.
+        // paint the gaps between held rows without inventing hit targets.
+        if self.sampled.is_some_and(|s| s.fill_gaps) {
+            let mut y = viewport.y;
+            for row in &self.shown {
+                let gap = Rect::new(viewport.x, y, viewport.w, row.rect.y - y).intersect(viewport);
+                if !gap.is_empty() {
+                    let slot = frame.slot(Slot::new(Point::default(), gap, 1.0));
+                    frame.mid(Instance::quad(gap, PLACEHOLDER), slot);
+                }
+                y = y.max(row.rect.y + row.rect.h);
+            }
         }
         for row in &self.shown {
             let clip = row.rect.intersect(viewport);

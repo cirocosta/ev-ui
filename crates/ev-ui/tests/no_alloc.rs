@@ -420,6 +420,67 @@ fn freed_text_slots_release_their_payloads_and_steady_frames_still_allocate_noth
 }
 
 #[test]
+fn a_held_view_can_change_grids_without_allocating_after_warmup() {
+    use ev_draw::geom::{Rect, Scale, Size};
+    use ev_ui::surface::{Prepare, PrepareCx, Prepared, Surface};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    struct Tiny;
+    impl Prepare for Tiny {
+        type Row = surface_support::R;
+        fn estimate(&self, _: &Self::Row, _: f32) -> f32 {
+            0.125
+        }
+        fn prepare(&self, _: &Self::Row, cx: &mut PrepareCx<'_>) -> Prepared {
+            let height = 0.125;
+            let chunk = cx.builder.finish(Size::new(cx.width, height), cx.arena);
+            Prepared { height, chunk }
+        }
+    }
+
+    let rect = Rect::new(0.0, 0.0, 800.0, 96.0);
+    let pool = surface_support::Rig::new().inline_pool();
+    let mut surface = Surface::new(Arc::new(Tiny), &pool);
+    let rows = surface_support::rows(768);
+    surface.set_rows(rows.clone(), &surface_support::everything(&rows));
+    for _ in 0..8 {
+        if !surface.layout(rect, Scale(1.0), Duration::ZERO).needs_frame {
+            break;
+        }
+        pool.run_pending(usize::MAX);
+    }
+    assert_eq!(surface.stats().chunks_retained, 768);
+    let view = Rc::new(RefCell::new(ev_ui::SurfaceView::new(
+        Id::new("held"),
+        surface,
+    )));
+    let declared = view.clone();
+    let mut rig = Rig::new(rect.w, rect.h, 1.0, move |ui| {
+        ui.container(Id::new("root"), &Style::column().grow(), |ui| {
+            declared.borrow_mut().declare(ui);
+        });
+    });
+    let mut pass = 0;
+    rig.app().paint = Some(Box::new(move |cx| {
+        let mut view = view.borrow_mut();
+        let (allocs, ()) = allocations(|| {
+            view.paint_with_layout_width(cx, None, true, |_, _, _, _, _| {});
+        });
+        if pass >= 8 {
+            assert_eq!(allocs, 0, "held move {pass}");
+        }
+        pass += 1;
+        let expected = if cx.scale() == Scale(1.0) { 98 } else { 194 };
+        assert_eq!(view.surface().shown_rows().count(), expected);
+    }));
+    for scale in [2.0, 1.0].into_iter().cycle().take(32) {
+        rig.send(resized(rect.w, rect.h, scale));
+        assert!(rig.frame());
+    }
+}
+
+#[test]
 fn externally_placed_surface_allocates_nothing_when_warm() {
     use surface_support::*;
     let rig = surface_support::Rig::new();

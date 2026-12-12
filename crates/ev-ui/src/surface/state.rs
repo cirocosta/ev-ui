@@ -186,9 +186,14 @@ impl View {
 
 /// a sampled presentation may answer subpixel queries through its exact
 /// height index while the geometry is unchanged, regardless of preparation.
+#[derive(Clone, Copy)]
 pub(super) struct Sampled {
     pub revision: u64,
     pub scroll: f64,
+    /// the published chunk key stays fixed across moves to another grid.
+    pub scale: Scale,
+    pub grid: Scale,
+    pub fill_gaps: bool,
 }
 
 /// A row as the last layout presented it: where it was drawn and the chunk

@@ -1225,6 +1225,128 @@ fn check_held_reflow(first: u64, grows: bool) {
     assert!(rig.frame());
 }
 
+fn with_held_view<L: RowList, P: Prepare<Row = L::Row>>(
+    surface: Surface<L, P>,
+    scale: f32,
+    mut paint: impl FnMut(&mut ev_ui::SurfaceView<L, P>, &mut ev_ui::PaintCx<'_>) + 'static,
+) {
+    use ev_ui::{Id, Style, SurfaceView};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let view = Rc::new(RefCell::new(SurfaceView::new(Id::new("rows"), surface)));
+    let declared = view.clone();
+    let mut rig = crate::common::Rig::new(VIEW.w, VIEW.h, scale, move |ui| {
+        ui.container(Id::new("root"), &Style::column().grow(), |ui| {
+            declared.borrow_mut().declare(ui);
+        });
+    });
+    rig.app().paint = Some(Box::new(move |cx| paint(&mut view.borrow_mut(), cx)));
+    rig.send(ev_host::Event::Visibility(true));
+    assert!(rig.frame());
+}
+
+fn check_held_grid(y: f32, scale: u16, width: f32) {
+    let (pool, mut surface, _) = fixture(768, 0.125, false);
+    drain(&pool, &mut surface, Rect { y, ..VIEW });
+    with_held_view(surface, f32::from(scale), move |view, cx| {
+        view.stage_reflow(cx, Rect { w: width, ..VIEW });
+        assert!(!view.reflow_ready());
+        let mut clips = Vec::new();
+        view.paint_with_layout_width(cx, None, true, |_, id, chunk, frame, slot| {
+            assert_eq!(chunk.size().w, VIEW.w);
+            let [_, top, _, height] = frame.slots()[slot.0 as usize].clip;
+            clips.push((id, top, top + height));
+        });
+        assert_eq!(view.surface().shown_viewport(), VIEW);
+        assert!(!view.reflow_ready());
+        for n in 0..96 * scale {
+            let center = (f32::from(n) + 0.5) / f32::from(scale);
+            let expected = 1 + u64::from((8 * n + 4) / scale);
+            let covered = clips
+                .iter()
+                .find(|(_, top, end)| *top <= center && center < *end);
+            assert_eq!(covered.map(|r| r.0), Some(expected), "center={center}");
+            assert_hit(view.surface(), center, expected);
+        }
+    });
+}
+
+#[test]
+fn a_held_view_covers_the_new_device_scale() {
+    check_held_grid(0.0, 2, 800.0);
+}
+
+#[test]
+fn a_held_view_covers_a_fractional_move_at_the_published_width() {
+    check_held_grid(-0.25, 1, 799.0);
+}
+
+#[test]
+fn a_moved_held_view_projects_hit_and_drawn_tops_identically() {
+    let mut heights = vec![0.14, 0.860_000_1];
+    heights.resize(768, 0.125);
+    let surface = measured_heights(heights, Rect { y: 32.0, ..VIEW }, Scale(1.0));
+    with_held_view(surface, 1.0, |view, cx| {
+        view.paint_with_layout_width(cx, None, true, |_, _, _, _, _| {});
+        let point = Point::new(4.0, 1.0);
+        let hit = view.surface().hit(point).unwrap();
+        assert_eq!(hit.id, 2);
+        assert!(
+            view.surface()
+                .presented_rect(hit.id)
+                .unwrap()
+                .contains(point)
+        );
+    });
+}
+
+#[test]
+fn a_held_view_does_not_publish_ready_chunks_before_commit() {
+    let (pool, mut surface, _) = fixture(768, 0.125, false);
+    drain(&pool, &mut surface, VIEW);
+    with_held_view(surface, 2.0, move |view, cx| {
+        let stage = Rect { w: 799.0, ..VIEW };
+        view.stage_reflow(cx, stage);
+        pool.run_pending(usize::MAX);
+        view.stage_reflow(cx, stage);
+        assert!(view.reflow_ready());
+        view.paint_with_layout_width(cx, None, true, |_, _, chunk, _, _| {
+            assert_eq!(chunk.size().w, VIEW.w);
+        });
+        assert!(!view.surface().shown_rows().any(|row| row.id == 3));
+        check_unsampled_geometry(view.surface(), 3, 0.25);
+        assert!(view.reflow_ready());
+        view.commit_reflow();
+        assert_eq!(view.surface().shown_viewport(), stage);
+        assert_hit(view.surface(), 0.25, 3);
+    });
+}
+
+#[test]
+fn a_held_view_fills_gaps_without_sampling_a_changed_snapshot() {
+    let (pool, mut surface, list) = fixture(768, 0.125, false);
+    drain(&pool, &mut surface, VIEW);
+    let (next, changes) = crate::surface_support::remove(&list.0, 0..767);
+    surface.set_rows(Counted(next, list.1), &changes);
+    with_held_view(surface, 2.0, |view, cx| {
+        view.stage_reflow(cx, VIEW);
+        let before = cx.frame().mid_instances().len();
+        view.paint_with_layout_width(cx, None, true, |_, id, _, _, _| {
+            assert!(id == 1 || id == 768 || id % 8 == 5);
+        });
+        let frame = cx.frame();
+        let gaps = &frame.mid_instances()[before..];
+        assert!(gaps.iter().any(|(_, slot)| {
+            let [_, top, _, height] = frame.slots()[slot.0 as usize].clip;
+            top <= 0.25 && top + height > 0.25
+        }));
+        assert!(view.surface().hit(Point::new(4.0, 0.25)).is_none());
+        let old = view.surface().hit(Point::new(4.0, 0.5)).unwrap();
+        assert_eq!((old.id, old.present, old.hit), (5, false, Some(5)));
+    });
+}
+
 #[test]
 fn stale_and_failed_chunks_keep_unsampled_geometry() {
     use crate::surface_support::{TextPrepare, bump_epoch, everything, rows};

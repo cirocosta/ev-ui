@@ -590,7 +590,8 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
 
     /// As in [`Self::paint_with`], with an optional width for row layout only.
     /// The node's live rectangle still determines the clip. With `prepared`,
-    /// draw the last published layout without performing any further work.
+    /// draw the published layout without preparing rows. dense layouts
+    /// can sample retained chunks again when the pixel grid changes.
     #[track_caller]
     pub fn paint_with_layout_width(
         &mut self,
@@ -621,7 +622,12 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
             return;
         }
         if prepared {
-            self.surface.move_presentation(rect);
+            if let Some((visible, placeholders)) = self.surface.move_presentation(rect, cx.scale())
+                && let Some(layout) = &mut self.last
+            {
+                layout.visible_rows = visible;
+                layout.placeholders = placeholders;
+            }
         } else {
             let budget = inline_budget(self.budget, cx.remaining(), self.margin);
             let layout_rect = Rect {
