@@ -76,7 +76,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         self.warm_dirty = false;
         #[allow(clippy::cast_possible_truncation)] // the lossy f32 values are documented
         let layout = SurfaceLayout {
-            needs_frame: unready > 0,
+            needs_frame: unready > 0 || self.has_local_work(),
             content_height: self.index.total() as f32,
             scroll: scroll as f32,
             rows_in_view: self.view.cursor.map_or(0..0, |c| c.index()..self.view.end),
@@ -84,7 +84,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             placeholders,
         };
         // rows that wait for a prepare are tried again on the next frame
-        self.dirty = unready > 0;
+        self.dirty = layout.needs_frame;
         self.last = layout.clone();
         layout
     }
@@ -124,7 +124,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         self.present();
         self.pool.apply(&mut self.batch);
         self.last = SurfaceLayout {
-            needs_frame: false,
+            needs_frame: self.has_local_work(),
             content_height: self.index.total() as f32,
             scroll: scroll as f32,
             rows_in_view: self.view.cursor.map_or(0..0, |c| c.index()..self.view.end),
@@ -220,6 +220,12 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             self.prev_scroll = scroll;
         }
         scroll
+    }
+
+    /// a retained receipt needs another pass even when all rows in
+    /// view are ready and no more worker wakes are coming.
+    pub(super) fn has_local_work(&self) -> bool {
+        self.exchange.results.pending()
     }
 
     /// Installs the results the pool finished. A result is good only for

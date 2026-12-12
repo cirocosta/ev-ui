@@ -24,6 +24,7 @@
 //! hundreds of jobs stale does not take it hundreds of times; absorbing
 //! takes the result lock once. Both are held for pushes and pops only.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -49,10 +50,18 @@ pub(super) struct Done {
     pub held: HeldBox,
 }
 
+/// a parked surface can return to a burst of completed work.
+const ADOPT_RESULTS: usize = 256;
+
+#[derive(Default)]
+struct ResultQueue {
+    done: VecDeque<Done>,
+}
+
 /// The queue of finished prepares of one surface.
 #[derive(Default)]
 pub(super) struct Results {
-    queue: Mutex<Vec<Done>>,
+    queue: Mutex<ResultQueue>,
     ready: AtomicBool,
 }
 
@@ -61,25 +70,29 @@ impl Results {
     pub fn push(&self, done: Done, wake: &(dyn Fn() + Send + Sync)) {
         let first = {
             let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-            q.push(done);
-            q.len() == 1
+            q.done.push_back(done);
+            self.ready.store(true, Ordering::Release);
+            q.done.len() == 1
         };
-        self.ready.store(true, Ordering::Release);
         if first {
             wake();
         }
     }
 
-    /// Moves the results into `into` (which must be empty), without a lock
-    /// when there are none. The two vectors trade buffers, so neither
-    /// side allocates once both have grown.
+    pub fn pending(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    /// keep the ready receipt while a burst spans multiple passes. a
+    /// producer only wakes on the transition from empty to nonempty.
     pub fn take(&self, into: &mut Vec<Done>) {
-        if !self.ready.load(Ordering::Acquire) {
+        if !self.pending() {
             return;
         }
         let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        self.ready.store(false, Ordering::Relaxed);
-        std::mem::swap(&mut *q, into);
+        let count = q.done.len().min(ADOPT_RESULTS);
+        into.extend(q.done.drain(..count));
+        self.ready.store(!q.done.is_empty(), Ordering::Release);
     }
 }
 
@@ -486,5 +499,20 @@ mod tests {
         results.take(&mut taken);
         results.take(&mut none);
         assert_eq!((taken.len(), none.len()), (1, 0));
+
+        for id in 0..=ADOPT_RESULTS as u64 {
+            results.push(done(id), &wake);
+        }
+        taken.clear();
+        results.take(&mut taken);
+        assert_eq!(taken.len(), ADOPT_RESULTS);
+        assert_eq!(taken[0].key.id, 0);
+        assert!(results.pending());
+        results.push(done(999), &wake);
+        assert_eq!(wakes.load(Ordering::SeqCst), 3);
+        results.take(&mut none);
+        assert_eq!(none.len(), 2);
+        assert_eq!(none[0].key.id, ADOPT_RESULTS as u64);
+        assert!(!results.pending());
     }
 }
