@@ -49,12 +49,18 @@ The button has the same identity when its label changes. The click changes
 the application state after the label was chosen, so the application asks
 for one more frame. The driver coalesces requests.
 
-For a label, a filled square, and a button that opens a popover, run the
-[complete example](crates/ev-ui/examples/minimal_popover.rs) on macOS from
-this checkout. Press Escape to dismiss the popover.
+For a tiny app with state, run the [to-do list](crates/ev-ui/examples/todo_list.rs)
+on macOS. Type a task and press Enter to add it. Click a row to toggle it.
 
 ```sh
-cargo run --release -p ev-ui --example minimal_popover
+cargo run --release -p ev-ui --example todo_list
+```
+
+The same app can run on the experimental Linux X11 renderer (SDL2 and
+OpenGL 4.3):
+
+```sh
+SDL_VIDEODRIVER=x11 cargo run --release -p ev-ui --features linux-preview --example todo_list
 ```
 
 ## Choose an interface

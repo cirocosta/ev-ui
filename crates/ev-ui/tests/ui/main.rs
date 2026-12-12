@@ -74,10 +74,10 @@ mod text_field_pointer;
 mod text_field_random;
 mod text_field_switch;
 mod text_field_view;
+mod todo_list;
 mod toolkit_api;
 mod truncate;
 mod wheel_history;
 
 mod delayed_scene;
 
-mod minimal_popover;
