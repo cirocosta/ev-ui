@@ -76,10 +76,6 @@ impl App for Draft {
 
 type Window = Script<Driver<Draft, NullPresenter>>;
 
-fn window(gate: impl FnOnce() + Send + 'static) -> Window {
-    restore(None, gate)
-}
-
 fn restore(other: Option<TextFieldState>, gate: impl FnOnce() + Send + 'static) -> Window {
     let shaper: Arc<dyn Shaper> = Arc::new(Gated {
         ui: thread::current().id(),
@@ -199,16 +195,47 @@ fn settle(script: &mut Window) {
     compare(script);
 }
 
-#[test]
-fn a_blocked_worker_does_not_delay_input_or_revive_a_stale_wrap() {
+fn hold(other: Option<TextFieldState>) -> (Window, mpsc::Sender<()>) {
     let (send, started) = mpsc::channel();
     let (resume, wait) = mpsc::channel();
-    let mut script = window(move || {
+    let script = restore(other, move || {
         send.send(()).unwrap();
         wait.recv_timeout(TIMEOUT).unwrap();
     });
-    let id = script.windows()[0];
     started.recv_timeout(TIMEOUT).unwrap();
+    (script, resume)
+}
+
+#[test]
+fn replacing_a_large_draft_with_a_trailing_break_retires_the_whole_table() {
+    let (mut script, resume) = hold(None);
+    let id = script.windows()[0];
+    let state = &mut script.handler_mut().app_mut().state;
+    // keep a witness outside the visible range so the renderer never
+    // owns these glyphs. holding the worker also holds any retired table.
+    state.layout.rewrap(source(&state.buf), 10..11);
+    let old = Arc::downgrade(&state.layout.para(10).shaped);
+    state.set_text("replacement\n");
+    script.send(id, Event::Visibility(true));
+    assert!(script.frame_now(id));
+    assert_eq!(script.handler().app().state.layout.len(), 2);
+    let retained = old.upgrade().is_some();
+    resume.send(()).unwrap();
+    assert!(retained, "dropped the table on the UI thread");
+    let deadline = Instant::now() + TIMEOUT;
+    while old.upgrade().is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "worker did not release the table"
+        );
+        thread::yield_now();
+    }
+}
+
+#[test]
+fn a_blocked_worker_does_not_delay_input_or_revive_a_stale_wrap() {
+    let (mut script, resume) = hold(None);
+    let id = script.windows()[0];
     assert!(script.frame(id)); // focus
     assert!(!script.frame(id)); // no polling
     compare(&script);
@@ -277,14 +304,8 @@ fn two_restored_drafts_discard_pending_wraps_and_settle_on_worker_wakes() {
     other.set_text(&LINE.repeat(2304));
     let saved = 1200 * LINE.len() + 25;
     other.select(saved, saved);
-    let (send, started) = mpsc::channel();
-    let (resume, wait) = mpsc::channel();
-    let mut script = restore(Some(other), move || {
-        send.send(()).unwrap();
-        wait.recv_timeout(TIMEOUT).unwrap();
-    });
+    let (mut script, resume) = hold(Some(other));
     let id = script.windows()[0];
-    started.recv_timeout(TIMEOUT).unwrap();
     assert!(script.frame_now(id)); // focus
     assert!(!script.frame_now(id));
     assert!(!script.wake_pending());
@@ -396,7 +417,7 @@ fn settle_both(script: &mut Window) {
 
 #[test]
 fn a_worker_unwind_falls_back_to_finite_foreground_passes() {
-    let mut script = window(|| panic!("injected worker failure"));
+    let mut script = restore(None, || panic!("injected worker failure"));
     settle(&mut script);
     assert!(script.handler().app().state.layout.failed);
 }

@@ -533,6 +533,11 @@ impl Layout {
         if let Some(new) = &buf.comp {
             ends.exclude(new, buf.len());
         }
+        // retire a replaced document as one table. keeping only a blank
+        // boundary paragraph would free all the other rows on the UI.
+        if old_len != 0 && ends.prefix == 0 && ends.suffix == 0 {
+            return all;
+        }
         let first = self.para_of(ends.prefix);
         let last = self.para_of(old_len - ends.suffix);
         let mut old = first..last + 1;
