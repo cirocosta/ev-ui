@@ -1,4 +1,59 @@
-ev-ui 1c69e0c891c954f12cd832347714c48bdd524af8 | detached AppKit client -> Script -> Driver -> offscreen Metal + CoreText | scripted calls, no live input method
+ev-ui 8cf691fd1ee6e4920057cbd34658397fba5af89c | detached AppKit client -> Script -> Driver -> offscreen Metal + CoreText | scripted calls, no live input method
+test fixture | EvHostView created on main thread | no NSWindow, application run loop or OS input
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((0, 0)) | ends 0
+NSTextInputClient | insertText "a" | replacement None | mark None
+event from detached view | Commit("a")
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((1, 1)) | ends 0
+NSTextInputClient | setMarkedText "k" | replacement None | provisional mark Some((1, 2))
+event from detached view | Compose { text: "k", selection: (1, 1), replacement: None }
+NSTextInputClient | publication | markedRange Some((1, 2)) -> Some((1, 2)) | selectedRange Some((2, 2)) | ends 0
+NSTextInputClient | insertText "" | replacement Some((1, 2)) | mark None
+event from detached view | CancelCompose
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((1, 1)) | ends 0
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((0, 0)) | ends 0
+exact empty insert | accepted true | cancel true | undo steps 1 | after undo ""
+test fixture | EvHostView created on main thread | no NSWindow, application run loop or OS input
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((0, 0)) | ends 0
+NSTextInputClient | insertText "a" | replacement None | mark None
+event from detached view | Commit("a")
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((1, 1)) | ends 0
+NSTextInputClient | setMarkedText "k" | replacement None | provisional mark Some((1, 2))
+event from detached view | Compose { text: "k", selection: (1, 1), replacement: None }
+NSTextInputClient | insertText "" | replacement Some((1, 2)) | mark None
+event from detached view | CancelCompose
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((1, 1)) | ends 0
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((0, 0)) | ends 0
+exact empty insert | accepted false | cancel true | undo steps 1 | after undo ""
+test fixture | EvHostView created on main thread | no NSWindow, application run loop or OS input
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((1, 2)) | ends 0
+NSTextInputClient | setMarkedText "k" | replacement Some((1, 2)) | provisional mark Some((1, 2))
+event from detached view | Compose { text: "k", selection: (1, 1), replacement: Some((1, 2)) }
+NSTextInputClient | publication | markedRange Some((1, 2)) -> Some((1, 2)) | selectedRange Some((2, 2)) | ends 0
+entering after_build with a busy native inbox
+NSTextInputClient | setMarkedText "n" | replacement Some((0, 1)) | provisional mark Some((0, 1))
+event from detached view | Compose { text: "n", selection: (1, 1), replacement: Some((0, 1)) }
+NSTextInputClient | publication | markedRange Some((0, 1)) -> None | selectedRange Some((1, 1)) | ends 0
+native terminal dispatched | ordered retirement requested a frame
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((2, 2)) | ends 1
+NSTextInputClient | insertText "!" | replacement None | mark None
+event from detached view | Commit("!")
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((3, 3)) | ends 1
+split update | same range false | native mark None | late cancel sent false | before "akc" | after "ak!c"
+test fixture | EvHostView created on main thread | no NSWindow, application run loop or OS input
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((1, 2)) | ends 0
+NSTextInputClient | setMarkedText "k" | replacement Some((1, 2)) | provisional mark Some((1, 2))
+event from detached view | Compose { text: "k", selection: (1, 1), replacement: Some((1, 2)) }
+NSTextInputClient | publication | markedRange Some((1, 2)) -> Some((1, 2)) | selectedRange Some((2, 2)) | ends 0
+entering after_build with a busy native inbox
+NSTextInputClient | setMarkedText "n" | replacement Some((1, 2)) | provisional mark Some((1, 2))
+event from detached view | Compose { text: "n", selection: (1, 1), replacement: Some((1, 2)) }
+NSTextInputClient | publication | markedRange Some((1, 2)) -> Some((1, 2)) | selectedRange Some((1, 1)) | ends 0
+event from detached view | CancelCompose
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((1, 1)) | ends 0
+NSTextInputClient | insertText "!" | replacement None | mark None
+event from detached view | Commit("!")
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((2, 2)) | ends 0
+split update | same range true | native mark Some((1, 2)) | late cancel sent true | before "ac" | after "a!c"
 test fixture | EvHostView created on main thread | no NSWindow, application run loop or OS input
 NSTextInputClient | publication | markedRange None -> None | selectedRange Some((0, 0)) | ends 0
 NSTextInputClient | setMarkedText "a" | replacement None | provisional mark Some((0, 1))
@@ -16,7 +71,7 @@ event from detached view | Commit("!")
 publishing a new generation with a still-marked a before draining
 NSTextInputClient | publication | markedRange None -> None | selectedRange Some((0, 0)) | ends 0
 native terminal dispatched | ordered retirement requested a frame
-inbox delivered Text(Commit("!"), Time(831684064641833))
+inbox delivered Text(Commit("!"), Time(837143352860875))
 NSTextInputClient | publication | markedRange None -> None | selectedRange Some((2, 2)) | ends 1
 stale inbox | text "a!", mark None, undo steps 2
 test fixture | EvHostView created on main thread | no NSWindow, application run loop or OS input
@@ -36,7 +91,7 @@ event from detached view | Commit("!")
 publishing a new generation with a still-marked a before draining
 NSTextInputClient | publication | markedRange None -> None | selectedRange Some((0, 0)) | ends 0
 native terminal dispatched | ordered retirement requested a frame
-inbox delivered Text(Commit("!"), Time(831684068791208))
+inbox delivered Text(Commit("!"), Time(837143364831000))
 NSTextInputClient | publication | markedRange None -> None | selectedRange Some((2, 2)) | ends 1
 stale inbox | text "a!", mark None, undo steps 2
 test fixture | EvHostView created on main thread | no NSWindow, application run loop or OS input
@@ -55,8 +110,8 @@ NSTextInputClient | insertText "!" | replacement None | mark None
 event from detached view | Commit("!")
 publishing a new generation with a still-marked a before draining
 NSTextInputClient | publication | markedRange None -> None | selectedRange Some((0, 0)) | ends 0
-inbox delivered Text(CancelCompose, Time(831684072200333))
-inbox delivered Text(Commit("!"), Time(831684072215375))
+inbox delivered Text(CancelCompose, Time(837143372103083))
+inbox delivered Text(Commit("!"), Time(837143372140708))
 NSTextInputClient | publication | markedRange None -> None | selectedRange Some((1, 1)) | ends 0
 stale inbox | text "!", mark None, undo steps 1
 test fixture | EvHostView created on main thread | no NSWindow, application run loop or OS input
@@ -142,6 +197,108 @@ NSTextInputClient | insertText "!" | replacement None | mark None
 event from detached view | Commit("!")
 NSTextInputClient | publication | markedRange None -> None | selectedRange Some((1, 1)) | ends 1
 forwarded outcome | A="!" B="n"
+pending resize | explicit ranges false
+test fixture | EvHostView created on main thread | no NSWindow, application run loop or OS input
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((2024, 2026)) | ends 0
+NSTextInputClient | setMarkedText "お" | replacement None | provisional mark Some((2024, 2025))
+event from detached view | Compose { text: "お", selection: (1, 1), replacement: None }
+NSTextInputClient | publication | markedRange Some((2024, 2025)) -> Some((2027, 2028)) | selectedRange Some((2028, 2028)) | ends 0
+verified | prefix unchanged 151580 B | A "おへ。" | A mark Some((151580, 151583)) | undo steps 0 | B ""
+pending resize | first resize with accepted mark | wrapped 258 | next frame true | host mark Some((2027, 2028)) | rect Rect { x: 227.5, y: 220.0, width: 1.5, height: 29.0 }
+NSTextInputClient | publication | markedRange Some((2027, 2028)) -> Some((2027, 2028)) | selectedRange Some((2028, 2028)) | ends 0
+NSTextInputClient | setMarkedText "おお" | replacement None | provisional mark Some((2027, 2029))
+event from detached view | Compose { text: "おお", selection: (2, 2), replacement: None }
+NSTextInputClient | setMarkedText "おおさか" | replacement None | provisional mark Some((2027, 2031))
+event from detached view | Compose { text: "おおさか", selection: (4, 4), replacement: None }
+NSTextInputClient | insertText "大坂" | replacement None | mark None
+event from detached view | Commit("大坂")
+pending resize | callback burst with commit | wrapped 257 | next frame true | host mark None | rect Rect { x: 247.0, y: 220.0, width: 1.5, height: 29.0 }
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((2026, 2026)) | ends 0
+verified | prefix unchanged 151580 B | A "大坂へ。" | A mark None | undo steps 1 | B ""
+pending resize | undo committed burst | wrapped 257 | next frame true | host mark None | rect Rect { x: 247.0, y: 220.0, width: 1.5, height: 29.0 }
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((2024, 2026)) | ends 0
+verified | prefix unchanged 151580 B | A "大阪へ。" | A mark None | undo steps 0 | B ""
+NSTextInputClient | setMarkedText "おお" | replacement None | provisional mark Some((2024, 2026))
+event from detached view | Compose { text: "おお", selection: (2, 2), replacement: None }
+pending resize | second mark | wrapped 257 | next frame true | host mark Some((2024, 2026)) | rect Rect { x: 246.5, y: 220.0, width: 1.5, height: 29.0 }
+NSTextInputClient | publication | markedRange Some((2024, 2026)) -> Some((2024, 2026)) | selectedRange Some((2026, 2026)) | ends 0
+verified | prefix unchanged 151580 B | A "おおへ。" | A mark Some((151580, 151586)) | undo steps 0 | B ""
+NSTextInputClient | setMarkedText "おおさか" | replacement None | provisional mark Some((2024, 2028))
+event from detached view | Compose { text: "おおさか", selection: (4, 4), replacement: None }
+NSTextInputClient | insertText "大阪市" | replacement None | mark None
+event from detached view | Commit("大阪市")
+pending resize | stale terminal after transfer | wrapped 257 | next frame true | host mark None | rect Rect { x: 35.5, y: 304.0, width: 1.5, height: 29.0 }
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((0, 0)) | ends 1
+verified | prefix unchanged 151580 B | A "おおへ。" | A mark None | undo steps 1 | B ""
+NSTextInputClient | insertText "確認済み" | replacement None | mark None
+event from detached view | Commit("確認済み")
+pending resize | fresh edit in B | wrapped 257 | next frame true | host mark None | rect Rect { x: 113.5, y: 304.0, width: 1.5, height: 29.0 }
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((4, 4)) | ends 1
+verified | prefix unchanged 151580 B | A "おおへ。" | A mark None | undo steps 1 | B "確認済み"
+pending resize | return to A | wrapped 256 | next frame true | host mark None | rect Rect { x: 246.5, y: 220.0, width: 1.5, height: 29.0 }
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((2026, 2026)) | ends 2
+pending resize | undo interrupted mark | wrapped 257 | next frame true | host mark None | rect Rect { x: 247.0, y: 220.0, width: 1.5, height: 29.0 }
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((2024, 2026)) | ends 2
+verified | prefix unchanged 151580 B | A "大阪へ。" | A mark None | undo steps 0 | B "確認済み"
+NSTextInputClient | insertText "京都" | replacement None | mark None
+event from detached view | Commit("京都")
+pending resize | fresh edit after undo | wrapped 257 | next frame true | host mark None | rect Rect { x: 247.0, y: 220.0, width: 1.5, height: 29.0 }
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((2026, 2026)) | ends 2
+verified | prefix unchanged 151580 B | A "京都へ。" | A mark None | undo steps 1 | B "確認済み"
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((2026, 2026)) | ends 2
+verified | prefix unchanged 151580 B | A "京都へ。" | A mark None | undo steps 1 | B "確認済み"
+pending resize | explicit ranges false | settled without a wrong-field commit
+pending resize | explicit ranges true
+test fixture | EvHostView created on main thread | no NSWindow, application run loop or OS input
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((2024, 2026)) | ends 0
+NSTextInputClient | setMarkedText "お" | replacement Some((2024, 2026)) | provisional mark Some((2024, 2025))
+event from detached view | Compose { text: "お", selection: (1, 1), replacement: Some((2024, 2026)) }
+NSTextInputClient | publication | markedRange Some((2024, 2025)) -> Some((2027, 2028)) | selectedRange Some((2028, 2028)) | ends 0
+verified | prefix unchanged 151580 B | A "おへ。" | A mark Some((151580, 151583)) | undo steps 0 | B ""
+pending resize | first resize with accepted mark | wrapped 258 | next frame true | host mark Some((2027, 2028)) | rect Rect { x: 227.5, y: 220.0, width: 1.5, height: 29.0 }
+NSTextInputClient | publication | markedRange Some((2027, 2028)) -> Some((2027, 2028)) | selectedRange Some((2028, 2028)) | ends 0
+NSTextInputClient | setMarkedText "おお" | replacement Some((2027, 2028)) | provisional mark Some((2027, 2029))
+event from detached view | Compose { text: "おお", selection: (2, 2), replacement: Some((2027, 2028)) }
+NSTextInputClient | setMarkedText "おおさか" | replacement Some((2027, 2029)) | provisional mark Some((2027, 2031))
+event from detached view | Compose { text: "おおさか", selection: (4, 4), replacement: None }
+NSTextInputClient | insertText "大坂" | replacement Some((2027, 2031)) | mark None
+event from detached view | Commit("大坂")
+pending resize | callback burst with commit | wrapped 257 | next frame true | host mark None | rect Rect { x: 247.0, y: 220.0, width: 1.5, height: 29.0 }
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((2026, 2026)) | ends 0
+verified | prefix unchanged 151580 B | A "大坂へ。" | A mark None | undo steps 1 | B ""
+pending resize | undo committed burst | wrapped 257 | next frame true | host mark None | rect Rect { x: 247.0, y: 220.0, width: 1.5, height: 29.0 }
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((2024, 2026)) | ends 0
+verified | prefix unchanged 151580 B | A "大阪へ。" | A mark None | undo steps 0 | B ""
+NSTextInputClient | setMarkedText "おお" | replacement Some((2024, 2026)) | provisional mark Some((2024, 2026))
+event from detached view | Compose { text: "おお", selection: (2, 2), replacement: Some((2024, 2026)) }
+pending resize | second mark | wrapped 257 | next frame true | host mark Some((2024, 2026)) | rect Rect { x: 246.5, y: 220.0, width: 1.5, height: 29.0 }
+NSTextInputClient | publication | markedRange Some((2024, 2026)) -> Some((2024, 2026)) | selectedRange Some((2026, 2026)) | ends 0
+verified | prefix unchanged 151580 B | A "おおへ。" | A mark Some((151580, 151586)) | undo steps 0 | B ""
+NSTextInputClient | setMarkedText "おおさか" | replacement Some((2024, 2026)) | provisional mark Some((2024, 2028))
+event from detached view | Compose { text: "おおさか", selection: (4, 4), replacement: Some((2024, 2026)) }
+NSTextInputClient | insertText "大阪市" | replacement Some((2024, 2028)) | mark None
+event from detached view | Commit("大阪市")
+pending resize | stale terminal after transfer | wrapped 257 | next frame true | host mark None | rect Rect { x: 35.5, y: 304.0, width: 1.5, height: 29.0 }
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((0, 0)) | ends 1
+verified | prefix unchanged 151580 B | A "おおへ。" | A mark None | undo steps 1 | B ""
+NSTextInputClient | insertText "確認済み" | replacement None | mark None
+event from detached view | Commit("確認済み")
+pending resize | fresh edit in B | wrapped 257 | next frame true | host mark None | rect Rect { x: 113.5, y: 304.0, width: 1.5, height: 29.0 }
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((4, 4)) | ends 1
+verified | prefix unchanged 151580 B | A "おおへ。" | A mark None | undo steps 1 | B "確認済み"
+pending resize | return to A | wrapped 256 | next frame true | host mark None | rect Rect { x: 246.5, y: 220.0, width: 1.5, height: 29.0 }
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((2026, 2026)) | ends 2
+pending resize | undo interrupted mark | wrapped 257 | next frame true | host mark None | rect Rect { x: 247.0, y: 220.0, width: 1.5, height: 29.0 }
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((2024, 2026)) | ends 2
+verified | prefix unchanged 151580 B | A "大阪へ。" | A mark None | undo steps 0 | B "確認済み"
+NSTextInputClient | insertText "京都" | replacement Some((2024, 2026)) | mark None
+event from detached view | CommitReplacing { text: "京都", range: (2024, 2026) }
+pending resize | fresh edit after undo | wrapped 257 | next frame true | host mark None | rect Rect { x: 247.0, y: 220.0, width: 1.5, height: 29.0 }
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((2026, 2026)) | ends 2
+verified | prefix unchanged 151580 B | A "京都へ。" | A mark None | undo steps 1 | B "確認済み"
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((2026, 2026)) | ends 2
+verified | prefix unchanged 151580 B | A "京都へ。" | A mark None | undo steps 1 | B "確認済み"
+pending resize | explicit ranges true | settled without a wrong-field commit
 test fixture | EvHostView created on main thread | no NSWindow, application run loop or OS input
 NSTextInputClient | publication | markedRange None -> None | selectedRange Some((910, 910)) | ends 0
 frame 1 | 1    Long field ready | A="東京から大阪へ。" B="" | 5922 B prefix unchanged    /    Mark none    /    A undo steps 0    /    Focus A | window=2074 B | marked byte range=None | ends=0 | leaks=0
@@ -226,32 +383,32 @@ NSTextInputClient | publication | markedRange None -> None | selectedRange Some(
   input window 4094 B / 1588 UTF-16 units | compose "き"
 NSTextInputClient | setMarkedText "き" | replacement Some((904, 906)) | provisional mark Some((904, 905))
 event from detached view | Compose { text: "き", selection: (1, 1), replacement: Some((904, 906)) }
-  named-cold | boundary table requests in B [65520] | pending ranges in B [96] | whole field 21 requests / 176603 B
+  named-cold | boundary table requests in B [65520] | pending ranges in B [96] | whole field 22 requests / 177131 B
 NSTextInputClient | publication | markedRange Some((904, 905)) -> Some((907, 908)) | selectedRange Some((908, 908)) | ends 0
   input window 4094 B / 1590 UTF-16 units | compose "きょ"
 NSTextInputClient | setMarkedText "きょ" | replacement Some((907, 908)) | provisional mark Some((907, 909))
 event from detached view | Compose { text: "きょ", selection: (2, 2), replacement: Some((907, 908)) }
-  named-warm-1 | boundary table requests in B [65520] | pending ranges in B [] | whole field 19 requests / 176574 B
+  named-warm-1 | boundary table requests in B [65520] | pending ranges in B [] | whole field 19 requests / 176622 B
 NSTextInputClient | publication | markedRange Some((907, 909)) -> Some((904, 906)) | selectedRange Some((906, 906)) | ends 0
   input window 4094 B / 1588 UTF-16 units | compose "きょう"
 NSTextInputClient | setMarkedText "きょう" | replacement Some((904, 906)) | provisional mark Some((904, 907))
 event from detached view | Compose { text: "きょう", selection: (3, 3), replacement: Some((904, 906)) }
-  named-warm-2 | boundary table requests in B [65520] | pending ranges in B [] | whole field 20 requests / 195740 B
+  named-warm-2 | boundary table requests in B [65520] | pending ranges in B [] | whole field 20 requests / 195788 B
 NSTextInputClient | publication | markedRange Some((904, 907)) -> Some((902, 905)) | selectedRange Some((905, 905)) | ends 0
   input window 4095 B / 1587 UTF-16 units | compose "きょうと"
 NSTextInputClient | setMarkedText "きょうと" | replacement Some((902, 905)) | provisional mark Some((902, 906))
 event from detached view | Compose { text: "きょうと", selection: (4, 4), replacement: Some((902, 905)) }
-  named-warm-3 | boundary table requests in B [65536] | pending ranges in B [] | whole field 19 requests / 176737 B
+  named-warm-3 | boundary table requests in B [65536] | pending ranges in B [] | whole field 19 requests / 176785 B
 NSTextInputClient | publication | markedRange Some((902, 906)) -> Some((901, 905)) | selectedRange Some((905, 905)) | ends 0
   input window 4095 B / 1587 UTF-16 units | compose "きょう"
 NSTextInputClient | setMarkedText "きょう" | replacement None | provisional mark Some((901, 904))
 event from detached view | Compose { text: "きょう", selection: (3, 3), replacement: None }
-  implicit-compose | boundary table requests in B [] | pending ranges in B [] | whole field 18 requests / 111128 B
+  implicit-compose | boundary table requests in B [] | pending ranges in B [] | whole field 18 requests / 111176 B
 NSTextInputClient | publication | markedRange Some((901, 904)) -> Some((902, 905)) | selectedRange Some((905, 905)) | ends 0
   input window 4095 B / 1587 UTF-16 units | commit "京都"
 NSTextInputClient | insertText "京都" | replacement None | mark None
 event from detached view | Commit("京都")
-  implicit-commit | boundary table requests in B [] | pending ranges in B [] | whole field 20 requests / 111396 B
+  implicit-commit | boundary table requests in B [] | pending ranges in B [] | whole field 20 requests / 111444 B
 NSTextInputClient | publication | markedRange None -> None | selectedRange Some((906, 906)) | ends 0
 fixture following-paragraphs
 test fixture | EvHostView created on main thread | no NSWindow, application run loop or OS input
@@ -259,31 +416,31 @@ NSTextInputClient | publication | markedRange None -> None | selectedRange Some(
   input window 4096 B / 1626 UTF-16 units | compose "き"
 NSTextInputClient | setMarkedText "き" | replacement Some((904, 906)) | provisional mark Some((904, 905))
 event from detached view | Compose { text: "き", selection: (1, 1), replacement: Some((904, 906)) }
-  named-cold | boundary table requests in B [65552] | pending ranges in B [96] | whole field 13 requests / 70845 B
+  named-cold | boundary table requests in B [65552] | pending ranges in B [96] | whole field 14 requests / 71373 B
 NSTextInputClient | publication | markedRange Some((904, 905)) -> Some((907, 908)) | selectedRange Some((908, 908)) | ends 0
   input window 4096 B / 1628 UTF-16 units | compose "きょ"
 NSTextInputClient | setMarkedText "きょ" | replacement Some((907, 908)) | provisional mark Some((907, 909))
 event from detached view | Compose { text: "きょ", selection: (2, 2), replacement: Some((907, 908)) }
-  named-warm-1 | boundary table requests in B [65552] | pending ranges in B [] | whole field 11 requests / 70816 B
+  named-warm-1 | boundary table requests in B [65552] | pending ranges in B [] | whole field 11 requests / 70864 B
 NSTextInputClient | publication | markedRange Some((907, 909)) -> Some((904, 906)) | selectedRange Some((906, 906)) | ends 0
   input window 4096 B / 1626 UTF-16 units | compose "きょう"
 NSTextInputClient | setMarkedText "きょう" | replacement Some((904, 906)) | provisional mark Some((904, 907))
 event from detached view | Compose { text: "きょう", selection: (3, 3), replacement: Some((904, 906)) }
-  named-warm-2 | boundary table requests in B [65552] | pending ranges in B [] | whole field 13 requests / 90246 B
+  named-warm-2 | boundary table requests in B [65552] | pending ranges in B [] | whole field 13 requests / 90294 B
 NSTextInputClient | publication | markedRange Some((904, 907)) -> Some((902, 905)) | selectedRange Some((905, 905)) | ends 0
   input window 4097 B / 1625 UTF-16 units | compose "きょうと"
 NSTextInputClient | setMarkedText "きょうと" | replacement Some((902, 905)) | provisional mark Some((902, 906))
 event from detached view | Compose { text: "きょうと", selection: (4, 4), replacement: Some((902, 905)) }
-  named-warm-3 | boundary table requests in B [65552] | pending ranges in B [] | whole field 12 requests / 71027 B
+  named-warm-3 | boundary table requests in B [65552] | pending ranges in B [] | whole field 12 requests / 71075 B
 NSTextInputClient | publication | markedRange Some((902, 906)) -> Some((901, 905)) | selectedRange Some((905, 905)) | ends 0
   input window 4097 B / 1625 UTF-16 units | compose "きょう"
 NSTextInputClient | setMarkedText "きょう" | replacement None | provisional mark Some((901, 904))
 event from detached view | Compose { text: "きょう", selection: (3, 3), replacement: None }
-  implicit-compose | boundary table requests in B [] | pending ranges in B [] | whole field 12 requests / 31010 B
+  implicit-compose | boundary table requests in B [] | pending ranges in B [] | whole field 12 requests / 31058 B
 NSTextInputClient | publication | markedRange Some((901, 904)) -> Some((902, 905)) | selectedRange Some((905, 905)) | ends 0
   input window 4097 B / 1625 UTF-16 units | commit "京都"
 NSTextInputClient | insertText "京都" | replacement None | mark None
 event from detached view | Commit("京都")
-  implicit-commit | boundary table requests in B [] | pending ranges in B [] | whole field 12 requests / 5606 B
+  implicit-commit | boundary table requests in B [] | pending ranges in B [] | whole field 12 requests / 5654 B
 NSTextInputClient | publication | markedRange None -> None | selectedRange Some((906, 906)) | ends 0
 all scripted assertions passed
