@@ -87,7 +87,7 @@ impl Pool {
 #[derive(Default)]
 pub(super) struct Resize {
     pool: Cell<Pool>,
-    last_resize: Cell<Option<Time>>,
+    last_change: Cell<Option<Time>>,
     wait_for_pause: Cell<bool>,
     timer: OnceCell<Option<CFRetained<CFRunLoopTimer>>>,
 }
@@ -99,11 +99,11 @@ impl Resize {
     const MAX_OVER_BUDGET: Duration = Duration::from_secs(1);
 
     pub(super) fn set_size_returned(&self) {
-        self.last_resize.set(Some(now()));
+        self.last_change.set(Some(now()));
     }
 
     fn repeated(&self) -> bool {
-        self.last_resize
+        self.last_change
             .get()
             .is_some_and(|last| now().since(last) < Self::QUIET)
     }
@@ -191,7 +191,7 @@ impl WindowShared {
         }
         let now = now();
         if self.clock.drawing(now)
-            && let Some(last) = self.resize.last_resize.get()
+            && let Some(last) = self.resize.last_change.get()
             && self
                 .resize
                 .defer(exact, self.clock.running(), now.since(last))
@@ -210,7 +210,7 @@ impl WindowShared {
             && self.clock.recent_target(now)
             && self.resize.arm(self)
         {
-            self.resize.last_resize.set(Some(now));
+            self.resize.last_change.set(Some(now));
             return;
         }
         self.set_drawable_size(Pool::exact(exact));
