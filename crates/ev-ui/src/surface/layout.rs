@@ -893,6 +893,16 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     /// report a row position with no action id.
     /// `SurfaceHit::present` reports membership in the current snapshot.
     pub fn hit(&self, point: Point) -> Option<SurfaceHit> {
+        self.resolve_hit(point, self.sampled.as_ref())
+    }
+
+    /// a row click needs a displayed row, even when that row has no
+    /// matching hit region or has since left the current snapshot.
+    pub(crate) fn shown_hit(&self, point: Point) -> Option<SurfaceHit> {
+        self.resolve_hit(point, None)
+    }
+
+    fn resolve_hit(&self, point: Point, sample: Option<&Sampled>) -> Option<SurfaceHit> {
         if !self.shown_view.contains(point) {
             return None;
         }
@@ -901,7 +911,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         let row = if let Some(row) = self.shown.iter().rfind(|r| r.rect.contains(point)) {
             row
         } else {
-            let sample = self.sampled.as_ref()?;
+            let sample = sample?;
             let pick = self.sample_pick(self.shown_view.y, sample.scroll, point.y)?;
             sampled = self.sampled_row(pick)?;
             sampled.rect.contains(point).then_some(&sampled)?

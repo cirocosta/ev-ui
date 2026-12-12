@@ -28,11 +28,10 @@
 //! - Hits: a hit id from a row's chunk with the [`LINK`] bit set marks a
 //!   link or button; the cursor is the pointing hand over it.
 //!
-//! - Input resolves against what was on screen: hover, the cursor and a
-//!   click use the rows the last `paint` presented, whatever a snapshot
-//!   did since, so a click in the frame of a snapshot lands on the row
-//!   the reader saw. `SurfaceHit::present` is false when the snapshot
-//!   removed that row: the application ignores such a hit.
+//! - a click lands on a row the last `paint` presented, even when it has
+//!   no matching hit region. `SurfaceHit::present` is false if a snapshot
+//!   removed that row. hover can also report precise geometry between
+//!   sampled rows while the index is unchanged.
 //!
 //! - Programmatic scrolling: [`Surface`] never requests a frame, whatever
 //!   moves its anchor. The view's own `scroll_to`, `scroll_by`, `reveal`,
@@ -115,7 +114,7 @@ pub struct ViewResponse {
     pub response: Response,
     /// The row and hit region under the pointer, when it is over the node.
     pub hover: Option<SurfaceHit>,
-    /// The primary click since the last frame, if any.
+    /// The primary click on a displayed row since the last frame, if any.
     pub click: Option<Click>,
     /// The arrival order and plain text of a selected-text copy request.
     pub selection_copy: Option<(usize, String)>,
@@ -405,7 +404,11 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
         } else {
             None
         };
-        self.hover = self.pointer.and_then(|point| self.presented_hit(point));
+        let in_clip = |point: &Point| self.presented_clip.contains(*point);
+        self.hover = self
+            .pointer
+            .filter(in_clip)
+            .and_then(|p| self.surface.hit(p));
         if self
             .hover
             .as_ref()
@@ -421,7 +424,8 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
         }
         let click = click_at
             .filter(|_| response.clicked())
-            .and_then(|at| self.presented_hit(at))
+            .filter(in_clip)
+            .and_then(|at| self.surface.shown_hit(at))
             .map(|hit| Click {
                 hit,
                 double: response.double_clicked(),
@@ -438,14 +442,6 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
     /// The clip through which the previous paint presented its rows.
     pub fn presented_clip(&self) -> Rect {
         self.presented_clip
-    }
-
-    fn presented_hit(&self, point: Point) -> Option<SurfaceHit> {
-        if self.presented_clip.contains(point) {
-            self.surface.hit(point)
-        } else {
-            None
-        }
     }
 
     fn track_selection_drag(&mut self, ui: &Ui<'_>, response: &Response) {

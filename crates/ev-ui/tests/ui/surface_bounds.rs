@@ -56,7 +56,7 @@ impl Prepare for Painter {
             self.estimate(row, cx.width)
         };
         cx.builder
-            .hit(Rect::new(0.0, 0.0, cx.width, height), row.id);
+            .hit(Rect::new(0.0, 0.0, cx.width / 2.0, height), row.id);
         let chunk = cx.builder.finish(Size::new(cx.width, height), cx.arena);
         Prepared { height, chunk }
     }
@@ -1145,6 +1145,79 @@ fn an_unsampled_neighbor_cannot_activate_an_invisible_action() {
     assert!(!surface.shown_rows().any(|r| r.id == neighbor.id));
     assert_eq!(neighbor.hit, None);
     assert!(!surface.hit_is_current(&neighbor));
+}
+
+#[test]
+fn a_sampled_view_reports_geometry_but_clicks_only_displayed_rows() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use crate::common::events::{pointer_down, pointer_move, pointer_up};
+    use ev_ui::{Id, Style, SurfaceView};
+
+    for (count, height, omitted, shown) in [(768, 0.125, 9, 13), (50_000, TINY, 4097, 6145)] {
+        let (pool, surface, _) = fixture(count, height, false);
+        let view = Rc::new(RefCell::new(SurfaceView::new(Id::new("rows"), surface)));
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let (declared, responses) = (view.clone(), seen.clone());
+        let mut rig = crate::common::Rig::new(VIEW.w, VIEW.h, 1.0, move |ui| {
+            ui.container(Id::new("root"), &Style::column().grow(), |ui| {
+                responses
+                    .borrow_mut()
+                    .push(declared.borrow_mut().declare(ui));
+            });
+        });
+        let painted = view.clone();
+        rig.app().paint = Some(Box::new(move |cx| painted.borrow_mut().paint(cx)));
+        rig.send(ev_host::Event::Visibility(true));
+        assert!(rig.frame());
+        assert_eq!(view.borrow().surface().shown_viewport(), VIEW);
+        for _ in 0..512 {
+            if pool.run_pending(usize::MAX) == 0 {
+                break;
+            }
+            assert!(rig.script.wake_pending());
+            rig.settle();
+        }
+        assert_eq!(view.borrow().surface().stats().prepares_pool, count as u64);
+        assert!(
+            !view
+                .borrow()
+                .surface()
+                .shown_rows()
+                .any(|r| r.id == omitted)
+        );
+        for (x, y, id, region) in [
+            (4.0, 1.0, omitted, None),
+            (4.0, 1.5, shown, Some(shown)),
+            (600.0, 1.5, shown, None),
+        ] {
+            seen.borrow_mut().clear();
+            rig.send(pointer_move(x, y));
+            rig.send(pointer_down(x, y));
+            rig.settle();
+            assert!(seen.borrow().iter().any(|r| r.response.pressed()));
+            rig.send(pointer_up(x, y));
+            rig.settle();
+            let seen = seen.borrow();
+            let released = seen.iter().find(|r| r.response.clicked()).unwrap();
+            let hover = released.hover.as_ref().unwrap();
+            assert_eq!((hover.id, hover.hit, hover.present), (id, region, true));
+            assert_eq!(
+                released.click.as_ref().map(|c| &c.hit),
+                (id == shown).then_some(hover)
+            );
+        }
+        // a drag belongs to the node even if the press was in a gap.
+        seen.borrow_mut().clear();
+        rig.send(pointer_down(4.0, 1.0));
+        rig.send(pointer_move(32.0, 1.5));
+        rig.settle();
+        rig.send(pointer_up(32.0, 1.5));
+        rig.settle();
+        assert!(seen.borrow().iter().any(|r| r.response.drag().is_some()));
+        assert!(seen.borrow().iter().all(|r| r.click.is_none()));
+    }
 }
 
 #[test]
