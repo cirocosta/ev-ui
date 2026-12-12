@@ -41,10 +41,12 @@ const CAPTURE_WAIT: Duration = Duration::from_secs(3);
 
 /// Draws frames with Metal.
 ///
-/// The first frame of a window configures its layer (device, pixel format)
-/// once; later frames only render. A `Resize` frame is presented inside
-/// the resize transaction, which blocks until the GPU has scheduled the
-/// work. Presentation is tracked, so [`Presenter::presented_at`] works.
+/// The first frame of a window configures its layer once. Confirmed
+/// occlusion suppresses ordinary draws. A [`FrameKind::Resize`] frame
+/// still draws inside the resize transaction so the new content and
+/// window edge move together. It waits until the GPU schedules the work.
+/// A successful resize submission takes pending input once. Only
+/// [`Presenter::presented_at`] can confirm when it reached the screen.
 pub struct MetalPresenter {
     renderer: MetalRenderer,
     /// The address of the layer that was configured.

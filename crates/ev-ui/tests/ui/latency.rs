@@ -14,7 +14,7 @@ use ev_draw::color::{Paint, Palette, Rgba};
 use ev_draw::frame::Frame;
 use ev_draw::render::{NullRenderer, RenderStats, Renderer};
 use ev_draw::text::FixedShaper;
-use ev_host::{Command, Event, FrameTime, Script, Time, Window, WindowOptions};
+use ev_host::{Command, Event, FrameKind, FrameTime, Script, Time, Window, WindowOptions};
 use ev_ui::{Driver, Id, Presentation, Presenter, Role, Sizing, Style, Theme, Ui};
 
 /// Frame `n` is presented at `n` seconds, so a latency is easy to read.
@@ -32,9 +32,9 @@ impl Presenter for Tracking {
         frame: &Frame,
         palette: &Palette,
         window: &mut dyn Window,
-        _time: &FrameTime,
+        time: &FrameTime,
     ) -> RenderStats {
-        self.last = if window.is_visible() {
+        self.last = if time.kind == FrameKind::Resize || window.is_visible() {
             std::mem::replace(&mut self.next, Presentation::Submitted)
         } else {
             Presentation::Covered
@@ -301,6 +301,42 @@ fn covered_updates_park_until_reveal_without_losing_pending_input() {
     script.send(window, Event::Visibility(true));
     assert!(script.frame(window));
     assert_eq!(script.handler().presenter().serial(), serial + 1);
+    assert_eq!(script.handler().latency().samples, 1);
+    assert_eq!(script.handler().latency().max, Duration::from_millis(500));
+    assert!(!script.frame(window));
+}
+
+#[test]
+fn a_covered_resize_submits_pending_input_once_and_stays_idle() {
+    let mut script = script();
+    let window = script.windows()[0];
+    while script.frame(window) {}
+    let serial = script.handler().presenter().serial();
+    script.handler_mut().presenter_mut().reports_through = serial;
+    script.send(window, at(pointer_move(50.0, 20.0), 1_500_000_000));
+    script.send(window, Event::Visibility(false));
+    assert!(script.frame(window));
+    assert_eq!(script.handler().presenter().last, Presentation::Covered);
+    assert!(!script.frame(window));
+
+    // only the resize transaction draws while the window is covered
+    assert!(script.resize(window, (500.0, 400.0), 2.0));
+    assert_eq!(script.handler().presenter().serial(), serial + 1);
+    assert_eq!(script.handler().latency().samples, 0);
+    assert!(!script.frame(window));
+    script.command(Command::Menu(1));
+    assert!(script.frame(window));
+    assert_eq!(script.handler().presenter().last, Presentation::Covered);
+    assert_eq!(script.handler().presenter().serial(), serial + 1);
+    assert!(!script.frame(window));
+    assert!(script.next_timer_delay().is_none());
+
+    // the delayed resize report owns the input even after a fresh reveal
+    script.handler_mut().presenter_mut().reports_through = u64::MAX;
+    script.send(window, Event::Visibility(true));
+    assert!(script.frame(window));
+    assert_eq!(script.handler().presenter().serial(), serial + 2);
+    assert_eq!(script.handler().stats().oldest_input, None);
     assert_eq!(script.handler().latency().samples, 1);
     assert_eq!(script.handler().latency().max, Duration::from_millis(500));
     assert!(!script.frame(window));
