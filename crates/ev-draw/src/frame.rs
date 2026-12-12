@@ -368,9 +368,8 @@ impl Frame {
     }
 
     /// One more than the highest atlas slot id any chunk or transient of
-    /// this frame names, or 0 when none names one. A renderer that uploads
-    /// atlas pixels in batches (`Atlas::take_batches`) uploads at least up to
-    /// that slot before it draws the frame.
+    /// this frame names, or 0 when none names one. a renderer with a
+    /// resident prefix up to this limit can skip exact dependency lookup.
     pub fn atlas_slot_limit(&self) -> u32 {
         self.slot_limit
     }

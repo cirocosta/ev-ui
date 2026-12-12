@@ -8,7 +8,8 @@ use super::{
     flight::{CAPACITY, Queue},
 };
 use crate::arena::{Arena, Completed};
-use crate::atlas::{Atlas, BatchLimits, UploadBatch};
+use crate::atlas::upload::{Budget, Checkout, Demand};
+use crate::atlas::{Atlas, UploadBatch};
 use crate::color::{Palette, Rgba};
 use crate::frame::{Frame, Slot, SlotId, Span};
 use crate::image::ImageStore;
@@ -144,6 +145,7 @@ pub(super) struct RetainedGl {
     arena: Arena,
     atlas: Atlas,
     batches: Vec<UploadBatch>,
+    demand: Demand,
     glyph_pages: Pages,
     glyphs: Vec<[u32; WORDS]>,
     base: u32,
@@ -260,6 +262,7 @@ impl RetainedGl {
             arena,
             atlas,
             batches: Vec::new(),
+            demand: Demand::default(),
             glyph_pages: Pages::default(),
             glyphs: Vec::new(),
             base: 0,
@@ -430,35 +433,49 @@ impl RetainedGl {
         Ok(total)
     }
 
-    fn atlas(&mut self, needed: u32, checked_out: bool) -> Result<usize, String> {
-        if !checked_out {
-            self.atlas
-                .take_batches(BatchLimits { needed, quota: 0 }, &mut self.batches);
-        }
+    fn upload_atlas(&mut self) -> Result<usize, String> {
         let gl = &self.context.gl;
         let mut total = 0;
+        let item = size_of::<[u32; WORDS]>();
         let mut first = self.glyphs.len();
-        for batch in &self.batches {
-            if batch.reset {
+        for batch in &mut self.batches {
+            if self.base != batch.slot_base {
                 self.glyphs.clear();
                 self.base = batch.slot_base;
                 first = 0;
                 self.glyph_pages.reset(gl);
             }
-            for &page in &batch.new_pages {
-                self.glyph_pages.open(gl, page)?;
+            let complete = batch.transfer(|rect, bytes| {
+                total += self
+                    .glyph_pages
+                    .upload(gl, rect, bytes, self.atlas.page_size())?;
+                Ok::<_, String>(())
+            })?;
+            if !complete {
+                // an oversized batch always has the opportunity to itself.
+                self.demand
+                    .defer(self.batches.pop().expect("partial batch"));
+                return Ok(total);
             }
-            for &rect in &batch.rects {
-                total += self.glyph_pages.upload(gl, rect, &batch.bytes)?;
+            let Some((slot, _)) = batch.entries.first() else {
+                continue;
+            };
+            let start = slot.0.checked_sub(self.base).ok_or("stale atlas slot")? as usize;
+            let end = start + batch.entries.len();
+            if end > self.glyphs.len() {
+                self.glyphs.resize(end, [0; WORDS]);
             }
-            for (id, entry) in &batch.entries {
-                if id.0.checked_sub(self.base).map(|n| n as usize) != Some(self.glyphs.len()) {
-                    return Err("noncontiguous atlas slots".into());
-                }
-                self.glyphs.push(self.glyph_pages.slot(*entry)?);
+            for (cell, (_, entry)) in self.glyphs[start..end].iter_mut().zip(&batch.entries) {
+                *cell = self.glyph_pages.slot(*entry)?;
+            }
+            if start < first {
+                // fill only this hole in the existing buffer. new slots,
+                // including empty gaps, are sent in one suffix below.
+                // SAFETY: arrays of u32 contain no padding.
+                let bytes = unsafe { packed_bytes(&self.glyphs[start..end]) };
+                self.glyph_buffer.write(gl, start * item, bytes);
             }
         }
-        let item = size_of::<[u32; WORDS]>();
         if self
             .glyph_buffer
             .reserve(gl, (self.glyphs.len() * item).max(item))?
@@ -544,10 +561,23 @@ impl RetainedGl {
 
     /// Only the worker calls this, once immediately before consuming the
     /// packet. Owns the old batches even if the atlas resets afterwards.
-    pub(super) fn checkout_reserved_atlas(&mut self, frame: &Frame) -> bool {
-        debug_assert!(self.batches.is_empty());
-        self.atlas
-            .take_if_covers(frame.atlas_slot_bounds(), &mut self.batches)
+    pub(super) fn checkout_reserved_atlas(&mut self, frame: &Frame) -> Result<Checkout, String> {
+        let checkout = self.demand.take(
+            &self.atlas,
+            frame,
+            |range, slots| {
+                if let Some(block) = self.blocks.block(range.block) {
+                    block.glyphs(range, slots);
+                }
+            },
+            Budget::new(0),
+            &mut self.batches,
+        );
+        if checkout.pending {
+            self.context.make_current()?;
+            self.upload_atlas()?;
+        }
+        Ok(checkout)
     }
 
     /// A FIFO packet discarded before any GL work. Older frames already
@@ -570,6 +600,12 @@ impl RetainedGl {
         let Some(index) = self.flight.next_slot() else {
             return Ok(None);
         };
+        if serial.is_none() {
+            let checkout = self.checkout_reserved_atlas(frame)?;
+            if checkout.stale || checkout.pending {
+                return Ok(None);
+            }
+        }
         let scale = frame.scale().0;
         let rect = frame.size();
         #[allow(clippy::cast_precision_loss, clippy::float_cmp)]
@@ -598,7 +634,7 @@ impl RetainedGl {
                 .resolve(self.image_store.as_ref(), frame)
         };
         self.sync_blocks()?;
-        let atlas_bytes = self.atlas(frame.atlas_slot_limit(), serial.is_some())?;
+        let atlas_bytes = self.upload_atlas()?;
         #[cfg(not(test))]
         let _ = atlas_bytes;
         let gl = &self.context.gl;

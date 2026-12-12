@@ -1,0 +1,344 @@
+//! budgets and dependencies shared by the GPU renderers. one renderer owns
+//! the drain for an atlas. only that renderer can have a batch detached.
+
+use super::{Atlas, DirtyRect, UploadBatch, bytes_per_pixel};
+use crate::arena::Range;
+use crate::frame::Frame;
+#[cfg(target_os = "macos")]
+use std::time::{Duration, Instant};
+
+/// the hard pixel limit for one presentation opportunity. even a single
+/// row of the widest possible RGBA bitmap (`u16::MAX` pixels) fits.
+pub(crate) const PIXEL_BUDGET: usize = 256 * 1024;
+const BATCH_BUDGET: usize = 64;
+
+#[derive(Default)]
+pub(crate) struct Demand {
+    /// every slot before this one is already resident or stale. a sparse
+    /// upload never advances this past an earlier, still pending batch.
+    ready: u32,
+    epoch: u64,
+    slots: Vec<u32>,
+    partial: Option<UploadBatch>,
+}
+
+#[derive(Default)]
+pub(crate) struct Checkout {
+    pub pending: bool,
+    #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+    pub stale: bool,
+    #[cfg(target_os = "macos")]
+    pub lock_wait: Duration,
+    #[cfg(target_os = "macos")]
+    pub base: u32,
+    #[cfg(all(target_os = "macos", feature = "perf"))]
+    pub prefix_bytes: usize,
+    #[cfg(all(target_os = "macos", feature = "perf"))]
+    pub visible_bytes: usize,
+}
+
+pub(crate) struct Budget {
+    pixels: usize,
+    batches: usize,
+    background: usize,
+}
+
+impl Budget {
+    pub fn new(background: usize) -> Self {
+        Self {
+            pixels: PIXEL_BUDGET,
+            batches: BATCH_BUDGET,
+            background,
+        }
+    }
+
+    // an oversized batch gets an opportunity to itself. transfer splits
+    // the actual texture work into rows before any copy takes place.
+    fn fits(&self, pixels: usize) -> bool {
+        self.batches != 0 && (pixels <= self.pixels || self.batches == BATCH_BUDGET)
+    }
+
+    pub fn charge(&mut self, batch: &UploadBatch, pixels: usize) {
+        self.batches -= 1;
+        self.pixels = self.pixels.saturating_sub(pixels);
+        self.background = self.background.saturating_sub(batch.quota_bytes());
+    }
+}
+
+impl Demand {
+    /// scan retained instances only for a cold frame. never hold the atlas
+    /// mutex while reading arena storage or sorting the dependencies.
+    fn gather(&mut self, frame: &Frame, mut read: impl FnMut(Range, &mut Vec<u32>)) {
+        self.slots.clear();
+        if frame.atlas_slot_limit() <= self.ready {
+            return;
+        }
+        for span in frame.back().iter().chain(frame.fore()) {
+            read(span.range, &mut self.slots);
+        }
+        self.slots.extend(
+            frame
+                .mid_instances()
+                .iter()
+                .chain(frame.over_instances())
+                .filter_map(|(item, _)| item.glyph.checked_sub(1)),
+        );
+        self.slots.retain(|&id| id >= self.ready);
+        self.slots.sort_unstable();
+        self.slots.dedup();
+    }
+
+    pub fn take(
+        &mut self,
+        atlas: &Atlas,
+        frame: &Frame,
+        read: impl FnMut(Range, &mut Vec<u32>),
+        mut budget: Budget,
+        batches: &mut Vec<UploadBatch>,
+    ) -> Checkout {
+        debug_assert!(batches.is_empty());
+        self.gather(frame, read);
+        #[cfg(target_os = "macos")]
+        let waiting = Instant::now();
+        let mut core = atlas.inner.core.lock();
+        let mut checkout = Checkout::default();
+        #[cfg(target_os = "macos")]
+        {
+            checkout.lock_wait = waiting.elapsed();
+            checkout.base = core.base;
+        }
+        #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+        {
+            // validation and checkout must agree even if a producer resets
+            // between queuing the packet and the graphics worker waking.
+            let (first, last) = frame.atlas_slot_bounds();
+            let end = core
+                .base
+                .saturating_add(u32::try_from(core.entries.len()).unwrap_or(u32::MAX));
+            if last != 0
+                && (first <= core.base || first > last || last > end || last > super::EXHAUSTED.0)
+            {
+                checkout.stale = true;
+                return checkout;
+            }
+        }
+        if let Some(partial) = self.partial.take()
+            && partial.epoch == core.epoch
+        {
+            core.sealed.insert(partial.first_slot, partial);
+        }
+        if core.epoch != self.epoch {
+            // apply the reset even if a retry spent the background share.
+            budget.background = budget.background.max(1);
+            self.epoch = core.epoch;
+        }
+        let limit = frame.atlas_slot_limit();
+        if limit > core.open.first_slot && !core.open.is_empty() {
+            atlas.inner.seal(&mut core);
+        }
+        #[cfg(all(target_os = "macos", feature = "perf"))]
+        if !self.slots.is_empty() {
+            checkout.prefix_bytes = core.sealed.range(..limit).map(|(_, b)| b.pixels()).sum();
+            checkout.visible_bytes = self
+                .slots
+                .iter()
+                .filter_map(|id| id.checked_sub(core.base))
+                .filter_map(|i| core.entries.get(i as usize))
+                .map(|e| usize::from(e.w) * usize::from(e.h) * bytes_per_pixel(e.kind))
+                .sum();
+        }
+        let mut next = core.first_pending();
+        for &id in &self.slots {
+            if id < next {
+                continue;
+            }
+            let Some((&key, batch)) = core.sealed.range(..=id).next_back() else {
+                continue;
+            };
+            next = key.saturating_add(u32::try_from(batch.entries.len()).unwrap_or(u32::MAX));
+            if id >= next {
+                // this batch has already left the queue, or the id is unknown.
+                continue;
+            }
+            let pixels = batch.pixels();
+            if !budget.fits(pixels) {
+                checkout.pending = true;
+                break;
+            }
+            budget.charge(batch, pixels);
+            batches.push(core.sealed.remove(&key).expect("selected batch"));
+            if pixels > PIXEL_BUDGET {
+                checkout.pending = true;
+                break;
+            }
+        }
+        while !checkout.pending && budget.background != 0 && budget.pixels != 0 {
+            if core.sealed.is_empty() {
+                if core.open.is_empty() {
+                    break;
+                }
+                atlas.inner.seal(&mut core);
+            }
+            let (_, batch) = core.sealed.first_key_value().expect("sealed a batch");
+            let pixels = batch.pixels();
+            if !budget.fits(pixels) {
+                break;
+            }
+            budget.charge(batch, pixels);
+            batches.push(core.sealed.pop_first().expect("selected batch").1);
+        }
+        self.ready = core.first_pending();
+        checkout
+    }
+
+    // a large item retains its staging storage until the next checkout.
+    // a newer scene can preempt it, even with the background share off.
+    pub fn defer(&mut self, batch: UploadBatch) {
+        self.ready = self.ready.min(batch.first_slot);
+        self.partial = Some(batch);
+    }
+}
+
+impl UploadBatch {
+    pub(crate) fn pixels(&self) -> usize {
+        self.rects
+            .iter()
+            .map(|r| usize::from(r.h) * row_bytes(r))
+            .sum()
+    }
+
+    /// returns true only once every row is on the device. upload from the
+    /// original staging bytes, advancing offset by stride, never by width.
+    pub(crate) fn transfer<E>(
+        &mut self,
+        mut upload: impl FnMut(DirtyRect, &[u8]) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        let mut remaining = PIXEL_BUDGET;
+        for (i, rect) in self.rects.iter_mut().enumerate() {
+            let row = row_bytes(rect);
+            let rows = usize::from(rect.h).min(remaining / row);
+            let h = u16::try_from(rows).expect("at most the height of the rect");
+            if h > 0 {
+                upload(DirtyRect { h, ..*rect }, &self.bytes)?;
+                remaining -= rows * row;
+            }
+            if h < rect.h {
+                rect.y += h;
+                rect.h -= h;
+                rect.offset += rows * usize::from(rect.stride) * bytes_per_pixel(rect.kind);
+                self.rects.drain(..i);
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn row_bytes(rect: &DirtyRect) -> usize {
+    usize::from(rect.w) * bytes_per_pixel(rect.kind)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::atlas::GlyphSlot;
+    use crate::color::Paint;
+    use crate::frame::SlotId;
+    use crate::geom::Rect;
+    use crate::instance::Instance;
+
+    fn checkout(
+        demand: &mut Demand,
+        atlas: &Atlas,
+        slots: &[GlyphSlot],
+        background: usize,
+        batches: &mut Vec<UploadBatch>,
+    ) -> bool {
+        let mut frame = Frame::new();
+        for &slot in slots {
+            frame.over(
+                Instance::glyph(Rect::default(), slot, Paint::indexed(1)),
+                SlotId(0),
+            );
+        }
+        let checkout = demand.take(
+            atlas,
+            &frame,
+            |_, _| unreachable!(),
+            Budget::new(background),
+            batches,
+        );
+        assert!(batches.iter().map(UploadBatch::pixels).sum::<usize>() <= PIXEL_BUDGET);
+        checkout.pending
+    }
+
+    #[test]
+    fn foreground_and_background_share_a_hard_ceiling() {
+        let atlas = Atlas::default();
+        let mut demand = Demand::default();
+        let mut out = Vec::new();
+        let data = vec![1; 128 * 128 * 4];
+        let slots: Vec<_> = (0..10).map(|_| atlas.image(128, 128, &data)).collect();
+        let ids =
+            |batches: &[UploadBatch]| batches.iter().map(|b| b.entries[0].0).collect::<Vec<_>>();
+
+        // the newest six take two attempts. only the second has room for
+        // background work. duplicate references do not double charge.
+        let visible = &slots[4..];
+        assert!(checkout(&mut demand, &atlas, visible, usize::MAX, &mut out));
+        assert_eq!(ids(&out), slots[4..8]);
+        atlas.recycle(&mut out);
+        assert!(!checkout(
+            &mut demand,
+            &atlas,
+            visible,
+            usize::MAX,
+            &mut out
+        ));
+        assert_eq!(ids(&out), [slots[8], slots[9], slots[0], slots[1]]);
+        atlas.recycle(&mut out);
+        assert!(!checkout(
+            &mut demand,
+            &atlas,
+            &[slots[9], slots[3], slots[3]],
+            0,
+            &mut out
+        ));
+        assert_eq!(ids(&out), [slots[3]]);
+        atlas.recycle(&mut out);
+        assert!(!checkout(&mut demand, &atlas, &slots, 0, &mut out));
+        assert_eq!(ids(&out), [slots[2]]);
+        atlas.recycle(&mut out);
+        assert!(!checkout(&mut demand, &atlas, &slots, 0, &mut out));
+        assert!(out.is_empty());
+        assert!(demand.slots.is_empty(), "the warm prefix needs no lookup");
+    }
+
+    #[test]
+    fn partial_transfers_follow_stride_and_preserve_every_row() {
+        let mut batch = UploadBatch::default();
+        batch.rects.push(DirtyRect {
+            page: 1,
+            x: 2,
+            y: 3,
+            w: 1023,
+            h: 130,
+            stride: 1024,
+            kind: 1,
+            offset: 12,
+        });
+        let mut rows = Vec::new();
+        for step in 0..3 {
+            let complete = batch
+                .transfer(|rect, _| {
+                    assert_eq!(rect.offset, 12 + rows.len() * 4096);
+                    let y = usize::from(rect.y);
+                    rows.extend(y..y + usize::from(rect.h));
+                    Ok::<_, ()>(())
+                })
+                .unwrap();
+            assert_eq!(complete, step == 2);
+        }
+        assert_eq!(rows, (3..133).collect::<Vec<_>>());
+    }
+}

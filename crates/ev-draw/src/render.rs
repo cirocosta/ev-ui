@@ -40,6 +40,9 @@ pub struct RenderStats {
     pub slot_bytes: u32,
     /// Atlas pixels uploaded this frame.
     pub atlas_bytes: u32,
+    /// a skipped attempt advanced required atlas uploads. try the newest
+    /// scene on the next presentation opportunity, even without new input.
+    pub atlas_pending: bool,
     pub index_list_reused: bool,
     /// Image draws that found their image (or its fallback) this frame.
     pub images: u32,
@@ -49,7 +52,7 @@ pub struct RenderStats {
     /// What resolving and encoding the frame's images cost the render
     /// thread, in nanoseconds.
     pub image_nanos: u64,
-    /// Nothing was drawn because a screen drawable was unavailable or unnecessary.
+    /// nothing was drawn. see also [`Self::atlas_pending`].
     pub skipped: bool,
 }
 
@@ -396,6 +399,7 @@ impl Renderer for NullRenderer {
             index_bytes: count(written * size_of::<(u32, u32)>()),
             slot_bytes: count(self.slots.len() * size_of::<Slot>()),
             atlas_bytes: count(self.updates.bytes.len()),
+            atlas_pending: false,
             index_list_reused: reused,
             images: drawn,
             images_missing: missing,

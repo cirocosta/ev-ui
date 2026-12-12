@@ -84,6 +84,20 @@ impl Memory {
         self.capacity
     }
 
+    pub(super) fn glyphs(&self, range: crate::arena::Range, slots: &mut Vec<u32>) {
+        let start = range.start as usize;
+        let end = start + range.len as usize;
+        if end <= self.capacity as usize {
+            slots.reserve(range.len as usize);
+            let block = self.data.lock();
+            slots.extend(
+                block.instances[start..end]
+                    .iter()
+                    .filter_map(|item| item.glyph.checked_sub(1)),
+            );
+        }
+    }
+
     /// Reuses scratch, copying only dirty contiguous pages. No GL call
     /// takes place under the worker's write mutex.
     pub(super) fn drain(

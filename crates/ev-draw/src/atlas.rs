@@ -1,7 +1,7 @@
 //! The glyph atlas: glyphs and small images rasterize into shared CPU
 //! pages. Instances name a slot, never coordinates, so the atlas may grow
 //! or repack without rebuilding a chunk; a renderer resolves slots through
-//! the slot table that [`Atlas::take_batches`] keeps it informed of.
+//! a slot table whose entries become visible with their pixels.
 //!
 //! Limits: at most `max_pages` pages per kind (mask and color), 16 unless
 //! the atlas is built with [`Atlas::with_page_limit`] (the Metal renderer
@@ -52,18 +52,14 @@
 //! - A batch is sealed (queued, immutable) when its runs account for 64 KiB,
 //!   or when a renderer takes it. Slot ids grow with batches, so a batch
 //!   covers the ids from `first_slot` up to the next batch's.
-//! - [`Atlas::take_batches`] is what a renderer calls each frame. The frame
-//!   names the highest slot its instances use ([`BatchLimits::needed`]; a
-//!   `Frame` tracks it for every chunk and transient handed to it). The
-//!   invariant: every batch up to the one that holds that slot is handed
-//!   over, whatever the byte quota, so any chunk a frame draws has its
-//!   pixels and entries in or before that frame. Past that prefix the call
-//!   hands over more batches, oldest first, while fewer than
-//!   [`BatchLimits::quota`] bytes were taken, so work for upcoming rows
-//!   lands a little per frame and a frame's upload stays bounded by what it
-//!   draws plus the quota. A slot whose batch is not applied yet is not in
-//!   the renderer's slot table (the table covers only ids it has applied),
-//!   and a slot beyond the table draws nothing, never another glyph.
+//! - GPU renderers prioritize batches named by the frame and spend at most
+//!   256 KiB of page pixels per attempt, including background work. A batch
+//!   larger than that advances by rows. Its entries stay invisible until
+//!   all of its pixels are in place. A frame that needs more waits for the
+//!   next presentation opportunity.
+//! - [`Atlas::take_batches`] is the ordered drain for consumers that require
+//!   a contiguous prefix. It always delivers that prefix in full. An atlas
+//!   has one upload consumer. Do not mix drains or renderers on one atlas.
 //! - A renderer hands spent batches back with [`Atlas::recycle`], which
 //!   keeps their buffers for the next batch, so steady frames allocate
 //!   nothing.
@@ -83,7 +79,7 @@
 //!   may widen an existing run. A renderer's own section is a handful of
 //!   pointer moves.
 
-use std::collections::VecDeque;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -92,6 +88,13 @@ use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
 
 use crate::text::FontId;
+
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "linux-preview"),
+    test
+))]
+pub(crate) mod upload;
 
 /// The default page edge, in pixels.
 pub const DEFAULT_PAGE_SIZE: u16 = 2048;
@@ -357,8 +360,8 @@ struct Core {
     epoch: u64,
     /// The batch being filled by the threads that rasterize.
     open: UploadBatch,
-    /// Sealed batches no renderer has taken yet, oldest first.
-    sealed: VecDeque<UploadBatch>,
+    /// first slot -> pending batch, so a frame can skip unrelated work.
+    sealed: BTreeMap<u32, UploadBatch>,
 }
 
 struct Inner {
@@ -539,89 +542,22 @@ impl Atlas {
     /// few pointer moves: nothing is copied. Hand the batches back with
     /// [`Atlas::recycle`] after applying them.
     pub fn take_batches(&self, limits: BatchLimits, out: &mut Vec<UploadBatch>) -> Duration {
-        self.take_batches_with_quota(limits, out, |_, quota| quota)
-    }
-
-    /// The producer may have reset while the renderer was replaying a batch.
-    /// Force that reset even if the remaining quota and required slots are zero.
-    #[cfg(target_os = "macos")]
-    pub(crate) fn take_batches_after_retry(
-        &self,
-        limits: BatchLimits,
-        out: &mut Vec<UploadBatch>,
-        retried_epoch: u64,
-    ) -> Duration {
-        self.take_batches_with_quota(limits, out, |core, quota| {
-            if core.epoch == retried_epoch {
-                quota
-            } else {
-                quota.max(1)
-            }
-        })
-    }
-
-    fn take_batches_with_quota(
-        &self,
-        limits: BatchLimits,
-        out: &mut Vec<UploadBatch>,
-        quota: impl FnOnce(&Core, usize) -> usize,
-    ) -> Duration {
         let waiting = Instant::now();
         let mut core = self.inner.core.lock();
         let waited = waiting.elapsed();
-        let quota = quota(&core, limits.quota);
-        self.take_locked(&mut core, limits.needed, quota, out);
-        waited
-    }
-
-    /// Accepts immutable current-epoch slots and checks out their batches
-    /// as one transaction. A dropping/worker renderer must not grab a new
-    /// epoch's atlas batch for an old queued frame.
-    #[cfg(all(target_os = "linux", feature = "linux-preview"))]
-    pub(crate) fn take_if_covers(
-        &self,
-        (first, last): (u32, u32),
-        out: &mut Vec<UploadBatch>,
-    ) -> bool {
-        if (first, last) == (0, 0) {
-            return true;
-        }
-        let mut core = self.inner.core.lock();
-        let end = core
-            .base
-            .saturating_add(u32::try_from(core.entries.len()).unwrap_or(u32::MAX));
-        // The frame stores IDs plus one; core.base is the first zero-based
-        // index of the epoch. Filter the exhausted sentinel as well.
-        if first <= core.base || first > last || last > end || last > EXHAUSTED.0 {
-            return false;
-        }
-        self.take_locked(&mut core, last, 0, out);
-        true
-    }
-
-    fn take_locked(&self, core: &mut Core, needed: u32, quota: usize, out: &mut Vec<UploadBatch>) {
-        // the open batch joins the queue when the frame needs a slot in it
-        if needed > core.open.first_slot && !core.open.is_empty() {
-            self.inner.seal(core);
-        }
-        // batches are in slot order. stop at the first unneeded batch
-        // so background work cannot extend the time under the atlas lock.
         let mut taken = 0;
-        while let Some(batch) = core.sealed.pop_front_if(|b| b.first_slot < needed) {
-            taken += batch.quota_bytes();
-            out.push(batch);
-        }
-        // the background share: whatever else is ready, up to the quota
-        while taken < quota {
-            if core.sealed.is_empty() && !core.open.is_empty() {
-                self.inner.seal(core);
+        while core.first_pending() < limits.needed || taken < limits.quota {
+            if core.sealed.is_empty() {
+                if core.open.is_empty() {
+                    break;
+                }
+                self.inner.seal(&mut core);
             }
-            let Some(batch) = core.sealed.pop_front() else {
-                break;
-            };
+            let (_, batch) = core.sealed.pop_first().expect("sealed a batch");
             taken += batch.quota_bytes();
             out.push(batch);
         }
+        waited
     }
 
     /// Takes back batches a renderer applied, keeping their buffers.
@@ -788,11 +724,14 @@ impl Inner {
         next.slot_base = core.base;
         next.first_slot = core.base + u32::try_from(core.entries.len()).unwrap_or(u32::MAX);
         let full = std::mem::replace(&mut core.open, next);
-        core.sealed.push_back(full);
+        core.sealed.insert(full.first_slot, full);
     }
 
     fn seal_if_full(&self, core: &mut Core) {
-        if core.open.quota_bytes() >= SEAL_BYTES {
+        // empty bitmaps still cost a slot table write.
+        if core.open.quota_bytes() >= SEAL_BYTES
+            || core.open.entries.len() >= SEAL_BYTES / size_of::<SlotEntry>()
+        {
             self.seal(core);
         }
     }
@@ -820,12 +759,18 @@ impl Inner {
         open.slot_base = core.base;
         open.first_slot = core.base;
         core.open = open;
-        self.recycle(core.sealed.drain(..));
+        self.recycle(std::mem::take(&mut core.sealed).into_values());
         self.epoch.store(core.epoch, Ordering::Release);
     }
 }
 
 impl Core {
+    fn first_pending(&self) -> u32 {
+        self.sealed
+            .first_key_value()
+            .map_or(self.open.first_slot, |(&id, _)| id)
+    }
+
     fn push_entry(&mut self, entry: SlotEntry) -> GlyphSlot {
         let id = u32::try_from(self.entries.len())
             .ok()

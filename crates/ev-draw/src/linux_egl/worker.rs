@@ -30,6 +30,8 @@ struct Packet {
 pub struct SubmissionReport {
     pub serial: u64,
     pub discarded: Option<DiscardCause>,
+    /// an atlas discard made progress. submit the newest scene again.
+    pub atlas_upload_pending: bool,
     pub image_upload_pending: bool,
     #[cfg(test)]
     pixel_size: (i32, i32),
@@ -48,6 +50,7 @@ impl SubmissionReport {
         Self {
             serial: packet.serial,
             discarded: None,
+            atlas_upload_pending: false,
             image_upload_pending: false,
             #[cfg(test)]
             pixel_size: packet.configure.pixels().expect("admitted with a drawable"),
@@ -269,9 +272,11 @@ fn draw(
         report.discarded = Some(DiscardCause::Surface);
         return Ok(report);
     }
-    if !renderer.checkout_reserved_atlas(&packet.frame) {
+    let checkout = renderer.checkout_reserved_atlas(&packet.frame)?;
+    if checkout.stale || checkout.pending {
         renderer.discard_reserved(packet.serial);
         report.discarded = Some(DiscardCause::Atlas);
+        report.atlas_upload_pending = checkout.pending;
         return Ok(report);
     }
     let size = packet

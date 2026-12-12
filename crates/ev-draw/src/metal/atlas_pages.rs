@@ -13,12 +13,13 @@
 //! whose limit exceeds `MAX_PAGES`, so no glyph can land on an unbound page.
 //! Unused slots hold a 1x1 texture so every binding is valid.
 //!
-//! A new atlas epoch (`UploadBatch::reset`) drops every page texture and
+//! A new atlas epoch (a change of slot base) drops every page texture and
 //! the entry table and makes fresh ones. A frame in flight keeps the old
 //! ones alive through its command buffer and draws what it was built with.
 //! The table covers slot ids `base..base + count`; the vertex stage draws
 //! nothing for an id outside that range, which is how a chunk from an
-//! earlier epoch (ids below `base`) draws no glyphs.
+//! earlier epoch (ids below `base`) draws no glyphs. Metal zero-initializes
+//! new buffers. sparse gaps have zero width and height until populated.
 //!
 //! Uploads use `replaceRegion` on shared textures, which copies at call
 //! time, so pixels land before the frame's command buffer is committed.
@@ -51,10 +52,10 @@ const FIRST_ENTRIES: usize = 4096;
 type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
 type TexturePtr = *const ProtocolObject<dyn MTLTexture>;
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct PageRef {
     kind: u16,
-    /// The layer in its kind's array, or `None` past the limit.
+    /// the layer in its kind's array, or `None` until first use.
     layer: Option<u16>,
 }
 
@@ -86,6 +87,7 @@ pub(super) struct AtlasPages {
 #[derive(Default)]
 pub(super) struct AtlasUpload {
     pub bytes: usize,
+    pub complete: bool,
     #[cfg(feature = "perf")]
     pub regions: usize,
 }
@@ -148,7 +150,10 @@ impl AtlasPages {
 
     /// Starts over for a new atlas epoch: placeholders in every binding,
     /// no pages, an empty table.
-    fn reset(&mut self) -> Result<(), MetalError> {
+    pub(super) fn begin_epoch(&mut self, base: u32) -> Result<(), MetalError> {
+        if self.base == base {
+            return Ok(());
+        }
         #[cfg(test)]
         self.inject_failure(AtlasAllocation::Reset)?;
         let entries = Mapped::new(&self.device, FIRST_ENTRIES * ENTRY_BYTES, "the slot table")?;
@@ -164,6 +169,7 @@ impl AtlasPages {
         // frames in flight keep the old table alive
         self.entries = entries;
         self.entry_count = 0;
+        self.base = base;
         Ok(())
     }
 
@@ -177,55 +183,47 @@ impl AtlasPages {
         u32::try_from(self.entry_count).unwrap_or(u32::MAX)
     }
 
-    /// Applies one batch in order. On failure, Some(n) records that reset and
-    /// the first n page installs finished. Pixels and entries come after the
-    /// last fallible allocation, so neither needs a retry cursor.
+    /// install pages on first use. the batch that opened a page on the CPU
+    /// may still be queued. all allocations precede the first pixel copy,
+    /// and already installed pages survive a retry.
     pub(super) fn apply(
         &mut self,
-        batch: &UploadBatch,
-        installed: &mut Option<usize>,
+        batch: &mut UploadBatch,
+        page_size: u16,
     ) -> Result<AtlasUpload, MetalError> {
-        if installed.is_none() {
-            if batch.reset {
-                self.reset()?;
-            }
-            self.base = batch.slot_base;
-        }
-        for (index, page) in batch
-            .new_pages
-            .iter()
-            .enumerate()
-            .skip(installed.unwrap_or(0))
-        {
-            debug_assert_eq!(usize::from(page.page), self.pages.len());
-            if let Err(error) = self.add_page(page.kind, usize::from(page.size)) {
-                *installed = Some(index);
-                return Err(error);
+        self.begin_epoch(batch.slot_base)?;
+        for rect in &batch.rects {
+            let index = usize::from(rect.page);
+            if self.pages.get(index).and_then(|p| p.layer).is_none() {
+                self.add_page(index, rect.kind, usize::from(page_size))?;
             }
         }
         if let Some((slot, _)) = batch.entries.last()
             && let Some(index) = slot.0.checked_sub(self.base)
-            && let Err(error) = self.reserve_entries(index as usize + 1)
         {
-            *installed = Some(batch.new_pages.len());
-            return Err(error);
+            self.reserve_entries(index as usize + 1)?;
         }
 
         let mut uploaded = AtlasUpload::default();
-        for rect in &batch.rects {
-            let bytes = self.upload(rect, &batch.bytes);
+        uploaded.complete = batch.transfer(|rect, data| {
+            let bytes = self.upload(&rect, data);
+            if bytes == 0 {
+                return Err(MetalError::new("invalid atlas upload region"));
+            }
             uploaded.bytes += bytes;
             #[cfg(feature = "perf")]
             {
-                uploaded.regions += usize::from(bytes != 0);
+                uploaded.regions += 1;
+            }
+            Ok(())
+        })?;
+        if uploaded.complete {
+            for (slot, entry) in &batch.entries {
+                if let Some(index) = slot.0.checked_sub(self.base) {
+                    self.set_entry(index as usize, *entry);
+                }
             }
         }
-        for (slot, entry) in &batch.entries {
-            if let Some(index) = slot.0.checked_sub(self.base) {
-                self.set_entry(index as usize, *entry);
-            }
-        }
-        *installed = None;
         Ok(uploaded)
     }
 
@@ -294,9 +292,9 @@ impl AtlasPages {
         w * h * bpp
     }
 
-    fn add_page(&mut self, kind: u16, size: usize) -> Result<(), MetalError> {
+    fn add_page(&mut self, id: usize, kind: u16, size: usize) -> Result<(), MetalError> {
         #[cfg(test)]
-        self.inject_failure(AtlasAllocation::Page(self.pages.len()))?;
+        self.inject_failure(AtlasAllocation::Page(id))?;
         let (count, format, base) = if kind == 1 {
             (&mut self.colors, MTLPixelFormat::RGBA8Unorm, COLOR_BASE)
         } else {
@@ -313,10 +311,13 @@ impl AtlasPages {
         self.bound[base + usize::from(layer)] = &raw const *page;
         self.textures.push(page);
         *count += 1;
-        self.pages.push(PageRef {
+        if self.pages.len() <= id {
+            self.pages.resize(id + 1, PageRef::default());
+        }
+        self.pages[id] = PageRef {
             kind,
             layer: Some(layer),
-        });
+        };
         Ok(())
     }
 
