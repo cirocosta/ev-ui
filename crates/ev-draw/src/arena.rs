@@ -44,7 +44,8 @@
 //! many holes the arena has. An upload probes the request's own class or
 //! takes from the next nonempty larger one. before growing, it checks
 //! more of the request's own class. [`Arena::with_worker_uploads`] lets
-//! preparation workers reclaim one proven batch and retry that search.
+//! preparation workers retry that search after each batch of proven
+//! releases, up to one default block's worth of ranges.
 //! a freed range merges with free neighbors through the tags, which cost
 //! 4 bytes of ordinary memory per 32-byte instance, zeroed with the block.
 //!
@@ -332,6 +333,9 @@ pub struct ArenaStats {
 /// maximum ranges reclaimed in one frame or one background lock hold.
 pub const COLLECT_BATCH: usize = 256;
 
+// bound how long a preparation worker can spend helping one upload.
+const GROW_RECLAIM_LIMIT: usize = DEFAULT_BLOCK_CAPACITY as usize;
+
 /// arena retirement counters. each range represents one nonempty lease.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReclaimStats {
@@ -390,6 +394,8 @@ struct State {
     serial: u64,
     live: u64,
     pending_len: u64,
+    /// ranges removed from the front by all collectors since creation.
+    reclaimed: u64,
     blocks: u32,
     reclaims: ReclaimStats,
     shutdown: bool,
@@ -422,7 +428,20 @@ impl State {
             self.free.insert_merged(range, capacity);
         }
         self.reclaims.eligible -= count;
+        self.reclaimed += count as u64;
         count
+    }
+
+    fn growth_end(&self) -> u64 {
+        self.reclaimed + self.reclaims.eligible.min(GROW_RECLAIM_LIMIT) as u64
+    }
+
+    fn reclaim_for_growth(&mut self, end: u64, capacity: u32) -> bool {
+        // other collectors can advance past our snapshot between batches.
+        let left = usize::try_from(end.saturating_sub(self.reclaimed)).unwrap_or(COLLECT_BATCH);
+        let count = self.reclaim(left.min(COLLECT_BATCH), capacity);
+        self.reclaims.growth_reclaims += count as u64;
+        count != 0
     }
 
     fn record_take(&mut self, range: Range) -> Range {
@@ -587,7 +606,9 @@ impl Arena {
     }
 
     /// on a preparation worker, allow uploads to this arena to reclaim
-    /// up to [`COLLECT_BATCH`] proven ranges and retry before growing.
+    /// already proven ranges before growing. retry every [`COLLECT_BATCH`]
+    /// ranges, stopping at the first fit or after [`DEFAULT_BLOCK_CAPACITY`]
+    /// ranges per upload. a fit beyond that limit may still cost a block.
     /// only the calling thread participates, for the duration of `work`.
     /// keep this scope off the frame thread, including inline preparation.
     pub fn with_worker_uploads<T>(&self, work: impl FnOnce() -> T) -> T {
@@ -760,6 +781,25 @@ impl Inner {
         if let Some(range) = st.free.take(len) {
             return st.record_take(range);
         }
+        if st.reclaims.eligible > 0 && std::ptr::eq(WORKER_ARENA.get(), self) {
+            if let Some(range) = st.free.take_hidden_fit(len) {
+                return st.record_take(range);
+            }
+            // freeze the prefix before helping. later proofs cannot prolong
+            // this upload. leave the growth mutex available to other callers.
+            let end = st.growth_end();
+            while st.reclaim_for_growth(end, self.capacity) {
+                let range = st.free.take(len).or_else(|| st.free.take_hidden_fit(len));
+                if let Some(range) = range {
+                    return st.record_take(range);
+                }
+                if st.reclaimed == end {
+                    break;
+                }
+                MutexGuard::unlock_fair(st);
+                st = self.shared.state.lock();
+            }
+        }
         drop(st);
         self.grow(len)
     }
@@ -774,13 +814,6 @@ impl Inner {
             let range = st.free.take(len).or_else(|| st.free.take_hidden_fit(len));
             if let Some(range) = range {
                 return st.record_take(range);
-            }
-            if st.reclaims.eligible > 0 && std::ptr::eq(WORKER_ARENA.get(), self) {
-                st.reclaims.growth_reclaims += st.reclaim(COLLECT_BATCH, self.capacity) as u64;
-                let range = st.free.take(len).or_else(|| st.free.take_hidden_fit(len));
-                if let Some(range) = range {
-                    return st.record_take(range);
-                }
             }
             // only a holder of growth changes the count, so it is stable
             // after we drop the state lock to ask the provider.
@@ -1127,6 +1160,34 @@ mod tests {
             };
             n
         ]
+    }
+
+    #[test]
+    fn growth_assistance_stops_at_its_original_proof() {
+        let (arena, _) = arena(1536);
+        let _held = arena.hold_reclaimer();
+        for _ in 0..1025 {
+            drop(arena.upload(&[Instance::default()]));
+        }
+        let later = arena.upload(&marked(511, 1.0));
+        arena.collect(Completed::new(arena.begin_frame()));
+        let state = &arena.inner.shared.state;
+        let end = state.lock().growth_end();
+        assert!(state.lock().reclaim_for_growth(end, 1536));
+
+        // another collector advances the head and proves a new release
+        // while this uploader has handed off the lock.
+        drop(later);
+        arena.collect(Completed::new(arena.begin_frame()));
+        let mut st = state.lock();
+        assert!(st.reclaim_for_growth(end, 1536));
+        assert!(st.reclaim_for_growth(end, 1536));
+        assert!(!st.reclaim_for_growth(end, 1536));
+        assert_eq!(st.reclaims.eligible, 1);
+        assert_eq!(st.pending_len, 511);
+        assert_eq!(st.reclaims.growth_reclaims, 513);
+        st.reclaim(1, 1536);
+        assert!(!st.reclaim_for_growth(end, 1536));
     }
 
     #[test]
