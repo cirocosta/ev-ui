@@ -151,16 +151,27 @@ fn the_first_resize_frame_keeps_a_short_scrolling_draft_at_its_caret() {
 
 #[test]
 fn a_width_change_preserves_a_partly_visible_caret_row() {
-    for len in [1000, 70_000] {
-        let mut f = field(&"x".repeat(len), 192, 192);
-        assert_eq!(f.state.borrow().scroll_offset(), LINE);
-        f.send(scroll(50.0, 20.0, 0.0, 11.0));
-        assert_eq!(f.state.borrow().scroll_offset(), 3.0);
-        // both widths fit 48 glyphs. the last three pixels of the
-        // viewport show the start of the caret row.
-        for width in [301.0, 300.0] {
-            f.send(resized(width, 400.0, 1.0));
-            assert_eq!(f.state.borrow().scroll_offset(), 3.0);
+    for (line, scale) in [(LINE, 1.0), (13.6875, 1.0), (13.6875, 1.5), (13.6875, 2.0)] {
+        for len in [1000, 70_000] {
+            let mut style = style();
+            style.text.line_height = line;
+            let mut f = Field::with(style, scale, false);
+            f.focus();
+            f.set(&"x".repeat(len), 192, 192);
+            assert_eq!(f.state.borrow().scroll_offset(), line);
+            f.send(scroll(50.0, 20.0, 0.0, 11.0));
+            let offset = line - 11.0;
+            assert_eq!(f.state.borrow().scroll_offset(), offset);
+            // both widths fit 48 glyphs. snapping the page edges must
+            // leave the same part of the caret row in view.
+            for width in [301.0, 300.0] {
+                f.send(resized(width, 400.0, scale));
+                assert_eq!(
+                    f.state.borrow().scroll_offset(),
+                    offset,
+                    "{line} at {scale}x"
+                );
+            }
         }
     }
 }

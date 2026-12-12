@@ -862,7 +862,8 @@ impl Ui<'_> {
         let viewport = Id::within(full, VIEWPORT);
         let now = self.core.input.time;
         state.clock = now;
-        let rect = self.core.prev.rect_of(viewport);
+        let previous_view = self.core.prev.find(viewport);
+        let rect = previous_view.map(|i| self.core.prev.rect(i));
         let single = style.single_line;
         let focused = self.core.inter.focus == Some(full);
         // use the same positive height for sizing, wrapping and paging.
@@ -911,7 +912,9 @@ impl Ui<'_> {
 
         // the frame's events
         let revision = state.revision;
-        let page = rect.map_or(lh, |r| r.h);
+        // compare logical heights. rounding the previous page to pixels
+        // can make an unchanged line limit look like a shorter viewport.
+        let page = previous_view.map_or(lh, |i| self.core.prev.xsize[i][1]);
         let mut out = Out::default();
         let mut ended_composition = false;
         let mut earlier_copy: Option<String> = None;
