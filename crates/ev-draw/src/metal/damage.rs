@@ -12,6 +12,10 @@ use crate::color::Palette;
 use crate::frame::{Frame, Layer, Slot};
 use crate::instance::{SEGMENT, SOFT};
 
+// keep subpixel precision in device space. apply the bound to one
+// logical pixel too, so flushing a subnormal offset cannot move a draw.
+const DEVICE_LIMIT: f32 = 1_048_576.0;
+
 #[derive(Default)]
 pub(super) struct History {
     fence: Option<CommandBuffer>,
@@ -101,7 +105,7 @@ fn changed(old: &Frame, new: &Frame, width: usize, height: usize) -> Option<MTLS
         return None;
     }
     let scale = old.scale().0;
-    if !scale.is_finite() || scale <= 0.0 {
+    if !(f32::MIN_POSITIVE..=DEVICE_LIMIT).contains(&scale) {
         return None;
     }
     let mut area = Area {
@@ -211,7 +215,7 @@ impl Area {
         let [dx, dy] = offset.map(|v| (v * self.scale + 0.5).floor());
         // reserve two pixels for an antialiased edge, glyph snapping and
         // float rounding. Reject coordinates too large for subpixel math.
-        if ![x, y, w, h, dx, dy].iter().all(|v| v.abs() <= 1_048_576.0) || w < 0.0 || h < 0.0 {
+        if ![x, y, w, h, dx, dy].iter().all(|v| v.abs() <= DEVICE_LIMIT) || w < 0.0 || h < 0.0 {
             return None;
         }
         self.left = self.left.min((x + dx - 2.0).floor() as usize);

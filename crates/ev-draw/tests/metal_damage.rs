@@ -351,6 +351,23 @@ fn changing_target_count_and_transactions_do_not_carry_history() {
 }
 
 #[test]
+fn a_subnormal_offset_can_move_several_pixels_at_an_extreme_scale() {
+    let Some(mut env) = env(64, 64) else { return };
+    let mut target = env.target(64, 32);
+    let scale = f32::MAX;
+    let (w, h) = (64.0 / scale, 32.0 / scale);
+    env.begin(w, h, scale, BLUE);
+    // the CPU rounds this to four device pixels. Metal can flush it to zero.
+    let slot = env.slot(f32::from_bits(0x007f_ffff), 0.0);
+    env.frame
+        .over(quad(0.0, 0.0, 8.0 / scale, 8.0 / scale, RED), slot);
+    env.render_into(&mut target, &Palette::default());
+    assert_eq!(env.read(&mut target).at(5, 4), RED);
+    env.begin(w, h, scale, BLUE);
+    compare(&mut env, &mut target, false, "extreme scale");
+}
+
+#[test]
 fn a_segment_with_a_clip_that_underflows_can_draw_anywhere() {
     let Some(mut env) = env(64, 64) else { return };
     let mut target = env.target(100, 60);
