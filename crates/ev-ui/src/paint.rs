@@ -110,6 +110,12 @@ pub(crate) struct PaintEnv<'a> {
 // one allowance shared by tree, fields and floats. hits do not spend it.
 const COLD_GLYPHS: usize = 128;
 
+struct Restart {
+    // expected submissions if this window fills the atlas alone.
+    expected: u64,
+    interruptions: u8,
+}
+
 #[derive(Default)]
 struct Glyphs {
     remaining: usize,
@@ -138,7 +144,7 @@ pub(crate) struct Painter {
     paragraphs: FxHashMap<Id, field::Paragraph>,
     builder: ChunkBuilder,
     glyphs: Glyphs,
-    restart_epoch: Option<u64>,
+    restart: Option<Restart>,
     hashes: Vec<u64>,
     spare: Vec<u64>,
     slots: Vec<SlotId>,
@@ -252,7 +258,7 @@ impl Painter {
             paragraphs: FxHashMap::default(),
             builder: ChunkBuilder::new(),
             glyphs: Glyphs::default(),
-            restart_epoch: None,
+            restart: None,
             hashes: Vec::new(),
             spare: Vec::new(),
             slots: Vec::new(),
@@ -278,6 +284,9 @@ impl Painter {
             let kept = self.hashes.get(unit.reuse as usize).copied();
             fresh.push(kept.unwrap_or_else(|| unit_hash(env, u)));
         }
+        if self.restart.is_some() && self.hashes != fresh {
+            self.restart = None;
+        }
         self.spare = std::mem::replace(&mut self.hashes, fresh);
     }
 
@@ -290,22 +299,41 @@ impl Painter {
         let epoch = env.atlas.epoch();
         self.build_units(env);
         let after = env.atlas.epoch();
+        let mut repair = false;
         if after != epoch {
             // a later chunk can evict glyphs in an earlier one. repair
             // once with the remaining budget and rearm visible interests.
             self.glyphs.more = false;
             self.glyphs.wake = None;
             self.build_units(env);
-            let current = env.atlas.epoch();
-            if current != after || self.glyphs.more {
-                // allow one restart. larger working sets cannot fit.
-                let retry = self.restart_epoch != Some(epoch);
-                self.restart_epoch = retry.then_some(current);
-                return retry;
-            }
+            repair = env.atlas.epoch() != after || self.glyphs.more;
+        }
+        if let Some(restart) = &mut self.restart {
+            let spent = COLD_GLYPHS - self.glyphs.remaining;
+            restart.expected = restart.expected.wrapping_add(spent as u64);
+        }
+        if repair {
+            // another reset caused entirely by our own work means this
+            // working set cannot fit. other producers may have filled the
+            // page between frames or during a rasterization.
+            let actual = env.atlas.submissions();
+            let interruptions = match self.restart.take() {
+                None => 0,
+                // tolerate two bursts. an app uploading on every paint
+                // must not keep an oversized working set retrying forever.
+                Some(old) if old.expected != actual && old.interruptions < 2 => {
+                    old.interruptions + 1
+                }
+                Some(_) => return false,
+            };
+            self.restart = Some(Restart {
+                expected: actual,
+                interruptions,
+            });
+            return true;
         }
         if !self.glyphs.more {
-            self.restart_epoch = None;
+            self.restart = None;
         }
         self.glyphs.more
     }

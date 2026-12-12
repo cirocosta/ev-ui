@@ -359,6 +359,7 @@ struct Page {
 #[derive(Default)]
 struct Core {
     pages: Vec<Page>,
+    misses: u64,
     /// The entries of the current epoch: slot id `base + i` is `entries[i]`.
     entries: Vec<SlotEntry>,
     /// The first slot id of the current epoch.
@@ -383,7 +384,7 @@ struct Inner {
     /// Batches a renderer finished with, for the next ones. Never held
     /// while taking `core`, and only briefly under it.
     spent: Mutex<Vec<UploadBatch>>,
-    misses: AtomicU64,
+    submissions: AtomicU64,
 }
 
 /// A shared glyph cache. Cloning shares it.
@@ -444,7 +445,7 @@ impl Atlas {
                 core: Mutex::new(Core::default()),
                 pool: Mutex::new(Vec::new()),
                 spent: Mutex::new(Vec::new()),
-                misses: AtomicU64::new(0),
+                submissions: AtomicU64::new(0),
             }),
         }
     }
@@ -454,6 +455,14 @@ impl Atlas {
     /// nothing; see the module docs.
     pub fn epoch(&self) -> u64 {
         self.inner.epoch.load(Ordering::Acquire)
+    }
+
+    /// count of image submissions and rasterizations that reached the
+    /// packer, including work discarded by a reset. a foreground painter
+    /// can subtract its own work to detect contention across retries
+    /// without locking the atlas. hits and pending probes do not count.
+    pub fn submissions(&self) -> u64 {
+        self.inner.submissions.load(Ordering::Relaxed)
     }
 
     /// Pages per kind, at most.
@@ -493,6 +502,7 @@ impl Atlas {
         let complete = rgba.len() >= usize::from(width) * usize::from(height) * 4;
         debug_assert!(complete, "image buffer is shorter than its size");
         let mut core = self.inner.core.lock();
+        self.inner.submissions.fetch_add(1, Ordering::Relaxed);
         let epoch = core.epoch;
         let entry = if complete {
             let bitmap = Placed {
@@ -678,7 +688,7 @@ impl Atlas {
         AtlasStats {
             pages: u32::try_from(core.pages.len()).unwrap_or(u32::MAX),
             slots: u32::try_from(core.entries.len()).unwrap_or(u32::MAX),
-            misses: self.inner.misses.load(Ordering::Relaxed),
+            misses: core.misses,
             page_bytes: core
                 .pages
                 .iter()
@@ -713,10 +723,11 @@ impl Inner {
         let mut bitmap = self.pool.lock().pop().unwrap_or_default();
         bitmap.reset();
         rasterize(&mut bitmap);
-        self.misses.fetch_add(1, Ordering::Relaxed);
         debug_assert!(bitmap.is_complete(), "rasterizer left too few pixels");
         let kind = if bitmap.color { COLOR } else { MASK };
         let mut core = self.core.lock();
+        self.submissions.fetch_add(1, Ordering::Relaxed);
+        core.misses += 1;
         if !producer.current(core.epoch) {
             // a late bitmap must not displace a new epoch's pixels.
             drop(core);

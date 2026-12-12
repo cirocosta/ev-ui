@@ -6,13 +6,14 @@ mod metal;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use ev_draw::atlas::{Atlas, GlyphKey, GlyphSlot};
+use ev_draw::arena::{Arena, HeapBlocks};
+use ev_draw::atlas::{Atlas, Bitmap, GlyphKey, GlyphSlot};
 use ev_draw::color::Paint;
-use ev_draw::text::{FixedShaper, FontId, Shaper, TextStyle};
+use ev_draw::text::{FixedShaper, FontId, FontMetrics, ShapedGlyph, Shaper, StyleRun, TextStyle};
 use ev_host::{Event, Script};
 use ev_ui::{Id, Sizing, Style, TextFieldState};
 
-use crate::common::{Rig, driver_with, events::resized, field};
+use crate::common::{Rig, driver_shaped, events::resized, field};
 
 fn text() -> TextStyle {
     TextStyle {
@@ -181,14 +182,21 @@ fn a_long_field_rebuilds_its_missing_line_block_on_publication() {
 }
 
 fn cold_text(atlas: Atlas) -> Rig {
+    cold_with(atlas, Arc::new(FixedShaper))
+}
+
+fn cold_with(atlas: Atlas, shaper: Arc<dyn Shaper>) -> Rig {
     let many: String = (0x4e00..0x4e00 + 321).filter_map(char::from_u32).collect();
-    let driver = driver_with(
+    let heap = Arc::new(HeapBlocks::new());
+    let arena = Arena::new(heap.clone(), 1 << 14);
+    let driver = driver_shaped(
         Box::new(move |ui| {
             ui.label(Id::new("cold"), &many, &text(), false);
         }),
         4000.0,
         100.0,
-        atlas,
+        (atlas, arena, heap),
+        shaper,
     );
     let script = Script::new(driver);
     let window = script.windows()[0];
@@ -210,8 +218,7 @@ fn a_cold_label_spends_a_bounded_budget_and_completes_without_input() {
     assert!(!rig.script.wake_pending());
 }
 
-#[test]
-fn repairing_an_epoch_rollover_shares_the_frames_cold_budget() {
+fn full_atlas() -> Atlas {
     let atlas = Atlas::with_page_limit(256, 1);
     let full = GlyphKey {
         font: FontId(9),
@@ -224,6 +231,12 @@ fn repairing_an_epoch_rollover_shares_the_frames_cold_budget() {
         bitmap.height = 256;
         bitmap.data.resize(256 * 256, 255);
     });
+    atlas
+}
+
+#[test]
+fn repairing_an_epoch_rollover_shares_the_frames_cold_budget() {
+    let atlas = full_atlas();
     let mut rig = cold_text(atlas.clone());
     assert!(rig.frame());
     assert_eq!(atlas.epoch(), 1);
@@ -236,9 +249,113 @@ fn repairing_an_epoch_rollover_shares_the_frames_cold_budget() {
 
 #[test]
 fn a_working_set_larger_than_the_atlas_cannot_spin_frames() {
-    let mut rig = cold_text(Atlas::with_page_limit(16, 1));
-    assert!(rig.settle() <= 2);
-    assert!(!rig.script.wake_pending());
+    // the second page fits more than two frame budgets, but not 321 keys.
+    for (edge, limit) in [(16, 2), (240, 6)] {
+        let mut rig = cold_text(Atlas::with_page_limit(edge, 1));
+        assert!(rig.settle() <= limit);
+        assert!(!rig.script.wake_pending());
+    }
+}
+
+#[test]
+fn an_app_packing_an_image_each_frame_cannot_keep_an_oversized_label_retrying() {
+    let atlas = Atlas::with_page_limit(16, 1);
+    let mut rig = cold_text(atlas.clone());
+    rig.app().paint = Some(Box::new(move |_| {
+        atlas.image(1, 1, &[0; 4]);
+    }));
+    for _ in 0..4 {
+        if !rig.frame() {
+            return;
+        }
+    }
+    assert!(
+        !rig.wants_frame(),
+        "an unrelated upload kept an oversized label retrying"
+    );
+}
+
+#[test]
+fn a_new_label_replaces_the_previous_recovery_attempt() {
+    let atlas = full_atlas();
+    let mut rig = cold_text(atlas);
+    assert!(rig.frame());
+    let replacement: String = (0x5200..0x5200 + 321).filter_map(char::from_u32).collect();
+    rig.app().build = Box::new(move |ui| {
+        ui.label(Id::new("cold"), &replacement, &text(), false);
+    });
+    rig.settle();
+    assert_eq!(drawn(&rig).len(), 321);
+}
+
+fn fill_remaining_space(atlas: &Atlas) {
+    // 19 columns by 18 shelves of 12 x 10 masks on a 256 x 256 page.
+    let epoch = atlas.epoch();
+    for glyph in 128..19 * 18 {
+        let key = GlyphKey {
+            font: FontId(9),
+            glyph,
+            size_q: 40,
+            subpixel: 0,
+        };
+        atlas.glyph(key, &mut |bitmap| {
+            bitmap.width = 12;
+            bitmap.height = 10;
+            bitmap.data.resize(120, 255);
+        });
+    }
+    assert_eq!(
+        atlas.epoch(),
+        epoch,
+        "the next foreground key will roll the page"
+    );
+}
+
+struct Competing(Atlas);
+
+impl Shaper for Competing {
+    fn font(&self, name: &str, weight: u16, italic: bool) -> FontId {
+        FixedShaper.font(name, weight, italic)
+    }
+
+    fn metrics(&self, font: FontId) -> FontMetrics {
+        FixedShaper.metrics(font)
+    }
+
+    fn shape(&self, text: &str, runs: &[StyleRun], out: &mut Vec<ShapedGlyph>) {
+        FixedShaper.shape(text, runs, out);
+    }
+
+    fn rasterize(&self, key: GlyphKey, out: &mut Bitmap) {
+        if key.glyph == 0x4e00 + 128 && self.0.epoch() == 1 {
+            std::thread::scope(|scope| {
+                scope.spawn(|| fill_remaining_space(&self.0));
+            });
+        }
+        FixedShaper.rasterize(key, out);
+    }
+}
+
+#[test]
+fn other_producers_between_frames_cannot_strand_cold_text() {
+    let atlas = full_atlas();
+    let mut rig = cold_text(atlas.clone());
+    for epoch in 1..=2 {
+        assert!(rig.frame());
+        assert_eq!(atlas.epoch(), epoch);
+        fill_remaining_space(&atlas);
+    }
+    assert_eq!(rig.settle(), 3);
+    assert_eq!(drawn(&rig).len(), 321);
+}
+
+#[test]
+fn other_producers_during_rasterization_cannot_strand_cold_text() {
+    let atlas = full_atlas();
+    let mut rig = cold_with(atlas.clone(), Arc::new(Competing(atlas)));
+    assert!(rig.frame());
+    assert_eq!(rig.settle(), 3);
+    assert_eq!(drawn(&rig).len(), 321);
 }
 
 #[test]
