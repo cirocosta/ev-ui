@@ -114,19 +114,30 @@ fn the_app_and_field_hook_can_claim_individual_pastes() {
 }
 
 #[test]
-fn a_registered_custom_widget_can_drain_only_after_declaration() {
+fn a_custom_widget_drains_only_unclaimed_images_after_declaration() {
     let seen = Seen::default();
     let sink = seen.clone();
     let mut rig = Rig::new(300.0, 100.0, 1.0, move |ui| {
         ui.focus(FIELD);
         ui.accept_pasted_image(FIELD);
+        if let Some(key) = ui
+            .events()
+            .find(|event| matches!(event.event, Event::Key(_)))
+        {
+            key.consume();
+        }
         assert!(ui.take_pasted_image_for(FIELD).is_none());
         ui.reserve(FIELD, ev_ui::Role::List, Sizing::GROW, Sizing::GROW);
         sink.borrow_mut().extend(ui.drain_pasted_images_for(FIELD));
+        assert!(ui.take_pasted_image_for(FIELD).is_none());
     });
     paste(&mut rig, 1);
+    paste(&mut rig, 2);
     assert!(rig.frame());
-    assert_eq!(images(&seen), [vec![1]]);
+    assert_eq!(images(&seen), [vec![2]]);
+    rig.send(Event::Visibility(true));
+    assert!(rig.frame());
+    assert_eq!(images(&seen), [vec![2]]);
 }
 
 const OTHER: Id = Id::new("other");

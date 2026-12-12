@@ -672,10 +672,14 @@ impl Ui<'_> {
 
     /// yields each encoded image for `field` once, in paste order. draining
     /// is empty until this build declares the widget and registers its scoped
-    /// id with [`Ui::accept_pasted_image`]. call after [`Ui::text_field`] so
-    /// it can replay local copies, cuts and hooks first. the field must still
-    /// have focus, except for its own edits replayed by
+    /// id with [`Ui::accept_pasted_image`]. the field must still have focus,
+    /// except for its own edits replayed by
     /// [`Ui::without_input_replaying_edits`] when an overlay opens.
+    ///
+    /// a custom widget drains before consuming its paste keys. for a text
+    /// field, drain after [`Ui::text_field`] replays its edits. a shortcut
+    /// consumed by the app or a field hook yields no image. the field's
+    /// own image paste remains available even though it consumed the key.
     ///
     /// text takes precedence for each shortcut. a window holds up to 16
     /// images and 128 MiB of encoded bytes. an image that would exceed
@@ -701,7 +705,10 @@ impl Ui<'_> {
                     && events
                         .binary_search_by_key(&paste.order, |event| event.order)
                         .is_ok_and(|i| {
-                            events[i].target == Some(field) && (!replay || events[i].forwarded)
+                            let event = &events[i];
+                            event.target == Some(field)
+                                && (!replay || event.forwarded)
+                                && (!event.consumed() || paste.handled_by_field)
                         })
             })
             .map(|paste| paste.image)
@@ -860,18 +867,13 @@ impl Ui<'_> {
         for (at, e) in events.iter().filter(|e| e.is_public()).enumerate() {
             let mine = e.target == Some(full);
             let keyboard = mine && (focused || e.forwarded);
-            let intercepted = keyboard
+            if keyboard
                 && !e.consumed()
                 && !self.core.input_suppressed
                 && (matches!(&e.event, Event::Key(k) if k.state == KeyState::Down)
                     || matches!(&e.event, Event::Text(TextEvent::Commit(_), _)))
-                && hook.event(at, &e.event, state);
-            // the host was sampled before replay. another handler may
-            // own this key, or a preceding copy may now supply its text.
-            if keyboard && (intercepted || e.consumed() || earlier_copy.is_some()) {
-                self.core.clipboard.discard_image(e.order);
-            }
-            if intercepted {
+                && hook.event(at, &e.event, state)
+            {
                 e.consume();
                 if let Event::Key(k) = &e.event {
                     unpress(&mut self.core.input.keys, k);
@@ -898,6 +900,11 @@ impl Ui<'_> {
                         ended_composition |= matches!(cmd, keys::Cmd::Undo | keys::Cmd::Redo)
                             && state.composition.is_some();
                         state.run(cmd, &cx, &mut out);
+                        // replay may supply text from a local copy or cut
+                        // even when the host had an image on arrival.
+                        if cmd == keys::Cmd::Paste && cx.clipboard.is_none() {
+                            self.core.clipboard.field_pasted_image(e.order);
+                        }
                         // the toolkit keeps no copy of a pasted secret
                         if state.secret && cmd == keys::Cmd::Paste {
                             self.core.clipboard.forget_paste(e.order);

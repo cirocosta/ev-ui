@@ -56,6 +56,8 @@ pub(crate) struct ImagePaste {
     pub order: usize,
     pub owner: Id,
     pub image: ClipboardImage,
+    /// the text field itself consumed this key as an image paste.
+    pub handled_by_field: bool,
     bytes: usize,
 }
 
@@ -111,6 +113,7 @@ impl Clipboard {
                 order,
                 owner,
                 image,
+                handled_by_field: false,
                 bytes,
             });
         }
@@ -121,17 +124,21 @@ impl Clipboard {
             .pastes
             .pop_front_if(|(sample, _)| *sample == order)
             .is_some()
+            && self
+                .images
+                .first()
+                .is_some_and(|paste| paste.order == order)
         {
-            self.discard_image(order);
+            self.images.remove(0);
         }
     }
 
-    pub(crate) fn discard_image(&mut self, order: usize) {
+    pub(crate) fn field_pasted_image(&mut self, order: usize) {
         if let Ok(index) = self
             .images
             .binary_search_by_key(&order, |paste| paste.order)
         {
-            self.images.remove(index);
+            self.images[index].handled_by_field = true;
         }
     }
 
