@@ -50,10 +50,10 @@
 //! belong to the layers above and use [`Surface::hit`] and
 //! [`Surface::reveal`].
 //!
-//! if a pool prepare unwinds, its previous chunk or placeholder stays
-//! visible. the failure counts in [`SurfaceStats`]. the pool skips this key
-//! until the revision, width or scale changes or the row leaves the
-//! scheduling window. inline panics propagate to the caller.
+//! if [`Prepare::prepare`] unwinds inline or on a worker, the previous
+//! chunk or placeholder stays visible. [`SurfaceStats::failed_prepares`]
+//! counts current failures. the surface skips this key until the revision,
+//! width or scale changes or the row leaves the scheduling window.
 
 mod adopt;
 mod anchor;
@@ -69,6 +69,7 @@ mod state;
 mod tree;
 
 use std::ops::Range;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use ev_draw::arena::Arena;
 use ev_draw::atlas::Atlas;
@@ -162,6 +163,18 @@ pub struct PrepareCx<'a> {
     pub width: f32,
 }
 
+impl PrepareCx<'_> {
+    fn run<P: Prepare>(&mut self, painter: &P, row: &P::Row) -> Option<Prepared> {
+        if let Ok(prepared) = catch_unwind(AssertUnwindSafe(|| painter.prepare(row, self))) {
+            Some(prepared)
+        } else {
+            // the next row must never inherit a partial chunk.
+            *self.builder = ChunkBuilder::new();
+            None
+        }
+    }
+}
+
 /// A prepared row.
 pub struct Prepared {
     pub height: f32,
@@ -242,11 +255,11 @@ pub struct SurfaceHit {
 /// Counters, as of the last `layout`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SurfaceStats {
-    /// Prepares that ran on the UI thread.
+    /// successful prepares on the UI thread.
     pub prepares_inline: u64,
     /// Results from the pool that were installed.
     pub prepares_pool: u64,
-    /// pool prepares that unwound while their key was still current.
+    /// inline or pool prepares that unwound while their key was still current.
     pub failed_prepares: u64,
     /// Results discarded because the row's revision or the width changed.
     pub stale_results: u64,

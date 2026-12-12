@@ -300,10 +300,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
                     self.stats.prepares_pool += 1;
                     self.install(&cursor, height, held);
                 }
-                (Some(_), None) => {
-                    self.stats.failed_prepares += 1;
-                    self.failed.insert(key, self.pass);
-                }
+                (Some(_), None) => self.record_failure(key),
                 (None, prepared) => {
                     self.stats.stale_results += 1;
                     if let Some((_, held)) = prepared {
@@ -440,11 +437,19 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             scale: self.scale,
             width: self.viewport.w,
         };
-        let prepared = self.prepare.prepare(&row, &mut cx);
+        let Some(prepared) = cx.run(&*self.prepare, &row) else {
+            self.record_failure(key);
+            return false;
+        };
         self.stats.prepares_inline += 1;
         let held = Held::wrap(prepared.chunk, key.rev, key.width, key.scale);
         self.install(cursor, prepared.height, held);
         true
+    }
+
+    fn record_failure(&mut self, key: JobKey) {
+        self.stats.failed_prepares += 1;
+        self.failed.insert(key, self.pass);
     }
 
     /// decide only after admission. external placement can expose a row

@@ -89,6 +89,50 @@ fn a_panicking_prepare_finishes_once_and_the_worker_can_run_the_next_revision() 
 }
 
 #[test]
+fn a_panicking_inline_prepare_keeps_one_placeholder_and_a_clean_builder() {
+    struct FailsFirst;
+    impl Prepare for FailsFirst {
+        type Row = R;
+
+        fn estimate(&self, _: &R, _: f32) -> f32 {
+            30.0
+        }
+
+        fn prepare(&self, row: &R, cx: &mut PrepareCx<'_>) -> Prepared {
+            if row.id == 1 && row.rev == 0 {
+                cx.builder.hit(VIEW, 42);
+                panic!("inline prepare failed after writing part of a chunk");
+            }
+            Prepared {
+                height: 30.0,
+                chunk: cx
+                    .builder
+                    .finish(ev_draw::geom::Size::new(cx.width, 30.0), cx.arena),
+            }
+        }
+    }
+    let rig = Rig::new();
+    let pool = rig.inline_pool();
+    let mut surface = Surface::new(Arc::new(FailsFirst), &pool);
+    let list = rows(2);
+    surface.set_rows(list.clone(), &everything(&list));
+    for _ in 0..12 {
+        let failed = surface.layout(VIEW, Scale(1.0), BIG);
+        assert_eq!(failed.placeholders, 1);
+        assert!(!failed.needs_frame && !failed.awaiting_worker);
+    }
+    assert_eq!(surface.stats().failed_prepares, 1);
+    assert_eq!(pool.queued(), 0);
+    let chunk = surface.shown_rows().nth(1).unwrap().chunk.unwrap();
+    assert!(chunk.hit_rect(42).is_none(), "partial builder leaked");
+    let (next, changes) = grow(&list, 0, 1);
+    surface.set_rows(next, &changes);
+    assert_eq!(surface.layout(VIEW, Scale(1.0), BIG).placeholders, 0);
+    assert_eq!(surface.stats().prepares_inline, 2);
+    assert_eq!(surface.stats().failed_prepares, 1);
+}
+
+#[test]
 fn rows_are_prepared_nearest_first_alternating_outward() {
     let mut rig = Rig::new();
     let list = rows(400);

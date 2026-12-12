@@ -25,7 +25,6 @@
 //! takes the result lock once. a visible wait checks the same queue under
 //! that lock before parking. callbacks run after unlocking.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -212,18 +211,13 @@ impl<R: Row, P: Prepare<Row = R>> Target for Exchange<R, P> {
             scale: Scale(f32::from_bits(key.scale)),
             width: f32::from_bits(key.width),
         };
-        // a failed job must release its token and wake the UI just like a
-        // success. never let a partial chunk escape into the next job.
-        let result = catch_unwind(AssertUnwindSafe(|| self.prepare.prepare(&row, &mut cx)));
-        let prepared = if let Ok(row) = result {
-            Some((
+        // a failed job must release its token and wake the UI just like a success.
+        let prepared = cx.run(&*self.prepare, &row).map(|row| {
+            (
                 row.height,
                 Held::wrap(row.chunk, key.rev, key.width, key.scale),
-            ))
-        } else {
-            *w.builder = ev_draw::chunk::ChunkBuilder::new();
-            None
-        };
+            )
+        });
         self.results.push(Done { key, prepared }, w.wake);
     }
 }
