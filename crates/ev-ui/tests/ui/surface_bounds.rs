@@ -224,6 +224,179 @@ fn a_full_view_or_skipped_estimates_wait_for_each_worker_batch() {
     }
 }
 
+mod logical_measurement {
+    use super::*;
+    use ev_draw::text::FixedShaper;
+    use ev_host::{Event, Script, WindowOptions};
+    use ev_ui::{
+        App, Driver, Id, LogicalFlow, LogicalLayoutCx, NullPresenter, PaintCx, Role, Style,
+        SurfaceView, Theme, Ui,
+    };
+
+    const FEED: Id = Id::new("feed");
+    const PREFIX: Id = Id::new("prefix");
+
+    struct Page {
+        flow: LogicalFlow,
+        view: SurfaceView<TestList, Painter>,
+        prefix: f64,
+        resolved_prefix: Option<f64>,
+        mask: Option<Rect>,
+    }
+
+    impl App for Page {
+        fn build(&mut self, ui: &mut Ui) {
+            ui.logical_flow(
+                Id::new("page"),
+                &mut self.flow,
+                &Style::column().grow(),
+                |ui| {
+                    ui.virtual_span(PREFIX, self.prefix, Role::None);
+                    self.view.declare_in_flow(ui);
+                },
+            );
+        }
+        fn logical_layout(&mut self, cx: &mut LogicalLayoutCx<'_>) {
+            let area = cx.work_area(&self.flow, FEED, None).unwrap();
+            let work = self.view.surface_mut().work_external(&area, BUDGET);
+            if let Some(prefix) = self.resolved_prefix {
+                cx.set_span_extent(PREFIX, prefix);
+            }
+            cx.set_span_extent(FEED, self.view.surface().content_extent());
+            cx.resolve(&mut self.flow, None);
+            assert!(self.view.place_in_flow(cx, work));
+        }
+        fn paint(&mut self, cx: &mut PaintCx<'_>) {
+            let clip = self
+                .mask
+                .unwrap_or_else(|| self.view.surface().shown_viewport());
+            self.view.paint_in_flow(cx, clip);
+        }
+    }
+
+    fn page(middle: f32) -> (ev_ui::surface::Pool, Script<Driver<Page, NullPresenter>>) {
+        let rig = Rig::new();
+        let pool = rig.inline_pool();
+        let mut surface = Surface::new(
+            Arc::new(Painter {
+                middle,
+                inline: false,
+            }),
+            &pool,
+        );
+        let rows = TestList(Arc::new((1..=257).map(|id| row(id, 1)).collect()));
+        let (rows, _) = grow(&rows, 256, 1);
+        surface.set_rows(rows.clone(), &crate::surface_support::everything(&rows));
+        let app = Page {
+            flow: LogicalFlow::new(&[PREFIX, FEED]),
+            view: SurfaceView::new(FEED, surface),
+            prefix: f64::from(VIEW.h),
+            resolved_prefix: None,
+            mask: None,
+        };
+        let script = Script::new(Driver::new(
+            app,
+            NullPresenter(rig.renderer),
+            Arc::new(FixedShaper),
+            rig.atlas,
+            rig.arena,
+            WindowOptions {
+                size: (VIEW.w, VIEW.h),
+                ..WindowOptions::default()
+            },
+            Theme::dark(&FixedShaper),
+        ));
+        (pool, script)
+    }
+
+    #[test]
+    fn a_span_with_no_painted_pixel_can_grow_from_a_worker_wake() {
+        for middle in [0.0, TINY] {
+            let (pool, mut script) = page(middle);
+            let id = script.windows()[0];
+            assert!(script.frame(id));
+            assert_eq!(pool.queued(), 0, "the span starts below the page clip");
+            assert!(!script.frame(id));
+            script.handler_mut().app_mut().prefix = 12.0;
+            script.send(id, Event::Visibility(true));
+            assert!(script.frame(id));
+            for batch in [128, 128, 1] {
+                let view = &script.handler().app().view;
+                let layout = view.layout().unwrap();
+                assert!(layout.needs_frame && layout.awaiting_worker);
+                assert_eq!(layout.visible_rows, 0);
+                assert_eq!(view.surface().shown_rows().count(), 0);
+                assert!(view.surface().hit(Point::new(2.0, 14.0)).is_none());
+                assert!(!script.frame(id));
+                assert_eq!(pool.run_pending(usize::MAX), batch);
+                assert!(script.wake_pending());
+                assert!(script.frame(id));
+            }
+            let view = &script.handler().app().view;
+            assert_eq!(
+                view.surface().hit(Point::new(2.0, 14.0)).unwrap().hit,
+                Some(257)
+            );
+            assert!(!view.layout().unwrap().needs_frame);
+            assert!(!script.frame(id));
+        }
+    }
+
+    #[test]
+    fn a_sibling_can_expose_a_zero_span_between_work_and_placement() {
+        let (pool, mut script) = page(0.0);
+        let id = script.windows()[0];
+        // the sibling declares the same provisional estimate every frame.
+        script.handler_mut().app_mut().resolved_prefix = Some(12.0);
+        assert!(script.frame(id));
+        assert_eq!(pool.queued(), 0, "placement only");
+        let layout = script.handler().app().view.layout().unwrap();
+        assert!(layout.needs_frame && !layout.awaiting_worker);
+        assert!(script.frame(id));
+        for batch in [128, 128, 1] {
+            assert!(!script.frame(id));
+            assert_eq!(pool.run_pending(usize::MAX), batch);
+            assert!(script.wake_pending());
+            assert!(script.frame(id));
+        }
+        let view = &script.handler().app().view;
+        assert_eq!(
+            view.surface().hit(Point::new(2.0, 14.0)).unwrap().hit,
+            Some(257)
+        );
+        assert!(!view.layout().unwrap().needs_frame);
+        assert!(!script.frame(id));
+    }
+
+    #[test]
+    fn masking_the_origin_parks_measurements_until_it_is_exposed_again() {
+        let (pool, mut script) = page(TINY);
+        let id = script.windows()[0];
+        script.handler_mut().app_mut().prefix = 12.0;
+        assert!(script.frame(id));
+        let masked = Rect { y: 16.0, ..VIEW };
+        script.handler_mut().app_mut().mask = Some(masked);
+        script.send(id, Event::Visibility(true));
+        assert!(script.frame(id));
+        assert_eq!(pool.run_pending(usize::MAX), 128);
+        assert!(!script.wake_pending());
+        assert!(!script.frame(id));
+        script.handler_mut().app_mut().mask = Some(VIEW);
+        script.send(id, Event::Visibility(true));
+        assert!(script.frame(id));
+        assert_eq!(pool.run_pending(usize::MAX), 128);
+        assert!(script.wake_pending());
+        script.handler_mut().app_mut().prefix = f64::from(VIEW.h);
+        assert!(script.frame(id));
+        assert_eq!(pool.queued(), 0);
+        let view = &script.handler().app().view;
+        assert!(view.surface().shown_viewport().is_empty());
+        assert_eq!(view.surface().shown_rows().count(), 0);
+        assert!(!view.layout().unwrap().needs_frame);
+        assert!(!script.frame(id));
+    }
+}
+
 #[test]
 fn a_failed_estimate_leaves_the_next_measurement_batch_free() {
     struct FailsLast;
@@ -258,6 +431,71 @@ fn a_failed_estimate_leaves_the_next_measurement_batch_free() {
     assert!(surface.layout(VIEW, Scale(1.0), BUDGET).awaiting_worker);
     assert_eq!(pool.run_pending(usize::MAX), 1);
     assert_eq!(surface.layout(VIEW, Scale(1.0), BUDGET).visible_rows, 1);
+}
+
+#[test]
+fn restoring_a_failed_batch_does_not_hide_a_later_zero_estimate() {
+    use crate::surface_support::{TestRow, everything, insert, rows};
+    struct Resize;
+
+    impl Prepare for Resize {
+        type Row = R;
+        fn estimate(&self, row: &R, _: f32) -> f32 {
+            if row.id <= 128 { 0.5 } else { 0.0 }
+        }
+        fn prepare(&self, row: &R, cx: &mut PrepareCx<'_>) -> Prepared {
+            assert!(row.id > 128 || cx.width <= VIEW.w, "resize failed");
+            let height = if row.id <= 128 { 0.5 } else { 8.0 };
+            let chunk = cx.builder.finish(Size::new(cx.width, height), cx.arena);
+            Prepared { height, chunk }
+        }
+    }
+
+    for restore_revision in [false, true] {
+        let pool = Rig::new().inline_pool();
+        let mut surface = Surface::new(Arc::new(Resize), &pool);
+        let original = rows(128);
+        surface.set_rows(original.clone(), &everything(&original));
+        let scale = Scale(1.0);
+        let wide = Rect { w: 801.0, ..VIEW };
+        for rect in [VIEW, wide] {
+            assert!(surface.layout(rect, scale, Duration::ZERO).awaiting_worker);
+            assert_eq!(pool.run_pending(usize::MAX), 128);
+            assert!(!surface.layout(rect, scale, Duration::ZERO).needs_frame);
+        }
+        assert_eq!(surface.stats().failed_prepares, 128);
+        let rect = if restore_revision {
+            let changed = TestList(Arc::new(
+                original
+                    .0
+                    .iter()
+                    .map(|row| R(Arc::new(TestRow { rev: 1, ..**row })))
+                    .collect(),
+            ));
+            let edits = [Change {
+                old: 0..128,
+                new: 0..128,
+            }];
+            surface.set_rows(changed, &edits);
+            surface.set_rows(original.clone(), &edits);
+            wide
+        } else {
+            VIEW
+        };
+        let (next, changes) = insert(&original, 128, vec![row(129, 0)]);
+        surface.set_rows(next, &changes);
+        for _ in 0..3 {
+            let layout = surface.layout(rect, scale, Duration::ZERO);
+            if !layout.needs_frame {
+                break;
+            }
+            assert!(pool.run_pending(usize::MAX) <= 1);
+        }
+        let layout = surface.layout(rect, scale, Duration::ZERO);
+        assert_eq!(layout.visible_rows, 129);
+        assert!(!layout.needs_frame);
+        assert_eq!(surface.stats().failed_prepares, 128);
+    }
 }
 
 struct Mixed {
@@ -460,6 +698,83 @@ fn an_unsampled_neighbor_cannot_activate_an_invisible_action() {
     assert!(!surface.shown_rows().any(|r| r.id == neighbor.id));
     assert_eq!(neighbor.hit, None);
     assert!(!surface.hit_is_current(&neighbor));
+}
+
+#[test]
+fn sampled_actions_use_the_displayed_half_open_bounds() {
+    let (pool, mut surface, _) = fixture(600, 0.1, false);
+    drain(&pool, &mut surface, VIEW);
+    for i in 0..60_u16 {
+        let center = f32::from(i) + 0.5;
+        assert_hit(&surface, center, 10 * u64::from(i) + 6);
+    }
+    // one logical center is 0.4 at this scale. its f32 projection is
+    // slightly larger and coincides with the second row's top.
+    let (pool, mut surface, _) = fixture(600, 0.4, false);
+    surface.scroll_to_top();
+    let view = Rect { h: 240.0, ..VIEW };
+    surface.layout(view, Scale(1.25), BUDGET);
+    pool.run_pending(usize::MAX);
+    surface.layout(view, Scale(1.25), BUDGET);
+    assert_hit(&surface, 0.4, 2);
+}
+
+#[test]
+fn a_pixel_center_can_skip_a_run_of_rounded_empty_rectangles() {
+    let (pool, mut surface, list) = fixture(5000, 1.0e-10, true);
+    let (next, changes) = crate::surface_support::insert(&list.0, list.len(), vec![row(5003, 0)]);
+    surface.set_rows(Counted(next, list.1), &changes);
+    // the only device center falls exactly after the first bookend.
+    let view = Rect {
+        y: 32.0,
+        h: 128.0,
+        ..VIEW
+    };
+    let scale = Scale(1.0 / 128.0);
+    surface.reset_index_steps();
+    surface.layout(view, scale, BUDGET);
+    assert!(surface.index_steps() < 2000);
+    pool.run_pending(usize::MAX);
+    surface.layout(view, scale, BUDGET);
+    assert_hit(&surface, 64.0, 5002);
+}
+
+#[test]
+fn collapsed_rows_after_a_pixel_cannot_displace_its_covering_row() {
+    struct Fractional;
+    impl Prepare for Fractional {
+        type Row = R;
+        fn estimate(&self, row: &R, _: f32) -> f32 {
+            match row.id {
+                1 => 32.0_f32.next_down(),
+                2 => 0.000_004,
+                5003 => 32.0,
+                _ => 1.0e-9,
+            }
+        }
+        fn prepare(&self, row: &R, cx: &mut PrepareCx<'_>) -> Prepared {
+            let height = self.estimate(row, cx.width);
+            cx.builder
+                .hit(Rect::new(0.0, 0.0, cx.width, height), row.id);
+            let chunk = cx.builder.finish(Size::new(cx.width, height), cx.arena);
+            Prepared { height, chunk }
+        }
+    }
+    let pool = Rig::new().inline_pool();
+    let mut surface = Surface::new(Arc::new(Fractional), &pool);
+    let rows = crate::surface_support::rows(5003);
+    surface.set_rows(rows.clone(), &crate::surface_support::everything(&rows));
+    let view = Rect {
+        y: 32.0,
+        h: 128.0,
+        ..VIEW
+    };
+    let scale = Scale(1.0 / 128.0);
+    surface.layout(view, scale, Duration::ZERO);
+    pool.run_pending(usize::MAX);
+    surface.layout(view, scale, Duration::ZERO);
+    let hit = surface.hit(Point::new(4.0, 64.0)).unwrap();
+    assert_eq!((hit.id, hit.hit), (2, Some(2)));
 }
 
 #[test]

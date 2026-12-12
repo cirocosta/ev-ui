@@ -356,6 +356,32 @@ impl<T> HeightIndex<T> {
         })
     }
 
+    /// last positive row starting at or before a projected boundary.
+    /// use the same prefix and local sum as `top_of` for the returned top.
+    pub(super) fn last_start(&self, includes: impl Fn(f64) -> bool) -> Option<(Cursor, f64)> {
+        let chunk = self.tree.last_start(&includes)?;
+        let (prefix, start) = self.tree.prefix(chunk);
+        let mut before = 0.0;
+        let mut last = None;
+        for (at, row) in self.chunks[chunk].core.iter().enumerate() {
+            if Walk::Positive.accepts(row) {
+                let top = prefix + before;
+                if !includes(top) {
+                    break;
+                }
+                let cursor = Cursor {
+                    index: start + at,
+                    chunk,
+                    at,
+                    start,
+                };
+                last = Some((cursor, top));
+                before += f64::from(row.h);
+            }
+        }
+        last
+    }
+
     /// The index of the row with `id`.
     pub fn find(&self, id: u64) -> Option<usize> {
         self.find_cursor(id).map(|cursor| cursor.index())

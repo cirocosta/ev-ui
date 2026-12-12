@@ -101,8 +101,8 @@ impl SelectionScene {
             })
     }
 
-    // Compare the ordered visible run, not just whether its endpoints still
-    // exist. Unfolding between two shown rows changes what a copy would read.
+    // copy visits every unfolded row, including zero-height estimates.
+    // reject the proof at the first unseen row between two shown rows.
     // A change strictly after the last shown row need not change this run.
     fn current_rows<L: RowList, P: Prepare<Row = L::Row>>(
         surface: &Surface<L, P>,
@@ -114,7 +114,7 @@ impl SelectionScene {
         };
         let mut cursor = surface.index.cursor(first.index);
         for (i, row) in std::iter::once(first).chain(rows).enumerate() {
-            if i != 0 && !surface.index.next_positive(&mut cursor) {
+            if i != 0 && !surface.index.skip(&mut cursor) {
                 return false;
             }
             let current = surface.index.row(&cursor);

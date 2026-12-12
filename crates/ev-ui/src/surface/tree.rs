@@ -181,6 +181,25 @@ impl Tree {
         (i - self.size, rest)
     }
 
+    /// last positive leaf whose top still meets a monotone cutoff.
+    /// several distinct offsets can round to the same window coordinate.
+    pub fn last_start(&self, includes: impl Fn(f64) -> bool) -> Option<usize> {
+        if self.root().sum <= 0.0 || !includes(0.0) {
+            return None;
+        }
+        let (mut i, mut top) = (1, 0.0);
+        while i < self.size {
+            self.step();
+            i *= 2;
+            let split = top + self.nodes[i].sum;
+            if self.nodes[i + 1].sum > 0.0 && includes(split) {
+                i += 1;
+                top = split;
+            }
+        }
+        Some(i - self.size)
+    }
+
     /// The first leaf at or after `from` whose aggregate satisfies `pred`.
     /// `pred` must hold for a subtree when it holds for any leaf below.
     pub fn first_leaf(&self, from: usize, pred: impl Fn(&Node) -> bool) -> Option<usize> {

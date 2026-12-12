@@ -260,7 +260,7 @@ impl Sweep {
 /// index can stay borrowed beside it.
 struct Planner<'a, L: RowList, P: Prepare<Row = L::Row>> {
     rows: &'a L,
-    index: &'a HeightIndex<Entry>,
+    index: &'a mut HeightIndex<Entry>,
     exchange: &'a Arc<Exchange<L::Row, P>>,
     outstanding: &'a mut rustc_hash::FxHashMap<JobKey, Out>,
     failed: &'a mut rustc_hash::FxHashMap<JobKey, u32>,
@@ -359,31 +359,51 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
     /// the index is the cursor. each adopted height advances the first
     /// missing measurement. a parked pool revisits the same bounded batch
     /// without rotating its jobs or admitting the entire run.
-    fn measure(&mut self, view: &View, base: u32, waiting: &mut Vec<JobKey>) {
+    fn measure(&mut self, view: &View, base: u32, waiting: &mut Vec<JobKey>) -> bool {
         let key = (self.width, self.scale);
         let span = &view.measure;
         if span.is_empty() || self.wanted >= JOBS {
-            return;
+            return false;
         }
         let Some(mut at) = self.index.unmeasured(span.start, key) else {
-            return;
+            return false;
         };
         if at.index() >= span.end {
-            return;
+            return false;
         }
+        let mut repaired = false;
         for _ in 0..MEASURE_ROWS {
             // a skipped estimate can grow even when no row has a rectangle.
             // the visible survey already watches any duplicate keys.
             if let Some(key) = self.consider(&at, base + 1) {
                 waiting.push(key);
+            } else {
+                // a failed resize can leave a retained chunk ready at
+                // the restored width. a revision flip can likewise restore
+                // a failed key. repair the summary in the same bounded walk.
+                let row = self.index.row(&at);
+                let current = JobKey {
+                    id: row.id,
+                    rev: row.data.rev,
+                    width: self.width,
+                    scale: self.scale,
+                };
+                if row.data.ready(self.width, self.scale, self.epoch)
+                    || self.failed.contains_key(&current)
+                {
+                    self.index.edit_measured(&at, None, None, key);
+                    repaired = true;
+                }
             }
             if self.wanted >= JOBS
                 || !self.index.next_unmeasured(&mut at, key)
                 || at.index() >= span.end
             {
-                break;
+                return false;
             }
         }
+        // no worker will wake us for a batch of already settled rows.
+        repaired
     }
 
     fn overscan(&mut self, view: &View, base: u32, down: bool, lo: f64, hi: f64) {
@@ -439,7 +459,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         if let Some(rows) = self.rows.as_ref() {
             let mut planner = Planner {
                 rows,
-                index: &self.index,
+                index: &mut self.index,
                 exchange: &self.exchange,
                 outstanding: &mut self.outstanding,
                 failed: &mut self.failed,
@@ -464,7 +484,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
                 }
                 planner.consider(&pick.cursor, base);
             }
-            planner.measure(&self.view, base, &mut self.waiting);
+            self.replan = planner.measure(&self.view, base, &mut self.waiting);
             planner.overscan(
                 &self.view,
                 base,
@@ -472,7 +492,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
                 self.view.scroll - up_px,
                 self.view.scroll + view_h + down_px,
             );
-            self.replan = planner.blocked;
+            self.replan |= planner.blocked;
         }
         // jobs the walk did not meet are stale
         self.failed.retain(|_, seen| *seen == self.pass);
@@ -547,6 +567,12 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             .map_or(0, |i| i + 1);
         self.sweep.lo = lo;
         self.sweep.hi = hi;
+        // a snapped-empty span has no pixel reach. evicting its positive
+        // measurements would restart the same batch on every worker wake.
+        if !self.view.measure.is_empty() {
+            self.sweep.lo = lo.min(self.view.measure.start);
+            self.sweep.hi = hi.max(self.view.measure.end);
+        }
         self.sweep.active = self.stats.chunks_retained > 0;
     }
 

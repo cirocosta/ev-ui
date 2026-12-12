@@ -675,7 +675,19 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
     pub fn paint_in_flow(&mut self, cx: &mut PaintCx, content_clip: Rect) {
         let placed = std::mem::take(&mut self.flow_placed);
         let clip = if placed && self.surface.external_current() {
-            self.surface.shown_viewport().intersect(content_clip)
+            let span = self.surface.shown_viewport();
+            let clip = span.intersect(content_clip);
+            // a span awaiting its first pixel has no paint or hit area.
+            // a caller can pass the span itself or a broader content clip.
+            let measuring = span.w > 0.0
+                && span.h == 0.0
+                && (content_clip == span
+                    || (content_clip.x < span.x + span.w
+                        && content_clip.contains(Point::new(span.x.max(content_clip.x), span.y))));
+            if !clip.is_empty() || measuring {
+                self.surface.request_progress(cx);
+            }
+            clip
         } else {
             if placed {
                 cx.request_frame(); // atlas or live rows changed after placement
@@ -693,7 +705,6 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
         if clip.is_empty() {
             self.hover = None;
         } else {
-            self.surface.request_progress(cx);
             self.draw_rows(cx, clip, edge, false, |surface, frame| {
                 surface.paint_clipped(frame, clip);
             });

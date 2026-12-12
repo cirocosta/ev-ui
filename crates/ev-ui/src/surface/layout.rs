@@ -32,6 +32,11 @@ const MAX_ROUNDS: usize = 4;
 /// by pixel center, bounded by the physical height of the viewport.
 const WALK_ROWS: usize = 512;
 
+#[allow(clippy::cast_possible_truncation)] // window-local coordinate, as in the frame
+fn window_y(origin: f32, top: f64, scroll: f64) -> f32 {
+    origin + (top - scroll) as f32
+}
+
 /// The paint of a placeholder: a faint palette color, applied over the
 /// background.
 const PLACEHOLDER: Paint = Paint::Indexed {
@@ -411,33 +416,79 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     /// preserve both partially visible edge rows. interior seeks pick
     /// the row covering each device pixel center without altering its
     /// actual position. skip repeated samples inside a tall row.
+    #[allow(clippy::cast_possible_truncation)] // sample at a window-space point
     fn sample_view(&mut self, scroll: f64, bottom: f64) {
         self.view.sampled = true;
         self.view.rows.truncate(1);
         let scale = f64::from(self.scale.0);
-        let origin = f64::from(self.viewport.y);
-        let mut pixel = (origin * scale - 0.5).ceil() + 0.5;
-        let edge = bottom.next_down();
+        // a center just below an edge in f64 can round onto it in f32.
+        let first_center = |y: f32| {
+            let pixel = (f64::from(y) * scale - 0.5).ceil() + 0.5;
+            if ((pixel - 1.0) / scale) as f32 >= y {
+                pixel - 1.0
+            } else {
+                pixel
+            }
+        };
+        let mut pixel = first_center(self.viewport.y);
         while let Some(last) = self.view.rows.last() {
-            let end = last.top + f64::from(self.index.row(&last.cursor).height);
-            if end >= bottom {
-                break;
-            }
-            // jump to the next uncovered pixel center, even across a
-            // very tall row. include the last partial row at the edge.
-            pixel = pixel.max(((origin + (end - scroll)) * scale - 0.5).ceil() + 0.5);
-            let y = (scroll + (pixel / scale - origin)).max(end).min(edge);
-            if let Some(cursor) = self.index.cursor_at(y)
-                && cursor.index() > last.cursor.index()
+            let end =
+                window_y(self.viewport.y, last.top, scroll) + self.index.row(&last.cursor).height;
+            pixel = pixel.max(first_center(end));
+            let center = (pixel / scale) as f32;
+            if center >= self.viewport.y + self.viewport.h
+                || center > window_y(self.viewport.y, bottom, scroll)
+                || !pixel.is_finite()
+                || pixel + 1.0 <= pixel
             {
-                let top = self.index.top_of(&cursor);
-                self.view.rows.push(Pick { cursor, top });
-            }
-            if y >= edge || !pixel.is_finite() || pixel + 1.0 <= pixel {
                 break;
+            }
+            if center >= self.viewport.y
+                && let Some(pick) = self.sample_pick(self.viewport.y, scroll, center)
+                && pick.cursor.index() > last.cursor.index()
+            {
+                self.view.rows.push(pick);
             }
             pixel += 1.0;
         }
+        if let Some(cursor) = self.index.cursor_at(bottom.next_down())
+            && self
+                .view
+                .rows
+                .last()
+                .is_some_and(|last| last.cursor.index() < cursor.index())
+        {
+            let top = self.index.top_of(&cursor);
+            self.view.rows.push(Pick { cursor, top });
+        }
+    }
+
+    /// projected tops are monotone even when thousands of positive rows
+    /// collapse to one point. the bottom rounds separately when adding
+    /// the height to a projected top, so check the actual half-open span.
+    fn sample_pick(&self, origin: f32, scroll: f64, y: f32) -> Option<Pick> {
+        let covering = |cursor, top| {
+            let start = window_y(origin, top, scroll);
+            (start <= y && y < start + self.index.row(&cursor).height)
+                .then_some(Pick { cursor, top })
+        };
+        let (mut cursor, top) = self
+            .index
+            .last_start(|top| window_y(origin, top, scroll) <= y)?;
+        if let Some(pick) = covering(cursor, top) {
+            return Some(pick);
+        }
+        if self.index.previous_positive(&mut cursor)
+            && let Some(pick) = covering(cursor, self.index.top_of(&cursor))
+        {
+            return Some(pick);
+        }
+        // a run *after* the center can also round back onto it. seek the
+        // original position instead of walking back through that run.
+        let cursor = self
+            .index
+            .cursor_at(scroll + (f64::from(y) - f64::from(origin)))?;
+        covering(cursor, self.index.top_of(&cursor))
     }
 
     /// Prepares rows in view on the UI thread while the budget lasts: first
@@ -664,11 +715,11 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         let viewport = self.viewport;
         for pick in &self.view.rows {
             let row = self.index.row(&pick.cursor);
-            let y = pick.top - self.view.scroll;
+            let y = window_y(viewport.y, pick.top, self.view.scroll);
             self.shown.push(Shown {
                 id: row.id,
                 index: pick.cursor.index(),
-                rect: Rect::new(viewport.x, viewport.y + y as f32, viewport.w, row.height),
+                rect: Rect::new(viewport.x, y, viewport.w, row.height),
                 held: if external
                     && row
                         .data
@@ -728,20 +779,19 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     /// a fractional input can land between device pixel centers. resolve
     /// its original row only while the exact presentation is still live.
     /// after a model change a gap cannot borrow a neighboring row's hit.
-    #[allow(clippy::cast_possible_truncation)] // row-local coordinates
-    fn sampled_row(&self, at: &Cursor) -> Option<Shown> {
+    fn sampled_row(&self, pick: Pick) -> Option<Shown> {
         let sample = self.sampled.as_ref()?;
         if sample.revision != self.external.index_revision() {
             return None;
         }
-        let row = self.index.row(at);
+        let row = self.index.row(&pick.cursor);
         let (width, scale) = sample.keys;
         if row.hidden || row.height <= 0.0 || !row.data.ready(width, scale, self.atlas_epoch()) {
             return None;
         }
         let rect = Rect::new(
             self.shown.first()?.rect.x,
-            self.shown_view.y + (self.index.top_of(at) - sample.scroll) as f32,
+            window_y(self.shown_view.y, pick.top, sample.scroll),
             f32::from_bits(width),
             row.height,
         );
@@ -749,7 +799,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         // action. only the immutable presented table carries that proof.
         (!rect.intersect(self.shown_view).is_empty()).then_some(Shown {
             id: row.id,
-            index: at.index(),
+            index: pick.cursor.index(),
             rect,
             held: None,
         })
@@ -772,8 +822,8 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             row
         } else {
             let sample = self.sampled.as_ref()?;
-            let y = sample.scroll + f64::from(point.y - self.shown_view.y);
-            sampled = self.sampled_row(&self.index.cursor_at(y)?)?;
+            let pick = self.sample_pick(self.shown_view.y, sample.scroll, point.y)?;
+            sampled = self.sampled_row(pick)?;
             sampled.rect.contains(point).then_some(&sampled)?
         };
         let local = Point::new(point.x - row.rect.x, point.y - row.rect.y);
@@ -847,7 +897,9 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             .map(|r| r.rect)
             .or_else(|| {
                 self.sampled.as_ref()?;
-                Some(self.sampled_row(&self.index.find_cursor(id)?)?.rect)
+                let cursor = self.index.find_cursor(id)?;
+                let top = self.index.top_of(&cursor);
+                Some(self.sampled_row(Pick { cursor, top })?.rect)
             })
     }
 }
