@@ -308,13 +308,13 @@ impl Layout {
             },
             None => return (0..self.paras.len(), 0..buf.len()),
         };
-        if built.comp != buf.comp {
-            if let Some(old) = &built.comp {
-                ends.exclude(old, old_len);
-            }
-            if let Some(new) = &buf.comp {
-                ends.exclude(new, buf.len());
-            }
+        // a batch can move the old marked text and start a new mark
+        // at the same offsets. exclude each mark in its own revision.
+        if let Some(old) = &built.comp {
+            ends.exclude(old, old_len);
+        }
+        if let Some(new) = &buf.comp {
+            ends.exclude(new, buf.len());
         }
         let first = self.para_of(ends.prefix);
         let last = self.para_of(old_len - ends.suffix);
@@ -898,6 +898,28 @@ mod tests {
             field.bump(now);
             check_against_fresh(&mut field, mask);
             field.set_text("");
+            check_against_fresh(&mut field, mask);
+        }
+    }
+
+    #[test]
+    fn a_new_mark_at_the_same_offset_clears_the_shifted_mark() {
+        use crate::text_field::edit::Kind;
+        use ev_host::Time;
+
+        let now = Time::default();
+        for mask in [Mask::Plain, Mask::Bullets, Mask::Revealed] {
+            let mut field = crate::TextFieldState::new();
+            field.set_text(&"a\n".repeat(100));
+            field.replace(100..101, "X", Kind::Other, now);
+            field.buf.comp = Some(100..101);
+            check_against_fresh(&mut field, mask);
+
+            // commit X, insert two lines before it and mark Y in one frame.
+            field.replace(0..0, "a\na\n", Kind::Other, now);
+            field.replace(100..101, "Y", Kind::Other, now);
+            field.buf.comp = Some(100..101);
+            assert_eq!(&field.text()[104..105], "X");
             check_against_fresh(&mut field, mask);
         }
     }
