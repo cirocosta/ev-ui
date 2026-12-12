@@ -191,6 +191,12 @@ fn wait_renderer(renderer: &MetalRenderer, before: u64) {
     }
 }
 
+fn sample_gpu_time(time: Option<Duration>) -> Duration {
+    // a completion serial can advance even when Metal reports no interval.
+    time.filter(|duration| !duration.is_zero())
+        .expect("Metal sample has no positive GPU time")
+}
+
 /// The same 64 cold CJK glyphs at 2x, changing only how many accumulate
 /// before the next required atlas drain. Each frame has zero extra quota.
 pub fn atlas_staging<const COHORT: usize>(run: &mut Run) {
@@ -374,7 +380,7 @@ pub fn stacked<const ALPHA: u8, const ROUNDED: bool>(run: &mut Run) {
         assert_eq!(stats.instances, 4);
         let interval = timing.encode.expect("encoded frame");
         encode[tick] = interval.end.saturating_sub(interval.begin);
-        gpu[tick] = renderer.last_gpu_time().expect("completed frame");
+        gpu[tick] = sample_gpu_time(renderer.last_gpu_time());
     }
     let p95 = |samples: &mut [Duration; SAMPLES]| {
         samples.sort_unstable();
@@ -409,13 +415,7 @@ fn render_case(run: &mut Run, scene: &Scene) {
         let stats = render_one(&world, (&mut frame, &palette), scene, at, Some(run));
         draws = f64::from(stats.draw_calls);
         bytes += f64::from(stats.slot_bytes + stats.index_bytes + stats.atlas_bytes);
-        gpu += world
-            .renderer
-            .borrow()
-            .last_gpu_time()
-            .expect("completed frame")
-            .as_secs_f64()
-            * 1e6;
+        gpu += sample_gpu_time(world.renderer.borrow().last_gpu_time()).as_secs_f64() * 1e6;
     }
     run.note("gpu_us", gpu / SAMPLES as f64);
     run.note("draw_calls", draws);
@@ -502,13 +502,7 @@ fn render_static(run: &mut Run, world: &World, frame: &Frame, instances: u32) {
             renderer.render_to(frame, &palette, target, Present::Now)
         });
         assert_eq!(stats.instances, instances);
-        *time = world
-            .renderer
-            .borrow()
-            .last_gpu_time()
-            .expect("completed frame")
-            .as_secs_f64()
-            * 1e6;
+        *time = sample_gpu_time(world.renderer.borrow().last_gpu_time()).as_secs_f64() * 1e6;
     }
     run.note("gpu_us", gpu.iter().sum::<f64>() / SAMPLES as f64);
     run.note("gpu_p50_us", spread(&mut gpu).0);
@@ -730,4 +724,21 @@ fn spread(values: &mut [f64]) -> (f64, f64, f64) {
     values.sort_by(f64::total_cmp);
     let last = values.len() - 1;
     (values[last / 2], values[last * 99 / 100], values[last])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "positive GPU time")]
+    fn a_completed_frame_without_a_gpu_interval_is_rejected() {
+        sample_gpu_time(Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn the_shortest_positive_gpu_interval_is_preserved() {
+        let time = Duration::from_nanos(1);
+        assert_eq!(sample_gpu_time(Some(time)), time);
+    }
 }

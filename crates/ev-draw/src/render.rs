@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use crate::arena::{Arena, Completed, HeapBlocks, Range};
+use crate::arena::{Arena, Completed, HeapBlocks, Range, RendererClaim};
 use crate::atlas::{Atlas, AtlasUpdates};
 use crate::color::Palette;
 use crate::frame::{Frame, Slot, Span};
@@ -48,7 +48,8 @@ pub struct RenderStats {
     /// What resolving and encoding the frame's images cost the render
     /// thread, in nanoseconds.
     pub image_nanos: u64,
-    /// Nothing was drawn because a screen drawable was unavailable or unnecessary.
+    /// no drawable was available or needed, or the headless renderer
+    /// rejected a frame with stale or foreign instance ranges.
     pub skipped: bool,
 }
 
@@ -84,6 +85,7 @@ pub trait Renderer {
 /// buffer finishes.
 pub struct NullRenderer {
     arena: Arena,
+    _claim: Arc<RendererClaim>,
     blocks: Arc<HeapBlocks>,
     atlas: Atlas,
     updates: AtlasUpdates,
@@ -124,10 +126,16 @@ struct Segment {
 }
 
 impl NullRenderer {
-    /// `blocks` must be the provider that `arena` was built on, so that
-    /// instances can be read back.
+    /// uses the arena's heap blocks to read back the resolved draws.
+    ///
+    /// # Panics
+    /// panics if `blocks` is not the provider of `arena` or the arena
+    /// already has a renderer.
     pub fn new(arena: Arena, blocks: Arc<HeapBlocks>, atlas: Atlas) -> Self {
         Self {
+            _claim: arena
+                .claim_renderer(blocks.as_ref())
+                .expect("null renderer"),
             arena,
             blocks,
             atlas,
@@ -324,7 +332,15 @@ impl Renderer for NullRenderer {
     /// The palette is not consulted: nothing is drawn, so no color is
     /// resolved.
     fn render(&mut self, frame: &Frame, _palette: &Palette) -> RenderStats {
-        let serial = self.arena.begin_frame();
+        if cfg!(debug_assertions) {
+            self.validate(frame);
+        }
+        let Ok(serial) = self.arena.begin_submission(frame) else {
+            return RenderStats {
+                skipped: true,
+                ..RenderStats::default()
+            };
+        };
         // a frame is complete once the next one begins: nothing is queued
         self.arena
             .collect_frame(Completed::new(serial - 1), &frame.reclaims);
@@ -333,9 +349,6 @@ impl Renderer for NullRenderer {
 
         self.slots.clear();
         self.slots.extend_from_slice(frame.slots());
-        if cfg!(debug_assertions) {
-            self.validate(frame);
-        }
 
         let capacity = self.arena.block_capacity();
         // a matching hash is not proof: compare the lists and the layer

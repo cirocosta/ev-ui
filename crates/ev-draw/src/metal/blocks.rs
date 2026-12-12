@@ -182,6 +182,7 @@ impl Block for MetalBlock {
 
 /// Where the arena gets GPU-visible blocks. Hand it to `Arena::new` and to
 /// `MetalRenderer::new`, which binds the buffers it creates.
+/// use a fresh provider for every arena. block ids are permanent.
 ///
 /// A large `block_capacity` is cheap: shared buffers map address space
 /// and commit pages when first written, so 1 << 22 instances (128 MiB)
@@ -189,7 +190,7 @@ impl Block for MetalBlock {
 pub struct MetalBlocks {
     device: Shareable<Device>,
     // indexed by block id
-    buffers: Mutex<Vec<Option<Shareable<Buffer>>>>,
+    buffers: Mutex<Vec<Shareable<Buffer>>>,
     count: AtomicU32,
 }
 
@@ -221,27 +222,20 @@ impl MetalBlocks {
 
     /// The buffer of block `id`, if it exists.
     pub(super) fn buffer(&self, id: u32) -> Option<Buffer> {
-        self.buffers
-            .lock()
-            .get(id as usize)?
-            .as_ref()
-            .map(|b| b.0.clone())
+        self.buffers.lock().get(id as usize).map(|b| b.0.clone())
     }
 }
 
 impl Blocks for MetalBlocks {
-    /// Panics when the system cannot allocate the buffer: the trait has no
-    /// way to report it, and an arena without memory cannot go on.
+    /// panics if the system cannot allocate the buffer or the id is
+    /// not the next one in the arena.
     fn new_block(&self, id: u16, capacity: u32) -> Box<dyn Block> {
         let bytes = capacity as usize * size_of::<Instance>();
         let mapped = Mapped::new(&self.device.0, bytes, "an arena block")
             .unwrap_or_else(|error| panic!("metal arena: {error}"));
         let mut buffers = self.buffers.lock();
-        let at = usize::from(id);
-        if buffers.len() <= at {
-            buffers.resize_with(at + 1, || None);
-        }
-        buffers[at] = Some(Shareable(mapped.buffer.clone()));
+        assert_eq!(buffers.len(), usize::from(id), "blocks open in order");
+        buffers.push(Shareable(mapped.buffer.clone()));
         self.count.store(
             u32::try_from(buffers.len()).unwrap_or(u32::MAX),
             Ordering::Release,
@@ -289,6 +283,21 @@ mod tests {
             }));
             assert!(result.is_err(), "accepted {index}, {instances}, {count}");
         }
+    }
+
+    #[test]
+    fn a_second_arena_cannot_replace_a_metal_block() {
+        let Some(blocks) = blocks() else { return };
+        let first = Arena::new(blocks.clone(), 16);
+        let _lease = first.upload(&[Instance::default()]);
+        let original = blocks.buffer(0).unwrap();
+        let second = Arena::new(blocks.clone(), 16);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            second.upload(&[Instance::default()])
+        }));
+        assert!(result.is_err());
+        let current = blocks.buffer(0).unwrap();
+        assert_eq!(Retained::as_ptr(&original), Retained::as_ptr(&current));
     }
 
     #[test]
