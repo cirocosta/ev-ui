@@ -1,5 +1,9 @@
 //! Line breaking for a width, and hit testing on the result.
 
+mod cursor;
+
+pub use cursor::WrapCursor;
+
 use std::ops::Range;
 
 use super::Shaped;
@@ -119,7 +123,11 @@ impl Shaped {
         if !limit.is_finite() {
             return paragraphs;
         }
-        let total: f32 = self.glyphs.iter().map(|g| g.advance).sum();
+        let total = if paragraphs == 1 {
+            self.width()
+        } else {
+            self.glyphs.iter().map(|g| g.advance).sum()
+        };
         let lines = (total / limit.max(1.0)).ceil().clamp(0.0, 65536.0) as usize;
         // lines break early at words, so they hold less than the limit.
         // each paragraph gets one line, even when empty. every extra
@@ -135,41 +143,20 @@ impl Shaped {
             *top += out.last().map_or(0.0, |l| l.height);
             return;
         }
-        let mut start = first;
-        let mut unit = first;
-        let mut pen = 0.0f32;
-        // the glyph that would start the next line if this one broke now
-        let mut opening: Option<usize> = None;
-        let mut i = first;
-        while i < end {
-            let advance = self.glyphs[i].advance;
-            let flags = self.flags[i];
-            if flags & JOINED == 0 {
-                unit = i;
+        let mut scan = Scan::new(first);
+        loop {
+            let next = scan.find_break(self, limit, end).unwrap_or(end);
+            let mut metrics = Metrics::default();
+            metrics.include(self, scan.start..next);
+            let line = metrics.line(self, p, scan.start..next, *top);
+            *top += line.height;
+            out.push(line);
+            if next == end {
+                break;
             }
-            if flags & SPACE == 0 && i > start && pen + advance > limit + EPSILON {
-                let next = match opening {
-                    Some(b) if b > start => Some(b),
-                    // no opportunity: the word alone is too wide, so break
-                    // inside it, but not inside a unit
-                    _ => (unit > start).then_some(unit),
-                };
-                if let Some(next) = next {
-                    self.push_line(p, start..next, top, out);
-                    start = next;
-                    pen = self.glyphs[start..i].iter().map(|g| g.advance).sum();
-                    opening = None;
-                    continue;
-                }
-                // the unit is the whole line so far: it overflows alone
-            }
-            pen += advance;
-            if flags & BREAK_AFTER != 0 {
-                opening = Some(i + 1);
-            }
-            i += 1;
+            scan.restart(next);
+            scan.replay(self, next..scan.at);
         }
-        self.push_line(p, start..end, top, out);
     }
 
     /// A line for a paragraph without glyphs: as tall as the run at its
@@ -194,44 +181,120 @@ impl Shaped {
             height,
         }
     }
+}
 
-    #[allow(clippy::cast_possible_truncation)] // glyph indices fit u32 by construction
-    fn push_line(&self, p: &Paragraph, range: Range<usize>, top: &mut f32, out: &mut Vec<Line>) {
-        let glyphs = &self.glyphs[range.clone()];
-        let mut full = 0.0f32;
-        let mut hanging = 0.0f32;
-        let (mut height, mut ascent, mut descent) = (0.0f32, 0.0f32, 0.0f32);
+/// the state needed to find the next soft break, including when a
+/// slice ends inside a word or joined unit.
+struct Scan {
+    start: usize,
+    at: usize,
+    unit: usize,
+    pen: f32,
+    opening: Option<usize>,
+}
+
+impl Scan {
+    fn new(start: usize) -> Self {
+        Self {
+            start,
+            at: start,
+            unit: start,
+            pen: 0.0,
+            opening: None,
+        }
+    }
+
+    /// stop before examining glyph `end`. a break leaves the overflowing
+    /// glyph to be examined again on the next line.
+    #[inline]
+    fn find_break(&mut self, shaped: &Shaped, limit: f32, end: usize) -> Option<usize> {
+        while self.at < end {
+            let advance = shaped.glyphs[self.at].advance;
+            let flags = shaped.flags[self.at];
+            if flags & JOINED == 0 {
+                self.unit = self.at;
+            }
+            if flags & SPACE == 0 && self.at > self.start && self.pen + advance > limit + EPSILON {
+                if let Some(next) = self.opening {
+                    return Some(next);
+                }
+                // the word alone is too wide. only split between units.
+                if self.unit > self.start {
+                    return Some(self.unit);
+                }
+            }
+            self.pen += advance;
+            self.at += 1;
+            if flags & BREAK_AFTER != 0 {
+                self.opening = Some(self.at);
+            }
+        }
+        None
+    }
+
+    fn restart(&mut self, start: usize) {
+        self.start = start;
+        self.pen = 0.0;
+        self.opening = None;
+    }
+
+    /// after a break at an earlier opportunity, replay advances in
+    /// order from zero. subtraction or summing chunks changes rounding.
+    #[inline]
+    fn replay(&mut self, shaped: &Shaped, range: Range<usize>) {
+        for glyph in &shaped.glyphs[range] {
+            self.pen += glyph.advance;
+        }
+    }
+}
+
+#[derive(Default)]
+struct Metrics {
+    full: f32,
+    hanging: f32,
+    height: f32,
+    ascent: f32,
+    descent: f32,
+}
+
+impl Metrics {
+    #[inline]
+    fn include(&mut self, shaped: &Shaped, range: Range<usize>) {
         let mut last_run = None;
-        for (g, flags) in glyphs.iter().zip(&self.flags[range.clone()]) {
-            full += g.advance;
-            hanging = if flags & SPACE != 0 {
-                hanging + g.advance
+        let glyphs = &shaped.glyphs[range.clone()];
+        for (g, flags) in glyphs.iter().zip(&shaped.flags[range]) {
+            self.full += g.advance;
+            self.hanging = if flags & SPACE != 0 {
+                self.hanging + g.advance
             } else {
                 0.0
             };
             if last_run != Some(g.run) {
                 last_run = Some(g.run);
-                let run = &self.runs[usize::from(g.run)];
-                height = height.max(run.style.line_height);
-                ascent = ascent.max(run.ascent);
-                descent = descent.max(run.descent);
+                let run = &shaped.runs[usize::from(g.run)];
+                self.height = self.height.max(run.style.line_height);
+                self.ascent = self.ascent.max(run.ascent);
+                self.descent = self.descent.max(run.descent);
             }
         }
-        let bytes_end = self
+    }
+
+    #[allow(clippy::cast_possible_truncation)] // glyph indices fit u32 by construction
+    fn line(&self, shaped: &Shaped, p: &Paragraph, range: Range<usize>, top: f32) -> Line {
+        let bytes_end = shaped
             .glyphs
             .get(range.end)
             .filter(|_| range.end < p.glyphs.end as usize)
             .map_or(p.bytes.end, |g| g.cluster);
-        out.push(Line {
+        Line {
             glyphs: range.start as u32..range.end as u32,
-            bytes: glyphs[0].cluster..bytes_end,
-            width: full - hanging,
+            bytes: shaped.glyphs[range.start].cluster..bytes_end,
+            width: self.full - self.hanging,
             left: 0.0,
-            top: *top,
-            baseline: *top + (height - (ascent + descent)) / 2.0 + ascent,
-            height,
-        });
-        *top += height;
+            top,
+            baseline: top + (self.height - (self.ascent + self.descent)) / 2.0 + self.ascent,
+            height: self.height,
+        }
     }
 }
 

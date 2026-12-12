@@ -436,3 +436,47 @@ fn rewrapping_equals_shaping_fresh() {
         }
     }
 }
+
+#[test]
+fn stepped_wrap_preserves_floating_point_order_and_empty_paragraphs() {
+    use ev_draw::text::WrapCursor;
+    use std::sync::Arc;
+
+    let text = format!(
+        "\n\nab {}   界a-b  \n\n{}\n",
+        "a".repeat(133),
+        " ".repeat(512)
+    );
+    let runs = [
+        run(21, 13.3, 16.5),
+        run(33, 8.4, 15.9),
+        run(text.len() - 54, 11.1, 13.75),
+    ];
+    let s = Arc::new(shape(&FixedShaper, &text, &runs));
+    for width in [None, Some(0.0), Some(36.0), Some(488.2), Some(2400.0)] {
+        let expected = wrap(&s, width);
+        for visits in [1, 2, 7, 132, 133, 134, usize::MAX] {
+            let mut cursor = WrapCursor::new(s.clone(), width);
+            assert!(cursor.advance(0).is_none());
+            let lines = (0..text.len() * 5)
+                .find_map(|_| cursor.advance(visits))
+                .expect("every positive budget makes progress");
+            assert_eq!(lines.size, expected.size);
+            assert_eq!(lines.lines, expected.lines);
+            assert!(cursor.advance(visits).is_none());
+        }
+    }
+}
+
+#[test]
+fn stepped_wrap_charges_for_long_lines_and_empty_paragraphs() {
+    use ev_draw::text::WrapCursor;
+    use std::sync::Arc;
+
+    let s = Arc::new(shaped(&format!("{}\n\n", " ".repeat(128))));
+    let mut cursor = WrapCursor::new(s, Some(1.0));
+    assert!(cursor.advance(128).is_none(), "break scan");
+    assert!(cursor.advance(128).is_none(), "line metrics");
+    assert!(cursor.advance(1).is_none(), "first empty paragraph");
+    assert_eq!(cursor.advance(1).unwrap().lines.len(), 3);
+}

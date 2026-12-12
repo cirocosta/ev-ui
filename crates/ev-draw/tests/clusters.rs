@@ -400,3 +400,26 @@ fn right_to_left_order_does_not_panic() {
         }
     }
 }
+
+#[test]
+fn stepped_wrap_preserves_joined_units_and_ligatures() {
+    use ev_draw::text::WrapCursor;
+    use std::sync::Arc;
+
+    let text = format!(
+        "x y{} ffi ß \u{1f469}\u{200d}\u{1f469}\u{200d}\u{1f467}z",
+        "\u{301}".repeat(8192)
+    );
+    let s = Arc::new(shaped(&text));
+    for width in [None, Some(1.0), Some(24.0), Some(42.0)] {
+        let expected = wrap(&s, width);
+        for visits in [1, 2, 7, 8191, 8192, 8193] {
+            let mut cursor = WrapCursor::new(s.clone(), width);
+            let lines = (0..text.len() * 5)
+                .find_map(|_| cursor.advance(visits))
+                .expect("joined unit eventually completes");
+            assert_eq!(lines.lines, expected.lines);
+            assert_eq!(lines.size, expected.size);
+        }
+    }
+}
