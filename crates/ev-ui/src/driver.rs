@@ -1479,7 +1479,9 @@ impl<A: App, P: Presenter> Driver<A, P> {
                 && time.kind != FrameKind::Resize
                 && self.frame.same_draws(&last.frame)
                 && *palette == last.palette
-                && !self.atlas.needs_upload(self.frame.atlas_slot_limit())
+                && self
+                    .atlas
+                    .can_reuse(current.epoch, self.frame.atlas_slot_limit())
                 && self.presenter.reuse_frame(&mut self.frame, w)
             {
                 last.elided += 1;
