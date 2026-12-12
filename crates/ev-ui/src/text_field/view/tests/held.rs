@@ -272,7 +272,7 @@ fn a_click_after_disjoint_edits_hits_the_same_displayed_row() {
         let state = &script.handler().app().state;
         let added = MIDDLE + 25 + prefix.len();
         assert!(state.text().starts_with(prefix));
-        assert_eq!(&state.text()[added..added + 1], "!");
+        assert_eq!(state.text().as_bytes()[added], b'!');
         let at = if wheel {
             MIDDLE + LINE.len() + 1 + prefix.len() + 2
         } else {
