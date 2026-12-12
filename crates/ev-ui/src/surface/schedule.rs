@@ -295,6 +295,9 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
         };
         if let Some(seen) = self.failed.get_mut(&key) {
             *seen = self.pass;
+            // entering the window can expire an old measurement after
+            // an inline attempt has already failed for this same key.
+            self.index.mark_failed(at, (self.width, self.scale));
             return None;
         }
         // a formerly skipped row can move onto a pixel center without
@@ -402,7 +405,6 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
                     self.index.edit_measured(&at, None, None, key);
                     repaired = true;
                 } else if self.failed.contains_key(&current) {
-                    self.index.mark_failed(&at, key);
                     repaired = true;
                 }
             }
@@ -486,9 +488,17 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
                 self.measurement_window = 0..0;
             }
             let previous_measurements = self.measurement_window.clone();
+            // even an ordinary view owns its failed attempts. a resize
+            // can turn a visible row into a skipped estimate many batches
+            // beyond the current measurement cursor.
+            let eligible = if self.view.measure.is_empty() {
+                self.view.range()
+            } else {
+                self.view.measure.clone()
+            };
             self.replan = self.index.enter_measurements(
                 &mut self.measurement_window,
-                &self.view.measure,
+                &eligible,
                 MEASURE_ROWS,
             );
             let mut planner = Planner {
@@ -520,7 +530,9 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
                 }
                 planner.consider(&pick.cursor, base);
             }
-            self.replan |= planner.measure(&self.measurement_window, base, &mut self.waiting);
+            if !self.view.measure.is_empty() {
+                self.replan |= planner.measure(&self.measurement_window, base, &mut self.waiting);
+            }
             planner.overscan(
                 &self.view,
                 base,

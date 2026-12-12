@@ -1349,32 +1349,72 @@ fn a_held_view_fills_gaps_without_sampling_a_changed_snapshot() {
     });
 }
 
+struct Labels {
+    inline: bool,
+    failed: u64,
+}
+
+impl Prepare for Labels {
+    type Row = R;
+    fn estimate(&self, _: &R, _: f32) -> f32 {
+        0.125
+    }
+    fn allow_inline(&self, _: &R) -> bool {
+        self.inline
+    }
+    fn prepare(&self, row: &R, cx: &mut PrepareCx<'_>) -> Prepared {
+        assert_ne!(row.id, self.failed, "deliberate failed label");
+        cx.builder.use_atlas(cx.atlas);
+        let chunk = cx.builder.finish(Size::new(cx.width, 0.125), cx.arena);
+        Prepared {
+            height: 0.125,
+            chunk,
+        }
+    }
+}
+
+#[test]
+fn expanding_the_view_keeps_a_failed_row_beyond_the_first_measurement_batch() {
+    use crate::surface_support::{everything, rows};
+    for inline in [false, true] {
+        let pool = Rig::new().inline_pool();
+        let mut surface = Surface::new(
+            Arc::new(Labels {
+                inline,
+                failed: 250,
+            }),
+            &pool,
+        );
+        let list = rows(768);
+        surface.set_rows(list.clone(), &everything(&list));
+        surface.set_reach(0.0, 0.0, 0.0);
+        let anchor = Anchor::Row {
+            id: 249,
+            offset: 0.0,
+        };
+        let small = Rect { h: 8.0, ..VIEW };
+        surface.scroll_to(anchor);
+        drain(&pool, &mut surface, small);
+        assert_eq!(surface.stats().failed_prepares, 1);
+        drain(&pool, &mut surface, VIEW);
+        assert_eq!(surface.stats().failed_prepares, 1);
+        assert_eq!(surface.stats().chunks_retained, 767);
+        // leaving the window for real still permits one new attempt.
+        surface.scroll_to_top();
+        drain(&pool, &mut surface, small);
+        surface.scroll_to(anchor);
+        drain(&pool, &mut surface, small);
+        assert_eq!(surface.stats().failed_prepares, 2);
+    }
+}
+
 #[test]
 fn stale_and_failed_chunks_keep_unsampled_geometry() {
     use crate::surface_support::{TextPrepare, bump_epoch, everything, rows};
-    struct Labels(bool);
-    impl Prepare for Labels {
-        type Row = R;
-        fn estimate(&self, _: &R, _: f32) -> f32 {
-            0.125
-        }
-        fn allow_inline(&self, _: &R) -> bool {
-            self.0
-        }
-        fn prepare(&self, row: &R, cx: &mut PrepareCx<'_>) -> Prepared {
-            assert_ne!(row.id, 10, "deliberate failed label");
-            cx.builder.use_atlas(cx.atlas);
-            let chunk = cx.builder.finish(Size::new(cx.width, 0.125), cx.arena);
-            Prepared {
-                height: 0.125,
-                chunk,
-            }
-        }
-    }
     for inline in [false, true] {
         let atlas = ev_draw::atlas::Atlas::with_page_limit(512, 1);
         let pool = Rig::with_atlas(TextPrepare::new(), atlas.clone()).inline_pool();
-        let mut surface = Surface::new(Arc::new(Labels(inline)), &pool);
+        let mut surface = Surface::new(Arc::new(Labels { inline, failed: 10 }), &pool);
         let list = rows(768);
         surface.set_rows(list.clone(), &everything(&list));
         surface.scroll_to_top();
