@@ -88,6 +88,7 @@ mod tests {
     use super::*;
     use crate::{
         bench,
+        explore::Tab,
         profile::{Builder, Unit},
     };
 
@@ -119,6 +120,33 @@ mod tests {
             b.point(worker, at, 2, stack).unwrap();
         }
         Explorer::new(b.finish().unwrap(), "test".into(), track, range)
+    }
+
+    #[test]
+    fn a_marker_only_neighbor_does_not_change_the_benchmarked_table() {
+        let mut b = Builder::new("test");
+        let main = b.track("main", Kind::Points, Unit::Samples).unwrap();
+        let events = b.track("markers", Kind::Points, Unit::Samples).unwrap();
+        let f = b.symbol("work", "").unwrap();
+        let stack = b.stack(&[f]).unwrap();
+        for at in 0..100 {
+            b.point(main, at, 1, stack).unwrap();
+            b.mark(events, at, f).unwrap();
+        }
+        let view = Explorer::new(b.finish().unwrap(), "test".into(), 0, 0..100);
+        exercise(view, |step, action, view| {
+            assert_ne!(action, Interaction::Scroll);
+            let away = matches!(step, 16 | 17);
+            assert_eq!(view.track, usize::from(away));
+            assert_eq!(
+                view.selection.rows.tab,
+                if away { Tab::Events } else { Tab::Functions }
+            );
+            if step == 19 {
+                assert_eq!(view.chart, Chart::Flame);
+                assert_eq!(view.selection.range, 0..100);
+            }
+        });
     }
 
     #[test]

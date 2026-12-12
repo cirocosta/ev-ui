@@ -261,6 +261,7 @@ impl Explorer {
     }
 
     fn show_tab(&mut self, tab: Tab) {
+        self.preferred_tab = tab;
         let s = &mut self.selection;
         s.rows.select(tab, &self.profile, &s.costs);
         if let Some(bar) = s.focus

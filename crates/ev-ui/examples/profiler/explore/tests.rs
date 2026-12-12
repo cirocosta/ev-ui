@@ -434,13 +434,16 @@ fn marker_only_tracks_open_the_event_list_and_step_coincident_flags() {
     assert_eq!(inspect_view(&rig).selection.mark, Some(1));
     rig.send(w, key(Key::char(']')));
     draw(&mut rig, w);
-    activate(&mut rig, w, Action::Tab(Tab::Functions));
+    activate(&mut rig, w, Action::Tab(Tab::Tree));
     activate(&mut rig, w, Action::Chart(Chart::Flame));
     rig.send(w, key(Key::char('[')));
     rig.send(w, key(Key::char('g')));
     draw(&mut rig, w);
     assert_eq!(inspect_view(&rig).chart, Chart::Time);
     assert_eq!(inspect_view(&rig).selection.rows.tab, Tab::Events);
+    rig.send(w, key(Key::char(']')));
+    draw(&mut rig, w);
+    assert_eq!(inspect_view(&rig).selection.rows.tab, Tab::Tree);
 }
 
 #[test]

@@ -194,6 +194,8 @@ pub struct Explorer {
     selection: Selection,
     overview: Overview,
     chart: Chart,
+    // a track can force a different table without changing the user's choice.
+    preferred_tab: Tab,
     timeline: Timeline,
     history: Vec<Camera>,
     layout: Layout,
@@ -215,6 +217,7 @@ impl Explorer {
             selection,
             overview,
             chart: Chart::Flame,
+            preferred_tab: Tab::Functions,
             timeline: Timeline::default(),
             history: Vec::new(),
             layout: Layout::default(),
@@ -223,7 +226,7 @@ impl Explorer {
             brush: None,
             tracks: None,
         };
-        explorer.restore_tab(Tab::Functions);
+        explorer.restore_tab();
         explorer
     }
 
@@ -309,7 +312,7 @@ impl Explorer {
         self.timeline.invalidate();
         let s = &mut self.selection;
         let rows = &s.rows;
-        let (tab, sort, reversed) = (rows.tab, rows.sort, rows.reversed);
+        let (sort, reversed) = (rows.sort, rows.reversed);
         s.costs
             .rebuild(&self.profile, &self.profile.tracks[self.track], &range);
         s.graph.rebuild(&self.profile, &s.costs);
@@ -319,18 +322,21 @@ impl Explorer {
             std::mem::take(&mut s.graph),
         );
         s.rows.order(sort, reversed, &self.profile, &s.costs);
-        self.restore_tab(tab);
+        self.restore_tab();
     }
 
-    fn restore_tab(&mut self, tab: Tab) {
+    fn restore_tab(&mut self) {
         let s = &mut self.selection;
         let track = &self.profile.tracks[self.track];
-        if track.records.is_empty() {
+        let tab = if track.records.is_empty() {
             self.chart = Chart::Time;
-            s.rows.select(Tab::Events, &self.profile, &s.costs);
-        } else if tab != Tab::Events || track.kind != Kind::Aggregate {
-            s.rows.select(tab, &self.profile, &s.costs);
-        }
+            Tab::Events
+        } else if self.preferred_tab == Tab::Events && track.kind == Kind::Aggregate {
+            Tab::Functions
+        } else {
+            self.preferred_tab
+        };
+        s.rows.select(tab, &self.profile, &s.costs);
     }
 
     fn zoom_into(&mut self, bar: Bar) {
