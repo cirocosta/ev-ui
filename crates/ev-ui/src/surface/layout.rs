@@ -222,8 +222,12 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
                 self.resample_held(&mut sample, dx);
                 self.sampled = Some(sample);
                 self.dirty = true;
-                let visible = u32::try_from(self.shown.len()).expect("visible row count");
-                return Some((visible, self.shown_placeholders()));
+                // shutdown uses these counts even if a later warm pass
+                // removes every indexed reference to the shown chunks.
+                self.last.visible_rows =
+                    u32::try_from(self.shown.len()).expect("visible row count");
+                self.last.placeholders = self.shown_placeholders();
+                return Some((self.last.visible_rows, self.last.placeholders));
             }
             sample.fill_gaps = true;
             self.sampled = Some(sample);
