@@ -129,6 +129,25 @@ on macOS. Use a quiet machine and compare the same workload and build.
 For input-to-presentation latency, run the gallery with `-- --latency`
 on a visible display. Offscreen timing cannot measure presentation.
 
+To measure opening a second window on macOS, keep both windows visible
+on an idle display and run
+
+```sh
+cargo run --locked --release -p ev-ui --example window_open
+```
+
+The timer opens the second window immediately. Repeat with
+`-- --after-frame` to let the animated window finish its next frame
+first. The example reports the wait, both `WindowConfig::open` calls
+and the time from the request to the second window's first confirmed
+presentation. Use `-- --serials` to see each submitted frame's
+presentation time, explicit drop or missing report.
+
+The example checks the animated window's presentation gaps from the
+request through eight refreshes after the call returns. It fails if the
+second call takes a refresh or more, a gap exceeds 1.5 refreshes, or
+either window lacks presentation evidence.
+
 For a local change across repositories, use Cargo's
 [patch configuration](https://doc.rust-lang.org/cargo/reference/overriding-dependencies.html#the-patch-section)
 in the consumer. Patch each directly used toolkit crate to its local

@@ -391,6 +391,11 @@ impl WindowConfig {
     /// before parking the driver or closing the window.
     /// Each factory runs once, after font registration and scale discovery.
     ///
+    /// opening a window runs synchronously on the main thread. if another
+    /// window is animating, open just after forwarding its [`Event::Frame`]
+    /// to its driver to leave more time before the next refresh. avoid
+    /// waiting for a frame from an idle or hidden window.
+    ///
     /// # Errors
     /// Returns a startup error before opening the window or invoking either
     /// factory if Metal or the [`Pool`] cannot start. Workers still finishing
