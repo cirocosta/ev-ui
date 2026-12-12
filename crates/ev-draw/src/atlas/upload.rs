@@ -2,7 +2,7 @@
 //! the drain for an atlas. only that renderer can have a batch detached.
 
 use super::{Atlas, DirtyRect, UploadBatch, bytes_per_pixel};
-use crate::arena::Range;
+use crate::arena::{Arena, Range};
 use crate::frame::Frame;
 #[cfg(target_os = "macos")]
 use std::time::{Duration, Instant};
@@ -17,8 +17,54 @@ pub(crate) struct Demand {
     /// every slot before this one is already resident or stale. a sparse
     /// upload never advances this past an earlier, still pending batch.
     ready: u32,
+    sparse: SparseFrame,
     slots: Vec<u32>,
     partial: Option<UploadBatch>,
+    #[cfg(test)]
+    pub(crate) visits: usize,
+    #[cfg(test)]
+    pub(crate) sorts: usize,
+}
+
+/// one completed sparse frame. before the arena reclaims a range, that
+/// range always names the same immutable instances. atlas ids never repeat.
+#[derive(Default)]
+struct SparseFrame {
+    generation: u64,
+    ranges: Vec<Range>,
+    transient: Vec<u32>,
+}
+
+fn ranges(frame: &Frame) -> impl Iterator<Item = Range> {
+    frame
+        .back()
+        .iter()
+        .chain(frame.fore())
+        .map(|span| span.range)
+}
+
+fn transient(frame: &Frame) -> impl Iterator<Item = u32> {
+    frame
+        .mid_instances()
+        .iter()
+        .chain(frame.over_instances())
+        .filter_map(|(item, _)| item.glyph.checked_sub(1))
+}
+
+impl SparseFrame {
+    fn matches(&self, frame: &Frame, generation: u64) -> bool {
+        self.generation == generation
+            && ranges(frame).eq(self.ranges.iter().copied())
+            && transient(frame).eq(self.transient.iter().copied())
+    }
+
+    fn remember(&mut self, frame: &Frame, generation: u64) {
+        self.generation = generation;
+        self.ranges.clear();
+        self.ranges.extend(ranges(frame));
+        self.transient.clear();
+        self.transient.extend(transient(frame));
+    }
 }
 
 #[derive(Default)]
@@ -71,36 +117,49 @@ impl Budget {
 impl Demand {
     /// scan retained instances only for a cold frame. never hold the atlas
     /// mutex while reading arena storage or sorting the dependencies.
-    fn gather(&mut self, frame: &Frame, mut read: impl FnMut(Range, &mut Vec<u32>)) {
+    fn gather(
+        &mut self,
+        arena: &Arena,
+        frame: &Frame,
+        mut read: impl FnMut(Range, &mut Vec<u32>),
+    ) -> Option<u64> {
         self.slots.clear();
         if frame.atlas_slot_limit() <= self.ready {
-            return;
+            return None;
         }
-        for span in frame.back().iter().chain(frame.fore()) {
-            read(span.range, &mut self.slots);
+        let generation = arena.reclaim_generation();
+        if self.sparse.matches(frame, generation) {
+            return None;
         }
-        self.slots.extend(
-            frame
-                .mid_instances()
-                .iter()
-                .chain(frame.over_instances())
-                .filter_map(|(item, _)| item.glyph.checked_sub(1)),
-        );
+        for range in ranges(frame) {
+            #[cfg(test)]
+            {
+                self.visits += range.len as usize;
+            }
+            read(range, &mut self.slots);
+        }
+        self.slots.extend(transient(frame));
         self.slots.retain(|&id| id >= self.ready);
+        #[cfg(test)]
+        {
+            self.sorts += 1;
+        }
         self.slots.sort_unstable();
         self.slots.dedup();
+        Some(generation)
     }
 
     pub fn take(
         &mut self,
         atlas: &Atlas,
+        arena: &Arena,
         frame: &Frame,
         read: impl FnMut(Range, &mut Vec<u32>),
         mut budget: Budget,
         batches: &mut Vec<UploadBatch>,
     ) -> Checkout {
         debug_assert!(batches.is_empty());
-        self.gather(frame, read);
+        let scanned = self.gather(arena, frame, read);
         #[cfg(target_os = "macos")]
         let waiting = Instant::now();
         let mut core = atlas.inner.core.lock();
@@ -110,14 +169,14 @@ impl Demand {
             checkout.lock_wait = waiting.elapsed();
             checkout.base = core.base;
         }
+        let end = core
+            .base
+            .saturating_add(u32::try_from(core.entries.len()).unwrap_or(u32::MAX));
         #[cfg(all(target_os = "linux", feature = "linux-preview"))]
         {
             // validation and checkout must agree even if a producer resets
             // between queuing the packet and the graphics worker waking.
             let (first, last) = frame.atlas_slot_bounds();
-            let end = core
-                .base
-                .saturating_add(u32::try_from(core.entries.len()).unwrap_or(u32::MAX));
             if last != 0
                 && (first <= core.base || first > last || last > end || last > super::EXHAUSTED.0)
             {
@@ -191,6 +250,17 @@ impl Demand {
             batches.push(core.sealed.pop_first().expect("selected batch").1);
         }
         self.ready = core.first_pending();
+        drop(core);
+        // like the prefix, this is usable only on the next checkout,
+        // after applying the batches (including any allocation retries).
+        // an unknown id may become real in a later frame.
+        if let Some(generation) = scanned
+            && !checkout.pending
+            && limit > self.ready
+            && limit <= end
+        {
+            self.sparse.remember(frame, generation);
+        }
         checkout
     }
 
@@ -244,11 +314,17 @@ fn row_bytes(rect: &DirtyRect) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::arena::{Completed, HeapBlocks};
     use crate::atlas::GlyphSlot;
+    use crate::chunk::ChunkBuilder;
     use crate::color::Paint;
     use crate::frame::SlotId;
-    use crate::geom::Rect;
+    use crate::geom::{Rect, Size};
     use crate::instance::Instance;
+    use std::sync::Arc;
+
+    #[global_allocator]
+    static ALLOC: ev_gauge::alloc::Counting = ev_gauge::alloc::Counting;
 
     fn checkout(
         demand: &mut Demand,
@@ -266,6 +342,7 @@ mod tests {
         }
         let checkout = demand.take(
             atlas,
+            &Arena::new(Arc::new(HeapBlocks::new()), 64),
             &frame,
             |_, _| unreachable!(),
             Budget::new(background),
@@ -328,6 +405,78 @@ mod tests {
         assert!(!checkout(&mut demand, &atlas, &[small], 0, &mut out));
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].pixels(), 1024);
+    }
+
+    #[test]
+    fn a_reused_range_with_the_same_high_slot_needs_a_fresh_check() {
+        let heap = Arc::new(HeapBlocks::new());
+        let arena = Arena::new(heap.clone(), 2);
+        let atlas = Atlas::default();
+        let data = vec![1; 128 * 128 * 4];
+        let early = atlas.image(128, 128, &data);
+        let later = atlas.image(128, 128, &data);
+        let mut demand = Demand::default();
+        let mut out = Vec::new();
+        let mut previous = None;
+        for first in [later, early] {
+            let mut builder = ChunkBuilder::new();
+            for glyph in [first, later] {
+                builder.fore(Instance::glyph(Rect::default(), glyph, Paint::indexed(1)));
+            }
+            let chunk = builder.finish(Size::default(), &arena);
+            if let Some(range) = previous {
+                assert_eq!(chunk.fore(), range);
+            }
+            previous = Some(chunk.fore());
+            let mut frame = Frame::new();
+            frame.draw(&chunk, SlotId(0));
+            let result = demand.take(
+                &atlas,
+                &arena,
+                &frame,
+                |range, slots| {
+                    slots.extend(heap.read(range).iter().map(|item| item.glyph - 1));
+                },
+                Budget::new(0),
+                &mut out,
+            );
+            assert!(!result.pending);
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].entries[0].0, first);
+            atlas.recycle(&mut out);
+            drop(chunk);
+            arena.collect_after_discard(Completed::new(0));
+        }
+    }
+
+    #[test]
+    fn changing_a_transient_or_filling_a_future_slot_breaks_the_match() {
+        let atlas = Atlas::default();
+        let data = vec![1; 128 * 128 * 4];
+        let early = atlas.image(128, 128, &data);
+        let later = atlas.image(128, 128, &data);
+        let future = GlyphSlot(later.0 + 1);
+        let mut demand = Demand::default();
+        let mut out = Vec::new();
+        for (slots, expected) in [
+            ([later, later], Some(later)),
+            ([later, later], None),
+            ([early, later], Some(early)),
+            ([later, future], None),
+        ] {
+            assert!(!checkout(&mut demand, &atlas, &slots, 0, &mut out));
+            assert_eq!(out.first().map(|b| b.entries[0].0), expected);
+            atlas.recycle(&mut out);
+        }
+        assert_eq!(atlas.image(128, 128, &data), future);
+        assert!(!checkout(
+            &mut demand,
+            &atlas,
+            &[later, future],
+            0,
+            &mut out
+        ));
+        assert_eq!(out[0].entries[0].0, future);
     }
 
     #[test]

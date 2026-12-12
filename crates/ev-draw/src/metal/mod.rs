@@ -646,6 +646,7 @@ impl MetalRenderer {
         }
         let checkout = self.demand.take(
             &self.atlas,
+            &self.arena,
             frame,
             |range, out| self.blocks.glyphs(range, out),
             budget,

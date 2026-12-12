@@ -66,6 +66,7 @@
 //! instances across blocks with 31 bits. Opening a block past that panics.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::{Mutex, RwLock};
@@ -399,6 +400,8 @@ struct Inner {
     /// the allocator hands out finds its block without a lock.
     table: Table,
     state: Mutex<State>,
+    /// a range can name different instances only after a collection.
+    reclaims: AtomicU64,
     /// Held while a block is created; never held together with `state`
     /// across the provider call. One thread grows at a time, and only a
     /// thread that needs another block waits for it.
@@ -422,6 +425,7 @@ impl Arena {
                 provider: blocks,
                 capacity: block_capacity,
                 table: Table::new(max_blocks),
+                reclaims: AtomicU64::new(0),
                 state: Mutex::new(State {
                     free: FreeList::default(),
                     pending: VecDeque::new(),
@@ -510,6 +514,17 @@ impl Arena {
         self.collect_released(done, false);
     }
 
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", feature = "linux-preview"),
+        test
+    ))]
+    pub(crate) fn reclaim_generation(&self) -> u64 {
+        // allocation and publication of a replacement chunk already
+        // synchronize with collection. this counter identifies reuse.
+        self.inner.reclaims.load(Ordering::Relaxed)
+    }
+
     /// The CPU frame can no longer read its ranges. Collect releases tagged
     /// for that unsubmitted frame once all submitted readers have finished.
     #[cfg(any(target_os = "macos", test))]
@@ -521,9 +536,12 @@ impl Arena {
         loop {
             let mut st = self.inner.state.lock();
             let through = done.0 + u64::from(discarded && done.0 == st.serial);
-            for _ in 0..COLLECT_BATCH {
+            for index in 0..COLLECT_BATCH {
                 match st.pending.front() {
                     Some(&(serial, range)) if serial <= through => {
+                        if index == 0 {
+                            self.inner.reclaims.fetch_add(1, Ordering::Relaxed);
+                        }
                         st.pending.pop_front();
                         st.pending_len -= u64::from(range.len);
                         st.free.insert_merged(range, self.inner.capacity);

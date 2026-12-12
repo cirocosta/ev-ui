@@ -564,6 +564,7 @@ impl RetainedGl {
     pub(super) fn checkout_reserved_atlas(&mut self, frame: &Frame) -> Result<Checkout, String> {
         let checkout = self.demand.take(
             &self.atlas,
+            &self.arena,
             frame,
             |range, slots| {
                 if let Some(block) = self.blocks.block(range.block) {
