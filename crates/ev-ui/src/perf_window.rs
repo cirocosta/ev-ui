@@ -38,7 +38,7 @@ use ev_draw::text::{CoreTextShaper, DEFAULT_CACHE_BYTES, ShapeCache, Shaper};
 use ev_gauge::{Case, Run};
 use ev_host::{Appearance, Event, Script, Waker, WindowId, WindowOptions};
 
-use crate::surface::{Pool, Prepare, PrepareCx, RowList};
+use crate::surface::{Anchor, Pool, Prepare, PrepareCx, RowList};
 use crate::{Context, Driver, MetalPresenter};
 
 #[path = "../examples/gallery/app.rs"]
@@ -66,6 +66,7 @@ pub const CASES: &[Case] = &[
 const WIDTH: f32 = 1512.0;
 const HEIGHT: f32 = 982.0;
 const SAMPLES: usize = 300;
+const SCROLL_STEP: f32 = 40.0;
 
 type Bench = Script<Driver<Gallery, MetalPresenter>>;
 
@@ -125,15 +126,23 @@ fn build() -> Option<World> {
 }
 
 impl World {
-    /// Draws frames, running the pool between them, until the window asks
-    /// for no more.
+    fn run_workers(&mut self) {
+        self.pool.run_pending(usize::MAX);
+        self.script.wake_pending();
+    }
+
+    /// direct app changes do not request a frame. draw one, then service
+    /// frame requests and worker wakes until the window is idle.
     fn settle(&mut self) {
+        self.nudge();
         for _ in 0..2000 {
-            self.pool.run_pending(usize::MAX);
+            self.run_workers();
             if !self.script.frame(self.window) {
                 return;
             }
+            assert!(self.script.handler().presenter().wait_idle());
         }
+        panic!("gallery did not settle");
     }
 
     fn app(&mut self) -> &mut Gallery {
@@ -146,14 +155,40 @@ impl World {
         self.script.send(self.window, Event::Visibility(true));
     }
 
+    fn start_scroll(&mut self) {
+        self.app().feed().surface_mut().scroll_to(Anchor::Row {
+            id: content::BIG_GROUP,
+            offset: 0.0,
+        });
+        self.settle();
+        self.check_scroll(0);
+    }
+
+    fn check_scroll(&mut self, step: usize) {
+        let feed = self.app().feed();
+        let layout = feed.layout().expect("painted feed");
+        // preparing rows above the group can move its document position.
+        let top = feed.surface().row_content_top(content::BIG_GROUP).unwrap();
+        let expected = top + step as f64 * f64::from(SCROLL_STEP);
+        // the layout stores this document offset as an f32.
+        assert!(
+            (f64::from(layout.scroll) - expected).abs() < 1.0,
+            "scroll step {step} reached {}, expected {expected}",
+            layout.scroll
+        );
+        assert!(layout.visible_rows > 0);
+        assert_eq!(layout.placeholders, 0, "scroll step {step}");
+        assert!(!layout.needs_frame, "scroll step {step} still pending");
+    }
+
     /// One sample: `change` runs outside the timing, then the frame.
     fn frame(&mut self, run: &mut Run, sums: &mut Sums, change: impl FnOnce(&mut World)) {
         change(self);
         self.nudge();
         let window = self.window;
-        run.sample(|| self.script.frame(window));
+        assert!(run.sample(|| self.script.frame(window)));
         sums.add(self.script.handler().stats());
-        self.script.handler().presenter().wait_idle();
+        assert!(self.script.handler().presenter().wait_idle());
     }
 
     fn finish(&self, run: &mut Run, sums: &Sums) {
@@ -224,34 +259,28 @@ fn scroll(run: &mut Run) {
     with_world(run, |w, run| {
         let mut sums = Sums::default();
         // walk the path once so that every row on it is prepared
-        w.app()
-            .feed()
-            .surface_mut()
-            .scroll_to(crate::surface::Anchor::Row {
-                id: 150_000,
-                offset: 0.0,
-            });
-        w.settle();
-        for _ in 0..SAMPLES + 40 {
-            w.app().feed().surface_mut().scroll_by(40.0);
+        w.start_scroll();
+        for step in 1..=SAMPLES + 40 {
+            w.app().feed().surface_mut().scroll_by(SCROLL_STEP);
             w.settle();
+            w.check_scroll(step);
         }
-        w.app()
-            .feed()
-            .surface_mut()
-            .scroll_to(crate::surface::Anchor::Row {
-                id: 150_000,
-                offset: 0.0,
-            });
-        w.settle();
-        for _ in 0..SAMPLES {
+        w.start_scroll();
+        let inline = w.app().feed().surface().stats().prepares_inline;
+        for step in 1..=SAMPLES {
             // the workers' side of the previous frame's jobs runs here,
             // outside the timing, as the real pool's threads would
             w.frame(run, &mut sums, |w| {
-                w.pool.run_pending(usize::MAX);
-                w.app().feed().surface_mut().scroll_by(40.0);
+                w.run_workers();
+                w.app().feed().surface_mut().scroll_by(SCROLL_STEP);
             });
+            w.check_scroll(step);
+            assert_eq!(
+                w.script.handler().last_presentation(),
+                Some(crate::Presentation::Submitted)
+            );
         }
+        assert_eq!(w.app().feed().surface().stats().prepares_inline, inline);
         w.finish(run, &sums);
     });
 }
@@ -259,16 +288,13 @@ fn scroll(run: &mut Run) {
 fn stream(run: &mut Run) {
     with_world(run, |w, run| {
         let mut sums = Sums::default();
-        w.app()
-            .feed()
-            .surface_mut()
-            .scroll_to(crate::surface::Anchor::Tail);
+        w.app().feed().surface_mut().scroll_to(Anchor::Tail);
         w.settle();
         for _ in 0..SAMPLES {
             // one row appended and the tail row's revision bumped
             w.frame(run, &mut sums, |w| {
                 w.app().stream_tick();
-                w.pool.run_pending(usize::MAX);
+                w.run_workers();
             });
         }
         w.finish(run, &sums);
@@ -296,10 +322,11 @@ fn resize(run: &mut Run) {
     with_world(run, |w, run| {
         let mut sums = Sums::default();
         w.app().switch_tab(0);
+        w.settle();
         let window = w.window;
         for n in 0..SAMPLES {
             let width = 1400.0 + 4.0 * (n % 50) as f32;
-            w.pool.run_pending(usize::MAX);
+            w.run_workers();
             run.sample(|| w.script.resize(window, (width, HEIGHT), 2.0));
             sums.add(w.script.handler().stats());
             w.script.handler().presenter().wait_idle();
@@ -450,6 +477,34 @@ fn prepare_warm(run: &mut Run) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settle_paints_a_cold_jump_and_delivers_the_worker_wake() {
+        use std::time::Duration;
+
+        if MetalRenderer::system_device().is_none() {
+            return;
+        }
+        let mut world = build().expect("offscreen gallery");
+        world
+            .app()
+            .feed()
+            .set_budget(Duration::ZERO, Duration::ZERO);
+        let before = world.script.handler().stats().frames;
+        world.start_scroll();
+        assert!(world.script.handler().stats().frames >= before + 2);
+        assert_eq!(
+            world.app().feed().layout().unwrap().rows_in_view.start,
+            149_999
+        );
+        assert!(!world.script.wake_pending());
+        assert!(!world.script.frame(world.window));
+
+        world.app().feed().surface_mut().scroll_by(SCROLL_STEP);
+        world.settle();
+        world.check_scroll(1);
+        world.start_scroll();
+    }
 
     #[test]
     fn a_new_width_breaks_lines_again_and_does_not_shape_again() {
