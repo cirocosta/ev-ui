@@ -200,3 +200,20 @@ fn identical_text_input_in_two_nodes_still_updates_the_owner() {
     );
     assert_eq!(second.1, first.1 + 1, "A's composition ended first");
 }
+
+#[test]
+fn a_range_cannot_follow_focus_to_another_field_before_publication() {
+    let mut t = two();
+    t.a.borrow_mut().set_text("abc");
+    t.b.borrow_mut().set_text("abc");
+    t.click_a();
+    assert_eq!(t.input().unwrap().text, "abc");
+    t.rig.send(key_down(Key::Tab));
+    t.rig.send(common::events::commit_replacing("X", (1, 2)));
+    t.rig.settle();
+    assert_eq!(Two::text(&t.a), "abc");
+    assert_eq!(Two::text(&t.b), "abc");
+    assert_eq!(t.ends(), 1);
+    t.send(common::events::commit_replacing("Y", (1, 2)));
+    assert_eq!(Two::text(&t.b), "aYc");
+}

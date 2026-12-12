@@ -1487,9 +1487,15 @@ impl<A: App, P: Presenter> Driver<A, P> {
             .or(override_cursor)
             .unwrap_or_else(|| self.cursor_for(hover));
         self.set_cursor(host, cursor);
-        let mut wanted = published
-            .filter(|(id, _)| Some(*id) == focus)
-            .map(|(_, input)| input);
+        let published = published.filter(|(id, ..)| Some(*id) == focus);
+        // only the accepted publication can own the next batch. a cached
+        // field can keep its generation even when its caret rectangle moves.
+        if let Some((id, _, generation)) = &published {
+            self.core.text_snapshot = generation.map(|g| (*id, g));
+        } else if kept.is_none() || kept != focus || kept != self.text_owner {
+            self.core.text_snapshot = None;
+        }
+        let mut wanted = published.map(|(_, input, _)| input);
         // a node that says its description did not change leaves the host's
         // copy alone: nothing is built or compared
         let mut unchanged = wanted.is_none() && kept.is_some() && kept == focus;

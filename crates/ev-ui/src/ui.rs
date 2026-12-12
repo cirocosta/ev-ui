@@ -1059,7 +1059,7 @@ impl Ui<'_> {
     /// The driver forwards it after the frame, and sends `None` when no
     /// focused node published one.
     pub fn set_text_input(&mut self, id: Id, input: TextInput) {
-        self.core.text_input = Some((self.core.scoped(id), input));
+        self.core.text_input = Some((self.core.scoped(id), input, None));
     }
 
     /// Replaces what a screen reader sees of the window with `semantics`

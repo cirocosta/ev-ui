@@ -48,6 +48,11 @@
 //! `TextInput` and the host takes it by value; that is the one allocation
 //! of such a frame.
 //!
+//! named replacements use the last description accepted for this field.
+//! earlier disjoint edits in the batch move the range with its text. if
+//! the owner or text changed under it, or a boundary is invalid, the
+//! field rejects the replacement and asks the host to end its mark.
+//!
 //! # Masked mode
 //!
 //! [`TextFieldState::set_secret`] makes a field for a secret. Where the
@@ -248,8 +253,8 @@ struct Published {
     anchor: usize,
     head: usize,
     revision: u64,
-    /// The frame it was published in.
-    frame: u64,
+    /// unique even when the application swaps states under the same id.
+    generation: u64,
 }
 
 /// The retained state of one field: text, selection, composition, undo
@@ -354,6 +359,7 @@ impl TextFieldState {
         }
         self.buf.text.clear();
         self.buf.text.push_str(text);
+        self.buf.replacements.clear();
         self.buf.comp = None;
         self.composition = None;
         self.buf.anchor = self.buf.len();
@@ -452,6 +458,7 @@ impl TextFieldState {
             // was built for) and the host is told again; the content, and
             // so `revision`, is the same
             self.published = None;
+            self.buf.replacements.clear();
             self.reveal = true;
         }
     }
@@ -835,8 +842,15 @@ impl Ui<'_> {
         let page = rect.map_or(lh, |r| r.h);
         let mut out = Out::default();
         let mut ended_composition = false;
+        let mut rejected_mark = false;
         let mut earlier_copy: Option<String> = None;
         let events = std::mem::take(&mut self.core.events);
+        let generation = self
+            .core
+            .text_snapshot
+            .filter(|(owner, _)| *owner == full)
+            .map(|(_, generation)| generation);
+        state.bind_replacements(&events, full, focused, generation);
         let rules = keys::Rules {
             submit: style.submit,
             single_line: single,
@@ -845,6 +859,17 @@ impl Ui<'_> {
         for (at, e) in events.iter().filter(|e| e.is_public()).enumerate() {
             let mine = e.target == Some(full);
             let keyboard = mine && (focused || e.forwarded);
+            // the host cannot discard a rejected mark until after this
+            // batch. its pending updates and commit still belong to it.
+            if rejected_mark
+                && keyboard
+                && let Event::Text(t, _) = &e.event
+                && ime::named_range(t).is_none()
+            {
+                rejected_mark = matches!(t, TextEvent::Compose { text, .. } if !text.is_empty());
+                e.consume();
+                continue;
+            }
             let cx = Cx {
                 shaper: self.shaper,
                 style,
@@ -905,7 +930,9 @@ impl Ui<'_> {
                     }
                 }
                 Event::Text(t, _) if keyboard && !e.consumed() => {
-                    ended_composition |= state.text_event(t, &cx);
+                    let rejected = state.text_event(t, e.order, &cx);
+                    rejected_mark = rejected && matches!(t, TextEvent::Compose { .. });
+                    ended_composition |= rejected;
                     e.consume();
                 }
                 Event::Pointer(p) => {
@@ -1012,7 +1039,6 @@ impl Ui<'_> {
             if wants_tabs {
                 self.core.inter.tabs_in = Some(full);
             }
-            let frames = self.core.stats.frames;
             let local = self.core.in_flow();
             if local || rect.is_some() {
                 let caret = state.caret_rect();
@@ -1038,9 +1064,11 @@ impl Ui<'_> {
                         caret.h,
                     )
                 };
-                match state.publish(at, frames) {
+                match state.publish(at, generation) {
                     ime::Publish::Keep => self.core.text_input_keep = Some(full),
-                    ime::Publish::New(input) => self.core.text_input = Some((full, input)),
+                    ime::Publish::New(input, generation) => {
+                        self.core.text_input = Some((full, input, Some(generation)));
+                    }
                 }
             }
         } else {

@@ -19,29 +19,30 @@
 //! grapheme cluster of the same window, and the selection and the
 //! offsets of `Compose` and `CommitReplacing` count those bullets (one
 //! UTF-16 unit each). A range of bullets maps back to the cluster
-//! boundaries of the real text (`bullet_to_byte`), so a replacement the
-//! host names edits the bytes the reader sees marked. Marked text is
-//! published as bullets too.
+//! boundaries of the real text. marked text is published as bullets too.
 //!
-//! The offsets the host sends refer to the text of the last description.
-//! When the content has changed since (earlier events of the same frame),
-//! they are read against the current text, which is right for text under
-//! 4 KiB and the best guess above.
+//! decode named ranges before the first edit of the batch, while the
+//! published bytes are still available. each splice then adjusts the
+//! remaining ranges or invalidates them on overlap.
 
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ev_draw::geom::Rect;
 use ev_draw::text::Affinity;
-use ev_host::{TextEvent, TextInput};
+use ev_host::{Event, TextEvent, TextInput};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::edit::{Edit, Kind};
-use super::{Cx, Published, TextFieldState};
+use super::{Cx, Id, Published, TextFieldState};
+use crate::input::UiEvent;
 
 /// Texts up to this size are described whole.
 const WHOLE: usize = 4096;
 /// The text on each side of the head in a window.
 const AROUND: usize = 2048;
+/// states can move between fields and windows with matching frame numbers.
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// What a composition replaced, to be one step of the history.
 #[derive(Clone, Debug)]
@@ -54,7 +55,7 @@ pub(super) struct Origin {
 pub(super) enum Publish {
     /// What it was told before still holds.
     Keep,
-    New(TextInput),
+    New(TextInput, u64),
 }
 
 /// The byte offset of UTF-16 offset `at` in `text`, rounded down to a
@@ -70,14 +71,6 @@ pub(super) fn utf16_to_byte(text: &str, at: usize) -> usize {
     text.len()
 }
 
-/// The byte offset of the start of cluster `at` in `text`; the end of the
-/// text past the last cluster.
-pub(super) fn bullet_to_byte(text: &str, at: usize) -> usize {
-    text.grapheme_indices(true)
-        .nth(at)
-        .map_or(text.len(), |(i, _)| i)
-}
-
 /// The number of clusters before byte offset `at` of `text`: the offset
 /// of that place in the bullets a masked field publishes.
 pub(super) fn byte_to_bullet(text: &str, at: usize) -> usize {
@@ -91,14 +84,96 @@ pub(super) fn byte_to_utf16(text: &str, at: usize) -> usize {
     text[..at.min(text.len())].encode_utf16().count()
 }
 
+pub(super) fn named_range(event: &TextEvent) -> Option<(usize, usize)> {
+    match event {
+        TextEvent::CommitReplacing { range, .. } => Some(*range),
+        TextEvent::Compose { replacement, .. } => *replacement,
+        _ => None,
+    }
+}
+
+/// index the window once per batch with named ranges. a split surrogate
+/// has no corresponding byte, and masked text contributes only offsets.
+fn boundaries(text: &str, base: usize, secret: bool) -> Vec<Option<usize>> {
+    let mut bytes = Vec::with_capacity(text.len().min(WHOLE) + 1);
+    if secret {
+        bytes.extend(text.grapheme_indices(true).map(|(i, _)| Some(base + i)));
+    } else {
+        for (i, c) in text.char_indices() {
+            bytes.push(Some(base + i));
+            if c.len_utf16() == 2 {
+                bytes.push(None);
+            }
+        }
+    }
+    bytes.push(Some(base + text.len()));
+    bytes
+}
+
 impl TextFieldState {
+    /// resolve only the named replacements in this bounded event queue.
+    /// the event order keeps a rejected or consumed range from lending its
+    /// offsets to the next event.
+    pub(super) fn bind_replacements(
+        &mut self,
+        events: &[UiEvent],
+        owner: Id,
+        focused: bool,
+        generation: Option<u64>,
+    ) {
+        self.buf.replacements.clear();
+        let Some(p) = self
+            .published
+            .as_ref()
+            .filter(|p| Some(p.generation) == generation && p.revision == self.revision)
+        else {
+            return;
+        };
+        let mut offsets = None;
+        for e in events.iter().rev() {
+            let Event::Text(t, _) = &e.event else {
+                continue;
+            };
+            if e.target != Some(owner)
+                || !(focused || e.forwarded)
+                || e.consumed()
+                || !e.is_public()
+            {
+                continue;
+            }
+            let Some((from, to)) = named_range(t) else {
+                continue;
+            };
+            let bytes = offsets.get_or_insert_with(|| {
+                boundaries(&self.buf.text[p.base..p.end], p.base, self.secret)
+            });
+            if let (Some(&Some(a)), Some(&Some(b))) = (bytes.get(from), bytes.get(to))
+                && self.buf.is_boundary(a)
+                && self.buf.is_boundary(b)
+            {
+                self.buf.replacements.push((e.order, a.min(b)..a.max(b)));
+            }
+        }
+    }
+
+    fn replacement(&mut self, order: usize) -> Option<Range<usize>> {
+        let (_, range) = self.buf.replacements.pop_if(|(at, _)| *at == order)?;
+        // an adjacent edit can join clusters across an old boundary.
+        (self.buf.is_boundary(range.start) && self.buf.is_boundary(range.end)).then_some(range)
+    }
+
     /// Applies an input method event. Rejection asks the host to discard its mark.
-    pub(super) fn text_event(&mut self, event: &TextEvent, cx: &Cx) -> bool {
+    pub(super) fn text_event(&mut self, event: &TextEvent, order: usize, cx: &Cx) -> bool {
         let single = cx.style.single_line;
         match event {
             TextEvent::Commit(text) => return self.commit(text, cx),
-            TextEvent::CommitReplacing { text, range } => {
-                let range = self.read_range(*range);
+            TextEvent::CommitReplacing { text, .. } => {
+                let Some(range) = self.replacement(order) else {
+                    return self.reject_composition(cx.now);
+                };
+                if self.buf.comp.as_ref() == Some(&range) {
+                    return self.commit(text, cx);
+                }
                 if !self.fits(range.len(), text.len()) {
                     return self.reject_composition(cx.now);
                 }
@@ -115,7 +190,14 @@ impl TextFieldState {
                 selection,
                 replacement,
             } => {
-                let replacement = replacement.map(|r| self.read_range(r));
+                let replacement = if replacement.is_some() {
+                    let Some(range) = self.replacement(order) else {
+                        return self.reject_composition(cx.now);
+                    };
+                    Some(range)
+                } else {
+                    None
+                };
                 let replaced = replacement
                     .clone()
                     .or_else(|| self.buf.comp.clone())
@@ -133,26 +215,6 @@ impl TextFieldState {
             TextEvent::CancelCompose => self.cancel(cx.now),
         }
         false
-    }
-
-    /// A range of the host's text as bytes of ours.
-    fn read_range(&self, (from, to): (usize, usize)) -> Range<usize> {
-        let (text, base) = match &self.published {
-            Some(p) if p.revision == self.revision => (&self.buf.text[p.base..p.end], p.base),
-            _ => (self.buf.text.as_str(), 0),
-        };
-        let (from, to) = (from.min(to), from.max(to));
-        let to_byte = |at: usize| {
-            if self.secret {
-                bullet_to_byte(text, at)
-            } else {
-                utf16_to_byte(text, at)
-            }
-        };
-        let lo = (base + to_byte(from)).min(self.buf.len());
-        let hi = (base + to_byte(to)).min(self.buf.len());
-        let lo = floor(&self.buf.text, lo);
-        lo..floor(&self.buf.text, hi).max(lo)
     }
 
     /// Shows marked text in place of the composition, or of `replacement`,
@@ -292,7 +354,7 @@ impl TextFieldState {
 
     /// What the host should know after this frame. `rect` is the caret in
     /// window coordinates.
-    pub(super) fn publish(&mut self, rect: Rect, frame: u64) -> Publish {
+    pub(super) fn publish(&mut self, rect: Rect, generation: Option<u64>) -> Publish {
         let len = self.buf.len();
         let (base, end) = if len <= WHOLE {
             (0, len)
@@ -310,30 +372,22 @@ impl TextFieldState {
         } else {
             (base, end)
         };
-        let now = Published {
+        let mut now = Published {
             rect,
             base,
             end,
             anchor: self.buf.anchor.clamp(base, end),
             head: self.buf.head.clamp(base, end),
             revision: self.revision,
-            frame,
+            generation: generation.unwrap_or_default(),
         };
         if let Some(p) = &self.published
-            && p.frame + 1 == frame
-            && (p.rect, p.base, p.end, p.anchor, p.head, p.revision)
-                == (
-                    now.rect,
-                    now.base,
-                    now.end,
-                    now.anchor,
-                    now.head,
-                    now.revision,
-                )
+            && generation.is_some()
+            && *p == now
         {
-            self.published = Some(now);
             return Publish::Keep;
         }
+        now.generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
         let text = &self.buf.text[base..end];
         // the rectangle of the start of the selection
         let (shown, selection) = if self.secret {
@@ -364,8 +418,9 @@ impl TextFieldState {
             text: shown,
             selection,
         };
+        let generation = now.generation;
         self.published = Some(now);
-        Publish::New(input)
+        Publish::New(input, generation)
     }
 }
 

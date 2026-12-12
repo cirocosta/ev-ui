@@ -22,6 +22,14 @@ fn field(text: &str, anchor: usize, head: usize) -> Field {
     f
 }
 
+fn composition_ends(f: &Field) -> u32 {
+    f.rig
+        .script
+        .window(f.rig.window)
+        .expect("window")
+        .composition_ends()
+}
+
 #[test]
 fn a_dead_key_marks_an_accent_and_the_next_key_commits_the_letter() {
     let mut f = field("caf", 3, 3);
@@ -107,13 +115,6 @@ fn undo_during_preedit_restores_the_original_selection_and_ends_the_native_mark(
     f.key_with(Key::Left, SHIFT);
     f.send(compose("界", (1, 1), None));
     assert_eq!(f.state.borrow().composition(), Some((0, 3)));
-    let composition_ends = |f: &Field| {
-        f.rig
-            .script
-            .window(f.rig.window)
-            .expect("window")
-            .composition_ends()
-    };
     let before = composition_ends(&f);
 
     f.shortcut('z', META);
@@ -158,13 +159,6 @@ fn oversized_ime_input_preserves_the_text_it_would_replace() {
             f.send(compose("界", (1, 1), None));
             assert_eq!(f.text(), "a界ef");
         }
-        let composition_ends = |f: &Field| {
-            f.rig
-                .script
-                .window(f.rig.window)
-                .expect("window")
-                .composition_ends()
-        };
         let before = composition_ends(&f);
 
         f.send(event);
@@ -351,4 +345,139 @@ fn the_description_follows_edits_and_moves() {
     f.key_with(Key::Left, SHIFT);
     f.key_with(Key::Left, SHIFT);
     assert_eq!(f.text_input().map(|t| t.selection), Some((1, 0)));
+}
+
+#[test]
+fn a_batched_ime_range_uses_the_hosts_window() {
+    let original = format!("{}XYZ", "a".repeat(5000));
+    let mut f = field(&original, original.len(), original.len());
+    let input = f.text_input().unwrap();
+    assert_eq!(input.text.len(), 2048);
+    assert_eq!(&input.text[2045..], "XYZ");
+    f.rig.send(common::events::text_commit("!"));
+    f.rig.send(commit_replacing("Q", (2046, 2047)));
+    f.rig.settle();
+    let actual = f.text();
+    assert_eq!(&actual[2044..2049], "aaaaa");
+    assert_eq!(&actual[4998..], "aaXQZ!");
+}
+
+#[test]
+fn batched_replacements_follow_the_original_text_through_ordered_edits() {
+    let mut f = field("a😀bcde", 0, 0);
+    f.rig.send(common::events::text_commit("界"));
+    f.rig.send(commit_replacing("X", (1, 3)));
+    f.rig.send(commit_replacing("YZ", (6, 7)));
+    f.rig.send(compose("k", (1, 1), Some((4, 5))));
+    f.rig.send(common::events::text_commit("か"));
+    f.rig.settle();
+    assert_eq!(f.text(), "界aXbかdYZ");
+    assert_eq!(f.state.borrow().undo_steps(), 4);
+    f.shortcut('z', META);
+    assert_eq!(f.text(), "界aXbcdYZ");
+}
+
+#[test]
+fn insertions_touching_a_range_stay_outside_it() {
+    for (at, expected) in [(1, "a!Xde"), (3, "aX!de")] {
+        let mut f = field("abcde", at, at);
+        f.rig.send(common::events::text_commit("!"));
+        f.rig.send(commit_replacing("X", (1, 3)));
+        f.rig.settle();
+        assert_eq!(f.text(), expected);
+    }
+}
+
+#[test]
+fn an_overlapping_range_is_rejected_without_losing_other_edits() {
+    for event in [
+        commit_replacing("X", (1, 4)),
+        compose("X", (1, 1), Some((1, 4))),
+    ] {
+        let mut f = field("abcde", 2, 3);
+        let before = composition_ends(&f);
+        f.rig.send(common::events::text_commit("!!"));
+        f.rig.send(event);
+        f.rig.send(commit_replacing("Z", (4, 5)));
+        f.rig.settle();
+        assert_eq!(f.text(), "ab!!dZ");
+        assert_eq!(f.state.borrow().composition(), None);
+        assert_eq!(f.state.borrow().undo_steps(), 2);
+        assert_eq!(composition_ends(&f), before + 1);
+        assert_eq!(f.text_input().unwrap().text, "ab!!dZ");
+    }
+}
+
+#[test]
+fn invalid_replacements_do_not_round_into_other_text() {
+    for range in [(0, 2), (3, 4), (5, 6)] {
+        let mut f = field("a😀e\u{301}", 0, 0);
+        let before = composition_ends(&f);
+        f.send(commit_replacing("X", range));
+        assert_eq!(f.text(), "a😀e\u{301}");
+        assert_eq!(f.state.borrow().undo_steps(), 0);
+        assert_eq!(composition_ends(&f), before + 1);
+    }
+}
+
+#[test]
+fn a_replacement_cannot_use_an_unpublished_rewrite() {
+    let mut f = field("old", 1, 1);
+    let before = composition_ends(&f);
+    f.rig.send(commit_replacing("X", (0, 1)));
+    f.state.borrow_mut().set_text("new");
+    f.rig.settle();
+    assert_eq!(f.text(), "new");
+    assert_eq!(composition_ends(&f), before + 1);
+    f.send(commit_replacing("N", (0, 1)));
+    assert_eq!(f.text(), "New");
+}
+
+#[test]
+fn a_rejected_mark_cannot_commit_at_the_caret_instead() {
+    let mut f = field("abc", 1, 2);
+    let before = composition_ends(&f);
+    f.rig.send(common::events::text_commit("X"));
+    f.rig.send(compose("k", (1, 1), Some((1, 2))));
+    f.rig.send(compose("ka", (2, 2), None));
+    f.rig.send(common::events::text_commit("か"));
+    f.rig.send(common::events::text_commit("!"));
+    f.rig.settle();
+    assert_eq!(f.text(), "aX!c");
+    assert_eq!(composition_ends(&f), before + 1);
+}
+
+#[test]
+fn a_commit_naming_the_mark_is_the_same_undo_step() {
+    let mut f = field("abc", 1, 2);
+    f.send(compose("k", (1, 1), None));
+    f.send(commit_replacing("か", (1, 2)));
+    assert_eq!(f.text(), "aかc");
+    f.shortcut('z', META);
+    assert_eq!(f.text(), "abc");
+    assert_eq!(f.selection(), (1, 2));
+}
+
+#[test]
+fn a_previous_publication_under_the_same_id_cannot_claim_a_range() {
+    let mut f = field("abc", 1, 1);
+    let other = field("xyz", 1, 1);
+    let before = composition_ends(&f);
+    f.rig.send(commit_replacing("X", (1, 2)));
+    f.state.swap(&other.state);
+    f.rig.settle();
+    assert_eq!(f.text(), "xyz");
+    assert_eq!(f.text_input().unwrap().text, "xyz");
+    assert_eq!(composition_ends(&f), before + 1);
+}
+
+#[test]
+fn an_adjacent_edit_must_not_split_a_new_cluster() {
+    let mut f = field("ab", 1, 1);
+    let before = composition_ends(&f);
+    f.rig.send(common::events::text_commit("\u{301}"));
+    f.rig.send(commit_replacing("X", (0, 1)));
+    f.rig.settle();
+    assert_eq!(f.text(), "a\u{301}b");
+    assert_eq!(composition_ends(&f), before + 1);
 }

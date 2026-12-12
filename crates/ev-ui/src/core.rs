@@ -129,8 +129,11 @@ pub(crate) struct Core {
     /// The cursor the application set for this frame, over the one the
     /// hovered node's style gives.
     pub cursor: Option<Cursor>,
-    /// The input method description a node published this frame.
-    pub text_input: Option<(Id, TextInput)>,
+    /// the description published this frame and, for a field, its generation.
+    pub text_input: Option<(Id, TextInput, Option<u64>)>,
+    /// the field description that owns all ranges queued since the last
+    /// frame. the driver drains the queue before accepting more input.
+    pub text_snapshot: Option<(Id, u64)>,
     /// A screen reader snapshot the application published this frame, to
     /// replace the host's (`Some(None)` clears it); `None` leaves it.
     #[allow(
@@ -199,6 +202,7 @@ impl Core {
             wake_at: None,
             cursor: None,
             text_input: None,
+            text_snapshot: None,
             semantics: None,
             text_input_keep: None,
             text_input_end: None,
