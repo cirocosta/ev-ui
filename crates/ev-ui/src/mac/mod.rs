@@ -171,6 +171,15 @@ impl MetalPresenter {
 }
 
 impl Presenter for MetalPresenter {
+    fn images_need_retry(&self) -> bool {
+        // image resolution precedes drawable acquisition. a missed
+        // drawable can leave a visible scene parked with a deferred key.
+        matches!(
+            self.disposition,
+            Presentation::Submitted | Presentation::Unavailable
+        ) && self.renderer.images_need_retry()
+    }
+
     fn disposition(&self, _stats: &RenderStats) -> Presentation {
         self.disposition
     }

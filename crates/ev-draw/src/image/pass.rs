@@ -14,7 +14,7 @@ use std::collections::VecDeque;
 use std::ops::Range;
 use std::time::Instant;
 
-use super::{Image, ImageDraw, ImageStore};
+use super::{Demand, Image, ImageDraw, ImageStore};
 use crate::frame::{Frame, Slot};
 use crate::geom::Size;
 
@@ -73,6 +73,7 @@ pub struct FrameImages {
     spare: Vec<Vec<Image>>,
     drawn: u32,
     missing: u32,
+    pub(crate) deferred_at: Option<u64>,
     nanos: u64,
 }
 
@@ -87,6 +88,7 @@ impl FrameImages {
         self.layers.clear();
         self.drawn = 0;
         self.missing = 0;
+        self.deferred_at = None;
         self.nanos = 0;
         if let Some(store) = store {
             store.advance_frame();
@@ -129,7 +131,12 @@ impl FrameImages {
                 };
                 let image = store.resolve(draw.key);
                 if image.is_none() {
-                    store.demand(draw.key);
+                    // sample before admission so a worker that immediately
+                    // releases a slot cannot slip past this frame's wait.
+                    let epoch = store.capacity_epoch();
+                    if store.try_demand(draw.key) == Demand::Deferred && seen == Reach::Visible {
+                        self.deferred_at.get_or_insert(epoch);
+                    }
                 }
                 if seen == Reach::Near {
                     continue;
@@ -153,6 +160,11 @@ impl FrameImages {
             }
             self.layers.push(first..self.resolved.len());
         }
+    }
+
+    pub(crate) fn needs_retry(&self, store: Option<&ImageStore>) -> bool {
+        self.deferred_at
+            .is_some_and(|epoch| store.is_some_and(|s| s.capacity_epoch() != epoch))
     }
 
     /// The resolved draws of layer `index`, in paint order.
