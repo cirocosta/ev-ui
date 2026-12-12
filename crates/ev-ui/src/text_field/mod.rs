@@ -324,6 +324,8 @@ pub struct TextFieldState {
     affinity: Affinity,
     preferred_x: Option<f32>,
     scroll: f32,
+    /// rows in the last declared viewport, for queued page keys
+    page_lines: usize,
     layout: Layout,
     /// The caret moved or the text changed: scroll to show it.
     reveal: bool,
@@ -1151,8 +1153,14 @@ impl Ui<'_> {
         } else {
             self.core.column_width(&outer).or(previous)
         };
-        let min_h = lines_of(style.min_lines.max(1)) * lh;
-        let max_h = (lines_of(style.max_lines.max(style.min_lines).max(1)) * lh).max(min_h);
+        let (min_lines, max_lines) = if single {
+            (1, 1)
+        } else {
+            let min = style.min_lines.max(1);
+            (min, style.max_lines.max(min))
+        };
+        let min_h = lines_of(min_lines) * lh;
+        let max_h = lines_of(max_lines) * lh;
         cx.width = wrap_to;
         state.ensure_view(&cx, max_h);
         // a frame already requested before the window hid can still run.
@@ -1170,11 +1178,7 @@ impl Ui<'_> {
 
         // size
         let content = state.layout.height().max(lh);
-        let height = if single {
-            lh
-        } else {
-            content.clamp(min_h, max_h)
-        };
+        let height = content.clamp(min_h, max_h);
         let extent = if single {
             state.layout.para(0).shaped.width() + CARET_ROOM
         } else {
@@ -1190,7 +1194,10 @@ impl Ui<'_> {
         }
         state.scroll = state.scroll.clamp(0.0, (extent - room).max(0.0));
 
-        self.declare(id, state, placeholder, style, height, outer);
+        // a wrapped paragraph sums its line heights. that sum can differ
+        // from the product used for the viewport, so keep the row count.
+        let rows = self.declare(id, state, placeholder, style, height, outer);
+        state.page_lines = rows.clamp(min_lines as usize, max_lines as usize);
 
         // what the painter and the input method need
         let changed = state.revision != revision;
@@ -1255,7 +1262,7 @@ impl Ui<'_> {
         }
     }
 
-    /// Declares the field's nodes.
+    /// Declares the field's nodes and counts the rows of its visible paragraphs.
     // one declaration, top to bottom
     #[allow(clippy::too_many_arguments)]
     fn declare(
@@ -1266,7 +1273,7 @@ impl Ui<'_> {
         style: &TextFieldStyle,
         height: f32,
         mut outer: Style,
-    ) {
+    ) -> usize {
         let single = style.single_line;
         outer.height = Sizing::Fixed(height + outer.padding.top + outer.padding.bottom);
         self.core.open(&Spec {
@@ -1316,13 +1323,14 @@ impl Ui<'_> {
         if let Some(s) = self.core.table.scroll_of_mut(at) {
             s.logical = f64::from(state.scroll);
         }
+        let mut rows = 0;
         let empty = state.buf.text.is_empty() && state.buf.comp.is_none();
         if empty {
             if !placeholder.is_empty() {
                 self.label(PLACEHOLDER, placeholder, &style.placeholder, !single);
             }
         } else if single {
-            self.paragraph(0, &state.layout.para(0));
+            rows = self.paragraph(0, &state.layout.para(0));
         } else {
             let from = state.scroll;
             let visible = state.layout.visible(from, height);
@@ -1330,7 +1338,6 @@ impl Ui<'_> {
             let last = state.layout.para(visible.end - 1);
             let after = last.top + last.height;
             self.spacer_of(TOP, top);
-            let mut rows = 0;
             for k in visible {
                 rows += self.paragraph(k, &state.layout.para(k));
             }
@@ -1343,6 +1350,7 @@ impl Ui<'_> {
         }
         self.core.close();
         self.core.close();
+        rows
     }
 
     /// A fixed vertical space, when it is more than nothing.
