@@ -1587,7 +1587,19 @@ impl TextFieldState {
     // queued events target the current scroll position. revealing an
     // edit or key motion before a later click would move its target.
     fn ensure_layout(&mut self, cx: &Cx) {
-        self.ensure_view(cx, cx.page, false);
+        if let Some(text) = self.layout.input_style(cx, self.mask()) {
+            let style = TextFieldStyle { text, ..*cx.style };
+            self.ensure_view(
+                &Cx {
+                    style: &style,
+                    ..*cx
+                },
+                cx.page,
+                false,
+            );
+        } else {
+            self.ensure_view(cx, cx.page, false);
+        }
     }
 
     // input needs the existing page. a new declaration can grow until
@@ -1598,6 +1610,11 @@ impl TextFieldState {
         if cx.style.single_line {
             self.flatten();
         }
+        // forget a wheel jump before a rebuild captures the displayed
+        // position in the new coordinate system.
+        if reveal {
+            self.layout.forget_anchor();
+        }
         let mask = self.mask();
         self.work += self.layout.ensure_current(
             cx,
@@ -1607,11 +1624,6 @@ impl TextFieldState {
             self.affinity,
             self.scroll,
         );
-        // a wheel jump can anchor the last page for later input. if an
-        // edit still needs its caret revealed, prepare that page for paint.
-        if reveal {
-            self.layout.forget_anchor();
-        }
         if self.layout.pending() {
             self.work += self.layout.prepare(
                 cx.source(&self.buf),

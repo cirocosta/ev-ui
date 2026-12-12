@@ -364,6 +364,22 @@ fn same_width(a: Option<f32>, b: Option<f32>) -> bool {
 }
 
 impl Layout {
+    fn same_pool(&self, pool: Option<&Arc<Pool>>) -> bool {
+        match (&self.pool, pool) {
+            (None, None) => true,
+            (Some(old), Some(new)) => old.as_ptr() == Arc::as_ptr(new),
+            _ => false,
+        }
+    }
+
+    // queued hits and line motions still see the painted font. a font id
+    // cannot cross to another pool, and masking always takes effect now.
+    pub(super) fn input_style(&self, cx: &Cx, mask: Mask) -> Option<TextStyle> {
+        let built = self.built.as_ref()?;
+        (built.style != cx.style.text && built.mask == mask && self.same_pool(cx.pool))
+            .then_some(built.style)
+    }
+
     pub(super) fn ensure_current(
         &mut self,
         cx: &Cx,
@@ -373,23 +389,29 @@ impl Layout {
         side: Affinity,
         scroll: f32,
     ) -> Work {
-        let same_pool = match (&self.pool, cx.pool) {
-            (None, None) => true,
-            (Some(old), Some(new)) => old.as_ptr() == Arc::as_ptr(new),
-            _ => false,
-        };
+        let same_pool = self.same_pool(cx.pool);
         if same_pool && self.is_current(rev, &cx.style.text, cx.width, mask) {
             return Work::default();
         }
-        // a restyle or new window replaces measured heights with estimates.
-        // save the visible byte before losing the old coordinate system.
+        // edits can span the displayed row, even when its own text is
+        // untouched. use the byte carried through the splices in that case.
         let saved = self
             .built
             .as_ref()
-            .filter(|b| b.rev == rev && b.mask == mask && (!same_pool || b.style != cx.style.text))
-            .map(|_| {
-                self.anchor
-                    .unwrap_or_else(|| self.visible_anchor(buf.head, side, scroll, cx.page))
+            .filter(|b| b.mask == mask)
+            .and_then(|b| {
+                if buf.unchanged.is_some() {
+                    return buf.visible.take().map(|(at, screen_y)| ResizeAnchor {
+                        at,
+                        side: Affinity::Downstream,
+                        screen_y,
+                        original_page: cx.page,
+                    });
+                }
+                (!same_pool || b.style != cx.style.text || b.rev != rev).then(|| {
+                    self.anchor
+                        .unwrap_or_else(|| self.visible_anchor(buf.head, side, scroll, cx.page))
+                })
             });
         if !same_pool {
             // font ids and pending completions belong to one window.
@@ -397,7 +419,7 @@ impl Layout {
             self.pool = cx.pool.map(Arc::downgrade);
         }
         let work = self.ensure(buf, rev, cx.style, cx.width, cx.shaper, mask);
-        if self.pending() {
+        if self.just_indexed {
             self.anchor = self.anchor.or(saved);
         }
         work
@@ -742,20 +764,47 @@ impl Layout {
         self.anchor = None;
     }
 
+    // keep the byte at the start of the first visible line. a long
+    // wheel jump can land on an unmeasured paragraph between events.
+    fn first_line(&self, scroll: f32) -> (usize, f32) {
+        let k = self
+            .paras
+            .partition_point(|p| p.top <= scroll)
+            .saturating_sub(1);
+        let p = self.paras.entry(k);
+        let Some(body) = p.body else {
+            return (p.start, p.top - scroll);
+        };
+        let lines = &body.lines.lines;
+        let i = lines
+            .partition_point(|l| l.top + l.height <= scroll - p.top)
+            .min(lines.len() - 1);
+        (
+            p.start + body.real_at(lines[i].bytes.start),
+            p.top + lines[i].top - scroll,
+        )
+    }
+
+    pub(super) fn edit_anchor(&self, scroll: f32) -> Option<(usize, f32)> {
+        let built = self.built.as_ref()?;
+        (scroll > 0.0 && built.width.is_some() && built.mask == Mask::Plain)
+            .then(|| self.first_line(scroll))
+    }
+
     // prefer the caret when visible. a queued jump can put the head in
     // an unmeasured paragraph, so save the visible row before shaping it.
     fn visible_anchor(&self, head: usize, side: Affinity, scroll: f32, page: f32) -> ResizeAnchor {
-        let (at, side, top) = match self.measured_line(head, side) {
-            Some((y, h)) if y + h > scroll && y < scroll + page => (head, side, y),
+        let (at, side, screen_y) = match self.measured_line(head, side) {
+            Some((y, h)) if y + h > scroll && y < scroll + page => (head, side, y - scroll),
             _ => {
-                let (at, side) = self.index_at(Point::new(0.0, scroll));
-                (at, side, self.line_metrics(at, side).0)
+                let (at, y) = self.first_line(scroll);
+                (at, Affinity::Downstream, y)
             }
         };
         ResizeAnchor {
             at,
             side,
-            screen_y: top - scroll,
+            screen_y,
             original_page: page,
         }
     }
@@ -776,6 +825,13 @@ impl Layout {
             return work;
         }
         let buf = source.buf;
+        // restore the old page before revealing an edit or a new selection.
+        // the old absolute scroll can now be past the end of the estimates.
+        if reveal && let Some(saved) = self.anchor.take() {
+            let k = self.para_of(saved.at);
+            work += self.rewrap(source, k..k + 1);
+            work += self.cover(source, saved, scroll, page);
+        }
         let anchor = if let Some(anchor) = self.anchor {
             anchor
         } else if reveal {

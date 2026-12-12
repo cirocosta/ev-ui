@@ -377,6 +377,7 @@ impl TextFieldState {
                 before: (self.buf.anchor, self.buf.head),
             });
         }
+        self.before_edit();
         self.buf.splice(range.clone(), text);
         let start = range.start;
         self.buf.comp = Some(start..start + text.len());
@@ -403,6 +404,7 @@ impl TextFieldState {
             return false;
         };
         let text = super::edit::clean(text, cx.style.single_line);
+        self.before_edit();
         self.buf.splice(range.clone(), &text);
         let caret = range.start + text.len();
         self.buf.anchor = caret;
@@ -425,6 +427,7 @@ impl TextFieldState {
     fn reject_composition(&mut self, now: ev_host::Time) -> bool {
         // the rejected transaction never replaces the original selection.
         if let (Some(range), Some(origin)) = (self.buf.comp.take(), self.composition.take()) {
+            self.before_edit();
             self.buf.splice(range, &origin.removed);
             self.restore(origin.before, now);
         }
@@ -438,6 +441,7 @@ impl TextFieldState {
         let (Some(range), Some(origin)) = (self.buf.comp.take(), self.composition.take()) else {
             return;
         };
+        self.before_edit();
         self.buf.splice(range.clone(), "");
         self.buf.anchor = range.start;
         self.buf.head = range.start;

@@ -9,8 +9,8 @@ use ev_draw::atlas::{Atlas, Bitmap, GlyphKey};
 use ev_draw::render::NullRenderer;
 use ev_draw::text::{FontMetrics, ShapedGlyph};
 use ev_host::{
-    Button, Event, Modifiers, Pointer, PointerKind, Script, Scroll, ScrollPhase, ScrollUnit,
-    TextEvent, Time, WindowOptions,
+    Button, Event, Key, KeyEvent, KeyState, Modifiers, Pointer, PointerKind, Script, Scroll,
+    ScrollPhase, ScrollUnit, TextEvent, Time, WindowOptions,
 };
 
 use super::*;
@@ -148,8 +148,14 @@ fn compare(script: &Window) {
         .unwrap()
         .text_input()
         .unwrap();
+    // at the start of a line the caret ends at the insertion point.
+    let x = if target.x == 0.0 {
+        input.rect.x + input.rect.width
+    } else {
+        input.rect.x
+    };
     assert_eq!(
-        (input.rect.x, input.rect.y),
+        (x, input.rect.y),
         (page.x + target.x, page.y + target.y - scroll)
     );
     for y in [0.0, 19.0, page.h - 1.0] {
@@ -242,6 +248,166 @@ fn a_settled_draft_keeps_the_caret_when_it_leaves_the_pool() {
     check_rebuild(|driver| driver.draft_pool = None);
 }
 
+#[test]
+fn a_click_after_disjoint_edits_hits_the_same_displayed_row() {
+    // adding a hard line above the page moves the same byte to another
+    // paragraph. a previous wheel event also changes which row is visible.
+    for (prefix, wheel) in [("A", false), ("A\n", false), ("界\n", true)] {
+        let mut script = restore(None, || {});
+        let id = script.windows()[0];
+        settle(&mut script);
+        if wheel {
+            script.send(id, wheel_step(-14.0));
+        }
+        let commit = |s: &str| Event::Text(TextEvent::Commit(s.into()), Time::default());
+        script.send(id, commit("!"));
+        script.send(
+            id,
+            Event::Key(KeyEvent::new(KeyState::Down, Key::Up).with_modifiers(Modifiers::META)),
+        );
+        script.send(id, commit(prefix));
+        click_row(&mut script, 51.0);
+        assert!(script.frame_now(id));
+        assert!(script.handler().stats().texts_shaped < 10);
+        let state = &script.handler().app().state;
+        let added = MIDDLE + 25 + prefix.len();
+        assert!(state.text().starts_with(prefix));
+        assert_eq!(&state.text()[added..added + 1], "!");
+        let at = if wheel {
+            MIDDLE + LINE.len() + 1 + prefix.len() + 2
+        } else {
+            added
+        };
+        assert_eq!(state.selection(), (at, at), "{prefix:?}");
+        assert_eq!(state.multiline_caret().unwrap().y, 42.0);
+        settle(&mut script);
+        assert_eq!(
+            script.handler().app().state.multiline_caret().unwrap().y,
+            42.0
+        );
+    }
+}
+
+#[test]
+fn a_rebuild_after_an_edit_above_the_page_keeps_the_partial_top_line() {
+    for remove in [0, 1, 1600] {
+        let mut script = restore(None, || {});
+        let id = script.windows()[0];
+        settle(&mut script);
+        script.send(id, wheel_step(-59.0));
+        assert!(script.frame_now(id));
+        let state = &script.handler().app().state;
+        let (at, side) = state.layout.index_at(Point::new(12.0, state.scroll + 4.0));
+        assert_eq!(state.layout.caret(at, side).y - state.scroll, -3.0);
+        // removing the pool forces a fresh table on the input path.
+        script.handler_mut().draft_pool = None;
+        let state = &mut script.handler_mut().app_mut().state;
+        let target = if remove == 0 {
+            state.insert("!\n");
+            at + 2
+        } else {
+            state.select(0, remove * LINE.len());
+            state.insert("");
+            // deleting the top row itself exposes the new first row.
+            if remove == 1600 { 2 } else { at - LINE.len() }
+        };
+        click_row(&mut script, 8.0);
+        assert!(script.frame_now(id));
+        let state = &script.handler().app().state;
+        assert_eq!(state.selection(), (target, target));
+        assert_eq!(state.multiline_caret().unwrap().y, -3.0);
+        settle(&mut script);
+    }
+}
+
+#[test]
+fn a_click_queued_before_a_font_change_hits_the_painted_glyphs() {
+    let mut script = restore(None, || {});
+    let id = script.windows()[0];
+    settle(&mut script);
+    script.handler_mut().app_mut().style.text.size = 20.0;
+    click_row(&mut script, 51.0);
+    assert!(script.frame_now(id));
+    let state = &script.handler().app().state;
+    assert_eq!(state.selection(), (MIDDLE + 25, MIDDLE + 25));
+    assert_eq!(state.multiline_caret().unwrap().y, 42.0);
+    settle(&mut script);
+}
+
+#[test]
+fn a_click_after_an_edit_and_restyle_hits_the_displayed_row() {
+    check_edit_and_rebuild(true);
+}
+
+#[test]
+fn an_edit_and_restyle_keep_the_caret_on_the_displayed_row() {
+    check_edit_and_rebuild(false);
+}
+
+#[test]
+fn a_selection_change_and_restyle_reveal_the_caret_from_the_displayed_page() {
+    let mut script = restore(None, || {});
+    let id = script.windows()[0];
+    settle(&mut script);
+    assert_eq!(
+        script.handler().app().state.multiline_caret().unwrap().y,
+        42.0
+    );
+    for (at, y, paint) in [
+        (MIDDLE + 26, 42.0, 4),
+        (0, 0.0, 5),
+        (LINE.len() * 2048, 42.0, 6),
+    ] {
+        let app = script.handler_mut().app_mut();
+        app.style.text.paint = Paint::indexed(paint);
+        app.state.select(at, at);
+        script.send(id, Event::Visibility(true));
+        assert!(script.frame_now(id));
+        let app = script.handler().app();
+        let caret = app.state.multiline_caret().unwrap();
+        assert_eq!(caret.y, y, "at {at}");
+        let input = script.window(id).unwrap().text_input().unwrap();
+        assert_eq!(input.rect.y, app.viewport.y + caret.y);
+        settle(&mut script);
+        assert_eq!(script.handler().app().state.multiline_caret(), Some(caret));
+    }
+}
+
+fn check_edit_and_rebuild(click: bool) {
+    for change in ["edit only", "pool", "paint"] {
+        let mut script = restore(None, || {});
+        let id = script.windows()[0];
+        settle(&mut script);
+        let app = script.handler().app();
+        assert_eq!(app.state.multiline_caret().unwrap().y, 42.0);
+        match change {
+            "paint" => script.handler_mut().app_mut().style.text.paint = Paint::indexed(4),
+            "pool" => script.handler_mut().draft_pool = None,
+            _ => {}
+        }
+        script.send(
+            id,
+            Event::Text(TextEvent::Commit("!".into()), Time::default()),
+        );
+        if click {
+            click_row(&mut script, 51.0);
+        }
+        assert!(script.frame_now(id));
+        let at = MIDDLE + if click { 25 } else { 26 };
+        let app = script.handler().app();
+        assert_eq!(&app.state.text()[MIDDLE + 25..MIDDLE + 26], "!");
+        assert_eq!(app.state.selection(), (at, at), "{change}");
+        assert!(script.handler().stats().texts_shaped < 10);
+        let caret = app.state.multiline_caret().unwrap();
+        assert_eq!(caret.y, 42.0, "{change}");
+        let input = script.window(id).unwrap().text_input().unwrap().clone();
+        assert_eq!(input.rect.y, app.viewport.y + caret.y);
+        settle(&mut script);
+        assert_eq!(script.handler().app().state.multiline_caret(), Some(caret));
+        assert_eq!(script.window(id).unwrap().text_input(), Some(&input));
+    }
+}
+
 fn check_rebuild(change: impl FnOnce(&mut Driver<Draft, NullPresenter>)) {
     let mut script = restore(None, || {});
     let id = script.windows()[0];
@@ -324,6 +490,23 @@ fn shrinking_a_restored_page_keeps_the_caret_and_ime_inside_it() {
     );
 }
 
+fn click_row(script: &mut Window, y: f32) {
+    let id = script.windows()[0];
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        script.send(
+            id,
+            Event::Pointer(Pointer {
+                kind,
+                position: (16.0, y),
+                button: Some(Button::Left),
+                clicks: 1,
+                modifiers: Modifiers::NONE,
+                time: Time::default(),
+            }),
+        );
+    }
+}
+
 #[test]
 fn a_blocked_worker_does_not_delay_input_or_revive_a_stale_wrap() {
     let (mut script, resume) = hold(None);
@@ -344,19 +527,7 @@ fn a_blocked_worker_does_not_delay_input_or_revive_a_stale_wrap() {
     );
     compare(&script);
     script.send(id, resize(300.0));
-    for kind in [PointerKind::Down, PointerKind::Up] {
-        script.send(
-            id,
-            Event::Pointer(Pointer {
-                kind,
-                position: (16.0, 51.0),
-                button: Some(Button::Left),
-                clicks: 1,
-                modifiers: Modifiers::NONE,
-                time: Time::default(),
-            }),
-        );
-    }
+    click_row(&mut script, 51.0);
     assert!(script.frame(id));
     assert_eq!(
         script.handler().app().state.selection(),
