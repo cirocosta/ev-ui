@@ -283,6 +283,21 @@ fn a_cold_label_spends_a_bounded_budget_and_completes_without_input() {
     assert!(!rig.script.wake_pending());
 }
 
+#[test]
+fn a_hidden_cold_label_pauses_until_revealed() {
+    let mut rig = cold_text(Atlas::default());
+    assert!(rig.frame());
+    rig.send(Event::Visibility(false));
+    assert!(rig.frame());
+    assert!(!rig.wants_frame());
+    assert!(!rig.script.wake_pending());
+
+    rig.send(Event::Visibility(true));
+    rig.settle();
+    assert_eq!(drawn(&rig).len(), 321);
+    assert!(!rig.script.wake_pending());
+}
+
 fn full_atlas() -> Atlas {
     let atlas = Atlas::with_page_limit(256, 1);
     let full = GlyphKey {

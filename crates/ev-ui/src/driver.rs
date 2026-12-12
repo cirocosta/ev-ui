@@ -1520,7 +1520,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             phases,
         );
         phases.render = nanos(t);
-        if self.painter.needs_frame(&self.atlas, &self.frame) {
+        if self.painter.needs_frame(&self.atlas, &self.frame) && self.frame_wakes.visible() {
             paint_request.get_or_insert(Location::caller());
         }
         #[cfg(feature = "perf")]
