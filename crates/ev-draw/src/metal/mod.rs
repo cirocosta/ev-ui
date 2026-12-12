@@ -419,6 +419,28 @@ impl MetalRenderer {
         self.store = Some(store.clone());
     }
 
+    /// For a repeat of the last successful draw with no intervening render
+    /// attempts, check that every image still resolves to the same primary
+    /// texture. Missing or prefetched draws, fallbacks and deferred loads
+    /// need another ordinary resolve pass.
+    pub fn images_unchanged(&self, frame: &Frame) -> bool {
+        let draws = frame.image_draws();
+        if draws.is_empty() {
+            return true;
+        }
+        let Some(store) = &self.store else {
+            return false;
+        };
+        let resolved = self.images.all();
+        resolved.len() == draws.len()
+            && resolved.iter().zip(draws).all(|(last, (draw, _))| {
+                last.image.gpu::<MetalTexture>().is_some()
+                    && store
+                        .resolve(draw.key)
+                        .is_some_and(|now| last.image.same(&now))
+            })
+    }
+
     /// The system's default device, or `None` without a Metal GPU.
     pub fn system_device() -> Option<Device> {
         MTLCreateSystemDefaultDevice()

@@ -66,6 +66,7 @@
 //! instances across blocks with 31 bits. Opening a block past that panics.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::{Mutex, RwLock};
@@ -395,6 +396,7 @@ impl Table {
 struct Inner {
     provider: Arc<dyn Blocks>,
     capacity: u32,
+    uploads: AtomicU64,
     /// Block `id` is set here before the state counts it, so every range
     /// the allocator hands out finds its block without a lock.
     table: Table,
@@ -421,6 +423,7 @@ impl Arena {
             inner: Arc::new(Inner {
                 provider: blocks,
                 capacity: block_capacity,
+                uploads: AtomicU64::new(0),
                 table: Table::new(max_blocks),
                 state: Mutex::new(State {
                     free: FreeList::default(),
@@ -438,6 +441,13 @@ impl Arena {
     /// Instances per block.
     pub fn block_capacity(&self) -> u32 {
         self.inner.capacity
+    }
+
+    /// Number of nonempty writes published by this arena, including workers.
+    /// Equal ranges can name different instances after a write. Sample this
+    /// before submitting a frame to guard later range comparisons.
+    pub fn uploads(&self) -> u64 {
+        self.inner.uploads.load(Ordering::Acquire)
     }
 
     /// Allocates a free range, writes `data`, and returns the lease that
@@ -471,6 +481,7 @@ impl Arena {
             len: range.len,
         };
         inner.table.get(range.block).write(grant, data);
+        inner.uploads.fetch_add(1, Ordering::Release);
         Lease {
             arena: self.clone(),
             range,
@@ -933,6 +944,7 @@ mod tests {
         let (arena, _) = arena(16);
         let lease = arena.upload(&marked(16, 1.0));
         let range = lease.range();
+        let writes = arena.uploads();
         let submitted = arena.begin_frame();
         drop(lease);
 
@@ -943,6 +955,7 @@ mod tests {
         arena.collect_after_discard(Completed::new(submitted));
         assert_eq!(arena.stats().pending, 0);
         assert_eq!(arena.upload(&marked(16, 2.0)).range(), range);
+        assert_ne!(arena.uploads(), writes);
         assert_eq!(arena.begin_frame(), submitted + 1);
     }
 
@@ -963,6 +976,7 @@ mod tests {
         assert_eq!(heap.get(0, 2).map(|i| i.rect[0]), Some(7.0));
         assert_eq!(heap.get(0, 16), None);
         assert_eq!(arena.upload(&[]).range(), Range::EMPTY);
+        assert_eq!(arena.uploads(), 1);
     }
 
     #[test]

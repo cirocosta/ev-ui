@@ -384,6 +384,34 @@ impl Frame {
         self.signature
     }
 
+    /// Compares the commands, including layer boundaries, without reading
+    /// arena memory. The caller must separately check for writes to the
+    /// arena, resource changes (atlas, images) and palette changes.
+    pub fn same_draws(&self, other: &Self) -> bool {
+        fn bits(slot: &Slot) -> [u32; 8] {
+            let Slot {
+                offset: [dx, dy],
+                clip: [left, top, width, height],
+                opacity,
+                _pad: pad,
+            } = *slot;
+            [dx, dy, left, top, width, height, opacity, pad].map(f32::to_bits)
+        }
+        self.signature == other.signature
+            && self.size == other.size
+            && self.scale == other.scale
+            && self.clear == other.clear
+            && self.slot_limit == other.slot_limit
+            && self.starts == other.starts
+            && self.slots.len() == other.slots.len()
+            && self.slots.iter().map(bits).eq(other.slots.iter().map(bits))
+            && self.back == other.back
+            && self.fore == other.fore
+            && self.mid == other.mid
+            && self.over == other.over
+            && self.images == other.images
+    }
+
     pub fn slots(&self) -> &[Slot] {
         &self.slots
     }
@@ -501,6 +529,48 @@ mod tests {
         frame.draw(&b, slot);
         frame.draw(&a, slot);
         assert_ne!(frame.spans_signature(), sig);
+    }
+
+    #[test]
+    fn matching_signatures_still_compare_every_draw_and_layer_boundary() {
+        use crate::image::ImageKey;
+        let arena = Arena::new(Arc::new(HeapBlocks::new()), 16);
+        let retained = chunk(&arena, 1, 1);
+        let make = || {
+            let mut frame = Frame::new();
+            frame.begin(Size::new(20.0, 20.0), Scale(2.0), Rgba::TRANSPARENT);
+            let slot = frame.slot(Slot::new(Point::default(), Rect::default(), 1.0));
+            frame.draw(&retained, slot);
+            frame.image(
+                ImageDraw::new(Rect::new(1.0, 1.0, 4.0, 4.0), ImageKey(1)),
+                slot,
+            );
+            frame.mid(Instance::default(), slot);
+            frame.over(Instance::default(), slot);
+            frame.layer();
+            frame
+        };
+        let original = make();
+        assert!(original.same_draws(&make()));
+        // changing the stored lists without recomputing the hash simulates
+        // a collision, including the case where only a layer split moves.
+        let changed = |edit: fn(&mut Frame)| {
+            let mut next = make();
+            edit(&mut next);
+            assert_eq!(original.spans_signature(), next.spans_signature());
+            assert!(!original.same_draws(&next));
+        };
+        changed(|f| f.size.w += 1.0);
+        changed(|f| f.scale.0 = 1.0);
+        changed(|f| f.clear.a = 255);
+        changed(|f| f.slots[0].offset[0] = -0.0);
+        changed(|f| f.back[0].range.start += 1);
+        changed(|f| f.fore[0].slot.0 += 1);
+        changed(|f| f.mid[0].0.fill += 1);
+        changed(|f| f.over[0].0.rect[0] += 1.0);
+        changed(|f| f.images[0].0.key = ImageKey(2));
+        changed(|f| f.starts[1].mid = 0);
+        changed(|f| f.starts[1].image = 0);
     }
 
     #[test]

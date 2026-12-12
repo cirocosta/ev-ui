@@ -447,6 +447,20 @@ impl Atlas {
         self.inner.epoch.load(Ordering::Acquire)
     }
 
+    /// Whether a frame needing slots below `needed` may still have uploads.
+    /// A busy producer rules out reusing a frame without waiting on its lock.
+    pub fn needs_upload(&self, needed: u32) -> bool {
+        if needed == 0 {
+            return false;
+        }
+        let Some(core) = self.inner.core.try_lock() else {
+            return true;
+        };
+        // both queues are ordered by slot, with the open batch last.
+        let first = core.sealed.front().unwrap_or(&core.open);
+        first.first_slot < needed && !first.is_empty()
+    }
+
     /// Pages per kind, at most.
     pub fn page_limit(&self) -> u16 {
         self.inner.max_pages
@@ -1055,6 +1069,26 @@ mod tests {
         let atlas = Atlas::new(64);
         let at = |i: usize| &raw const atlas.inner.shards[i] as usize;
         assert!(at(1) - at(0) >= 128);
+    }
+
+    #[test]
+    fn required_uploads_follow_the_first_open_or_sealed_batch() {
+        let atlas = Atlas::new(64);
+        assert!(!atlas.needs_upload(1));
+        atlas.glyph(key(1), &mut boxed(5, 7));
+        assert!(atlas.needs_upload(1));
+        atlas.take_updates(&mut AtlasUpdates::default());
+        assert!(!atlas.needs_upload(1));
+        atlas.glyph(key(2), &mut boxed(5, 7));
+        assert!(!atlas.needs_upload(1));
+        assert!(atlas.needs_upload(2));
+        {
+            let mut core = atlas.inner.core.lock();
+            atlas.inner.seal(&mut core);
+            assert!(atlas.needs_upload(1), "a busy producer prevents reuse");
+        }
+        assert!(!atlas.needs_upload(1));
+        assert!(atlas.needs_upload(2));
     }
 
     #[test]
