@@ -398,9 +398,11 @@ fn a_copied_focused_field_preserves_its_blink_timer_without_continuous_frames() 
 fn sibling_flows_resolve_and_scroll_independently() {
     use std::sync::Arc;
 
+    use crate::common::path;
     use ev_draw::{
         arena::{Arena, HeapBlocks},
         atlas::Atlas,
+        geom::Point,
         render::NullRenderer,
         text::FixedShaper,
     };
@@ -412,13 +414,17 @@ fn sibling_flows_resolve_and_scroll_independently() {
 
     const CONTAINER: Id = Id::new("sibling-pages");
     const PAGES: [Id; 2] = [Id::new("left"), Id::new("right")];
+    const ACTION: Id = Id::new("action");
+    const POPUP_X: [f32; 2] = [40.0, 280.0];
     const HEIGHT: f32 = 200.0;
 
     struct Siblings {
+        pages: [Id; 2],
         widths: [f32; 2],
         flows: [LogicalFlow; 2],
         spans: [Option<SpanViewport>; 2],
         discard_left: bool,
+        activated: Option<Id>,
     }
 
     impl App for Siblings {
@@ -426,10 +432,15 @@ fn sibling_flows_resolve_and_scroll_independently() {
             ui.container(CONTAINER, &Style::row().grow(), |ui| {
                 for (at, flow) in self.flows.iter_mut().enumerate() {
                     ui.logical_flow(
-                        PAGES[at],
+                        self.pages[at],
                         flow,
                         &Style::column().size(Sizing::Fixed(self.widths[at]), Sizing::GROW),
                         |ui| {
+                            let action =
+                                ui.response_full(path(&[ui.scoped(BEFORE), POPUP, ACTION]));
+                            if action.clicked() && action.focused {
+                                self.activated = Some(action.id);
+                            }
                             ui.cached(CACHE, 0, |ui| {
                                 ui.flow_block(
                                     BEFORE,
@@ -437,12 +448,18 @@ fn sibling_flows_resolve_and_scroll_independently() {
                                     |ui| {
                                         ui.floating(
                                             POPUP,
-                                            ev_ui::Anchor::Point(ev_draw::geom::Point::new(
-                                                280.0, 40.0,
-                                            )),
+                                            ev_ui::Anchor::Point(Point::new(POPUP_X[at], 40.0)),
                                             &Style::column()
                                                 .size(Sizing::Fixed(10.0), Sizing::Fixed(10.0)),
-                                            |_| {},
+                                            |ui| {
+                                                ui.clickable(
+                                                    ACTION,
+                                                    Role::Button,
+                                                    "action",
+                                                    &Style::row().grow(),
+                                                    |_, _| {},
+                                                );
+                                            },
                                         );
                                     },
                                 );
@@ -450,12 +467,19 @@ fn sibling_flows_resolve_and_scroll_independently() {
                             ui.virtual_span(FIRST, 1000.0, Role::List);
                         },
                     );
+                    if at == 0 {
+                        // same scoped cache id, different key, outside the discarded page
+                        ui.scope(PAGES[0], |ui| {
+                            ui.cached(CACHE, 1, |ui| ui.spacer(Sizing::Fixed(0.0), Sizing::GROW));
+                        });
+                    }
                 }
             });
         }
 
         fn logical_layout(&mut self, cx: &mut LogicalLayoutCx) {
-            let at = PAGES
+            let at = self
+                .pages
                 .iter()
                 .position(|id| Id::within(CONTAINER, *id) == cx.id())
                 .expect("known page");
@@ -477,10 +501,12 @@ fn sibling_flows_resolve_and_scroll_independently() {
     let renderer = NullRenderer::new(arena.clone(), heap, atlas.clone());
     let shaper = Arc::new(FixedShaper);
     let app = Siblings {
+        pages: PAGES,
         widths: [159.5, 160.5],
         flows: std::array::from_fn(|_| LogicalFlow::new(&[BEFORE, FIRST])),
         spans: [None, None],
         discard_left: false,
+        activated: None,
     };
     let mut script = Script::new(Driver::new(
         app,
@@ -512,7 +538,7 @@ fn sibling_flows_resolve_and_scroll_independently() {
     let right = app.spans[1].expect("right span");
     assert_eq!(right.clip, Rect::new(159.5, 0.0, 160.5, HEIGHT));
     assert_eq!(right.content_offset, 39.5);
-    assert!(script.handler().stats().nodes_cached >= 2);
+    assert_eq!(script.handler().stats().nodes_cached, 7);
 
     // A page closed by an action after declaration has no matching owner
     // at layout time. Its already declared sibling still presents the same
@@ -528,14 +554,61 @@ fn sibling_flows_resolve_and_scroll_independently() {
     let retired = geometry.get(Id::within(CONTAINER, PAGES[0])).unwrap();
     assert!(retired.clip().is_empty());
     assert!(!retired.interactive());
+    let retired_action = geometry
+        .get(path(&[CONTAINER, PAGES[0], BEFORE, POPUP, ACTION]))
+        .unwrap();
+    assert!(retired_action.clip().is_empty());
+    assert!(!retired_action.interactive() && !retired_action.focusable());
 
     // discarding the left float shifted the right page's float in the
     // previously committed frame, after the cached ranges were recorded
+    script.handler_mut().app_mut().discard_left = false;
     script.send(window, ev_host::Event::Visibility(true));
     assert!(script.frame(window));
-    let popup = crate::common::path(&[CONTAINER, PAGES[1], BEFORE, POPUP]);
+    assert_eq!(script.handler().app().spans, [Some(left), Some(right)]);
     assert_eq!(
-        script.handler().geometry().rect(popup),
-        Some(Rect::new(280.0, 40.0, 10.0, 10.0))
+        script.handler().stats().nodes_cached,
+        4,
+        "right page and spacer"
     );
+    let geometry = script.handler().geometry();
+    for (page, x) in PAGES.into_iter().zip(POPUP_X) {
+        let popup = path(&[CONTAINER, page, BEFORE, POPUP]);
+        let action = geometry.get(Id::within(popup, ACTION)).unwrap();
+        let rect = Rect::new(x, 40.0, 10.0, 10.0);
+        assert_eq!(geometry.rect(popup), Some(rect));
+        assert_eq!(action.rect().intersect(action.clip()), rect);
+        assert!(action.focusable() && action.interactive());
+        assert_eq!(
+            geometry.hit(Point::new(x + 5.0, 45.0)).unwrap().id(),
+            action.id()
+        );
+    }
+    for (page, x) in PAGES.into_iter().zip(POPUP_X) {
+        let id = path(&[CONTAINER, page, BEFORE, POPUP, ACTION]);
+        script.send(window, events::pointer_down(x + 5.0, 45.0));
+        script.send(window, events::pointer_up(x + 5.0, 45.0));
+        assert!(script.frame(window));
+        assert_eq!(script.handler().app().activated, Some(id));
+        assert_eq!(
+            script.handler().stats().nodes_cached,
+            7,
+            "both pages reusable"
+        );
+    }
+
+    // a replacement page can cache again in the recycled frame slot
+    script.handler_mut().app_mut().discard_left = true;
+    script.send(window, ev_host::Event::Visibility(true));
+    assert!(script.frame(window));
+    let app = script.handler_mut().app_mut();
+    app.discard_left = false;
+    app.pages[0] = Id::new("replacement");
+    app.flows[0] = LogicalFlow::new(&[BEFORE, FIRST]);
+    for copied in [4, 7, 7] {
+        script.send(window, ev_host::Event::Visibility(true));
+        assert!(script.frame(window));
+        assert_eq!(script.handler().app().spans, [Some(left), Some(right)]);
+        assert_eq!(script.handler().stats().nodes_cached, copied);
+    }
 }

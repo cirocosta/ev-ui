@@ -458,6 +458,7 @@ fn failures_and_panics_become_a_state_with_a_reason() {
 
 #[test]
 fn place_image_tells_the_row_when_to_prepare_again() {
+    let backgrounds = |c: &Chunk| c.back_ranges().map(|r| r.len).sum::<u32>();
     let store = ImageStore::new();
     let arena = Arena::new(Arc::new(HeapBlocks::new()), 1 << 10);
     let mut builder = ChunkBuilder::new();
@@ -480,7 +481,7 @@ fn place_image_tells_the_row_when_to_prepare_again() {
     assert_eq!(placed, Placed::Pending { reprepare: true });
     assert!(placed.needs_prepare());
     let chunk = builder.finish(Size::new(100.0, 50.0), &arena);
-    assert_eq!((chunk.images().len(), chunk.back().len), (1, 1));
+    assert_eq!((chunk.images().len(), backgrounds(&chunk)), (1, 1));
 
     let mut changed = Vec::new();
     assert_eq!(store.drain_changed(&mut changed), 0);
@@ -499,7 +500,7 @@ fn place_image_tells_the_row_when_to_prepare_again() {
     assert_eq!(place_image(&mut builder, rect, key, &store), Placed::Ready);
     let ready = builder.finish(Size::new(100.0, 50.0), &arena);
     assert_eq!(
-        (ready.images().len(), ready.back().len),
+        (ready.images().len(), backgrounds(&ready)),
         (1, 0),
         "no placeholder once ready"
     );
@@ -511,6 +512,6 @@ fn place_image_tells_the_row_when_to_prepare_again() {
     let placed = place_image(&mut builder, rect, bad, &store);
     assert!(matches!(placed, Placed::Failed(r) if &*r == "Image exceeds 8 MiB"));
     let failed = builder.finish(Size::new(100.0, 50.0), &arena);
-    assert_eq!((failed.images().len(), failed.back().len), (0, 0));
+    assert_eq!((failed.images().len(), backgrounds(&failed)), (0, 0));
     let _: SlotId = SlotId(0);
 }

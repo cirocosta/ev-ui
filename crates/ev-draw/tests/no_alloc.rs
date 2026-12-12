@@ -94,6 +94,31 @@ fn a_steady_frame_allocates_nothing() {
 }
 
 #[test]
+fn publishing_a_release_burst_allocates_nothing_on_the_frame_thread() {
+    let heap = Arc::new(HeapBlocks::new());
+    let arena = Arena::new(heap.clone(), 1024);
+    let mut renderer = NullRenderer::new(arena.clone(), heap, Atlas::default());
+    let mut frame = Frame::new();
+    let palette = Palette::default();
+    renderer.render(&frame, &palette);
+    let leases: Vec<_> = (0..1024)
+        .map(|_| arena.upload(&[Instance::default()]))
+        .collect();
+    let (count, ()) = allocations(|| {
+        drop(leases);
+        for _ in 0..2 {
+            frame.begin(Size::new(1.0, 1.0), Scale(1.0), Rgba::TRANSPARENT);
+            renderer.render(&frame, &palette);
+        }
+    });
+    assert_eq!(count, 0);
+    assert_eq!(
+        arena.reclaim_stats().frame_reclaims,
+        ev_draw::arena::COLLECT_BATCH
+    );
+}
+
+#[test]
 fn a_scrolling_frame_allocates_nothing() {
     let (chunks, mut renderer, mut frame) = setup();
     build_frame(&mut frame, &mut renderer, &chunks, 0, 0); // warm-up

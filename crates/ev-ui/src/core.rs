@@ -459,6 +459,11 @@ impl Core {
         let Some(page) = pages[..next].last() else {
             return true;
         };
+        // discard removes blocks and floats and strips input flags even
+        // inside nested caches. a later sibling can still reuse its nodes.
+        if page.discarded && (start as usize) < self.prev.end(page.root as usize) {
+            return false;
+        }
         let first = page.blocks.partition_point(|block| block.node < start);
         let last = page.blocks.partition_point(|block| block.node < end);
         if first == last {

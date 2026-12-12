@@ -169,6 +169,69 @@ fn the_index_list_is_reused_for_slot_changes_only() {
 }
 
 #[test]
+fn a_clipped_scroll_across_blocks_matches_the_unsplit_scene() {
+    use ev_draw::image::{ImageDraw, ImageKey, ImageStore};
+
+    let Some(mut env) = env(4, 64) else {
+        return;
+    };
+    let store = ImageStore::new();
+    env.renderer.set_images(&store);
+    let key = ImageKey(1);
+    store.insert_rgba(key, 1, 1, vec![0, 255, 0, 255]).unwrap();
+    let image = quad(4.0, 0.0, 12.0, 36.0, GREEN);
+    let mid = quad(6.0, 0.0, 10.0, 36.0, YELLOW);
+    let over = quad(10.0, 0.0, 2.0, 36.0, BLACK);
+
+    // adjacent rows overlap by a pixel so reversing runs changes the image.
+    let back = (0..12u8).map(|i| {
+        quad(
+            0.0,
+            f32::from(i) * 3.0,
+            18.0,
+            4.0,
+            if i % 2 == 0 { RED } else { BLUE },
+        )
+    });
+    let fore = (0..12u8).map(|i| {
+        quad(
+            8.0,
+            f32::from(i) * 3.0,
+            6.0,
+            4.0,
+            if i % 2 == 0 { CYAN } else { MAGENTA },
+        )
+    });
+    let mut builder = ChunkBuilder::new();
+    back.clone().for_each(|row| builder.back(row));
+    builder.image(ImageDraw::new(image.rect(), key));
+    fore.clone().for_each(|row| builder.fore(row));
+    let chunk = builder.finish(Size::new(18.0, 36.0), &env.arena);
+    let scene = back.chain([image, mid]).chain(fore).chain([over]);
+    let palette = Palette::default();
+    for step in 0..=8u8 {
+        env.begin(18.0, 14.0, 1.0, WHITE);
+        let offset = Point::new(0.0, -f32::from(step) * 3.0);
+        let slot = Slot::new(offset, Rect::new(1.0, 1.0, 16.0, 12.0), 1.0);
+        let s = env.frame.slot(slot);
+        env.frame.draw(&chunk, s);
+        env.frame.mid(mid, s);
+        env.frame.over(over, s);
+        let (pixels, stats) = env.render(&palette);
+        assert_eq!(stats.index_list_reused, step > 0);
+        let expected = oracle(
+            scene.clone().map(|i| (i, slot)),
+            18,
+            14,
+            1.0,
+            WHITE,
+            &palette,
+        );
+        pixels.assert_same(&expected, "scroll through split sublayers");
+    }
+}
+
+#[test]
 fn an_empty_layer_draws_nothing_and_changes_nothing() {
     let Some(mut env) = env(1 << 12, 64) else {
         return;

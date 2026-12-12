@@ -482,6 +482,7 @@ fn arena_churn(run: &mut Run) {
     drop(doomed);
     let serial = arena.begin_frame();
     arena.collect(Completed::new(serial));
+    arena.wait_for_reclaims();
     let holes = arena.stats().free_ranges;
     let mut step = 0;
     let mut churn = || {

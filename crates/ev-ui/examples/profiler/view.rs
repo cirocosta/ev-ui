@@ -76,9 +76,21 @@ pub struct View {
     focus: Scope,
     baseline: Option<Summary>,
     stats: Summary,
+    summarized: Option<Range<usize>>,
+    last: Option<u64>,
+    peaks: Peaks,
     scratch: Vec<u64>,
     plot: Rect,
     targets: Vec<(Rect, Action)>,
+}
+
+// A paused plot needs only the index of the slowest frame per column.
+// Keep its vertical scale independent of a smaller selection.
+#[derive(Default)]
+struct Peaks {
+    window: Range<usize>,
+    indices: Vec<usize>,
+    max: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -102,11 +114,20 @@ impl View {
             focus: Scope::Frame,
             baseline: None,
             stats: Summary::default(),
+            summarized: None,
+            last: None,
+            peaks: Peaks::default(),
             scratch: Vec::with_capacity(capacity),
             plot: Rect::default(),
             targets: Vec::with_capacity(48),
         }
     }
+    pub fn freeze(&mut self, history: &History, baseline: Option<Summary>) {
+        self.live = false;
+        self.baseline = baseline;
+        self.action(history, Action::Reset);
+    }
+
     fn selected(&self) -> Range<usize> {
         self.selection
             .clone()
@@ -118,7 +139,17 @@ impl View {
         if self.live {
             self.window = len.saturating_sub(VISIBLE)..len;
         }
-        self.stats = Summary::of(history.samples.range(self.selected()), &mut self.scratch);
+        let last = history.samples.back().map(|s| s.number);
+        if self.live || self.last != last {
+            self.peaks.indices.clear();
+            self.summarized = None;
+            self.last = last;
+        }
+        let selected = self.selected();
+        if self.summarized.as_ref() != Some(&selected) {
+            self.stats = Summary::of(history.samples.range(selected.clone()), &mut self.scratch);
+            self.summarized = Some(selected);
+        }
     }
 
     fn action(&mut self, history: &History, action: Action) {
@@ -187,12 +218,49 @@ impl View {
         self.window.len().min(self.plot.w.max(1.) as usize)
     }
 
-    // the hover, click and bar use the same peak when zoomed out.
+    // Recompute only when the visible range, history or plot width changes.
+    // A live view has at most VISIBLE samples and typically one per bar.
+    fn prepare_plot(&mut self, history: &History) -> u64 {
+        let count = self.columns();
+        if !self.live && count < self.window.len() {
+            if self.peaks.window != self.window || self.peaks.indices.len() != count {
+                self.peaks.window = self.window.clone();
+                self.peaks.indices.clear();
+                self.peaks.max = 0;
+                for column in 0..count {
+                    let index = self.column_peak(history, column, count);
+                    self.peaks.max = self.peaks.max.max(history.samples[index].elapsed());
+                    self.peaks.indices.push(index);
+                }
+            }
+            return self.peaks.max;
+        }
+        if self.selection.is_none() {
+            self.stats.peak
+        } else {
+            history
+                .samples
+                .range(self.window.clone())
+                .map(crate::record::Sample::elapsed)
+                .max()
+                .unwrap_or(0)
+        }
+    }
+
+    // The hover, click and bar use the same peak when zoomed out. An
+    // input event can change the viewport before the next paint.
     fn peak_at(&self, history: &History, column: usize) -> usize {
         let count = self.columns();
         if count == self.window.len() {
             return self.window.start + column;
         }
+        if self.peaks.window == self.window && self.peaks.indices.len() == count {
+            return self.peaks.indices[column];
+        }
+        self.column_peak(history, column, count)
+    }
+
+    fn column_peak(&self, history: &History, column: usize, count: usize) -> usize {
         let start = self.window.start + column * self.window.len() / count;
         let end = self.window.start + (column + 1) * self.window.len() / count;
         (start..end)
@@ -475,7 +543,15 @@ impl View {
             area.y + 29.,
             Small,
             MUTED,
-            buffer.format(format_args!("{} frames", self.window.len())),
+            buffer.format(format_args!(
+                "{} {}",
+                self.window.len(),
+                if self.window.len() == 1 {
+                    "frame"
+                } else {
+                    "frames"
+                }
+            )),
         );
         let mut pos = area.max().x - 18.;
         for &phase in Scope::Frame.children().iter().rev() {
@@ -495,16 +571,7 @@ impl View {
             return;
         }
         let samples = &history.samples;
-        let peak = if self.selection.is_none() {
-            self.stats.peak
-        } else {
-            samples
-                .range(self.window.clone())
-                .map(crate::record::Sample::elapsed)
-                .max()
-                .unwrap_or(1)
-        }
-        .max(1);
+        let peak = self.prepare_plot(history).max(1);
         let limit = peak as f32 * 1.06;
         for i in 0..=4 {
             let t = i as f32 * 0.25;
@@ -517,7 +584,15 @@ impl View {
                 DIM,
                 buffer.format(format_args!("{:.0}", t * limit / 1000.)),
             );
-            let j = self.window.start + ((self.window.len() - 1) as f32 * t).round() as usize;
+        }
+        let last = self.window.len() - 1;
+        for i in 0..=last.min(4) {
+            let t = if last == 0 {
+                0.5
+            } else {
+                i as f32 / last.min(4) as f32
+            };
+            let j = self.window.start + (last as f32 * t).round() as usize;
             let tick = buffer.format(format_args!("#{}", samples[j].number));
             canvas.text(
                 plot.x + (plot.w - canvas.width(Small, tick)) * t,
@@ -803,6 +878,52 @@ mod tests {
     use crate::record::Sample;
     use ev_host::Pointer;
 
+    #[test]
+    fn paused_hover_scales_with_display_width() {
+        use std::hint::black_box;
+
+        let mut history = History::new(81_920);
+        for number in 1..=81_920 {
+            let mut sample = Sample {
+                number,
+                ..Sample::default()
+            };
+            sample.ns[Scope::Frame as usize] = (number * 2999) % 100_003;
+            history.push(sample);
+        }
+        let mut view = View::new(81_920);
+        view.live = false;
+        view.window = 0..history.samples.len();
+        view.plot = Rect::new(20., 0., 1200., 10.);
+        for selection in [None, Some(20_000..60_000)] {
+            view.selection = selection;
+            let mut hover = || {
+                view.update(black_box(&history));
+                black_box(view.stats.p95);
+                black_box(view.prepare_plot(&history));
+                for column in 0..view.columns() {
+                    black_box(view.peak_at(&history, column));
+                }
+            };
+            hover();
+            let (_, cost) = ev_gauge::measure(|| {
+                for _ in 0..32 {
+                    hover();
+                }
+            });
+            eprintln!(
+                "paused timeline ns={} instructions={} allocations={}",
+                cost.nanos / 32,
+                cost.instructions / 32,
+                cost.allocs
+            );
+            assert_eq!(cost.allocs, 0);
+            if !cfg!(debug_assertions) {
+                assert!(cost.instructions < 1_000_000 * 32);
+            }
+        }
+    }
+
     fn fixture() -> (View, History) {
         let mut history = History::new(8);
         for (i, value) in [1, 5, 3, 2, 7, 3, 4, 1].into_iter().enumerate() {
@@ -817,6 +938,34 @@ mod tests {
         view.update(&history);
         view.plot = Rect::new(10., 0., 2., 10.);
         (view, history)
+    }
+
+    #[test]
+    fn zoom_resize_and_ring_wrap_refresh_the_reduced_peaks() {
+        let (mut view, mut history) = fixture();
+        view.live = false;
+        view.selection = Some(1..2);
+        view.update(&history);
+        assert_eq!(view.stats.peak, 5);
+        assert_eq!(view.prepare_plot(&history), 7);
+        assert_eq!(view.peaks.indices, [1, 4]);
+        view.plot.w = 4.;
+        assert_eq!(view.prepare_plot(&history), 7);
+        assert_eq!(view.peaks.indices, [1, 2, 4, 6]);
+        view.viewport(8, 10., 0.5, 0.);
+        view.update(&history);
+        assert_eq!(view.prepare_plot(&history), 5);
+        view.plot.w = 2.;
+        assert_eq!(view.prepare_plot(&history), 5);
+        assert_eq!(view.peaks.indices, [1, 2]);
+        history.push(Sample {
+            number: 9,
+            ..Sample::default()
+        });
+        view.update(&history);
+        assert_eq!(view.prepare_plot(&history), 7);
+        assert_eq!(view.peaks.indices, [0, 3]);
+        assert_eq!(view.stats.worst, 5);
     }
 
     #[test]

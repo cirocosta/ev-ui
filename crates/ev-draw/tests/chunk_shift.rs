@@ -17,7 +17,7 @@ fn quad(y: f32) -> Instance {
 #[test]
 fn a_shift_moves_what_follows_and_resets_when_the_chunk_ends() {
     let heap = Arc::new(HeapBlocks::new());
-    let arena = Arena::new(heap.clone(), 1 << 10);
+    let arena = Arena::new(heap.clone(), 2);
     let mut builder = ChunkBuilder::new();
     builder.back(quad(0.0));
     builder.shift(16.0);
@@ -28,14 +28,15 @@ fn a_shift_moves_what_follows_and_resets_when_the_chunk_ends() {
     builder.fore(quad(8.0));
     builder.hit(Rect::new(0.0, 1.0, 5.0, 5.0), 7);
     let chunk = builder.finish(Size::new(40.0, 60.0), &arena);
-    let back: Vec<f32> = heap.read(chunk.back()).iter().map(|i| i.rect().y).collect();
+    let ys = |range| heap.read(range).into_iter().map(|i| i.rect().y);
+    let back: Vec<f32> = chunk.back_ranges().flat_map(ys).collect();
     assert_eq!(back, [0.0, 18.0, 22.0, 20.0]);
-    let fore: Vec<f32> = heap.read(chunk.fore()).iter().map(|i| i.rect().y).collect();
+    let fore: Vec<f32> = chunk.fore_ranges().flat_map(ys).collect();
     assert_eq!(fore, [24.0]);
     assert_eq!(chunk.hit(Point::new(2.0, 18.0)), Some(7));
     assert_eq!(chunk.hit(Point::new(2.0, 3.0)), None);
     // the next chunk is unshifted
     builder.back(quad(3.0));
     let next = builder.finish(Size::new(40.0, 20.0), &arena);
-    assert_eq!(heap.read(next.back())[0].rect().y, 3.0);
+    assert!(next.back_ranges().flat_map(ys).eq([3.0]));
 }
