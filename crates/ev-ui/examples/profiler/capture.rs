@@ -1,6 +1,9 @@
 //! run a workload once and return the imported recording and its saved path.
 
-use crate::{import::Recording, profile::Profile};
+use crate::{
+    import::Recording,
+    profile::{Kind, Profile, Track, Unit},
+};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::{
@@ -14,6 +17,24 @@ use std::{
 
 #[cfg(test)]
 mod tests;
+
+const PERF_EVENT: &str = "cpu-clock:u";
+
+pub fn compatible_baseline(track: &Track) -> bool {
+    if cfg!(target_os = "macos") {
+        track.kind == Kind::Points && track.unit == Unit::Time && track.perf_event.is_none()
+    } else {
+        cfg!(target_os = "linux") && perf_baseline(track)
+    }
+}
+
+fn perf_baseline(track: &Track) -> bool {
+    // leave the exact modifier check to the exported event when the
+    // baseline names the clock without any modifiers.
+    track.kind == Kind::Points
+        && track.unit == Unit::Samples
+        && matches!(track.perf_event.as_deref(), Some(PERF_EVENT | "cpu-clock"))
+}
 
 pub fn record(
     command: &[OsString],
@@ -170,7 +191,7 @@ fn perf_record(command: &[OsString], raw: &Path) -> Command {
     tool.args([
         "record",
         "-e",
-        "cpu-clock:u",
+        PERF_EVENT,
         "-F",
         "99",
         "--call-graph",

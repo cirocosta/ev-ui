@@ -35,6 +35,28 @@ fn compatible(a: &Track, b: &Track) -> bool {
     a.kind == b.kind && a.unit == b.unit && a.perf_event == b.perf_event
 }
 
+/// a recorder can check the measurements before it knows the thread names.
+pub fn baseline_candidates(
+    before: &Profile,
+    index: Option<usize>,
+    matches: impl Fn(&Track) -> bool,
+) -> Result<Vec<usize>, String> {
+    let count = before.tracks.len();
+    let indices = if let Some(i) = index {
+        if i >= count {
+            return Err(format!("--baseline-track must be in 1..={count}"));
+        }
+        i..i + 1
+    } else {
+        0..count
+    };
+    let candidates: Vec<_> = indices.filter(|&i| matches(&before.tracks[i])).collect();
+    if candidates.is_empty() {
+        return Err(MISMATCH.into());
+    }
+    Ok(candidates)
+}
+
 /// resolve a zero-based track index without guessing between compatible threads.
 pub fn baseline(
     after: &Track,
@@ -43,36 +65,17 @@ pub fn baseline(
     index: Option<usize>,
     requested: Option<Range<u64>>,
 ) -> Result<(usize, Range<u64>), String> {
-    let index = if let Some(i) = index {
-        let track = before
-            .tracks
-            .get(i)
-            .ok_or_else(|| format!("--baseline-track must be in 1..={}", before.tracks.len()))?;
-        if !compatible(track, after) {
-            return Err(MISMATCH.into());
-        }
+    let candidates = baseline_candidates(before, index, |t| compatible(t, after))?;
+    let index = if let &[i] = candidates.as_slice() {
         i
     } else {
-        let candidates: Vec<_> = before
-            .tracks
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| compatible(t, after))
-            .map(|(i, _)| i)
-            .collect();
-        match candidates.as_slice() {
-            [] => return Err(MISMATCH.into()),
-            &[i] => i,
-            indices => {
-                let mut named = indices
-                    .iter()
-                    .filter(|&&i| before.tracks[i].name == after.name);
-                let (Some(&i), None) = (named.next(), named.next()) else {
-                    return Err("multiple compatible tracks, select --baseline-track N".into());
-                };
-                i
-            }
-        }
+        let mut named = candidates
+            .into_iter()
+            .filter(|&i| before.tracks[i].name == after.name);
+        let (Some(i), None) = (named.next(), named.next()) else {
+            return Err("multiple compatible tracks, select --baseline-track N".into());
+        };
+        i
     };
     let explicit = requested.is_some();
     let window = before.window(&before.tracks[index], requested)?;

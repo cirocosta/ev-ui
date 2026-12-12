@@ -34,6 +34,22 @@ fn perf_fields_match_the_importer_instructions() {
 }
 
 #[test]
+fn perf_preflight_defers_only_the_missing_event_modifier() {
+    let prior = crate::import::stacks::perf(
+        "app 7/7 1.0: cpu-clock:u: 10 run (app)
+         app 7/7 1.0: cpu-clock: 10 run (app)
+         app 7/7 1.0: cpu-clock:k: 10 run (app)
+         app 7/7 1.0: cycles:u: 10 run (app)",
+    )
+    .unwrap();
+    let candidates = |index| crate::evidence::baseline_candidates(&prior, index, perf_baseline);
+    assert_eq!(candidates(None).unwrap(), [0, 1]);
+    assert!(candidates(Some(2)).is_err());
+    assert!(candidates(Some(3)).is_err());
+    assert!(crate::evidence::baseline(&prior.tracks[0], &(0..1), &prior, Some(1), None).is_err());
+}
+
+#[test]
 fn invalid_requests_fail_before_launching_a_command() {
     assert!(record(&[], None, None).is_err());
     assert!(record(&[OsString::new()], None, None).is_err());

@@ -26,8 +26,8 @@ pub fn run(input: Input, view: Inspection) -> Result<(), String> {
             output,
             seconds,
         } => {
-            if matches!(prior, Some(Recording::Frames(_))) {
-                return Err("cannot compare a stack profile with a frame log".into());
+            if let Some(prior) = &prior {
+                check_recording_baseline(prior, &view)?;
             }
             if let (Some(output), Some(dest)) = (&output, destination)
                 && capture::fresh_path(output)? == dest
@@ -48,6 +48,24 @@ pub fn run(input: Input, view: Inspection) -> Result<(), String> {
         }
         _ => Err("cannot compare a stack profile with a frame log".into()),
     }
+}
+
+fn check_recording_baseline(prior: &Recording, view: &Inspection) -> Result<(), String> {
+    let Recording::Stacks(profile) = prior else {
+        return Err("cannot compare a stack profile with a frame log".into());
+    };
+    let Mode::Report(report) = &view.mode else {
+        return Err("compare stack profiles with --report DIR --compare BEFORE".into());
+    };
+    let candidates = evidence::baseline_candidates(
+        profile,
+        report.baseline_track,
+        capture::compatible_baseline,
+    )?;
+    // all candidates share the same clock. the recorded thread name can
+    // disambiguate them later.
+    profile.window(&profile.tracks[candidates[0]], view.range.clone())?;
+    Ok(())
 }
 
 fn frames(trace: Trace, view: Inspection, prior: Option<&Trace>) -> Result<(), String> {
@@ -281,6 +299,86 @@ mod tests {
             ..Inspection::default()
         };
         assert!(run(input(), view).unwrap_err().contains("already exists"));
+    }
+
+    #[test]
+    fn recording_rejects_impossible_comparisons_before_launch() {
+        let dir = report("record-baseline").dir;
+        for (ext, data) in [
+            ("folded", "before;paint 8\n"),
+            ("perf", "worker 7/7 1.0: cycles:u: 10 run (worker)\n"),
+        ] {
+            let path = dir.with_extension(ext);
+            fs::File::create_new(&path)
+                .unwrap()
+                .write_all(data.as_bytes())
+                .unwrap();
+            let check = |index| {
+                let input = Input::Record {
+                    command: vec!["must-not-run".into()],
+                    // even a regression cannot start a recorder with this extension.
+                    output: Some(dir.with_extension("invalid")),
+                    seconds: None,
+                };
+                let view = Inspection {
+                    mode: Mode::Report(Report {
+                        dir: dir.clone(),
+                        baseline_track: index,
+                        alias: None,
+                    }),
+                    baseline: Some(path.clone()),
+                    ..Inspection::default()
+                };
+                run(input, view).unwrap_err()
+            };
+            let errors = [None, Some(0), Some(1)].map(check);
+            fs::remove_file(path).unwrap();
+            assert!(!dir.exists());
+            assert!(errors[0].contains("same track kind"), "{errors:?}");
+            assert!(errors[1].contains("same track kind"), "{errors:?}");
+            assert!(
+                errors[2].contains("--baseline-track must be in 1..=1"),
+                "{errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn recording_defers_thread_choice_but_checks_the_requested_track_and_clock() {
+        use crate::profile::{Builder, Kind, Unit};
+        let mut b = Builder::new("baseline");
+        let frame = b.symbol("run", "").unwrap();
+        let stack = b.stack(&[frame]).unwrap();
+        for name in ["ui", "worker"] {
+            let t = if cfg!(target_os = "macos") {
+                b.track(name, Kind::Points, Unit::Time)
+            } else {
+                b.perf_track(name, "cpu-clock:u")
+            }
+            .unwrap();
+            b.point(t, 0, 1, stack).unwrap();
+        }
+        let other = b.track("heap", Kind::Points, Unit::Bytes).unwrap();
+        b.point(other, 1, 1, stack).unwrap();
+        let prior = Recording::Stacks(b.finish().unwrap());
+        let check = |index, range| {
+            check_recording_baseline(
+                &prior,
+                &Inspection {
+                    mode: Mode::Report(Report {
+                        baseline_track: index,
+                        ..report("clock")
+                    }),
+                    range,
+                    ..Inspection::default()
+                },
+            )
+        };
+        assert!(check(None, None).is_ok());
+        assert!(check(Some(1), Some(0..3)).is_ok());
+        assert!(check(Some(2), None).is_err());
+        assert!(check(None, Some(2..3)).unwrap_err().contains("--range-ms"));
     }
 
     #[test]
