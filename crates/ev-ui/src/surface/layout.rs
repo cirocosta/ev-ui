@@ -660,13 +660,13 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             if y < start + self.index.row(&cursor).height {
                 return Some(Pick { cursor, top });
             }
-            // earlier rows end at or before this top in the index.
-            // only rounding the local coordinate and adding the origin
-            // can move one past it. allow half a step at each operation
-            // for each of the two tops. the leading edge is already kept.
+            // an earlier row can reach past this top after rounding.
+            // allow one step for the two indexed tops before subtracting
+            // a large scroll, then one each for projection and translation.
             let spacing = |v: f32| f64::from(v.next_up() - v);
             let local = window_y(0.0, top, scroll);
-            let margin = spacing(local) + spacing(start.abs().max(origin.abs()));
+            let margin =
+                (top.next_up() - top) + spacing(local) + spacing(start.abs().max(origin.abs()));
             if local <= 0.0 || f64::from(y) - f64::from(start) > margin {
                 return None;
             }
