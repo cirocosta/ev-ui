@@ -139,16 +139,11 @@ fn run_all(selected: &[&Case], baseline: &Baseline, opts: &args::Options, env: E
     };
     for case in selected {
         match runner::run_case(case, opts.rounds) {
-            Ok(runner::Measured {
-                stats,
-                allocating,
-                timed,
-            }) => {
+            Ok(runner::Measured { stats, allocating }) => {
                 let declared = compare::Declared {
                     zero_alloc: case.zero_alloc,
                     report_only: case.report_only,
                     allocating,
-                    timed,
                 };
                 let base = baseline.cases.get(case.name);
                 let budget_ns = u64::try_from(case.budget.as_nanos()).unwrap_or(u64::MAX);

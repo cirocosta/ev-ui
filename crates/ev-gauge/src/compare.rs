@@ -9,9 +9,10 @@ const SLOWER_PERCENT: u64 = 30;
 const SLOWER_FLOOR_NS: u64 = 20_000;
 /// A max this many times the baseline max ...
 const MAX_FACTOR: u64 = 2;
-/// ... and this much over it, needs at least this many samples to count.
+/// ... and this much over it.
 const MAX_FLOOR_NS: u64 = 1_000_000;
-const MAX_MIN_SAMPLES: u64 = 20;
+/// minimum timed population for both MAX and TAIL.
+const TAIL_MIN_SAMPLES: u64 = 20;
 /// A pooled p99 over this many times the budget is a recurring hitch
 /// the p95 does not show.
 const TAIL_FACTOR: u64 = 4;
@@ -88,10 +89,8 @@ pub(crate) struct Outcome {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Declared {
     pub zero_alloc: bool,
-    /// Timed samples with a non-zero allocation count ...
+    /// timed samples with a non-zero allocation count.
     pub allocating: u64,
-    /// ... out of this many timed samples.
-    pub timed: u64,
     /// Nothing is checked: see `Case::report_only`.
     pub report_only: bool,
 }
@@ -139,13 +138,14 @@ pub(crate) fn compare(
     } else {
         &mut out.failures
     };
+    let enough_samples = stats.pooled_samples >= TAIL_MIN_SAMPLES;
     if let Some(base) = base {
         if stats.p95_ns * 100 > base.p95_ns * (100 + SLOWER_PERCENT)
             && stats.p95_ns > base.p95_ns + SLOWER_FLOOR_NS
         {
             timing.push(Finding::Slower);
         }
-        if stats.samples >= MAX_MIN_SAMPLES
+        if enough_samples
             && stats.max_ns > base.max_ns * MAX_FACTOR
             && stats.max_ns > base.max_ns + MAX_FLOOR_NS
         {
@@ -153,7 +153,7 @@ pub(crate) fn compare(
         }
     }
     // the budget is for p95; the tail may be 4 times it.
-    if stats.samples >= MAX_MIN_SAMPLES && stats.p99_ns > budget_ns.saturating_mul(TAIL_FACTOR) {
+    if enough_samples && stats.p99_ns > budget_ns.saturating_mul(TAIL_FACTOR) {
         timing.push(Finding::Tail);
     }
     if stats.p95_ns > budget_ns {
@@ -163,7 +163,7 @@ pub(crate) fn compare(
         out.failures.push(Finding::ZeroAlloc);
         out.detail = Some(format!(
             "zero_alloc: {} of {} samples allocated, max {}",
-            declared.allocating, declared.timed, stats.allocs_max
+            declared.allocating, stats.pooled_samples, stats.allocs_max
         ));
     }
     if let Some(base) = base {
@@ -214,6 +214,7 @@ mod tests {
             p99_ns: 250_000,
             max_ns: 300_000,
             samples: 100,
+            pooled_samples: 300,
             over_8ms: 0,
             over_16ms: 0,
             allocs: 100,
@@ -253,7 +254,6 @@ mod tests {
             report_only: true,
             zero_alloc: true,
             allocating: 1,
-            timed: 1,
         };
         for base in [Some(&base), None] {
             let out = compare(&now, base, BUDGET, declared, CALM);
@@ -286,6 +286,53 @@ mod tests {
         assert!(!compare(&now, Some(&base), BUDGET, Declared::default(), CALM).failed());
     }
 
+    fn hitch_run(sizes: &[usize], env: Env) -> Outcome {
+        use crate::stats::{Round, Sample, summarize};
+
+        let clean = Sample {
+            nanos: 100_000,
+            ..Sample::default()
+        };
+        let mut rounds: Vec<_> = sizes
+            .iter()
+            .map(|&size| Round {
+                samples: vec![clean; size],
+                ..Round::default()
+            })
+            .collect();
+        // leave the first round clean and inject one 20 ms hitch per later round.
+        for round in &mut rounds[1..] {
+            round.samples[0].nanos = 20_000_000;
+        }
+        let mut base = summarize(&rounds[..1]).unwrap();
+        base.pooled_samples = 0; // a legacy baseline still supplies a usable max.
+        let now = summarize(&rounds).unwrap();
+        assert_eq!(now.samples, sizes[0] as u64);
+        assert_eq!(now.pooled_samples, sizes.iter().sum::<usize>() as u64);
+        assert_eq!(now.p95_ns, 100_000);
+        assert_eq!(now.p99_ns, 20_000_000);
+        assert_eq!(now.max_ns, 20_000_000);
+        assert_eq!(now.over_8ms, sizes.len() as u64 - 1);
+        assert_eq!(now.over_16ms, sizes.len() as u64 - 1);
+        compare(&now, Some(&base), 200_000, Declared::default(), env)
+    }
+
+    #[test]
+    fn a_short_clean_round_cannot_hide_pooled_hitches() {
+        assert_eq!(hitch_run(&[19; 5], CALM).word(), "MAX,TAIL");
+        let mut loaded = CALM;
+        loaded.loaded = true;
+        let busy = hitch_run(&[19; 5], loaded);
+        assert!(!busy.failed());
+        assert_eq!(busy.word(), "warn:max,warn:tail");
+    }
+
+    #[test]
+    fn max_and_tail_need_twenty_pooled_samples() {
+        assert_eq!(hitch_run(&[9, 10], CALM).word(), "ok");
+        assert_eq!(hitch_run(&[9, 11], CALM).word(), "MAX,TAIL");
+    }
+
     #[test]
     fn max_needs_samples_factor_and_floor() {
         assert_eq!(run(|s| s.max_ns = 2_000_000, CALM).word(), "MAX");
@@ -295,6 +342,7 @@ mod tests {
                 |s| {
                     s.max_ns = 2_000_000;
                     s.samples = 19;
+                    s.pooled_samples = 19;
                 },
                 CALM
             )
@@ -324,6 +372,7 @@ mod tests {
         assert!(!compare(&now, None, 1_000_000, Declared::default(), CALM).failed());
         now.p99_ns = 9_000_000;
         now.samples = 19;
+        now.pooled_samples = 19;
         assert!(!compare(&now, None, 1_000_000, Declared::default(), CALM).failed());
     }
 
@@ -397,7 +446,6 @@ mod tests {
         let declared = Declared {
             zero_alloc: true,
             allocating: 1,
-            timed: 300,
             ..Declared::default()
         };
         let base = quiet_base();

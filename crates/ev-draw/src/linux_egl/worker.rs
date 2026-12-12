@@ -24,6 +24,7 @@ struct Packet {
     serial: u64,
     configure: Configure,
     report: Option<Result<SubmissionReport, String>>,
+    deferred_at: Option<u64>,
 }
 
 /// GL completion and resource retirement, not display presentation.
@@ -68,6 +69,9 @@ pub struct GraphicsWorker {
     thread: Option<JoinHandle<()>>,
     free: [Option<Box<Packet>>; SLOTS],
     window: Sdl,
+    images: ImageStore,
+    newest: u64,
+    deferred_at: Option<u64>,
 }
 
 pub struct GraphicsConfig {
@@ -123,6 +127,7 @@ impl GraphicsWorker {
             unsafe { Sdl::new_x11_checkout(pixel_size.0, pixel_size.1, title)? };
         let published = surface.clone();
         let graphics_arena = arena.clone();
+        let image_store = images.clone();
         let (tx, incoming) = mpsc::sync_channel::<Box<Packet>>(SLOTS);
         let (outgoing, rx) = mpsc::sync_channel(SLOTS);
         let (boot, checked) = mpsc::sync_channel(1);
@@ -149,7 +154,7 @@ impl GraphicsWorker {
                 while let Ok(mut packet) = incoming.recv() {
                     #[cfg(test)]
                     before_draw();
-                    let result = draw(&mut renderer, &published, &packet);
+                    let result = draw(&mut renderer, &published, &mut packet);
                     let failed = result.is_err();
                     packet.report = Some(result);
                     // Only two packets exist; there is room to return this one.
@@ -171,6 +176,9 @@ impl GraphicsWorker {
                 rx,
                 thread: Some(thread),
                 window,
+                images: image_store,
+                newest: 0,
+                deferred_at: None,
                 free: std::array::from_fn(|_| Some(Box::default())),
             }),
             result => {
@@ -235,7 +243,17 @@ impl GraphicsWorker {
             .expect("worker is open")
             .try_send(packet)
             .map_err(|_| "graphics worker unavailable".to_owned())?;
+        self.newest = serial;
+        self.deferred_at = None;
         Ok(Some(serial))
+    }
+
+    /// after reaping, check whether the newest scene needs a redraw for
+    /// a visible image refused a slot. a packet completion alone need
+    /// not cause another frame while the queue remains full.
+    pub fn images_need_retry(&self) -> bool {
+        self.deferred_at
+            .is_some_and(|epoch| self.images.capacity_epoch() != epoch)
     }
 
     /// Returns an available report and its packet to the free pool.
@@ -249,6 +267,11 @@ impl GraphicsWorker {
 
     fn reclaim(&mut self, mut packet: Box<Packet>) -> Result<SubmissionReport, String> {
         let report = packet.report.take().expect("completed packet");
+        if let Ok(done) = &report
+            && done.serial == self.newest
+        {
+            self.deferred_at = packet.deferred_at.take();
+        }
         *self
             .free
             .iter_mut()
@@ -261,8 +284,9 @@ impl GraphicsWorker {
 fn draw(
     renderer: &mut RetainedGl,
     surface: &Surface,
-    packet: &Packet,
+    packet: &mut Packet,
 ) -> Result<SubmissionReport, String> {
+    packet.deferred_at = None;
     let mut report = SubmissionReport::for_packet(packet);
     if surface.current() != packet.configure {
         renderer.discard_reserved(packet.serial);
@@ -292,6 +316,7 @@ fn draw(
         return Ok(report);
     }
     report.image_upload_pending = outcome.image_upload_pending;
+    packet.deferred_at = outcome.deferred_at;
     #[cfg(test)]
     if !report.image_upload_pending {
         #[allow(clippy::cast_sign_loss)] // the drawable dimensions are positive
@@ -389,7 +414,7 @@ mod tests {
             color(0x1100_00ff).into(),
         ));
         let chunk = chunk.finish(size, &arena);
-        let queued_range = chunk.back();
+        let queued_range = chunk.back_ranges().next().unwrap();
         f.draw(&chunk, slot);
         let first = worker.try_submit(&f, &p);
         entered.recv_timeout(Duration::from_secs(2)).unwrap();

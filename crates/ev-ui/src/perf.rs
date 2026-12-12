@@ -35,6 +35,7 @@ pub const CASES: &[Case] = &[
     Case::new("ui.frame.resize", 150, frame_resize),
     Case::new("ui.frame.big", 300, frame_big).zero_alloc(),
     Case::new("ui.frame.big_cached", 30, frame_big_cached).zero_alloc(),
+    Case::new("ui.frame.rows_cached", 60, frame_rows_cached).zero_alloc(),
     Case::new("ui.layout", 30, layout_only).zero_alloc(),
     Case::new("ui.field.steady", 20, field::steady).zero_alloc(),
     Case::new("ui.field.caret", 20, field::caret),
@@ -66,6 +67,13 @@ fn text(size: f32) -> TextStyle {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cache {
+    Off,
+    Panels,
+    Rows,
+}
+
 /// A title bar with 12 tabs, a sidebar of list items with two labels each,
 /// a paragraph that wraps, a status bar, and one open menu of 10 items:
 /// about 300 nodes for 40 items.
@@ -76,17 +84,20 @@ struct Chrome {
     menu: Vec<String>,
     status: String,
     paragraph: String,
-    /// Wrap the stable panels in `Ui::cached`.
-    cached: bool,
+    cache: Cache,
     /// The key of the status bar: bumped when its text changes.
     status_rev: u64,
+    #[cfg(test)]
+    activated: Option<Id>,
 }
 
 impl Chrome {
-    fn new(items: usize, cached: bool) -> Self {
+    fn new(items: usize, cache: Cache) -> Self {
         Self {
-            cached,
+            cache,
             status_rev: 0,
+            #[cfg(test)]
+            activated: None,
             tabs: (0..12).map(|i| format!("Session {i}")).collect(),
             titles: (0..items).map(|i| format!("Refactor module {i}")).collect(),
             subtitles: (0..items).map(|i| format!("claude  {i}m ago")).collect(),
@@ -139,23 +150,31 @@ impl Chrome {
             .fill(Paint::indexed(1));
         ui.scroll(Id::new("sidebar"), &sidebar, |ui| {
             for i in 0..self.titles.len() {
-                let item = Style::row()
-                    .size(Sizing::GROW, Sizing::Fixed(44.0))
-                    .pad(4.0)
-                    .gap(8.0);
-                let id = Id::new("item").with(i as u64);
-                ui.clickable(id, Role::ListItem, &self.titles[i], &item, |ui, _| {
-                    let avatar = Style::row()
-                        .size(Sizing::Fixed(32.0), Sizing::Fixed(32.0))
-                        .fill(Paint::indexed(2))
-                        .radius(16.0);
-                    ui.container(Id::new("avatar"), &avatar, |_| {});
-                    ui.container(Id::new("text"), &Style::column(), |ui| {
-                        ui.label(Id::new("title"), &self.titles[i], &text(13.0), false);
-                        ui.label(Id::new("sub"), &self.subtitles[i], &text(11.0), false);
-                    });
-                });
+                if self.cache == Cache::Rows {
+                    ui.cached(Id::new("row").with(i as u64), 0, |ui| self.item(ui, i));
+                } else {
+                    self.item(ui, i);
+                }
             }
+        });
+    }
+
+    fn item(&self, ui: &mut Ui, i: usize) {
+        let item = Style::row()
+            .size(Sizing::GROW, Sizing::Fixed(44.0))
+            .pad(4.0)
+            .gap(8.0);
+        let id = Id::new("item").with(i as u64);
+        ui.clickable(id, Role::ListItem, &self.titles[i], &item, |ui, _| {
+            let avatar = Style::row()
+                .size(Sizing::Fixed(32.0), Sizing::Fixed(32.0))
+                .fill(Paint::indexed(2))
+                .radius(16.0);
+            ui.container(Id::new("avatar"), &avatar, |_| {});
+            ui.container(Id::new("text"), &Style::column(), |ui| {
+                ui.label(Id::new("title"), &self.titles[i], &text(13.0), false);
+                ui.label(Id::new("sub"), &self.subtitles[i], &text(11.0), false);
+            });
         });
     }
 
@@ -173,15 +192,21 @@ impl Chrome {
 
 impl App for Chrome {
     fn build(&mut self, ui: &mut Ui) {
-        // with `cached`, the stable panels are copied while their key (a
+        #[cfg(test)]
+        if let Some(id) = ui.focused()
+            && ui.last_click_order(id).is_some()
+        {
+            self.activated = Some(id);
+        }
+        // with caching, the stable panels are copied while their key (a
         // revision number the owner bumps when their data changes) holds
-        if self.cached {
-            ui.cached(Id::new("tabs"), 0, |ui| self.tab_bar(ui));
-        } else {
+        if self.cache == Cache::Off {
             self.tab_bar(ui);
+        } else {
+            ui.cached(Id::new("tabs"), 0, |ui| self.tab_bar(ui));
         }
         ui.container(Id::new("middle"), &Style::row().grow(), |ui| {
-            if self.cached {
+            if self.cache == Cache::Panels {
                 ui.cached(Id::new("side"), 0, |ui| self.sidebar(ui));
             } else {
                 self.sidebar(ui);
@@ -191,10 +216,10 @@ impl App for Chrome {
                 ui.reserve(Id::new("surface"), Role::List, Sizing::GROW, Sizing::GROW);
             });
         });
-        if self.cached {
-            ui.cached(Id::new("bar"), self.status_rev, |ui| self.status_bar(ui));
-        } else {
+        if self.cache == Cache::Off {
             self.status_bar(ui);
+        } else {
+            ui.cached(Id::new("bar"), self.status_rev, |ui| self.status_bar(ui));
         }
         let menu = Style::column().fill(Paint::indexed(2)).pad(4.0).radius(6.0);
         ui.floating(
@@ -217,7 +242,7 @@ impl App for Chrome {
 
 type Bench = Script<Driver<Chrome, NullPresenter>>;
 
-fn bench(items: usize, cached: bool) -> (Bench, WindowId) {
+fn bench(items: usize, cache: Cache) -> (Bench, WindowId) {
     let heap = Arc::new(HeapBlocks::new());
     let arena = Arena::new(heap.clone(), 1 << 16);
     let atlas = Atlas::default();
@@ -229,7 +254,7 @@ fn bench(items: usize, cached: bool) -> (Bench, WindowId) {
         ..WindowOptions::default()
     };
     let driver = Driver::new(
-        Chrome::new(items, cached),
+        Chrome::new(items, cache),
         NullPresenter(renderer),
         shaper,
         atlas,
@@ -313,7 +338,7 @@ impl Phases {
 }
 
 fn frame_steady(run: &mut Run) {
-    let (mut script, window) = bench(40, false);
+    let (mut script, window) = bench(40, Cache::Off);
     warm(&mut script, window, |s, w, _| nudge(s, w));
     let mut phases = Phases::default();
     for _ in 0..SAMPLES {
@@ -325,20 +350,19 @@ fn frame_steady(run: &mut Run) {
 }
 
 fn frame_cached(run: &mut Run) {
-    let (mut script, window) = bench(40, true);
-    warm(&mut script, window, |s, w, _| nudge(s, w));
-    let mut phases = Phases::default();
-    for _ in 0..SAMPLES {
-        run.sample(|| nudge(&mut script, window));
-        phases.add(&script);
-    }
-    phases.note(run);
-    run.note("nodes", f64::from(script.handler().stats().nodes));
-    run.note("cached", f64::from(script.handler().stats().nodes_cached));
+    cached_frame(run, 40, Cache::Panels);
 }
 
 fn frame_big_cached(run: &mut Run) {
-    let (mut script, window) = bench(600, true);
+    cached_frame(run, 600, Cache::Panels);
+}
+
+fn frame_rows_cached(run: &mut Run) {
+    cached_frame(run, 600, Cache::Rows);
+}
+
+fn cached_frame(run: &mut Run, items: usize, cache: Cache) {
+    let (mut script, window) = bench(items, cache);
     warm(&mut script, window, |s, w, _| nudge(s, w));
     let mut phases = Phases::default();
     for _ in 0..SAMPLES {
@@ -358,7 +382,7 @@ fn hover_step(script: &mut Bench, window: WindowId, n: usize) {
 }
 
 fn frame_hover(run: &mut Run) {
-    let (mut script, window) = bench(40, false);
+    let (mut script, window) = bench(40, Cache::Off);
     warm(&mut script, window, hover_step);
     let mut phases = Phases::default();
     for n in 0..SAMPLES {
@@ -374,7 +398,7 @@ fn text_step(script: &mut Bench, window: WindowId, n: usize) {
 }
 
 fn frame_text(run: &mut Run) {
-    let (mut script, window) = bench(40, false);
+    let (mut script, window) = bench(40, Cache::Off);
     warm(&mut script, window, text_step);
     let mut phases = Phases::default();
     for n in 0..SAMPLES {
@@ -390,7 +414,7 @@ fn resize_step(script: &mut Bench, window: WindowId, n: usize) {
 }
 
 fn frame_resize(run: &mut Run) {
-    let (mut script, window) = bench(40, false);
+    let (mut script, window) = bench(40, Cache::Off);
     warm(&mut script, window, resize_step);
     let mut phases = Phases::default();
     for n in 0..SAMPLES {
@@ -402,7 +426,7 @@ fn frame_resize(run: &mut Run) {
 
 fn frame_big(run: &mut Run) {
     // 600 items of 5 nodes each: about 3,000 nodes
-    let (mut script, window) = bench(600, false);
+    let (mut script, window) = bench(600, Cache::Off);
     warm(&mut script, window, |s, w, _| nudge(s, w));
     let mut phases = Phases::default();
     for _ in 0..SAMPLES {
@@ -417,7 +441,7 @@ fn layout_only(run: &mut Run) {
     let shaper = FixedShaper;
     let mut core = Core::new(Theme::dark(&shaper));
     let size = Size::new(WIDTH, HEIGHT);
-    let mut app = Chrome::new(40, false);
+    let mut app = Chrome::new(40, Cache::Off);
     core.begin(size, Scale(2.0), ev_host::Time::from_nanos(0), WindowId(1));
     {
         let mut ui = Ui {
@@ -439,4 +463,62 @@ fn layout_only(run: &mut Run) {
         run.sample(|| layout::run(&mut core.table, &mut frozen, &mut core.texts, env, &prev));
     }
     run.note("nodes", core.table.len() as f64);
+}
+
+#[test]
+fn large_sidebar_scrolls_to_the_last_item() {
+    use ev_draw::geom::Rect;
+    use ev_host::{Button, Scroll, ScrollUnit};
+
+    let (mut script, window) = bench(3000, Cache::Off);
+    let last = script
+        .handler()
+        .geometry()
+        .iter()
+        .find(|n| n.role() == Role::ListItem && n.label() == "Refactor module 2999")
+        .unwrap();
+    assert!(last.rect().intersect(last.clip()).is_empty());
+    let id = last.id();
+    let scroll =
+        Scroll::new((0.0, -last.rect().y), ScrollUnit::Pixels).with_position((100.0, 100.0));
+    script.send(window, Event::Scroll(scroll));
+    assert!(script.frame(window));
+    let driver = script.handler();
+    assert_eq!(driver.stats().layers_rebuilt, 0);
+    assert!(driver.stats().render.index_list_reused);
+
+    // geometry alone would miss a truncated foreground list. check every
+    // non-space glyph from the last title and subtitle in the clipped slot.
+    let row = driver.geometry().get(id).unwrap();
+    assert_eq!(row.rect().intersect(row.clip()), row.rect());
+    let glyphs = driver
+        .presenter()
+        .0
+        .resolved()
+        .filter(|(instance, slot)| {
+            let [x, y, w, h] = slot.clip;
+            let rect = instance.rect().translate(slot.offset[0], slot.offset[1]);
+            instance.glyph_slot().is_some()
+                && !rect
+                    .intersect(row.rect())
+                    .intersect(Rect::new(x, y, w, h))
+                    .is_empty()
+        })
+        .count();
+    let expected = [row.label(), driver.app().subtitles.last().unwrap()]
+        .into_iter()
+        .flat_map(str::chars)
+        .filter(|c| !c.is_whitespace())
+        .count();
+    assert_eq!(glyphs, expected);
+
+    let point = (100.0, row.rect().y + 20.0);
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        let p = Pointer::new(kind, point)
+            .with_button(Button::Left)
+            .with_clicks(1);
+        script.send(window, Event::Pointer(p));
+    }
+    assert!(script.frame(window));
+    assert_eq!(script.handler().app().activated, Some(id));
 }

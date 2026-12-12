@@ -78,8 +78,8 @@ fn build(
     );
     let chunk = builder.finish(Size::new(400.0, 100.0), &arena);
     Built {
-        back: heap.read(chunk.back()),
-        fore: heap.read(chunk.fore()),
+        back: chunk.back_ranges().flat_map(|r| heap.read(r)).collect(),
+        fore: chunk.fore_ranges().flat_map(|r| heap.read(r)).collect(),
         lines,
     }
 }
@@ -351,9 +351,19 @@ fn painting_line_slices_keeps_positions_and_decorations_without_retaining_text()
         let part = builder.finish(lines.size, &arena);
         assert!(part.texts().is_empty());
         assert_eq!(part.atlas_epoch(), full.atlas_epoch());
-        back.extend(heap.read(part.back()));
-        fore.extend(heap.read(part.fore()));
+        back.extend(part.back_ranges().flat_map(|r| heap.read(r)));
+        fore.extend(part.fore_ranges().flat_map(|r| heap.read(r)));
     }
-    assert_eq!(back, heap.read(full.back()));
-    assert_eq!(fore, heap.read(full.fore()));
+    assert_eq!(
+        back,
+        full.back_ranges()
+            .flat_map(|r| heap.read(r))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        fore,
+        full.fore_ranges()
+            .flat_map(|r| heap.read(r))
+            .collect::<Vec<_>>()
+    );
 }

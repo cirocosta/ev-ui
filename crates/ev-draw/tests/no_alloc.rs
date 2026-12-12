@@ -94,6 +94,31 @@ fn a_steady_frame_allocates_nothing() {
 }
 
 #[test]
+fn publishing_a_release_burst_allocates_nothing_on_the_frame_thread() {
+    let heap = Arc::new(HeapBlocks::new());
+    let arena = Arena::new(heap.clone(), 1024);
+    let mut renderer = NullRenderer::new(arena.clone(), heap, Atlas::default());
+    let mut frame = Frame::new();
+    let palette = Palette::default();
+    renderer.render(&frame, &palette);
+    let leases: Vec<_> = (0..1024)
+        .map(|_| arena.upload(&[Instance::default()]))
+        .collect();
+    let (count, ()) = allocations(|| {
+        drop(leases);
+        for _ in 0..2 {
+            frame.begin(Size::new(1.0, 1.0), Scale(1.0), Rgba::TRANSPARENT);
+            renderer.render(&frame, &palette);
+        }
+    });
+    assert_eq!(count, 0);
+    assert_eq!(
+        arena.reclaim_stats().frame_reclaims,
+        ev_draw::arena::COLLECT_BATCH
+    );
+}
+
+#[test]
 fn a_scrolling_frame_allocates_nothing() {
     let (chunks, mut renderer, mut frame) = setup();
     build_frame(&mut frame, &mut renderer, &chunks, 0, 0); // warm-up
@@ -104,6 +129,19 @@ fn a_scrolling_frame_allocates_nothing() {
         }
     });
     assert_eq!(count, 0, "visible set shifts by 3 chunks per frame");
+}
+
+#[test]
+fn repeated_demand_for_a_resident_image_allocates_nothing() {
+    let store = ImageStore::new();
+    let key = ImageKey(1);
+    store.insert_rgba(key, 1, 1, vec![255; 4]).unwrap();
+    let (count, ()) = allocations(|| {
+        for _ in 0..1_000 {
+            store.demand(key);
+        }
+    });
+    assert_eq!(count, 0);
 }
 
 #[test]

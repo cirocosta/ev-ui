@@ -389,11 +389,13 @@ fn eviction_under_a_tiny_budget_then_redraw_loads_it_again() {
         let slot = env.slot(0.0, 0.0);
         env.frame.draw(chunk, slot);
         env.render_into(&mut target, &Palette::default());
+        assert!(store.wait_idle(WAIT));
     }
     for _ in 0..3 {
         env.begin(16.0, 16.0, 1.0, WHITE);
         env.render_into(&mut target, &Palette::default());
     }
+    assert!(store.wait_idle(WAIT));
     let s = store.stats();
     assert!(s.texture_bytes <= 1024 && s.evictions >= 2, "{s:?}");
     let loads = s.loads;

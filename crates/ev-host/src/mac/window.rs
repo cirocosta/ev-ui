@@ -75,8 +75,7 @@ pub(super) struct WindowShared {
     pub(super) secure: super::secure::Secure,
     /// The screen reader's elements under the content view, built from
     /// the last `set_semantics`; `None` leaves the view a bare group.
-    pub(super) elements:
-        RefCell<Option<Retained<objc2_foundation::NSArray<objc2::runtime::AnyObject>>>>,
+    pub(super) elements: RefCell<Option<Rc<super::semantics::Elements>>>,
 }
 
 impl WindowShared {
@@ -307,6 +306,13 @@ pub struct MacWindow {
     _delegate: Retained<WindowDelegate>,
 }
 
+impl Drop for MacWindow {
+    fn drop(&mut self) {
+        // a retained view can outlive the window or even the host loop.
+        self.shared.elements.take();
+    }
+}
+
 impl MacWindow {
     pub(super) fn open(mtm: MainThreadMarker, id: WindowId, options: &WindowOptions) -> Self {
         let layer = CAMetalLayer::new();
@@ -527,7 +533,7 @@ impl Window for MacWindow {
     }
 
     fn set_semantics(&mut self, semantics: Option<std::sync::Arc<crate::Semantics>>) {
-        super::semantics::update(&self.view, &self.shared, semantics.as_deref());
+        super::semantics::update(&self.view, &self.shared, semantics.as_ref());
     }
 
     fn is_focused(&self) -> bool {
