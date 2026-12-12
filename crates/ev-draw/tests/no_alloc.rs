@@ -307,6 +307,68 @@ fn chunk_builder_reuse_allocates_only_the_boxed_slices() {
 }
 
 #[test]
+fn rebuilding_a_text_chunk_allocates_nothing_after_the_first_frame() {
+    let heap = Arc::new(HeapBlocks::new());
+    let arena = Arena::new(heap.clone(), 1 << 12);
+    let atlas = Atlas::default();
+    let mut renderer = NullRenderer::new(arena.clone(), heap, atlas.clone());
+    let mut frame = Frame::new();
+    let size = Size::new(300.0, 240.0);
+    // prime the arena for the current upload and two frames in flight.
+    // the builder, its chunk and the glyph atlas are still cold.
+    drop([(); 3].map(|()| arena.upload(&[Instance::default()])));
+    for _ in 0..2 {
+        renderer.render(&frame, &Palette::default());
+    }
+    let (shaped, _) = sample_text();
+    let mut lines = Lines::default();
+    shaped.wrap(Some(size.w), &mut lines);
+    let lines = Arc::new(lines);
+    let mut builder = ChunkBuilder::new();
+    let place = |builder: &mut ChunkBuilder, y| {
+        builder.text(
+            Point::new(0.0, y),
+            &shaped,
+            &lines,
+            &FixedShaper,
+            &atlas,
+            Scale(2.0),
+        );
+    };
+    let mut draw = |chunk: &Chunk| {
+        frame.begin(size, Scale(2.0), Rgba::TRANSPARENT);
+        let slot = frame.slot(Slot::default());
+        frame.draw(chunk, slot);
+        let stats = renderer.render(&frame, &Palette::default());
+        assert_eq!(stats.instances, chunk.instance_count());
+    };
+    place(&mut builder, 0.0);
+    builder.select_last_text(17);
+    let mut chunk = builder.finish(size, &arena);
+    assert!(chunk.atlas_slot_limit() > 0);
+    draw(&chunk);
+    for tick in 1..=32u8 {
+        let y = f32::from(tick);
+        let (count, rebuilt) = allocations(|| {
+            place(&mut builder, y);
+            let next = builder.finish_reusing(size, &arena, Some(chunk));
+            draw(&next);
+            next
+        });
+        chunk = rebuilt;
+        assert_eq!(chunk.texts()[0].origin, Point::new(0.0, y));
+        assert_eq!(chunk.texts()[0].selection_start, None);
+        assert_eq!(count, 0, "rebuild {tick}");
+    }
+    let empty = builder.finish_reusing(size, &arena, Some(chunk));
+    assert_eq!(empty.texts().len(), 0);
+    assert_eq!(empty.atlas_epoch(), None);
+    assert_eq!(empty.atlas_slot_limit(), 0);
+    assert_eq!(Arc::strong_count(&shaped), 1);
+    assert_eq!(Arc::strong_count(&lines), 1);
+}
+
+#[test]
 fn a_wrap_of_short_lines_keeps_no_position_table() {
     use ev_draw::text::IndexedLines;
 

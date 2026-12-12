@@ -5,9 +5,10 @@
 //! Dropping a chunk releases its ranges; the arena frees them once the
 //! frames that could still read them are done.
 //!
-//! Reuse one [`ChunkBuilder`] per prepare thread. `finish` keeps each
-//! sublayer's lease inline unless the instances exceed a block. In that
-//! case the chunk owns a boxed slice of leases in paint order.
+//! reuse one [`ChunkBuilder`] per prepare thread. each sublayer's lease
+//! stays inline unless the instances exceed a block. in that case the
+//! chunk owns a boxed slice of leases in paint order. when replacing a
+//! chunk, [`ChunkBuilder::finish_reusing`] can reuse its boxes.
 //!
 //! Staleness: glyph and image instances name atlas slots, and an atlas that
 //! runs out of pages starts a new epoch (see `crate::atlas`), after which
@@ -99,6 +100,18 @@ impl ImageContent {
     }
 }
 
+// exact lengths keep retained chunks compact. move non-copy entries such
+// as text layouts and registrations without cloning or keeping old owners.
+fn refill<T>(old: Option<&mut Box<[T]>>, items: impl ExactSizeIterator<Item = T>) -> Box<[T]> {
+    let Some(storage) = old.filter(|s| s.len() == items.len()) else {
+        return items.collect();
+    };
+    for (slot, value) in storage.iter_mut().zip(items) {
+        *slot = value;
+    }
+    std::mem::take(storage)
+}
+
 // keep an ordinary sublayer the size of a lease. only the final range of
 // a split sublayer can be shorter than a block.
 enum Runs {
@@ -107,17 +120,21 @@ enum Runs {
 }
 
 impl Runs {
-    fn upload(arena: &Arena, instances: &[Instance]) -> Self {
-        let capacity = arena.block_capacity() as usize;
-        if instances.len() <= capacity {
-            Self::Single(arena.upload(instances))
-        } else {
-            Self::Split(
-                instances
-                    .chunks(capacity)
-                    .map(|run| arena.upload(run))
-                    .collect(),
-            )
+    fn from_leases(
+        arena: &Arena,
+        old: Option<&mut Self>,
+        mut leases: impl ExactSizeIterator<Item = Lease>,
+    ) -> Self {
+        match leases.len() {
+            0 => Self::Single(arena.upload(&[])),
+            1 => Self::Single(leases.next().unwrap()),
+            _ => {
+                let storage = old.and_then(|runs| match runs {
+                    Self::Split(storage) => Some(storage),
+                    Self::Single(_) => None,
+                });
+                Self::Split(refill(storage, leases))
+            }
         }
     }
 
@@ -181,7 +198,7 @@ pub struct Chunk {
     texts: Box<[PlacedText]>,
     images: Box<[ImageDraw]>,
     image_content: Option<Box<ImageContent>>,
-    _image_registrations: Box<[ImageRegistration]>,
+    image_registrations: Box<[ImageRegistration]>,
     marks: Box<[Mark]>,
     epoch: Option<u64>,
     /// One more than the highest atlas slot id an instance names, or 0.
@@ -346,6 +363,8 @@ enum PaintLines<'a> {
 pub struct ChunkBuilder {
     back: Vec<Instance>,
     fore: Vec<Instance>,
+    // temporary leases only for chunks spanning blocks
+    split: Vec<Lease>,
     hits: Vec<Hit>,
     texts: Vec<PlacedText>,
     images: Vec<ImageDraw>,
@@ -372,6 +391,7 @@ impl ChunkBuilder {
         Self {
             back: Vec::new(),
             fore: Vec::new(),
+            split: Vec::new(),
             hits: Vec::new(),
             texts: Vec::new(),
             images: Vec::new(),
@@ -753,9 +773,61 @@ impl ChunkBuilder {
         }
     }
 
-    /// Uploads the instances to `arena`, returns the chunk, and resets the
-    /// builder for the next one, keeping its capacity.
+    fn upload(&mut self, arena: &Arena, mut old: Option<&mut Chunk>) -> (Runs, Runs, u64) {
+        let capacity = arena.block_capacity() as usize;
+        if self.back.len() <= capacity && self.fore.len() <= capacity {
+            let mut back = Runs::Single(arena.upload(&self.back));
+            let mut fore = Runs::Single(arena.upload(&self.fore));
+            let id = arena.own_chunk(back.leases_mut(), fore.leases_mut());
+            return (back, fore, id);
+        }
+
+        // stage both layers until the new owner has all its leases.
+        // only then can we replace the leases in each old box.
+        let mut split = std::mem::take(&mut self.split);
+        let backs = self.back.chunks(capacity);
+        let cut = backs.len();
+        let runs = backs.chain(self.fore.chunks(capacity));
+        split.extend(runs.map(|run| arena.upload(run)));
+        let (back, fore) = split.split_at_mut(cut);
+        let id = arena.own_chunk(back, fore);
+        let fore = Runs::from_leases(
+            arena,
+            old.as_deref_mut().map(|c| &mut c.fore),
+            split.drain(cut..),
+        );
+        let back = Runs::from_leases(arena, old.map(|c| &mut c.back), split.drain(..));
+        self.split = split;
+        (back, fore, id)
+    }
+
+    /// uploads the instances to `arena` and resets the builder, keeping
+    /// its capacity. see [`Self::finish_reusing`] to replace a chunk.
     pub fn finish(&mut self, size: Size, arena: &Arena) -> Chunk {
+        self.finish_reusing(size, arena, None)
+    }
+
+    /// like [`Self::finish`], reusing each box of `retired` whose length
+    /// matches the new chunk. pass `None` for the first build.
+    ///
+    /// with a warm builder and arena, unchanged table lengths and range
+    /// counts need no new chunk storage. nonempty instance uploads get
+    /// fresh leases and a new owner, even across arenas.
+    /// previous frames keep the same guarantees as when dropping the old
+    /// chunk. add each needed image registration again with [`Self::keep_image`].
+    ///
+    /// ```
+    /// # use ev_draw::{arena::Arena, chunk::{Chunk, ChunkBuilder}, geom::Size};
+    /// # fn replace(builder: &mut ChunkBuilder, size: Size, arena: &Arena, cached: &mut Option<Chunk>) {
+    /// *cached = Some(builder.finish_reusing(size, arena, cached.take()));
+    /// # }
+    /// ```
+    pub fn finish_reusing(
+        &mut self,
+        size: Size,
+        arena: &Arena,
+        mut retired: Option<Chunk>,
+    ) -> Chunk {
         let back = self.back.iter();
         #[cfg(target_os = "macos")]
         let mut opaque_candidate = false;
@@ -771,30 +843,35 @@ impl ChunkBuilder {
                 .fold((u32::MAX, 0), |(lo, hi), id| (lo.min(id), hi.max(id)));
             (if hi == 0 { 0 } else { lo }, hi)
         };
-        let mut back = Runs::upload(arena, &self.back);
-        let mut fore = Runs::upload(arena, &self.fore);
-        let instance_id = arena.own_chunk(back.leases_mut(), fore.leases_mut());
+        let (back, fore, instance_id) = self.upload(arena, retired.as_mut());
         self.back.clear();
         self.fore.clear();
-        let hits = Box::from(self.hits.as_slice());
-        self.hits.clear();
-        let texts = self.texts.drain(..).collect();
-        let images = Box::from(self.images.as_slice());
-        self.images.clear();
-        let marks = Box::from(self.marks.as_slice());
-        self.marks.clear();
         self.dy = 0.0;
+        let image_content = self.image_content.take().map(|content| {
+            if let Some(mut storage) = retired.as_mut().and_then(|c| c.image_content.take()) {
+                *storage = content;
+                storage
+            } else {
+                Box::new(content)
+            }
+        });
         Chunk {
             back,
             fore,
             instance_id,
             size,
-            hits,
-            texts,
-            images,
-            image_content: self.image_content.take().map(Box::new),
-            _image_registrations: self.image_registrations.drain(..).collect(),
-            marks,
+            hits: refill(retired.as_mut().map(|c| &mut c.hits), self.hits.drain(..)),
+            texts: refill(retired.as_mut().map(|c| &mut c.texts), self.texts.drain(..)),
+            images: refill(
+                retired.as_mut().map(|c| &mut c.images),
+                self.images.drain(..),
+            ),
+            image_content,
+            image_registrations: refill(
+                retired.as_mut().map(|c| &mut c.image_registrations),
+                self.image_registrations.drain(..),
+            ),
+            marks: refill(retired.as_mut().map(|c| &mut c.marks), self.marks.drain(..)),
             epoch: self.epoch.take(),
             slot_limit,
             #[cfg(all(target_os = "linux", feature = "linux-preview"))]

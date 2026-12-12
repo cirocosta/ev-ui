@@ -11,6 +11,10 @@ use ev_draw::geom::{Point, Rect, Scale, Size};
 use ev_draw::image::{ImageDraw, ImageKey, ImageStore};
 use ev_draw::instance::Instance;
 use ev_draw::render::{Drawn, NullRenderer, Renderer};
+use ev_gauge::alloc::{Counting, thread_counts};
+
+#[global_allocator]
+static ALLOC: Counting = Counting;
 
 const SIZE: Size = Size::new(24.0, 24.0);
 
@@ -94,6 +98,67 @@ fn split_sublayers_match_contiguous_draws() {
             scene(64, back, fore),
             "{back} back, {fore} fore"
         );
+    }
+}
+
+#[test]
+fn recycled_split_boxes_keep_old_draws_intact_and_get_fresh_leases() {
+    for same_arena in [true, false] {
+        let heap = Arc::new(HeapBlocks::new());
+        let arena = Arena::new(heap.clone(), 4);
+        let mut renderer = NullRenderer::new(arena.clone(), heap, Atlas::default());
+        let next_heap = Arc::new(HeapBlocks::new());
+        let next = if same_arena {
+            arena.clone()
+        } else {
+            Arena::new(next_heap.clone(), 4)
+        };
+        let mut next_renderer =
+            (!same_arena).then(|| NullRenderer::new(next.clone(), next_heap, Atlas::default()));
+        let palette = Palette::default();
+        // reserve blocks, owners and the release queue for both generations.
+        let mut warm = ChunkBuilder::new();
+        for _ in 0..32 {
+            warm.back(quad(99));
+        }
+        drop(warm.finish(SIZE, &next));
+        for _ in 0..2 {
+            next_renderer
+                .as_mut()
+                .unwrap_or(&mut renderer)
+                .render(&Frame::new(), &palette);
+        }
+        let mut builder = ChunkBuilder::new();
+        let place = |b: &mut ChunkBuilder, start: u8| {
+            for i in 0..8 {
+                b.back(quad(start + i));
+                b.fore(quad(start + 8 + i));
+            }
+        };
+        place(&mut builder, 0);
+        let old = builder.finish(SIZE, &arena);
+        let mut first = Frame::new();
+        let slot = first.slot(Slot::default());
+        first.draw(&old, slot);
+        place(&mut builder, 16);
+        let before = thread_counts();
+        let new = builder.finish_reusing(SIZE, &next, Some(old));
+        assert_eq!(thread_counts(), before, "same arena = {same_arena}");
+        assert_eq!(arena.stats().pending, 16);
+        assert!(!renderer.render(&first, &palette).skipped);
+        assert!(renderer.resolved().map(|(i, _)| i).eq((0..16).map(quad)));
+
+        let mut second = Frame::new();
+        let slot = second.slot(Slot::default());
+        second.draw(&new, slot);
+        // changing the number of runs also retires the old owner normally.
+        builder.fore(quad(32));
+        let small = builder.finish_reusing(SIZE, &next, Some(new));
+        assert_eq!(small.instance_count(), 1);
+        assert_eq!(small.back_ranges().len(), 0);
+        let renderer = next_renderer.as_mut().unwrap_or(&mut renderer);
+        assert!(!renderer.render(&second, &palette).skipped);
+        assert!(renderer.resolved().map(|(i, _)| i).eq((16..32).map(quad)));
     }
 }
 
