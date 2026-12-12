@@ -212,7 +212,7 @@ impl Interaction {
             .is_some_and(|drag| Some(drag.id) == owner && drag.started)
     }
 
-    /// Returns the visual change and the topmost node used to route this event.
+    /// Routes a pointer event using the presented hit and reports a visual change.
     pub fn pointer(
         &mut self,
         table: &Table,
@@ -220,15 +220,10 @@ impl Interaction {
         p: &Pointer,
         threshold: f32,
         order: usize,
-        checked_hit: Option<usize>,
-    ) -> (bool, Option<usize>) {
+        hit: Option<usize>,
+    ) -> bool {
         let before = self.snapshot();
         let at = point(p.position);
-        let hit = if p.kind == PointerKind::Left {
-            None
-        } else {
-            checked_hit.or_else(|| table.hit(at))
-        };
         let under = hit.and_then(|i| Self::target_for_hit(table, i));
         input.modifiers = p.modifiers;
         match p.kind {
@@ -281,7 +276,7 @@ impl Interaction {
                 }
             }
         }
-        (before != self.snapshot(), hit)
+        before != self.snapshot()
     }
 
     fn press(&mut self, table: &Table, hit: Option<usize>, at: Point, clicks: u8) {
@@ -506,12 +501,12 @@ impl Interaction {
         input: &mut Input,
         s: &Scroll,
         line: f32,
+        under: Option<Id>,
     ) -> Routed {
         let at = point(s.position);
         input.pointer = Some(at);
         input.modifiers = s.modifiers;
         let before = self.snapshot();
-        let under = Self::target(table, at);
         self.retarget(under);
         let Some(i) = table.wheel_target(at) else {
             return Routed::ToApp { target: under };

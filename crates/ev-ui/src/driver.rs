@@ -323,7 +323,7 @@ impl EventCx<'_> {
 /// How long each phase of the last frame took, in nanoseconds.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct PhaseTimes {
-    /// Resolving the events that arrived since the frame before.
+    /// Pointer, wheel, pinch and key routing, including hit testing and interception.
     pub input: u64,
     /// `App::build`.
     pub build: u64,
@@ -815,8 +815,8 @@ impl<A: App, P: Presenter> Driver<A, P> {
     }
 
     /// Queues a pinch for the node it goes to; it asks for a frame.
-    fn magnify(&mut self, event: &Event, m: &ev_host::Magnify) -> bool {
-        let target = magnify_target(&mut self.core, m);
+    fn magnify(&mut self, event: &Event, m: &ev_host::Magnify, under: Option<Id>) -> bool {
+        let target = magnify_target(&mut self.core, m, under);
         self.queue(event, target, false);
         true
     }
@@ -825,8 +825,22 @@ impl<A: App, P: Presenter> Driver<A, P> {
         clippy::too_many_lines,
         reason = "keep routing and frame requests together for each input kind"
     )]
-    fn input(&mut self, host: &mut dyn Host, event: &Event, selection_scene: Option<SelectionHit>) {
-        let started = Instant::now();
+    fn input(
+        &mut self,
+        host: &mut dyn Host,
+        window: WindowId,
+        event: &Event,
+        selection_scene: Option<SelectionHit>,
+    ) {
+        let hit = if let Some(selection) = selection_scene {
+            Some(selection.node)
+        } else {
+            let hit = self.input_hit(event);
+            if self.pre_input(host, window, event, hit) {
+                return;
+            }
+            hit
+        };
         let core = &mut self.core;
         let order = next_event_order(&core.events);
         // whether this event asks for a frame: only then is its time the
@@ -837,15 +851,9 @@ impl<A: App, P: Presenter> Driver<A, P> {
                 let hover = core.inter.hover;
                 let pressed_before = core.inter.pressed;
                 let threshold = core.theme.drag_threshold;
-                let checked_hit = selection_scene.map(|selection| selection.node);
-                let (changed, hit) = core.inter.pointer(
-                    &core.prev,
-                    &mut core.input,
-                    p,
-                    threshold,
-                    order,
-                    checked_hit,
-                );
+                let changed =
+                    core.inter
+                        .pointer(&core.prev, &mut core.input, p, threshold, order, hit);
                 let at = core.input.pointer;
                 let hover_changed = hover != core.inter.hover;
                 // a press may close a menu: with floats about, someone
@@ -898,10 +906,16 @@ impl<A: App, P: Presenter> Driver<A, P> {
                 }
             }
             Event::Scroll(s) => {
+                let under = hit.and_then(|i| Interaction::target_for_hit(&core.prev, i));
                 let line = core.theme.scroll_line;
-                let routed =
-                    core.inter
-                        .scroll(&core.prev, &mut core.states, &mut core.input, s, line);
+                let routed = core.inter.scroll(
+                    &core.prev,
+                    &mut core.states,
+                    &mut core.input,
+                    s,
+                    line,
+                    under,
+                );
                 // the scroll hit-tested where the wheel is
                 let target = core.inter.under;
                 match routed {
@@ -915,7 +929,10 @@ impl<A: App, P: Presenter> Driver<A, P> {
                     }
                 }
             }
-            Event::Magnify(m) => wanted = self.magnify(event, m),
+            Event::Magnify(m) => {
+                let under = hit.and_then(|i| Interaction::target_for_hit(&core.prev, i));
+                wanted = self.magnify(event, m, under);
+            }
             Event::Key(k) => {
                 // the host is out of reach while a frame is built, so a
                 // paste shortcut reads the clipboard now, for the field
@@ -959,17 +976,30 @@ impl<A: App, P: Presenter> Driver<A, P> {
             self.want(host, Cause::of("input"));
             self.note_input(event);
         }
-        self.input_nanos += nanos(started);
     }
 
-    // interception uses presented geometry before interaction or clipboard work.
-    fn pre_input(&mut self, host: &mut dyn Host, window: WindowId, event: &Event) -> bool {
+    // interception and routing see the same presented geometry. reuse the
+    // hit, including a miss, for this event only. wheel capture is separate.
+    fn input_hit(&self, event: &Event) -> Option<usize> {
+        let position = match event {
+            Event::Pointer(p) if p.kind != PointerKind::Left => p.position,
+            Event::Scroll(s) => s.position,
+            Event::Magnify(m) => m.position,
+            _ => return None,
+        };
+        self.core.prev.hit(crate::interact::point(position))
+    }
+
+    fn pre_input(
+        &mut self,
+        host: &mut dyn Host,
+        window: WindowId,
+        event: &Event,
+        hit: Option<usize>,
+    ) -> bool {
         let target = match event {
-            Event::Pointer(p) if p.kind != PointerKind::Left => self.target_at(p.position),
-            Event::Scroll(s) => self.target_at(s.position),
-            Event::Magnify(m) => self.target_at(m.position),
             Event::Key(_) | Event::Text(..) => self.core.inter.focus,
-            _ => None,
+            _ => hit.and_then(|i| Interaction::target_for_hit(&self.core.prev, i)),
         };
         let mut requested = false;
         let mut disposition = InputDisposition::Unhandled;
@@ -1558,22 +1588,6 @@ impl<A: App, P: Presenter> Handler for Driver<A, P> {
                 }
             }
         }
-        let ordinary_input = selection_scene.is_none();
-        if ordinary_input
-            && matches!(
-                event,
-                Event::Pointer(_)
-                    | Event::Scroll(_)
-                    | Event::Magnify(_)
-                    | Event::Key(_)
-                    | Event::Text(..)
-                    | Event::Focus(false)
-            )
-            && self.pre_input(host, window, &event)
-            && !matches!(event, Event::Focus(false))
-        {
-            return;
-        }
         match &event {
             Event::Frame(time) => self.run_frame(host, time),
             Event::Resized { size, scale } => {
@@ -1584,27 +1598,24 @@ impl<A: App, P: Presenter> Handler for Driver<A, P> {
                 self.want(host, Cause::of("resize"));
             }
             Event::Pointer(_) | Event::Scroll(_) | Event::Magnify(_) | Event::Key(_) => {
-                self.input(host, &event, selection_scene);
+                let started = Instant::now();
+                self.input(host, window, &event, selection_scene);
+                self.input_nanos += nanos(started);
                 if selection_scene.is_some()
                     && matches!(&event, Event::Pointer(p) if p.kind == ev_host::PointerKind::Up)
                 {
                     self.end_app_pointer_capture(host, window);
                 }
             }
-            Event::Focus(focused) => {
-                // losing key focus cancels a press: no click can follow
-                if !focused && self.core.cancel_press() {
-                    self.want(host, Cause::of("focus"));
-                }
-                // the application hears of a loss too: what it holds for
-                // the keyboard (a recorder) ends with the window's focus
-                if !focused {
-                    self.queue(&event, None, false);
-                    self.want(host, Cause::of("focus"));
-                }
+            Event::Focus(false) => {
+                self.pre_input(host, window, &event, None);
+                // losing key focus ends the press and any keyboard capture.
+                self.core.cancel_press();
+                self.queue(&event, None, false);
+                self.want(host, Cause::of("focus"));
             }
             Event::Visibility(true) => self.want(host, Cause::of("visible")),
-            Event::Visibility(false) => {}
+            Event::Focus(true) | Event::Visibility(false) => {}
             Event::Browser(_) => {
                 self.with_cx(host, (window, "native browser"), false, |app, cx| {
                     app.event(cx, None, &event);
@@ -1616,6 +1627,9 @@ impl<A: App, P: Presenter> Handler for Driver<A, P> {
                 self.want(host, Cause::of("input"));
             }
             Event::Text(..) => {
+                if self.pre_input(host, window, &event, None) {
+                    return;
+                }
                 let target = self.core.inter.focus;
                 self.queue(&event, target, false);
                 self.note_input(&event);
@@ -1674,7 +1688,7 @@ impl<A: App, P: Presenter> Handler for Driver<A, P> {
 
 /// Where a pinch goes: where the wheel would, the node under the pointer
 /// that wants the wheel, else what is under it. The pointer moves there.
-fn magnify_target(core: &mut Core, m: &ev_host::Magnify) -> Option<Id> {
+fn magnify_target(core: &mut Core, m: &ev_host::Magnify, under: Option<Id>) -> Option<Id> {
     let at = crate::interact::point(m.position);
     core.input.pointer = Some(at);
     core.input.modifiers = m.modifiers;
@@ -1682,5 +1696,5 @@ fn magnify_target(core: &mut Core, m: &ev_host::Magnify) -> Option<Id> {
         .wheel_target(at)
         .filter(|&i| core.prev.has(i, crate::node::flag::WHEEL))
         .map(|i| core.prev.id(i))
-        .or_else(|| Interaction::target(&core.prev, at))
+        .or(under)
 }
