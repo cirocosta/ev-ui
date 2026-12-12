@@ -5,7 +5,9 @@
 //! - With no request the display link is paused and nothing runs. The
 //!   callback that delivers a frame pauses the link when the handler did
 //!   not ask for another, so there is no extra tick.
-//! - A request while the link is paused delivers an `Immediate` frame as
+//! - An explicit clock request resumes a paused link for one tick if
+//!   the view can receive it. Otherwise it follows ordinary scheduling.
+//! - An ordinary request on a paused link delivers an `Immediate` frame as
 //!   soon as the running callback and the events queued behind it are done,
 //!   and resumes the link if the handler asks again. When a wheel burst
 //!   falls behind, its continuing requests use the display link so an
@@ -98,6 +100,9 @@ enum Deferred {
 pub(super) struct Clock {
     /// A frame was asked for and not yet started.
     requested: Cell<bool>,
+    /// The request joined an earlier request for the same frame.
+    requests_coalesced: Cell<bool>,
+    pub(super) current_coalesced: Cell<Option<bool>>,
     /// The link ticks.
     running: Cell<bool>,
     link: RefCell<Option<Link>>,
@@ -125,6 +130,8 @@ impl Clock {
     pub(super) fn new() -> Self {
         Self {
             requested: Cell::new(false),
+            requests_coalesced: Cell::new(false),
+            current_coalesced: Cell::new(None),
             running: Cell::new(false),
             link: RefCell::new(None),
             live_resize: Cell::new(false),
@@ -275,6 +282,7 @@ impl WindowShared {
     pub(super) fn request_frame(&self, defer_wheel: impl FnOnce() -> bool) {
         let clock = &self.clock;
         let pending = clock.requested.replace(true);
+        clock.requests_coalesced.set(pending);
         if clock.in_frame.get() {
             // asked from inside a frame: `end_frame` resumes the link.
             return;
@@ -381,7 +389,7 @@ impl WindowShared {
             return false;
         }
         clock.deferred.set(Some(Deferred::Resize));
-        clock.requested.set(true);
+        clock.requests_coalesced.set(clock.requested.replace(true));
         clock.last_immediate.set(None);
         if !clock.running.get() && !clock.in_frame.get() {
             self.resume();
@@ -467,6 +475,9 @@ impl WindowShared {
         clock
             .last_immediate
             .set((frame.kind == FrameKind::Immediate).then_some((frame.now, frame.target)));
+        clock
+            .current_coalesced
+            .set(Some(clock.requests_coalesced.take()));
         clock.in_frame.set(true);
         true
     }
@@ -476,6 +487,7 @@ impl WindowShared {
     pub(super) fn end_frame(&self) {
         let clock = &self.clock;
         clock.in_frame.set(false);
+        clock.current_coalesced.set(None);
         // during a drag a fallback can still be inside AppKit's transaction.
         if !clock.live_resize.get() {
             self.layer.setPresentsWithTransaction(false);
@@ -620,6 +632,29 @@ mod tests {
             assert_eq!(clock.suppress_tick(ms(12), ms(16), 16_000_000), !fresh);
             assert!(!clock.suppress_tick(ms(13), ms(16), 16_000_000));
         }
+    }
+
+    #[test]
+    fn coalescing_is_scoped_to_the_delivered_frame() {
+        use objc2_quartz_core::CAMetalLayer;
+
+        let shared = WindowShared::new(crate::WindowId(1), CAMetalLayer::new());
+        let clock = &shared.clock;
+        // a running link, without scheduling any callbacks.
+        clock.running.set(true);
+        let tick = FrameTime::new(Time::default(), Time::default(), 16_000_000);
+        shared.request_frame(|| false);
+        shared.request_frame(|| false);
+        assert!(shared.begin_frame(tick));
+        assert_eq!(clock.current_coalesced.get(), Some(true));
+        shared.request_frame(|| false);
+        assert_eq!(clock.current_coalesced.get(), Some(true));
+        shared.end_frame();
+        assert_eq!(clock.current_coalesced.get(), None);
+        assert!(shared.begin_frame(tick));
+        assert_eq!(clock.current_coalesced.get(), Some(false));
+        shared.end_frame();
+        assert!(!shared.begin_frame(tick));
     }
 
     #[test]

@@ -205,7 +205,7 @@ fn a_steady_frame_allocates_nothing() {
 
 #[test]
 fn tracking_and_draining_delayed_presentation_reports_allocates_nothing() {
-    use std::sync::Arc;
+    use std::sync::{Arc, Weak};
 
     use common::events::{at, scroll};
     use ev_draw::arena::{Arena, HeapBlocks};
@@ -226,8 +226,15 @@ fn tracking_and_draining_delayed_presentation_reports_allocates_nothing() {
     struct Delayed {
         serial: u64,
         ready: bool,
+        drop_now: bool,
+        signal: Option<Weak<dyn Fn() + Send + Sync>>,
     }
     impl Presenter for Delayed {
+        fn wake_on_drop(&mut self, signal: Option<&Arc<dyn Fn() + Send + Sync>>) -> bool {
+            self.signal = signal.map(Arc::downgrade);
+            signal.is_some()
+        }
+
         fn present(
             &mut self,
             _: &Frame,
@@ -237,6 +244,11 @@ fn tracking_and_draining_delayed_presentation_reports_allocates_nothing() {
         ) -> RenderStats {
             self.ready = false;
             self.serial += 1;
+            if self.drop_now
+                && let Some(signal) = self.signal.take().and_then(|s| s.upgrade())
+            {
+                signal();
+            }
             RenderStats::default()
         }
 
@@ -249,7 +261,7 @@ fn tracking_and_draining_delayed_presentation_reports_allocates_nothing() {
         }
 
         fn was_dropped(&self, serial: u64) -> bool {
-            self.ready && !serial.is_multiple_of(2)
+            self.drop_now || (self.ready && !serial.is_multiple_of(2))
         }
     }
 
@@ -282,6 +294,18 @@ fn tracking_and_draining_delayed_presentation_reports_allocates_nothing() {
         assert_eq!(counts.evicted, batch * 2);
         assert_eq!(counts.pending, 0);
         assert_eq!(u64::from(summary.samples), counts.presented.min(256));
+    }
+    script.handler_mut().presenter_mut().drop_now = true;
+    for _ in 0..32 {
+        let (count, ()) = allocations(|| {
+            script.send(window, Event::Visibility(true));
+            assert!(script.frame(window));
+            assert!(script.wake_pending());
+            assert!(script.frame(window));
+            assert!(!script.wake_pending());
+            assert!(!script.frame(window));
+        });
+        assert_eq!(count, 0);
     }
 }
 

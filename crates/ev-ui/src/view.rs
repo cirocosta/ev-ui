@@ -625,6 +625,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
             return;
         }
         if prepared {
+            self.surface.note_worker_progress(cx);
             if let Some((visible, placeholders)) = self.surface.move_presentation(rect, cx.scale())
                 && let Some(layout) = &mut self.last
             {

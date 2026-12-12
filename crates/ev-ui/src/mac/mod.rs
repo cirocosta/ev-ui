@@ -248,6 +248,14 @@ impl Presenter for MetalPresenter {
         self.renderer.was_dropped(serial)
     }
 
+    fn wake_on_drop(&mut self, signal: Option<&Arc<dyn Fn() + Send + Sync>>) -> bool {
+        if self.offscreen.is_some() {
+            return false;
+        }
+        self.renderer.wake_on_drop(signal);
+        signal.is_some()
+    }
+
     fn gpu_time(&self) -> Option<Duration> {
         self.renderer.last_gpu_time()
     }

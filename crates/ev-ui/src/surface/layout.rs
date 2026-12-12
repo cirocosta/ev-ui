@@ -135,10 +135,21 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     /// run the inline pool manually before laying out again.
     #[track_caller]
     pub fn request_progress(&self, cx: &mut crate::PaintCx<'_>) {
+        self.note_worker_progress(cx);
         if self.last.awaiting_worker {
             self.exchange.results.watch(&self.waiting, cx.frame_wake);
         } else if self.last.needs_frame {
             cx.request_frame();
+        }
+    }
+
+    pub(crate) fn note_worker_progress(&self, cx: &mut crate::PaintCx<'_>) {
+        // a staged reflow still draws the old rows until commit picks the new ones.
+        if let Some(wait) = &self.adopted
+            && self.view.staged_index.is_none()
+            && cx.frame_wake.follows(wait)
+        {
+            *cx.worker_progress = true;
         }
     }
 
@@ -399,7 +410,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     /// the row's current revision and the current width and scale.
     pub(super) fn absorb(&mut self) {
         let mut done = std::mem::take(&mut self.done);
-        self.exchange.results.take(&mut done);
+        let mut wait = self.exchange.results.take(&mut done);
         if !done.is_empty() {
             self.touch();
         }
@@ -416,6 +427,11 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             match (current, result.prepared) {
                 (Some(cursor), Some((height, held))) => {
                     self.stats.prepares_pool += 1;
+                    if result.watched
+                        && let Some(receipt) = wait.take()
+                    {
+                        self.adopted = Some(receipt);
+                    }
                     self.install(&cursor, height, held);
                 }
                 (Some(cursor), None) => self.record_failure(&cursor, key),

@@ -801,6 +801,7 @@ pub(crate) fn snap_caret(c: Rect, origin: Point, scale: f32) -> Rect {
 /// the frame to draw into.
 pub struct PaintCx<'f> {
     pub(crate) frame_wake: &'f FrameWake,
+    pub(crate) worker_progress: &'f mut bool,
     pub(crate) table: &'f Table,
     pub(crate) frame: &'f mut Frame,
     pub(crate) scale: Scale,

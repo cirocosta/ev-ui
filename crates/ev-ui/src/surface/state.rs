@@ -268,6 +268,7 @@ pub struct Surface<L: RowList, P: Prepare<Row = L::Row>> {
     pub(super) last: SurfaceLayout,
     /// jobs that could change the view or free a needed slot
     pub(super) waiting: Vec<JobKey>,
+    pub(super) adopted: Option<crate::frame_wake::FrameWait>,
     /// a nonzero budget could make an inline pass useful again
     pub(super) reconsider_inline: bool,
     pub(super) dirty: bool,
@@ -345,6 +346,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
                 placeholders: 0,
             },
             waiting: Vec::new(),
+            adopted: None,
             reconsider_inline: false,
             dirty: true,
             warm_dirty: true,
