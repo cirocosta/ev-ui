@@ -86,6 +86,29 @@ fn settling_a_draft_keeps_the_input_method_snapshot_until_the_caret_moves() {
 }
 
 #[test]
+fn an_upward_drag_follows_the_new_row_even_when_scroll_offsets_cancel() {
+    for n in [32, 4096] {
+        let middle = PARAGRAPH.len() * (n / 2);
+        let mut f = restore(&PARAGRAPH.repeat(n), middle + 25);
+        let x = Field::x_of(1);
+        let id = f.rig.window;
+        f.rig.send(pointer_down(x, Field::y_of(2)));
+        f.rig.send(pointer_move(x, PAD - 25.0));
+        assert!(f.rig.script.frame_now(id));
+        let prev = middle - PARAGRAPH.len();
+        assert_eq!(f.selection(), (middle + 1, prev + 1));
+
+        // one line of upward motion and one newly measured wrap above
+        // the page can leave the same numerical scroll offset.
+        f.rig.script.advance(std::time::Duration::from_millis(20));
+        assert!(f.rig.script.frame_now(id));
+        let target = prev - PARAGRAPH.len() + 23 + 1;
+        assert_eq!(f.selection(), (middle + 1, target), "{n} paragraphs");
+        assert_eq!(f.text_input().unwrap().rect.y, PAD);
+    }
+}
+
+#[test]
 fn a_wheel_step_and_click_use_the_actual_lines_on_both_sides_of_the_page() {
     let text = PARAGRAPH.repeat(4096);
     let middle = PARAGRAPH.len() * 2048;

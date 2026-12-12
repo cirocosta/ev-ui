@@ -1807,7 +1807,8 @@ impl TextFieldState {
         let speed = 200.0 + 20.0 * past.abs();
         let before = self.scroll;
         let delta = past.signum() * speed.min(3000.0) * dt;
-        if !single && self.layout.pending() {
+        let measuring = !single && self.layout.pending();
+        if measuring {
             self.ensure_layout(cx);
             self.work += self
                 .layout
@@ -1815,7 +1816,9 @@ impl TextFieldState {
         } else {
             self.scroll = (self.scroll + delta).max(0.0);
         }
-        if (self.scroll - before).abs() > f32::EPSILON || dt == 0.0 {
+        // resolving an estimate above the viewport can exactly offset
+        // an upward drag. hit the new row even at the old scroll value.
+        if measuring || (self.scroll - before).abs() > f32::EPSILON || dt == 0.0 {
             self.layout.forget_anchor();
             let at = self.text_point((p.x, p.y), vp, cx);
             self.drag_to(at);
