@@ -245,7 +245,10 @@ impl Core {
         self.cursor = None;
         self.text_input = None;
         self.text_input_keep = None;
-        self.text_input_end = None;
+        self.text_input_end = self.text_snapshot.and_then(|(owner, _)| {
+            crate::text_field::reject_stale_ranges(&self.events, owner, self.inter.focus)
+                .then_some(owner)
+        });
         self.secret_focus = false;
         self.clipboard.order = None;
         self.inter.overlays.clear();

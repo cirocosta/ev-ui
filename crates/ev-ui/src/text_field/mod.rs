@@ -96,6 +96,7 @@ use crate::ui::Ui;
 
 use buffer::Buffer;
 use edit::History;
+pub(crate) use ime::reject_stale_ranges;
 pub(crate) use view::FieldOverlay;
 use view::{Layout, Mask};
 

@@ -217,3 +217,30 @@ fn a_range_cannot_follow_focus_to_another_field_before_publication() {
     t.send(common::events::commit_replacing("Y", (1, 2)));
     assert_eq!(Two::text(&t.b), "aYc");
 }
+
+#[test]
+fn a_named_mark_and_its_commit_cannot_follow_focus_in_the_same_batch() {
+    for updates in [false, true] {
+        let mut t = two();
+        t.a.borrow_mut().set_text("abc");
+        t.click_a();
+        t.rig.send(compose("k", (1, 1), Some((0, 1))));
+        t.rig.send(key_down(Key::Tab));
+        if updates {
+            t.rig.send(compose("ka", (2, 2), None));
+        }
+        t.rig.send(text_commit("か"));
+        t.rig.send(text_commit("!"));
+        t.rig.settle();
+        assert_eq!(Two::text(&t.a), "abc");
+        assert_eq!(Two::text(&t.b), "!");
+        assert_eq!(t.ends(), 1);
+        assert!(
+            !t.rig
+                .app()
+                .events
+                .iter()
+                .any(|(_, event)| matches!(event, Event::Text(..)))
+        );
+    }
+}

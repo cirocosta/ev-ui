@@ -92,6 +92,41 @@ pub(super) fn named_range(event: &TextEvent) -> Option<(usize, usize)> {
     }
 }
 
+/// a named mark owns the following implicit updates and commit or cancel.
+/// check the entire queue before any field sees it. focus can change
+/// between callbacks, and the new owner may be built before the old one.
+pub(crate) fn reject_stale_ranges(events: &[UiEvent], owner: Id, focus: Option<Id>) -> bool {
+    let mut start = None;
+    let mut rejecting = false;
+    let mut rejected = false;
+    for (i, event) in events.iter().enumerate() {
+        let Event::Text(text, _) = &event.event else {
+            continue;
+        };
+        if named_range(text).is_some() {
+            start = Some(i);
+            rejecting = false;
+        }
+        let Some(first) = start else { continue };
+        if !rejecting && (event.target != Some(owner) || focus != Some(owner)) {
+            for earlier in &events[first..i] {
+                if matches!(earlier.event, Event::Text(..)) {
+                    earlier.consume();
+                }
+            }
+            rejecting = true;
+        }
+        if rejecting {
+            event.consume();
+            rejected = true;
+        }
+        if !matches!(text, TextEvent::Compose { text, .. } if !text.is_empty()) {
+            start = None;
+        }
+    }
+    rejected
+}
+
 /// index the window once per batch with named ranges. a split surrogate
 /// has no corresponding byte, and masked text contributes only offsets.
 fn boundaries(text: &str, base: usize, secret: bool) -> Vec<Option<usize>> {
