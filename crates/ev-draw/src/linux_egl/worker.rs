@@ -471,8 +471,9 @@ mod tests {
             let slot = frame.slot(Slot::new(Point::default(), Rect::default(), 1.0));
             let mut builder = ChunkBuilder::new();
             let rect = Rect::new(0.0, 0.0, 16.0, 16.0);
-            builder
-                .fore(Instance::image_glyph(rect, glyph, Rgba::TRANSPARENT.into()).color_bitmap());
+            builder.fore(
+                Instance::image_glyph(rect, glyph, Rgba::hex(0xffff_ffff).into()).color_bitmap(),
+            );
             let chunk = builder.finish(size, &arena);
             frame.draw(&chunk, slot);
             let submitted = worker.try_submit(&frame, &Palette::default()).unwrap();
