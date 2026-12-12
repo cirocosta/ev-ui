@@ -1,9 +1,10 @@
 //! Retained versus rebuilt: the same random application is driven through
 //! two rigs with the same events. One keeps every cache (shaped text,
 //! chunks, reused layouts and hashes, copied `cached` subtrees); the other
-//! has every cache cleared before each frame. What the null renderer
-//! resolves, and where every node is, must be identical after every one
-//! of 300 random mutations. This is the test that catches stale pixels.
+//! has every cache cleared before each frame. compare every node and
+//! every instance after 300 mutations on a fully warm atlas. from cold,
+//! a rebuild may retain extra glyphs beyond the clip once another label
+//! warmed them. exclude only bitmap quads entirely outside that clip.
 
 // the model's numbers are small and exact
 #![allow(
@@ -20,9 +21,11 @@ use std::rc::Rc;
 
 use common::Rig;
 use common::events::{key_down, key_up, pointer_down, pointer_move, pointer_up, resized, scroll};
+use ev_draw::atlas::{Atlas, GlyphKey};
 use ev_draw::color::Paint;
-use ev_draw::geom::Point;
-use ev_draw::text::{FontId, TextStyle};
+use ev_draw::frame::Slot;
+use ev_draw::geom::{Point, Rect};
+use ev_draw::text::{FixedShaper, FontId, Shaper, TextStyle};
 use ev_host::{Event, Key};
 use ev_ui::{Align, Anchor, Id, Role, Sizing, Style, Ui};
 
@@ -206,22 +209,57 @@ fn build(ui: &mut Ui, model: &Model, use_cache: bool) {
     }
 }
 
-fn rig(model: &Rc<RefCell<Model>>, use_cache: bool) -> Rig {
+const SCALE: f32 = 2.0;
+
+fn rig(model: &Rc<RefCell<Model>>, warm: bool) -> Rig {
     let model = model.clone();
-    Rig::new(500.0, 300.0, 2.0, move |ui: &mut Ui| {
-        build(ui, &model.borrow(), use_cache);
+    let atlas = Atlas::default();
+    if warm {
+        // all labels in this fixture use printable ASCII at 10pt.
+        for glyph in b' '..=b'~' {
+            for subpixel in 0..4 {
+                let key = GlyphKey {
+                    font: FontId(0),
+                    glyph: u32::from(glyph),
+                    size_q: 80,
+                    subpixel,
+                };
+                atlas.glyph(key, &mut |bitmap| FixedShaper.rasterize(key, bitmap));
+            }
+        }
+    }
+    Rig::with_atlas(500.0, 300.0, SCALE, atlas, move |ui: &mut Ui| {
+        build(ui, &model.borrow(), true);
     })
 }
 
 type Pixels = Vec<([f32; 4], [f32; 2], [f32; 4], u32, Paint)>;
 
-/// Every instance with its slot, in draw order, as plain numbers.
-fn pixels(rig: &Rig) -> (Pixels, Vec<String>) {
+// match the text vertex path in shader.metal. the emitted bitmap rect
+// already has its bearings. the slot shift and bitmap snap separately.
+fn clipped_bitmap(rect: Rect, slot: &Slot) -> bool {
+    let [x, y, w, h] = slot.clip;
+    if w <= 0.0 || h <= 0.0 {
+        return false;
+    }
+    let snap = |v: f32| (v * SCALE + 0.5).floor();
+    let ink = Rect::new(
+        snap(rect.x) + snap(slot.offset[0]),
+        snap(rect.y) + snap(slot.offset[1]),
+        snap(rect.w),
+        snap(rect.h),
+    );
+    let clip = Rect::new(x * SCALE, y * SCALE, w * SCALE, h * SCALE);
+    ink.intersect(clip).is_empty()
+}
+
+fn pixels(rig: &Rig, warm: bool) -> (Pixels, Vec<String>) {
     let drawn = rig
         .driver()
         .presenter()
         .0
         .resolved()
+        .filter(|(i, s)| warm || i.glyph_slot().is_none() || !clipped_bitmap(i.rect(), s))
         .map(|(i, s)| {
             let r = i.rect();
             (
@@ -303,7 +341,7 @@ fn mutate(rng: &mut Rng, model: &mut Model, events: &mut Vec<Event>) -> usize {
         )),
         9 => {
             let w = [500.0, 420.0, 560.0][rng.below(3)];
-            events.push(resized(w, 300.0, 2.0));
+            events.push(resized(w, 300.0, SCALE));
         }
         10 => model.status = WORDS[rng.below(WORDS.len())].to_string(),
         11 => {
@@ -332,7 +370,7 @@ fn mutate(rng: &mut Rng, model: &mut Model, events: &mut Vec<Event>) -> usize {
     kind
 }
 
-fn run(seed: u64) -> u32 {
+fn run(seed: u64, warm: bool) -> u32 {
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let panels = (0..4)
         .map(|_| Panel {
@@ -356,8 +394,8 @@ fn run(seed: u64) -> u32 {
         jump: false,
         status: "ready".into(),
     }));
-    let mut retained = rig(&model, true);
-    let mut rebuilt = rig(&model, true);
+    let mut retained = rig(&model, warm);
+    let mut rebuilt = rig(&model, warm);
     let mut copied = 0;
     let mut last;
     for step in 0..300 {
@@ -382,7 +420,7 @@ fn run(seed: u64) -> u32 {
         }
         let _ = (n, m);
         copied += retained.stats().nodes_cached;
-        let (a, b) = (pixels(&retained), pixels(&rebuilt));
+        let (a, b) = (pixels(&retained, warm), pixels(&rebuilt, warm));
         let off = a.1.iter().zip(&b.1).position(|(x, y)| x != y);
         assert!(
             a.1 == b.1,
@@ -414,7 +452,14 @@ fn run(seed: u64) -> u32 {
 fn the_retained_path_draws_what_a_rebuild_draws() {
     let mut copied = 0;
     for seed in 1..=12 {
-        copied += run(seed);
+        copied += run(seed, true);
     }
     assert!(copied > 500, "the cached path was exercised: {copied}");
+}
+
+#[test]
+fn cold_paint_preserves_every_visible_instance_on_rebuild() {
+    for seed in 1..=12 {
+        run(seed, false);
+    }
 }

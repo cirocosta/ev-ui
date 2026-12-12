@@ -478,6 +478,7 @@ impl Atlas {
     /// Reads an already resolved glyph, including a resolved empty bitmap.
     /// Absent and in-flight slots return None without starting or waiting on
     /// rasterization.
+    #[inline]
     pub fn glyph_if_ready(&self, key: GlyphKey) -> Option<ReadyGlyph> {
         let resolved = self.resolved(key)?;
         Some(if resolved.unplaceable {

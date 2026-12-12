@@ -122,6 +122,59 @@ fn field_overscan_cannot_hide_visible_neighbors_or_request_a_wake() {
 }
 
 #[test]
+fn a_partly_clipped_label_paints_before_its_hidden_key_completes() {
+    let atlas = Atlas::default();
+    let release = hold(&atlas, 'k', 40);
+    let row = Style::row().size(Sizing::Fixed(192.0), Sizing::Fixed(12.0));
+    let line = format!("{}k", "a".repeat(64));
+    let mut rig = Rig::with_atlas(200.0, 100.0, 1.0, atlas, move |ui| {
+        ui.scroll(Id::new("row"), &row, |ui| {
+            ui.label(Id::new("label"), &line, &text(), false);
+        });
+    });
+    let initial = drawn(&rig);
+    let slot = release();
+    assert!(initial.len() >= 32, "a hidden key blanked the visible text");
+    assert!(!initial.contains(&slot));
+    assert!(!rig.script.wake_pending());
+    rig.send(scroll(4.0, 4.0, -300.0, 0.0));
+    assert_eq!(rig.settle(), 1);
+    assert!(drawn(&rig).contains(&slot));
+}
+
+#[test]
+fn a_partly_clipped_label_rasterizes_only_visible_cold_ink() {
+    let atlas = Atlas::default();
+    let line: String = (0x4e00..0x4e00 + 321).filter_map(char::from_u32).collect();
+    let rig = Rig::with_atlas(120.0, 100.0, 1.0, atlas.clone(), move |ui| {
+        ui.label(Id::new("label"), &line, &text(), false);
+    });
+    assert_eq!(rig.frames(), 1);
+    assert_eq!(atlas.stats().misses, 10);
+    assert_eq!(drawn(&rig).len(), 10);
+}
+
+#[test]
+fn a_fractional_scroll_reveals_cold_ink_when_the_slot_moves_a_pixel() {
+    for scale in [1.0, 1.5, 2.0] {
+        let row = Style::row().size(Sizing::Fixed(192.0), Sizing::Fixed(12.0));
+        let line = format!("{}k", "a".repeat(32));
+        let mut rig = Rig::new(200.0, 100.0, scale, move |ui| {
+            ui.scroll(Id::new("row"), &row, |ui| {
+                ui.label(Id::new("label"), &line, &text(), false);
+            });
+        });
+        assert_eq!(drawn(&rig).len(), 32);
+        rig.send(scroll(4.0, 4.0, -0.4 / scale, 0.0));
+        assert_eq!(rig.settle(), 1);
+        assert_eq!(drawn(&rig).len(), 32, "before snapping at {scale}x");
+        rig.send(scroll(4.0, 4.0, -0.6 / scale, 0.0));
+        assert_eq!(rig.settle(), 1);
+        assert_eq!(drawn(&rig).len(), 33, "after snapping at {scale}x");
+    }
+}
+
+#[test]
 fn cold_fields_and_labels_share_one_allowance_without_warming_overscan() {
     let atlas = Atlas::default();
     let mut rig = Rig::with_atlas(1160.0, 100.0, 1.0, atlas.clone(), |_| {});

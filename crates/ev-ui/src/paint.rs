@@ -12,7 +12,7 @@
 //! an in-flight glyph defers the whole label or field block. the partial
 //! unit has no reusable hash. visible misses subscribe the current frame
 //! to publication. only absent keys spend the window's cold glyph budget.
-//! a wholly clipped label retains ready glyphs for scrolling. if it
+//! a clipped label retains ready glyphs for scrolling. if it
 //! omits cold ink, reuse the chunk only under the same local clip.
 //!
 //! What the hash covers, for each node the unit paints, in paint order:
@@ -389,6 +389,7 @@ impl Painter {
         let mut complete = true;
         let mut omitted = false;
         let o = unit.origin;
+        let clip = local_clip(unit);
         visit(t, u, |i, only_decoration| {
             let rect = Rect::new(
                 t.pos[i][0] - o.x,
@@ -419,11 +420,12 @@ impl Painter {
             }
             if t.has(i, flag::TEXT) && !only_decoration {
                 let (shaped, lines) = env.texts.parts(t.labels[t.decl[i].label as usize].slot);
-                let clip = t
-                    .rect(i)
-                    .intersect(t.clip[i])
-                    .is_empty()
-                    .then(|| local_clip(unit));
+                // an unwrapped label can extend beyond its layout box.
+                let bounds = Rect {
+                    w: rect.w.max(lines.size.w),
+                    h: rect.h.max(lines.size.h),
+                    ..rect
+                };
                 match b.try_text_lines_with_clip(
                     Point::new(rect.x, rect.y),
                     shaped,
@@ -432,7 +434,7 @@ impl Painter {
                     env.atlas,
                     Scale(env.scale),
                     &mut self.glyphs.remaining,
-                    clip,
+                    (bounds.intersect(clip) != bounds).then_some(clip),
                 ) {
                     Ok(retained) => omitted |= !retained,
                     Err(miss) => {
@@ -444,7 +446,7 @@ impl Painter {
         });
         ChunkEntry {
             hash: complete.then_some(self.hashes[u]),
-            clip: omitted.then(|| local_clip(unit)),
+            clip: omitted.then_some(clip),
             seen: self.epoch,
             chunk: b.finish(Size::new(t.size[root][0], t.size[root][1]), env.arena),
         }
