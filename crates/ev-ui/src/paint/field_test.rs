@@ -166,9 +166,13 @@ fn field_blocks_match_full_paint_on_metal() {
     }
 }
 
-/// offsets can move ink across the clip even when its line or pen is far away.
-struct Shifted {
-    single: bool,
+/// offsets and bitmap bearings can move ink into a distant clip.
+#[derive(Copy, Clone, Debug)]
+enum Shifted {
+    Horizontal,
+    Vertical,
+    Tall,
+    ExtraTall,
 }
 
 impl Shaper for Shifted {
@@ -183,13 +187,15 @@ impl Shaper for Shifted {
     fn shape(&self, text: &str, runs: &[StyleRun], out: &mut Vec<ShapedGlyph>) {
         FixedShaper.shape(text, runs, out);
         for glyph in out {
-            match (self.single, glyph.cluster) {
+            match (self, glyph.cluster) {
                 // lines 7 and 16 paint into lines 9 and 12.
-                (false, 70) => glyph.y_offset = 20.0,
-                (false, 161) => glyph.y_offset = -40.0,
+                (Self::Vertical, 70) => glyph.y_offset = 20.0,
+                (Self::Vertical, 161) => glyph.y_offset = -40.0,
                 // distant pens on both sides paint at x = 2400.
-                (true, 0) => glyph.x_offset = 2400.0,
-                (true, 800) => glyph.x_offset = -2400.0,
+                (Self::Horizontal, 0) => glyph.x_offset = 2400.0,
+                (Self::Horizontal, 800) => glyph.x_offset = -2400.0,
+                // unshifted glyphs on lines 7 and 0 extend to y = 94.
+                (Self::Tall, 70) | (Self::ExtraTall, 0) => glyph.glyph = u32::from('b'),
                 _ => {}
             }
         }
@@ -197,25 +203,58 @@ impl Shaper for Shifted {
 
     fn rasterize(&self, key: GlyphKey, out: &mut Bitmap) {
         FixedShaper.rasterize(key, out);
+        if key.glyph == u32::from('b') {
+            out.height = if matches!(self, Self::Tall) { 24 } else { 94 };
+            out.data.resize(usize::from(out.width * out.height), 255);
+        }
     }
 }
 
-fn shifted_glyphs(full: bool, single: bool) -> Vec<Rect> {
+/// this rasterizer advertises a bitmap taller than the default allowance.
+struct ExtraTall;
+
+impl Shaper for ExtraTall {
+    fn font(&self, name: &str, weight: u16, italic: bool) -> FontId {
+        FixedShaper.font(name, weight, italic)
+    }
+
+    fn metrics(&self, font: FontId) -> FontMetrics {
+        FixedShaper.metrics(font)
+    }
+
+    fn shape(&self, text: &str, runs: &[StyleRun], out: &mut Vec<ShapedGlyph>) {
+        Shifted::ExtraTall.shape(text, runs, out);
+    }
+
+    fn glyph_bounds(&self, size_q: u16) -> Rect {
+        let mut rect = FixedShaper.glyph_bounds(size_q);
+        rect.h = rect.h.max(94.0);
+        rect
+    }
+
+    fn rasterize(&self, key: GlyphKey, out: &mut Bitmap) {
+        Shifted::ExtraTall.rasterize(key, out);
+    }
+}
+
+fn painted_field(
+    full: bool,
+    shaper: Arc<dyn Shaper>,
+    text: &str,
+    configure: impl FnOnce(&mut TextFieldStyle),
+    width: f32,
+    delta: f32,
+) -> (Script<Driver<Field, NullPresenter>>, Atlas) {
     let heap = Arc::new(HeapBlocks::new());
-    let arena = Arena::new(heap.clone(), 4096);
+    let arena = Arena::new(heap.clone(), 8192);
     let atlas = Atlas::default();
-    let shaper = Arc::new(Shifted { single });
     let renderer = NullRenderer::new(arena.clone(), heap, atlas.clone());
     let theme = Theme::dark(&*shaper);
     let mut style = TextFieldStyle::from_theme(&theme);
-    style.text.size = 10.0;
-    style.text.line_height = 10.0;
-    style.padding = Edges::default();
     style.border = None;
-    style.max_lines = 4;
-    style.single_line = single;
+    configure(&mut style);
     let mut state = TextFieldState::new();
-    state.set_text(&"a".repeat(1024));
+    state.set_text(text);
     state.select(0, 0);
     let app = Field {
         state,
@@ -227,21 +266,46 @@ fn shifted_glyphs(full: bool, single: bool) -> Vec<Rect> {
         app,
         NullPresenter(renderer),
         shaper,
-        atlas,
+        atlas.clone(),
         arena,
         WindowOptions::default(),
         theme,
     );
     let mut script = Script::new(driver);
     let window = script.windows()[0];
-    let delta = if single { -2400.0 } else { -90.0 };
     for event in [
-        events::resized(60.0, 100.0, 1.0),
+        events::resized(width, 100.0, 1.0),
         events::scroll(5.0, 5.0, 0.0, delta),
     ] {
         script.send(window, event);
         while script.frame(window) {}
     }
+    (script, atlas)
+}
+
+fn shifted_glyphs(full: bool, shifted: Shifted) -> Vec<Rect> {
+    let single = matches!(shifted, Shifted::Horizontal);
+    let (script, _) = painted_field(
+        full,
+        match shifted {
+            Shifted::ExtraTall => Arc::new(ExtraTall),
+            _ => Arc::new(shifted),
+        },
+        &"a".repeat(1024),
+        |style| {
+            style.text.size = 10.0;
+            style.text.line_height = 10.0;
+            style.padding = Edges::default();
+            style.max_lines = 4;
+            style.single_line = single;
+        },
+        60.0,
+        if single { -2400.0 } else { -90.0 },
+    );
+    visible_glyphs(&script)
+}
+
+fn visible_glyphs(script: &Script<Driver<Field, NullPresenter>>) -> Vec<Rect> {
     script
         .handler()
         .presenter()
@@ -260,12 +324,98 @@ fn shifted_glyphs(full: bool, single: bool) -> Vec<Rect> {
 }
 
 #[test]
+fn horizontal_clips_with_zero_width_glyphs_match_full_paint() {
+    let text = "ab\u{200b}c\t ".repeat(800);
+    for delta in [0.0, -1300.0, -10_000.0, -100_000.0] {
+        let clipped = |full| {
+            let (script, _) = painted_field(
+                full,
+                Arc::new(FixedShaper),
+                &text,
+                |style| {
+                    style.single_line = true;
+                    style.padding = Edges::all(4.5);
+                    style.text.size = 13.7;
+                },
+                300.0,
+                delta,
+            );
+            if !full {
+                assert!(script.handler().stats().render.instances < 1024);
+            }
+            visible_glyphs(&script)
+        };
+        let expected = clipped(true);
+        assert!(expected.len() >= 10);
+        assert_eq!(clipped(false), expected, "scroll delta {delta}");
+    }
+}
+
+#[test]
 fn offset_glyphs_match_full_paint() {
-    for single in [true, false] {
-        let expected = shifted_glyphs(true, single);
-        assert_eq!(expected.len(), if single { 12 } else { 42 });
-        let actual = shifted_glyphs(false, single);
-        assert_eq!(actual.len(), expected.len(), "single {single}");
+    for (shifted, count) in [
+        (Shifted::Horizontal, 12),
+        (Shifted::Vertical, 42),
+        (Shifted::Tall, 41),
+        (Shifted::ExtraTall, 41),
+    ] {
+        let expected = shifted_glyphs(true, shifted);
+        assert_eq!(expected.len(), count);
+        let actual = shifted_glyphs(false, shifted);
+        assert_eq!(actual.len(), expected.len(), "{shifted:?}");
         assert_eq!(actual, expected);
     }
+}
+
+#[test]
+fn a_deep_horizontal_clip_preserves_the_full_paint_pen_origin() {
+    use ev_draw::atlas::ReadyGlyph;
+
+    let mut text = "a".repeat(5300);
+    text.replace_range(5147..5148, "b");
+    let marker = |full| {
+        let (script, atlas) = painted_field(
+            full,
+            Arc::new(FixedShaper),
+            &text,
+            |style| {
+                style.single_line = true;
+                style.padding = Edges::all(4.5);
+                style.text.font = FontId(0);
+                style.text.size = 11.2;
+            },
+            300.0,
+            -34_500.0,
+        );
+        // after snapping, the pen starts at -1. adding that pixel only
+        // after accumulating advances moves b over a pixel boundary.
+        let (slot, phase) = (0..4)
+            .find_map(|subpixel| {
+                let key = GlyphKey {
+                    font: FontId(0),
+                    glyph: u32::from('b'),
+                    size_q: 45,
+                    subpixel,
+                };
+                match atlas.glyph_if_ready(key)? {
+                    ReadyGlyph::Slot(slot, _) => Some((slot, subpixel)),
+                    ReadyGlyph::Unplaceable => None,
+                }
+            })
+            .unwrap();
+        let x = script
+            .handler()
+            .presenter()
+            .0
+            .resolved()
+            .find_map(|(instance, transform)| {
+                (instance.glyph_slot() == Some(slot))
+                    .then(|| instance.rect().x + transform.offset[0])
+            })
+            .unwrap();
+        (x, phase)
+    };
+    let expected = marker(true);
+    assert_eq!(expected, (93.0, 0));
+    assert_eq!(marker(false), expected);
 }

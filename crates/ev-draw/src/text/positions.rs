@@ -1,6 +1,4 @@
-//! optional search table for painting and hitting a long unwrapped line.
-
-use std::ops::Range;
+//! optional search table for hitting a long unwrapped line.
 
 use super::shaped::JOINED;
 use super::{Line, Shaped};
@@ -8,10 +6,6 @@ use super::{Line, Shaped};
 const STEP: usize = 128;
 
 struct Pen {
-    // paint advances one glyph at a time.
-    x: f32,
-    left: f32,
-    right: f32,
     // caret units may straddle a checkpoint. store the exact sum of
     // unit advances up to the start of the unit that owns this glyph.
     unit: u32,
@@ -21,14 +15,13 @@ struct Pen {
 pub(super) struct Positions {
     pens: Box<[Pen]>,
     ordered: bool,
-    em: f32,
 }
 
 impl Shaped {
-    /// prepare a shared lookup table for repeated hit testing, carets
-    /// and [horizontal clipping](Line::visible_glyphs). returns whether
-    /// the table is available. short texts and multiple paragraphs use
-    /// the direct path. subsequent calls reuse the same table.
+    /// prepare a shared lookup table for repeated hit testing and caret
+    /// placement. returns whether the table is available. short texts
+    /// and multiple paragraphs use the direct path. subsequent calls
+    /// reuse the same table.
     pub fn index_positions(&self) -> bool {
         if self.position_bytes() == 0 {
             return false;
@@ -49,7 +42,6 @@ impl Shaped {
 impl Positions {
     fn new(shaped: &Shaped) -> Self {
         let mut pens = Vec::with_capacity(shaped.glyphs.len().div_ceil(STEP));
-        let (mut x, mut right) = (0.0_f32, 0.0_f32);
         let (mut unit, mut caret, mut advance) = (0, 0.0, 0.0);
         let mut ordered = true;
         for (i, g) in shaped.glyphs.iter().enumerate() {
@@ -59,13 +51,7 @@ impl Positions {
                 unit = u32::try_from(i).unwrap();
             }
             if i.is_multiple_of(STEP) {
-                pens.push(Pen {
-                    x,
-                    left: x,
-                    right,
-                    unit,
-                    caret,
-                });
+                pens.push(Pen { unit, caret });
             }
             if !g.advance.is_finite()
                 || g.advance < 0.0
@@ -73,79 +59,26 @@ impl Positions {
             {
                 ordered = false;
             }
-            let ink = x + g.x_offset;
-            x += g.advance;
             advance += g.advance;
-            let pen = pens.last_mut().unwrap();
-            pen.left = pen.left.min(ink).min(x);
-            right = right.max(ink).max(x);
-            pen.right = right;
-        }
-        // prefix maxima and suffix minima keep the clip searches monotone
-        // even for negative advances or marks far from their pen.
-        for i in (1..pens.len()).rev() {
-            pens[i - 1].left = pens[i - 1].left.min(pens[i].left);
         }
         Self {
             pens: pens.into_boxed_slice(),
             ordered,
-            em: shaped
-                .runs
-                .iter()
-                .map(|run| run.style.size)
-                .fold(0.0, f32::max),
         }
     }
 }
 
 impl Line {
-    fn positions<'a>(&self, shaped: &'a Shaped) -> Option<&'a Positions> {
-        // sums with a different starting x need not round the same way.
-        if self.left != 0.0 || self.glyphs.start != 0 || self.glyphs.len() != shaped.glyphs.len() {
-            return None;
-        }
-        shaped.positions.get()
-    }
-
-    /// a paint-only fragment of this line for a horizontal clip in text
-    /// coordinates, including neighboring glyphs for overhang. pass the
-    /// original line and its shaping after [indexing](Shaped::index_positions).
-    /// returns `None` for a wrapped, aligned or unindexed line.
-    ///
-    /// paint at the original origin. the fragment retains the full byte
-    /// range and can start within a cluster. use the original line for
-    /// logical operations such as hit testing and selection.
-    pub fn visible_glyphs(&self, shaped: &Shaped, clip: Range<f32>) -> Option<Self> {
-        if clip.is_empty() {
-            return None;
-        }
-        let positions = self.positions(shaped)?;
-        let pens = &positions.pens;
-        // keep one contiguous span to avoid splitting decorations inside
-        // the clip, which can introduce seams in fractional backgrounds.
-        let first = pens
-            .partition_point(|p| p.right < clip.start - positions.em)
-            .saturating_sub(1);
-        let end = pens.partition_point(|p| p.left <= clip.end + positions.em) + 1;
-        let left = pens[first].x;
-        let start = u32::try_from(first * STEP).unwrap();
-        let end = u32::try_from(end * STEP)
-            .unwrap_or(u32::MAX)
-            .min(self.glyphs.end);
-        Some(Self {
-            glyphs: start..end,
-            left,
-            width: (self.width - left).max(0.0),
-            ..self.clone()
-        })
-    }
-
     pub(super) fn seek(
         &self,
         shaped: &Shaped,
         before: impl Fn(f32, u32) -> bool,
     ) -> Option<(usize, f32)> {
-        let positions = self.positions(shaped).filter(|p| p.ordered)?;
+        // sums with a different starting x need not round the same way.
+        if self.left != 0.0 || self.glyphs.start != 0 || self.glyphs.len() != shaped.glyphs.len() {
+            return None;
+        }
+        let positions = shaped.positions.get().filter(|p| p.ordered)?;
         let pens = &positions.pens;
         let end = pens.partition_point(|p| before(p.caret, shaped.glyphs[p.unit as usize].cluster));
         let pen = &pens[end.checked_sub(1)?];

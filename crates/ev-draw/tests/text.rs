@@ -59,7 +59,7 @@ fn assert_lines(lines: &Lines, expected: &[(Range<u32>, f32)]) {
 }
 
 #[test]
-fn optional_positions_cover_clipping_controls_alignment_and_rewrap() {
+fn optional_positions_cover_controls_alignment_and_rewrap() {
     use ev_draw::text::Align;
 
     let text = "ab\u{200b}c\t ".repeat(200);
@@ -75,22 +75,6 @@ fn optional_positions_cover_clipping_controls_alignment_and_rewrap() {
     assert!(!shaped(&format!("{text}\n{text}")).index_positions());
 
     let mut lines = wrap(&s, None);
-    let line = &lines.lines[0];
-    for x in [-100.0, 0.0, 1300.0, line.width, line.width + 200.0] {
-        let span = line.visible_glyphs(&s, x..x + 240.0).unwrap();
-        assert!(span.glyphs.len() < line.glyphs.len());
-        let mut pen = 0.0;
-        for (i, glyph) in (0u32..).zip(s.glyphs()) {
-            let right = pen + glyph.advance;
-            if right >= x && pen <= x + 240.0 {
-                assert!(span.glyphs.contains(&i));
-            }
-            if i == span.glyphs.start {
-                assert_eq!(span.left.to_bits(), pen.to_bits());
-            }
-            pen = right;
-        }
-    }
     for (width, align) in [
         (None, Align::Start),
         (None, Align::Center),
