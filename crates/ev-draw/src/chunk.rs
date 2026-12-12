@@ -447,6 +447,7 @@ impl ChunkBuilder {
     }
 
     /// Adds a foreground instance (a shape or icon).
+    #[inline]
     pub fn fore(&mut self, mut instance: Instance) {
         instance.rect[1] += self.dy;
         if self.trace {
