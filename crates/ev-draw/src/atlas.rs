@@ -499,7 +499,7 @@ impl Atlas {
             let mut map = shard.0.write();
             Arc::clone(map.entry(key).or_default())
         });
-        let r = cell.get_or_init(|| self.inner.produce(rasterize));
+        let r = cell.get_or_init(|| self.inner.produce(key, &cell, rasterize));
         (r.slot, r.entry)
     }
 
@@ -716,7 +716,12 @@ struct Placed<'a> {
 
 impl Inner {
     /// Rasterizes into a pooled buffer, then packs it.
-    fn produce(&self, rasterize: &mut dyn FnMut(&mut Bitmap)) -> Resolved {
+    fn produce(
+        &self,
+        key: GlyphKey,
+        cell: &Arc<OnceLock<Resolved>>,
+        rasterize: &mut dyn FnMut(&mut Bitmap),
+    ) -> Resolved {
         let mut bitmap = self.pool.lock().pop().unwrap_or_default();
         bitmap.reset();
         rasterize(&mut bitmap);
@@ -724,6 +729,7 @@ impl Inner {
         debug_assert!(bitmap.is_complete(), "rasterizer left too few pixels");
         let kind = if bitmap.color { COLOR } else { MASK };
         let mut core = self.core.lock();
+        let epoch = core.epoch;
         let entry = if bitmap.is_complete() {
             self.place(
                 &mut core,
@@ -743,6 +749,15 @@ impl Inner {
             }
         };
         let slot = core.push_entry(entry);
+        if core.epoch != epoch {
+            // placing this glyph cleared its own key. keep its new slot
+            // discoverable unless another producer has claimed the key.
+            self.shards[shard_of(&key)]
+                .0
+                .write()
+                .entry(key)
+                .or_insert_with(|| Arc::clone(cell));
+        }
         self.seal_if_full(&mut core);
         let unplaceable = bitmap.width != 0
             && bitmap.height != 0
