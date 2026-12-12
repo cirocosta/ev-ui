@@ -72,6 +72,25 @@ fn a_steady_focused_frame_allocates_nothing() {
 }
 
 #[test]
+fn a_focused_field_draining_no_images_allocates_nothing() {
+    let mut state = ev_ui::TextFieldState::default();
+    let mut rig = common::Rig::new(300.0, 100.0, 1.0, move |ui| {
+        ui.focus(FIELD);
+        ui.text_field(FIELD, &mut state, "", &style());
+        ui.accept_pasted_image(FIELD);
+        assert_eq!(ui.drain_pasted_images_for(FIELD).count(), 0);
+    });
+    for round in 0..40 {
+        rig.send(Event::Visibility(true));
+        let (n, drawn) = allocations(|| rig.frame());
+        assert!(drawn);
+        if round >= 20 {
+            assert_eq!(n, 0, "round {round}");
+        }
+    }
+}
+
+#[test]
 fn a_steady_frame_with_the_caret_off_allocates_nothing() {
     let mut f = Field::new();
     warm(&mut f);

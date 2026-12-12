@@ -445,7 +445,7 @@ fn a_chunk_has_one_instance_per_inked_glyph() {
     builder.text(origin, &shaped, &lines, &shaper, &atlas, Scale(2.0));
     let chunk = builder.finish(Size::new(130.0, 80.0), &arena);
 
-    let instances = heap.read(chunk.fore());
+    let instances: Vec<_> = chunk.fore_ranges().flat_map(|r| heap.read(r)).collect();
     let inked = shaped
         .glyphs()
         .iter()

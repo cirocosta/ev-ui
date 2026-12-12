@@ -3,7 +3,7 @@
 //!
 //! A frame, in order: **input** (pointer, wheel and Tab are resolved the
 //! moment they arrive against the geometry table of the frame on screen;
-//! every event also goes into the frame's ordered queue), **build**
+//! [`Ui::events`] describes the frame's ordered queue), **build**
 //! (`App::build` declares nodes; widgets consume the events they use),
 //! **layout**, **hover** (re-resolved against the new layout, so the
 //! frame shows the right one), **paint** (layer 0: the tree's retained
@@ -19,7 +19,7 @@
 //!   drag, a click, a scroll offset) or is queued for the application
 //!   (a primary press or release on nothing is queued without asking, so
 //!   an idle window stays idle; the next frame lists it);
-//! - `App::wake` returned true, or `App::command` ran;
+//! - a visible row completed, `App::wake` returned true, or `App::command` ran.
 //! - the last frame called `Ui::request_frame` or `PaintCx::request_frame`;
 //! - a time asked for with `request_frame_at` arrived: the driver keeps
 //!   the earliest and arms one host timer ([`Driver::frame_timer`]), so tooltips,
@@ -41,6 +41,7 @@
 //! Limits: one window; the first `Resized` event of the window starts the
 //! first frame.
 
+use std::collections::VecDeque;
 use std::num::NonZeroU64;
 use std::panic::Location;
 use std::sync::Arc;
@@ -53,11 +54,12 @@ use ev_draw::geom::{Scale, Size};
 use ev_draw::render::RenderStats;
 use ev_draw::text::{Lines, Shaped, Shaper};
 use ev_host::{
-    Button, Command, Cursor, Event, FrameTime, Handler, Host, PointerKind, Time, Window, WindowId,
-    WindowOptions,
+    Button, Command, Cursor, Event, FrameTime, Handler, Host, PointerKind, Scroll, ScrollPhase,
+    Time, Window, WindowId, WindowOptions,
 };
 
 use crate::core::Core;
+use crate::frame_wake::FrameWakes;
 use crate::geometry::Geometry;
 use crate::id::Id;
 use crate::input::UiEvent;
@@ -77,11 +79,11 @@ use crate::ui::Ui;
 pub const FRAME_TIMER: u64 = u64::MAX;
 
 /// How many events a window keeps while no frame drains them (it is
-/// hidden, say): the oldest go first.
+/// hidden, say). stationary wheel samples yield first.
 const EVENT_LIMIT: usize = 4096;
 
-fn next_event_order(events: &[UiEvent]) -> usize {
-    events.last().map_or(0, |event| event.order + 1)
+fn next_event_order(events: &VecDeque<UiEvent>) -> usize {
+    events.back().map_or(0, |event| event.order + 1)
 }
 
 /// What the application implements.
@@ -151,7 +153,8 @@ pub trait App {
     fn event(&mut self, _cx: &mut EventCx, _target: Option<Id>, _event: &Event) {}
 
     /// Another thread woke the UI: check published state and return true
-    /// if a frame is needed.
+    /// if application state needs a frame. visible surface results request
+    /// their own frame even when this returns false.
     fn wake(&mut self) -> bool {
         false
     }
@@ -323,7 +326,9 @@ impl EventCx<'_> {
 
     /// Routes the current key or text event from `pre_input` to a field
     /// that the next frame will declare. The owner still requests focus
-    /// and stops forwarding if another control takes input.
+    /// and stops forwarding if another control takes input. a forwarded
+    /// paste can read an image only for the registered field that already
+    /// held focus when the key arrived.
     pub fn forward_field_input(&mut self, field: Id) {
         self.disposition = InputDisposition::Field(field);
     }
@@ -444,10 +449,14 @@ pub struct Driver<A: App, P: Presenter> {
     /// `App::start` ran.
     started: bool,
     core: Core,
+    /// the scroller of the last stationary sample. the pointer hit alone
+    /// cannot tell two nested scroll containers apart.
+    stationary_scroller: Option<Id>,
     painter: Painter,
     frozen: Vec<bool>,
     laid: layout::Laid,
     frame: Frame,
+    frame_wakes: FrameWakes,
     size: Size,
     scale: Scale,
     stats: FrameStats,
@@ -508,10 +517,12 @@ impl<A: App, P: Presenter> Driver<A, P> {
             window: None,
             started: false,
             core: Core::new(theme),
+            stationary_scroller: None,
             painter: Painter::new(),
             frozen: Vec::new(),
             laid: layout::Laid::default(),
             frame: Frame::new(),
+            frame_wakes: FrameWakes::default(),
             size: Size::default(),
             scale: Scale::default(),
             stats: FrameStats::default(),
@@ -581,6 +592,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
     /// in `Handler::start`: for an owner that needs the window's scale
     /// before it builds the application.
     pub fn adopt_window(&mut self, window: WindowId) {
+        self.frame_wakes.set_visible(true);
         self.window = Some(window);
     }
 
@@ -787,9 +799,15 @@ impl<A: App, P: Presenter> Driver<A, P> {
     }
 
     fn queue(&mut self, event: &Event, target: Option<Id>, consumed: bool) -> &mut UiEvent {
-        let order = next_event_order(&self.core.events);
-        if self.core.events.len() >= EVENT_LIMIT {
-            let oldest = self.core.events.remove(0);
+        let events = &mut self.core.events;
+        let order = next_event_order(events);
+        // compact at most once before a frame. keep arrival orders so
+        // activations and clipboard samples still name the same events.
+        if order == EVENT_LIMIT {
+            events.retain(|event| !event.stationary);
+        }
+        if events.len() >= EVENT_LIMIT {
+            let oldest = events.pop_front().expect("full queue");
             let marked = self
                 .core
                 .evicted_mark
@@ -797,17 +815,48 @@ impl<A: App, P: Presenter> Driver<A, P> {
             if let Some((_, open)) = crate::text_field::ime_binding(&oldest, marked) {
                 self.core.evicted_mark = Some(open);
             }
-            let pastes = &mut self.core.clipboard.pastes;
-            if pastes
-                .first()
-                .is_some_and(|(sample, _)| *sample == oldest.order)
-            {
-                pastes.remove(0);
-            }
+            self.core.clipboard.evict_paste(oldest.order);
         }
+        self.core
+            .events
+            .push_back_mut(UiEvent::new(event.clone(), order, target, consumed))
+    }
+
+    // sample before the host changes, after queue eviction has released
+    // the oldest paste's share of the budget. forwarding can route text
+    // to a new field, but cannot grant it access to the clipboard image.
+    fn sample_paste(&mut self, host: &mut dyn Host, order: usize, target: Option<Id>) {
+        let clipboard = &mut self.core.clipboard;
+        let text = host.clipboard_text();
+        if text.is_none()
+            && let Some(owner) = target
+            && self.core.inter.focus == Some(owner)
+        {
+            clipboard.read_image(order, owner, || host.clipboard_image());
+        }
+        clipboard.pastes.push_back((order, text));
+    }
+
+    fn queue_stationary(&mut self, scroll: &Scroll, target: Option<Id>, scroller: Id) {
         let events = &mut self.core.events;
-        events.push(UiEvent::new(event.clone(), order, target, consumed));
-        events.last_mut().expect("queued event")
+        if self.stationary_scroller == Some(scroller)
+            && let Some(last) = events.back_mut()
+            && last.stationary
+            && last.target == target
+            && let Event::Scroll(previous) = &mut last.event
+            && previous.phase == scroll.phase
+            && previous.unit == scroll.unit
+            && previous.modifiers == scroll.modifiers
+            && previous.inverted == scroll.inverted
+        {
+            *previous = *scroll;
+            return;
+        }
+        // once saturated, reserve all slots for ordinary input until drain.
+        if next_event_order(events) < EVENT_LIMIT {
+            self.queue(&Event::Scroll(*scroll), target, true).stationary = true;
+            self.stationary_scroller = Some(scroller);
+        }
     }
 
     /// The cursor for the node under the pointer, from the frame on
@@ -971,8 +1020,20 @@ impl<A: App, P: Presenter> Driver<A, P> {
                 // the scroll hit-tested where the wheel is
                 let target = core.inter.under;
                 match routed {
-                    Routed::Consumed { changed } => {
-                        self.queue(event, target, true);
+                    Routed::Consumed {
+                        changed,
+                        stationary,
+                    } => {
+                        if let Some(scroller) = stationary
+                            && matches!(
+                                s.phase,
+                                ScrollPhase::None | ScrollPhase::Changed | ScrollPhase::Momentum
+                            )
+                        {
+                            self.queue_stationary(s, target, scroller);
+                        } else {
+                            self.queue(event, target, true);
+                        }
                         wanted |= changed;
                     }
                     Routed::ToApp { target } => {
@@ -986,30 +1047,9 @@ impl<A: App, P: Presenter> Driver<A, P> {
                 wanted = self.magnify(event, m, under);
             }
             Event::Key(k) => {
-                // the host is out of reach while a frame is built, so a
-                // paste shortcut reads the clipboard now, for the field
-                // that will handle it in the build
-                if crate::text_field::is_paste(k) {
-                    let text = host.clipboard_text();
-                    // a copied image has no text: it goes to whoever asks
-                    // for it in the frame (`Ui::take_pasted_image`)
-                    // and only while the widget that takes it has the keyboard:
-                    // reading costs the UI thread, and nobody else wants it
-                    let taker = core
-                        .inter
-                        .focus
-                        .filter(|focus| core.clipboard.accepted.contains(focus));
-                    core.clipboard.image = match taker {
-                        Some(field) if text.is_none() => {
-                            host.clipboard_image().map(|image| (field, image))
-                        }
-                        _ => None,
-                    };
-                    core.clipboard.pastes.push((order, text));
-                }
                 let routed = core.inter.key(&core.prev, &mut core.input, k, order);
                 match routed {
-                    Routed::Consumed { changed } => {
+                    Routed::Consumed { changed, .. } => {
                         let focus = self.core.inter.focus;
                         self.queue(event, focus, true);
                         if changed || self.core.inter.dismissed.is_some() {
@@ -1018,6 +1058,9 @@ impl<A: App, P: Presenter> Driver<A, P> {
                     }
                     Routed::ToApp { target } => {
                         self.queue(event, target, false);
+                        if crate::text_field::is_paste(k) {
+                            self.sample_paste(host, order, target);
+                        }
                         wanted = true;
                     }
                 }
@@ -1089,16 +1132,15 @@ impl<A: App, P: Presenter> Driver<A, P> {
             if let Event::Key(key) = event
                 && crate::text_field::is_paste(key)
             {
-                self.core
-                    .clipboard
-                    .pastes
-                    .push((order, host.clipboard_text()));
+                self.sample_paste(host, order, target.filter(|&id| id == field));
             }
             self.want(host, Cause::of("input"));
             self.note_input(event);
             return true;
         }
         if handled && !matches!(event, Event::Focus(false)) {
+            // an intercepted event separates two otherwise identical runs.
+            self.stationary_scroller = None;
             let canceled = if disposition == InputDisposition::PreservePress
                 && matches!(event, Event::Scroll(_) | Event::Magnify(_))
             {
@@ -1166,6 +1208,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         let Some(window) = self.window else {
             return;
         };
+        let frame_wake = self.frame_wakes.begin(host.waker());
         #[cfg(feature = "perf")]
         crate::selection_measure::frame_start(window);
         let now = time.now;
@@ -1178,7 +1221,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         self.core.begin(self.size, self.scale, now, window);
         let marked = self.marked(self.text_owner);
         self.core.ime = crate::text_field::ImeBatch::bind(
-            &mut self.core.events,
+            self.core.events.make_contiguous(),
             self.text_owner,
             self.core.text_snapshot.is_some(),
             self.core.inter.focus,
@@ -1196,6 +1239,12 @@ impl<A: App, P: Presenter> Driver<A, P> {
             self.app.build(&mut ui);
         }
         self.with_cx(host, (window, "after build"), false, A::after_build);
+        // a driver can adopt a hidden window, or after_build can hide it
+        // before the host delivers the visibility event. retire this
+        // frame's ticket before paint can lend it to a worker.
+        if !host.window(window).is_some_and(scene_visible) {
+            self.frame_wakes.set_visible(false);
+        }
         self.core.finish_build();
         self.core.inter.end_frame();
         phases.build = nanos(t);
@@ -1282,6 +1331,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             guard.begin_paint();
         }
         self.app.paint(&mut PaintCx {
+            frame_wake: &frame_wake,
             table: &core.table,
             frame: &mut self.frame,
             scale: self.scale,
@@ -1304,6 +1354,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             let root = core.table.floats[k].node as usize;
             self.app.paint_float(
                 &mut PaintCx {
+                    frame_wake: &frame_wake,
                     table: &core.table,
                     frame: &mut self.frame,
                     scale: self.scale,
@@ -1558,14 +1609,12 @@ impl<A: App, P: Presenter> Driver<A, P> {
         if let Some(text) = core.clipboard.pending.take() {
             host.set_clipboard_text(&text);
             core.clipboard.text = Some(text);
-        } else if let Some((_, text)) = core.clipboard.pastes.pop() {
+        } else if let Some((_, text)) = core.clipboard.pastes.pop_back() {
             core.clipboard.text = text;
         }
-        core.clipboard.pastes.clear();
-        // the paste that read an image was handled in this frame or by
-        // no one; what this frame declared takes the next paste
-        core.clipboard.image = None;
         let clipboard = &mut core.clipboard;
+        clipboard.pastes.clear();
+        clipboard.images.clear();
         std::mem::swap(&mut clipboard.accepted, &mut clipboard.accepting);
         clipboard.accepting.clear();
         let local_rect = core
@@ -1730,11 +1779,14 @@ impl<A: App, P: Presenter> Handler for Driver<A, P> {
                 self.queue(&event, None, false);
                 self.want(host, Cause::of("focus"));
             }
-            Event::Visibility(true) => {
-                self.pending = None;
-                self.want(host, Cause::of("visible"));
+            Event::Visibility(visible) => {
+                self.frame_wakes.set_visible(*visible);
+                if *visible {
+                    self.pending = None;
+                    self.want(host, Cause::of("visible"));
+                }
             }
-            Event::Focus(true) | Event::Visibility(false) => {}
+            Event::Focus(true) => {}
             Event::Browser(_) => {
                 self.with_cx(host, (window, "native browser"), false, |app, cx| {
                     app.event(cx, None, &event);
@@ -1761,6 +1813,7 @@ impl<A: App, P: Presenter> Handler for Driver<A, P> {
             Event::CloseRequested => {
                 self.flush_pending_input(host);
                 if !self.deliver(host, None, &event) {
+                    self.frame_wakes.set_visible(false);
                     host.close_window(window);
                     host.quit();
                 }
@@ -1773,8 +1826,10 @@ impl<A: App, P: Presenter> Handler for Driver<A, P> {
         if self.app.drain_input_before_wake() {
             self.flush_pending_input(host);
         }
+        let completed = self.frame_wakes.take();
+        // host_wake can hide the window before its visibility event arrives.
         if self.app.host_wake(host)
-            || (self.presenter.images_need_retry()
+            || ((completed || self.presenter.images_need_retry())
                 && self
                     .window
                     .and_then(|id| host.window(id))

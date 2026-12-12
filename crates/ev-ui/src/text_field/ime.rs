@@ -25,6 +25,7 @@
 //! published bytes are still available. each splice then adjusts the
 //! remaining ranges or invalidates them on overlap.
 
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -223,7 +224,7 @@ impl TextFieldState {
     /// offsets to the next event.
     pub(super) fn bind_replacements(
         &mut self,
-        events: &[UiEvent],
+        events: &VecDeque<UiEvent>,
         owner: Id,
         focused: bool,
         generation: Option<u64>,

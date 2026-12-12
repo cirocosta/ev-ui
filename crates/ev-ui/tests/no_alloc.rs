@@ -517,3 +517,36 @@ fn absolute_resource_scopes_reuse_ancestry_after_moves_and_hiding() {
         assert!(rig.stats().nodes_cached > 0);
     }
 }
+
+#[test]
+fn warm_cached_rows_allocate_nothing_in_either_order() {
+    const ROWS: u32 = 600;
+    let mut reverse = false;
+    let mut rig = Rig::new(400.0, 800.0, 1.0, move |ui: &mut Ui| {
+        reverse = !reverse;
+        for at in 0..ROWS {
+            let i = u64::from(if reverse { ROWS - 1 - at } else { at });
+            // two keys per range id exercise both forms of lookup
+            let cache = Id::new("row").with(i / 2);
+            ui.cached(cache, i, |ui| {
+                ui.container(
+                    Id::new("item").with(i),
+                    &Style::column().size(Sizing::GROW, Sizing::Fixed(1.0)),
+                    |_| {},
+                );
+            });
+        }
+    });
+    for _ in 0..2 {
+        for _ in 0..5 {
+            steady_frame(&mut rig);
+        }
+        for n in 0..20 {
+            assert_eq!(steady_frame(&mut rig), 0, "reordered frame {n}");
+            assert_eq!(rig.stats().nodes_cached, ROWS);
+        }
+        rig.driver_mut().clear_caches();
+        steady_frame(&mut rig);
+        assert_eq!(rig.stats().nodes_cached, 0);
+    }
+}

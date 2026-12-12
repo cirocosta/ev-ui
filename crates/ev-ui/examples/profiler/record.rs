@@ -1,12 +1,13 @@
 //! Measure at the driver boundary. An app building the next frame can see
 //! the previous frame's timings but the next frame's cause.
 
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
 use ev_host::{Event, Handler, Host, WindowId};
 use ev_ui::{App, Driver, Presentation, Presenter};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Scope {
     Frame,
     Build,
@@ -63,13 +64,38 @@ impl Scope {
     }
 }
 
-#[derive(Clone, Copy, Default, Debug)]
+// Keep the example's file format independent of the toolkit's public types.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Outcome {
+    Submitted,
+    Covered,
+    Unavailable,
+    Failed,
+    #[default]
+    Unreported,
+}
+
+impl From<Option<Presentation>> for Outcome {
+    fn from(value: Option<Presentation>) -> Self {
+        match value {
+            Some(Presentation::Submitted) => Self::Submitted,
+            Some(Presentation::Covered) => Self::Covered,
+            Some(Presentation::Unavailable) => Self::Unavailable,
+            Some(Presentation::Failed) => Self::Failed,
+            None => Self::Unreported,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Sample {
     pub number: u64,
     pub ns: [u64; Scope::ALL.len()],
     pub allocs: u64,
     pub bytes: u64,
-    pub presentation: Option<Presentation>,
+    pub presentation: Outcome,
+    pub viewport: [f32; 3],
     pub interval_ns: u64,
     pub instructions: u64,
     pub instances: u32,
@@ -80,7 +106,7 @@ pub struct Sample {
 
 impl Sample {
     pub fn submitted(&self) -> bool {
-        self.presentation == Some(Presentation::Submitted)
+        self.presentation == Outcome::Submitted
     }
 
     pub fn elapsed(&self) -> u64 {
@@ -112,7 +138,8 @@ pub fn record<A: App, P: Presenter>(
         ns,
         allocs: cost.allocs,
         bytes: cost.alloc_bytes,
-        presentation: Some(driver.presenter().disposition(&stats.render)),
+        presentation: Some(driver.presenter().disposition(&stats.render)).into(),
+        viewport: [0.; 3],
         interval_ns: time.interval,
         instructions: cost.instructions,
         instances: stats.render.instances,

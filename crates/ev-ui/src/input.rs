@@ -64,6 +64,8 @@ pub struct UiEvent {
     // releases it. a later unpressed move must not inherit an earlier drag.
     pub(crate) pointer_press: Option<Id>,
     pub(crate) pointer_dragging: bool,
+    // a consumed wheel sample that can yield its slot on overflow.
+    pub(crate) stationary: bool,
     // apply cancellation between pointer events, not before their older history.
     pub(crate) pointer_epoch: u64,
     pub(crate) selection_scene: Option<std::num::NonZeroU64>,
@@ -97,6 +99,7 @@ impl UiEvent {
             target,
             pointer_press: None,
             pointer_dragging: false,
+            stationary: false,
             pointer_epoch: 0,
             selection_scene: None,
             forwarded: false,

@@ -56,6 +56,10 @@ use crate::text_cache::TextCache;
 use crate::text_field::CARET;
 use crate::theme::{FocusRing, Theme};
 
+#[cfg(test)]
+#[path = "layout_reuse_tests.rs"]
+mod layout_reuse;
+
 /// The slot of a unit that was not drawn.
 const SKIPPED: SlotId = SlotId(u32::MAX);
 
@@ -164,6 +168,93 @@ fn visit(table: &Table, u: usize, mut f: impl FnMut(usize, bool)) {
             i = table.end(i);
         }
     }
+}
+
+/// even a whole-pixel move can change local edges when a half pixel
+/// crosses zero or a float clamps. compare exactly what the unit hashes,
+/// including a clipped child's decoration in the parent unit.
+fn same_geometry(table: &Table, prev: &Table, u: usize, source: usize) -> bool {
+    // at fractional scales, subtracting two snapped edges can introduce
+    // noise below the precision of the paint hash
+    let equal = |a: [f32; 2], b: [f32; 2]| {
+        a.map(f32::to_bits) == b.map(f32::to_bits) || pack(a[0], a[1]) == pack(b[0], b[1])
+    };
+    let unit = &table.units[u];
+    let old = &prev.units[source];
+    // a unit with no nested units paints a contiguous range. compare its
+    // snapped local edges directly before visiting individual decorations.
+    let root = unit.root as usize;
+    let end = table.end(root);
+    if table
+        .units
+        .get(u + 1)
+        .is_none_or(|next| next.root as usize >= end)
+    {
+        let skip = usize::from(unit.kind == UnitKind::Clip);
+        let current = root + skip..end;
+        let start = old.root as usize + skip;
+        let previous = start..start + current.len();
+        #[allow(
+            clippy::float_cmp,
+            clippy::needless_bitwise_bool,
+            reason = "only exact matches can skip the hash checks. independent comparisons vectorize"
+        )]
+        let matches = |a: &[[f32; 2]], b: &[[f32; 2]], p: Point, q: Point| {
+            a[current.clone()]
+                .iter()
+                .zip(&b[previous.clone()])
+                .fold(true, |same, (x, y)| {
+                    same & (x[0] - p.x == y[0] - q.x) & (x[1] - p.y == y[1] - q.y)
+                })
+        };
+        if matches(&table.size, &prev.size, Point::default(), Point::default())
+            && matches(&table.pos, &prev.pos, unit.origin, old.origin)
+        {
+            return true;
+        }
+    }
+    let mut same = true;
+    visit(table, u, |i, only_decoration| {
+        // a copied unit may have moved to a different node and unit index
+        let j = old.root as usize + (i - unit.root as usize);
+        let local = [
+            table.pos[i][0] - unit.origin.x,
+            table.pos[i][1] - unit.origin.y,
+        ];
+        let before = [prev.pos[j][0] - old.origin.x, prev.pos[j][1] - old.origin.y];
+        if (!equal(local, before) || !equal(table.size[i], prev.size[j]))
+            && (decorated(table, i) || (!only_decoration && table.has(i, flag::TEXT)))
+        {
+            same = false;
+        }
+    });
+    same
+}
+
+pub(crate) fn keep_cached_hashes(table: &mut Table, prev: &Table) {
+    let copied = table.cached.records.iter().filter(|r| r.copied);
+    for (span, range) in table.spans.iter().zip(copied) {
+        for u in range.start.unit as usize..range.end.unit as usize {
+            let source = table.units[u].reuse;
+            if !span.same || !same_geometry(table, prev, u, source as usize) {
+                table.units[u].reuse = NONE;
+            }
+        }
+    }
+}
+
+pub(crate) fn keep_scroll_hashes(table: &mut Table, prev: &Table) -> bool {
+    let mut all = true;
+    for u in 0..table.units.len() {
+        let same = same_geometry(table, prev, u, u);
+        table.units[u].reuse = if same {
+            u32::try_from(u).unwrap_or(NONE)
+        } else {
+            NONE
+        };
+        all &= same;
+    }
+    all
 }
 
 #[allow(clippy::many_single_char_names)] // the hash chain reads best with short names
@@ -510,6 +601,7 @@ pub(crate) fn snap_caret(c: Rect, origin: Point, scale: f32) -> Rect {
 /// What the application's `paint` can use: this frame's rectangles and
 /// the frame to draw into.
 pub struct PaintCx<'f> {
+    pub(crate) frame_wake: &'f crate::frame_wake::FrameWake,
     pub(crate) table: &'f Table,
     pub(crate) frame: &'f mut Frame,
     pub(crate) scale: Scale,

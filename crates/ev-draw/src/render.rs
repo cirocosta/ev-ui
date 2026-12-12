@@ -290,7 +290,7 @@ impl NullRenderer {
                 draws += 1;
             }
             let base = u32::from(span.range.block) * capacity + span.range.start;
-            debug_assert!(base + span.range.len < TRANSIENT);
+            debug_assert!(base + span.range.len <= TRANSIENT);
             let slot = span.slot.0;
             list.extend((0..span.range.len).map(|i| (base + i, slot)));
         }
@@ -327,7 +327,8 @@ impl Renderer for NullRenderer {
     fn render(&mut self, frame: &Frame, _palette: &Palette) -> RenderStats {
         let serial = self.arena.begin_frame();
         // a frame is complete once the next one begins: nothing is queued
-        self.arena.collect(Completed::new(serial - 1));
+        self.arena
+            .collect_frame(Completed::new(serial - 1), &frame.reclaims);
         self.images.collect(serial - 1);
         self.atlas.take_updates(&mut self.updates);
 
@@ -408,5 +409,27 @@ impl Renderer for NullRenderer {
             image_nanos: self.images.nanos(),
             skipped: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::SlotId;
+
+    #[test]
+    fn final_retained_index_below_the_transient_bit_is_valid() {
+        let capacity = 1 << 15;
+        let span = Span {
+            range: Range {
+                block: u16::MAX,
+                start: capacity - 1,
+                len: 1,
+            },
+            slot: SlotId(7),
+        };
+        let mut list = Vec::new();
+        NullRenderer::index_spans(&mut list, &[span], capacity);
+        assert_eq!(list, [(TRANSIENT - 1, 7)]);
     }
 }
