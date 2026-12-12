@@ -1,6 +1,7 @@
 //! Decode at the file boundary. A small gzip file can expand far beyond
 //! available memory, so the same bound applies on either side of the decoder.
 
+pub mod browser;
 pub mod instruments;
 pub mod stacks;
 
