@@ -58,13 +58,32 @@ pub struct Line {
 }
 
 impl Line {
+    /// the part of [`Lines::selection`] on this line, in text coordinates.
+    /// the line must come from the supplied shaping.
+    pub fn selection(&self, shaped: &Shaped, range: Range<u32>) -> Option<Rect> {
+        let end = range.end.min(shaped.len());
+        if range.start >= end || self.bytes.start >= end {
+            return None;
+        }
+        let lo = range.start.max(self.bytes.start);
+        let hi = end.min(self.bytes.end);
+        let empty_line_inside = self.bytes.is_empty() && range.start <= self.bytes.start;
+        if lo >= hi && !empty_line_inside {
+            return None;
+        }
+        let x0 = x_at(shaped, self, lo);
+        let x1 = x_at(shaped, self, hi);
+        Some(Rect::new(self.left + x0, self.top, x1 - x0, self.height))
+    }
+
     /// The grapheme under `x`, clamped to this visual line. Word and line
     /// selection need the character hit, even in the last half of its glyph.
     #[allow(clippy::cast_precision_loss)] // a ligature covers a handful of graphemes
     pub fn grapheme_at(&self, shaped: &Shaped, x: f32) -> u32 {
-        let mut pen = self.left;
+        let (units, start) = Units::near(shaped, self, |pen, _| pen <= x);
+        let mut pen = self.left + start;
         let mut last = self.bytes.start;
-        for unit in Units::new(shaped, self) {
+        for unit in units {
             let right = pen + unit.advance;
             let bounds = unit.bounds(shaped);
             if x < right {
@@ -335,10 +354,11 @@ impl Lines {
             .partition_point(|l| l.top + l.height <= point.y)
             .min(last);
         let line = &self.lines[at];
-        let mut x = line.left;
+        let (units, start) = Units::near(shaped, line, |pen, _| pen <= point.x);
+        let mut x = line.left + start;
         // where the run of spaces that ends the line starts
         let mut hanging = None;
-        for unit in Units::new(shaped, line) {
+        for unit in units {
             // a ligature has a stop at each grapheme cluster it covers,
             // spaced evenly; stop `k` owns the points up to the midpoint
             // to stop `k + 1`
@@ -418,13 +438,8 @@ impl Lines {
             if line.bytes.start >= range.end {
                 break;
             }
-            let lo = range.start.max(line.bytes.start);
-            let hi = range.end.min(line.bytes.end);
-            let empty_line_inside = line.bytes.is_empty() && range.start <= line.bytes.start;
-            if lo < hi || empty_line_inside {
-                let x0 = x_at(shaped, line, lo);
-                let x1 = x_at(shaped, line, hi);
-                out.push(Rect::new(line.left + x0, line.top, x1 - x0, line.height));
+            if let Some(rect) = line.selection(shaped, range.clone()) {
+                out.push(rect);
             }
         }
     }
@@ -465,13 +480,17 @@ struct Units<'a> {
 }
 
 impl<'a> Units<'a> {
-    fn new(shaped: &'a Shaped, line: &Line) -> Self {
-        Self {
+    fn near(shaped: &'a Shaped, line: &Line, before: impl Fn(f32, u32) -> bool) -> (Self, f32) {
+        let (next, x) = line
+            .seek(shaped, before)
+            .unwrap_or((line.glyphs.start as usize, 0.0));
+        let units = Self {
             shaped,
-            next: line.glyphs.start as usize,
+            next,
             end: line.glyphs.end as usize,
             bytes_end: line.bytes.end,
-        }
+        };
+        (units, x)
     }
 }
 
@@ -513,8 +532,8 @@ impl Iterator for Units<'_> {
 /// to the unit's start.
 #[allow(clippy::cast_precision_loss)] // a ligature covers a handful of graphemes
 fn x_at(shaped: &Shaped, line: &Line, index: u32) -> f32 {
-    let mut x = 0.0;
-    for unit in Units::new(shaped, line) {
+    let (units, mut x) = Units::near(shaped, line, |_, byte| byte <= index);
+    for unit in units {
         if unit.end <= index {
             x += unit.advance;
             continue;

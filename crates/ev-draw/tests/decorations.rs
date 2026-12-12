@@ -316,3 +316,44 @@ fn plain_text_emits_no_quads() {
     assert!(built.back.is_empty());
     assert!(quads(&built.fore).is_empty());
 }
+
+#[test]
+fn painting_line_slices_keeps_positions_and_decorations_without_retaining_text() {
+    let mut ink = style(LINK);
+    ink.background = Some(CODE);
+    ink.underline = true;
+    ink.strike = true;
+    let shaped = Arc::new(shape(
+        &FixedShaper,
+        "ab cd ef",
+        &[StyleRun { len: 8, style: ink }],
+    ));
+    let mut lines = Lines::default();
+    shaped.wrap(Some(36.0), &mut lines);
+    lines.align(Align::End, 36.0);
+    let lines = Arc::new(lines);
+    assert_eq!(lines.lines.len(), 3);
+
+    let heap = Arc::new(HeapBlocks::new());
+    let arena = Arena::new(heap.clone(), 256);
+    let atlas = Atlas::new(256);
+    let mut builder = ChunkBuilder::new();
+    let at = Point::new(0.25, 1.75);
+    builder.shift(12.0);
+    builder.text(at, &shaped, &lines, &FixedShaper, &atlas, Scale(2.0));
+    let full = builder.finish(lines.size, &arena);
+    assert_eq!(full.texts()[0].origin, Point::new(0.25, 13.75));
+    let mut back = Vec::new();
+    let mut fore = Vec::new();
+    for slice in lines.lines.chunks(2) {
+        builder.shift(12.0);
+        builder.text_lines(at, &shaped, slice, &FixedShaper, &atlas, Scale(2.0));
+        let part = builder.finish(lines.size, &arena);
+        assert!(part.texts().is_empty());
+        assert_eq!(part.atlas_epoch(), full.atlas_epoch());
+        back.extend(heap.read(part.back()));
+        fore.extend(heap.read(part.fore()));
+    }
+    assert_eq!(back, heap.read(full.back()));
+    assert_eq!(fore, heap.read(full.fore()));
+}

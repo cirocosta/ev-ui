@@ -1,10 +1,12 @@
 //! Shaping a whole text: the width-independent half of layout.
 
 use std::ops::Range;
+use std::sync::OnceLock;
 
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::chars::is_cjk;
+use super::positions::Positions;
 use super::{ShapedGlyph, Shaper, StyleRun, TextStyle};
 
 /// A line may break after this glyph.
@@ -56,7 +58,9 @@ pub struct Shaped {
     pub(super) paragraphs: Vec<Paragraph>,
     pub(super) runs: Vec<RunInfo>,
     pub(super) source: Option<Box<str>>,
+    pub(super) positions: OnceLock<Positions>,
     width: f32,
+    y_offsets: (f32, f32),
     len: u32,
 }
 
@@ -64,6 +68,12 @@ impl Shaped {
     /// The glyphs of every paragraph, in order.
     pub fn glyphs(&self) -> &[ShapedGlyph] {
         &self.glyphs
+    }
+
+    /// minimum and maximum vertical glyph offsets in logical pixels,
+    /// including zero. positive offsets shift ink down from its line.
+    pub fn y_offsets(&self) -> (f32, f32) {
+        self.y_offsets
     }
 
     /// The style of run `run` (a glyph's `run` field).
@@ -92,6 +102,7 @@ impl Shaped {
         self.source().map_or(0, str::len)
             + self.glyphs.capacity() * size_of::<ShapedGlyph>()
             + self.flags.capacity()
+            + self.positions.get().map_or(0, |_| self.position_bytes())
             + self.splits.capacity() * size_of::<Split>()
             + self
                 .splits
@@ -138,6 +149,7 @@ pub fn shape(shaper: &dyn Shaper, text: &str, runs: &[StyleRun]) -> Shaped {
     let mut paragraphs = Vec::new();
     let mut scratch = (Vec::new(), Vec::new());
     let mut offset = 0;
+    let mut y_offsets = (0.0_f32, 0.0_f32);
     for paragraph in text.split('\n') {
         let end = offset + paragraph.len();
         let first = glyphs.len();
@@ -161,6 +173,8 @@ pub fn shape(shaper: &dyn Shaper, text: &str, runs: &[StyleRun]) -> Shaped {
         let last_run = u16::try_from(infos.len().saturating_sub(1)).unwrap_or(u16::MAX);
         for glyph in &mut glyphs[first..] {
             glyph.run = glyph.run.min(last_run);
+            y_offsets.0 = y_offsets.0.min(glyph.y_offset);
+            y_offsets.1 = y_offsets.1.max(glyph.y_offset);
         }
         paragraphs.push(Paragraph {
             glyphs: first as u32..glyphs.len() as u32,
@@ -187,7 +201,9 @@ pub fn shape(shaper: &dyn Shaper, text: &str, runs: &[StyleRun]) -> Shaped {
         paragraphs,
         runs: infos,
         source: None,
+        positions: OnceLock::new(),
         width,
+        y_offsets,
         len: text.len() as u32,
     }
 }

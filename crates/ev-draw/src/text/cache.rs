@@ -172,7 +172,9 @@ impl ShapeCache {
         let mut made = super::shape(shaper, text, runs);
         made.source = Some(text.into());
         let made = Arc::new(made);
-        let bytes = size_of_val(runs) + made.heap_bytes() + size_of::<Entry>();
+        // callers may index positions after we share the shaping.
+        let bytes =
+            size_of_val(runs) + made.heap_bytes() + made.position_bytes() + size_of::<Entry>();
         if bytes > self.shard_bytes {
             return made;
         }

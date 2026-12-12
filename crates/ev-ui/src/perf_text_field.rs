@@ -254,17 +254,40 @@ fn typing_in_middle(run: &mut Run, count: usize) {
         .nth(count / 2)
         .map_or(text.len() / 2, |(at, _)| at);
     let (mut script, window) = bench(&text, middle);
+    // the focus click in bench also moved the caret.
+    script.handler_mut().app_mut().state.select(middle, middle);
+    nudge(&mut script, window);
     let backspace = key(Key::Backspace, Modifiers::NONE);
     warm(&mut script, window, |s, w, _| {
         step(s, w, commit("x"));
         step(s, w, backspace.clone());
     });
-    for _ in 0..SAMPLES {
+    let mut build = [0; SAMPLES];
+    let mut paint = [0; SAMPLES];
+    let mut emitted = [0; SAMPLES];
+    let mut shaped = 0;
+    for i in 0..SAMPLES {
         run.sample(|| step(&mut script, window, commit("x")));
+        let stats = script.handler().stats();
+        build[i] = stats.phases.build;
+        paint[i] = stats.phases.paint;
+        emitted[i] = stats.instances_emitted;
+        shaped = stats.texts_shaped;
         step(&mut script, window, backspace.clone());
     }
+    build.sort_unstable();
+    paint.sort_unstable();
+    emitted.sort_unstable();
+    let rank = |pct: usize| (pct * SAMPLES).div_ceil(100) - 1;
+    run.note("build_p95_us", build[rank(95)] as f64 / 1000.0);
+    run.note("build_p99_us", build[rank(99)] as f64 / 1000.0);
+    run.note("build_max_us", build[SAMPLES - 1] as f64 / 1000.0);
+    run.note("paint_p95_us", paint[rank(95)] as f64 / 1000.0);
+    run.note("paint_p99_us", paint[rank(99)] as f64 / 1000.0);
+    run.note("paint_max_us", paint[SAMPLES - 1] as f64 / 1000.0);
+    run.note("emitted_p95", f64::from(emitted[rank(95)]));
     run.note("paragraphs", count as f64);
-    run.note("shaped", f64::from(script.handler().stats().texts_shaped));
+    run.note("shaped", f64::from(shaped));
 }
 
 pub fn typing_64k_p1(run: &mut Run) {
