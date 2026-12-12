@@ -473,15 +473,16 @@ impl Layout {
             .built
             .as_ref()
             .is_none_or(|b| b.rev != rev || b.style != *style || b.mask != mask);
-        let (old, bytes) = if reshape {
-            self.changed(buf, style, mask)
-        } else {
-            (0..0, 0..0)
-        };
-        let mut start = bytes.start;
+        if rewrap {
+            self.next_wrap = Some(0);
+            self.long = None;
+        }
         if reshape {
             self.forget_anchor();
-            for body in buf.text[bytes].split('\n') {
+            let (old, bytes) = self.changed(buf, style, mask);
+            let replaced_all = old.len() == self.len();
+            let mut start = bytes.start;
+            let fresh = buf.text[bytes].split('\n').map(|body| {
                 let len = body.len();
                 let rel = buf.comp.as_ref().and_then(|c| {
                     let (lo, hi) = (c.start.max(start), c.end.min(start + len));
@@ -489,8 +490,11 @@ impl Layout {
                 });
                 let (glyphs, map, shown) = Self::shape_body(shaper, body, rel, style, mask);
                 let lines = IndexedLines::new(&glyphs, width);
-                let generation = self.generation();
-                self.fresh.push(Para {
+                self.next_generation += 1;
+                work.shaped += 1;
+                work.wrapped += 1;
+                start += len + 1;
+                Para {
                     offset: 0,
                     len,
                     shaped: Arc::new(glyphs),
@@ -498,39 +502,30 @@ impl Layout {
                     lines,
                     wrapped_to: width,
                     y: 0.0,
-                    generation,
+                    generation: self.next_generation,
                     map,
                     shown,
-                });
-                work.shaped += 1;
-                work.wrapped += 1;
-                start += len + 1;
-            }
-        }
-        if rewrap {
-            self.next_wrap = Some(0);
-            self.long = None;
-        }
-        if reshape {
+                }
+            });
+            let added = self.paras.splice(old.clone(), &mut self.fresh, fresh);
             if let Some(long) = &mut self.long {
                 if old.contains(&long.index) {
                     self.long = None;
                 } else if long.index >= old.end {
-                    long.index = long.index - old.len() + self.fresh.len();
+                    long.index = long.index - old.len() + added;
                 }
             }
             // new paragraphs already have the target width. keep the cursor
             // on the first unchecked survivor when edits arrive mid-resize.
             self.next_wrap = self.next_wrap.and_then(|k| {
-                if old.len() == self.len() {
+                if replaced_all {
                     None
                 } else if k < old.start {
                     Some(k)
                 } else {
-                    Some(old.start + self.fresh.len() + k.saturating_sub(old.end))
+                    Some(old.start + added + k.saturating_sub(old.end))
                 }
             });
-            self.paras.splice(old, &mut self.fresh);
         }
         self.built = Some(Built {
             rev,
@@ -1047,6 +1042,24 @@ mod tests {
             Mask::Plain,
         );
         assert_eq!(original, std::ptr::from_ref(&*layout.para(1025)));
+    }
+
+    #[test]
+    fn a_large_paste_bounds_staging_and_preserves_both_ends_of_its_block() {
+        let mut text = buf(&"old\n".repeat(512));
+        let mut layout = Layout::default();
+        resize(&mut layout, &mut text, 1, Some(100.0));
+        let left = Arc::clone(&layout.para(135).shaped);
+        let right = Arc::clone(&layout.para(137).shaped);
+        let edit = 136 * 4;
+        text.splice(edit..edit, &"new\n".repeat(4096));
+        let work = resize(&mut layout, &mut text, 2, Some(100.0));
+        assert_eq!(work.shaped, 4097);
+        assert!(layout.fresh.capacity() <= WRAP_PARAGRAPHS);
+        assert!(Arc::ptr_eq(&left, &layout.para(135).shaped));
+        assert!(Arc::ptr_eq(&right, &layout.para(4096 + 137).shaped));
+        assert_eq!(layout.para(4096 + 137).start, (4096 + 137) * 4);
+        assert_eq!(layout.para(4096 + 512).start, text.len());
     }
 
     #[test]

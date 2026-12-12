@@ -127,11 +127,21 @@ impl Paragraphs {
     }
 
     /// replace complete paragraphs, keeping untouched blocks in place
-    pub fn splice(&mut self, old: Range<usize>, fresh: &mut Vec<Para>) {
+    pub fn splice(
+        &mut self,
+        old: Range<usize>,
+        fresh: &mut Vec<Para>,
+        mut incoming: impl Iterator<Item = Para>,
+    ) -> usize {
+        fresh.extend(incoming.by_ref().take(BLOCK * 2));
+        let inserted = fresh.len();
+        if inserted == BLOCK * 2 {
+            let survivors = self.len() - old.len();
+            self.replace_blocks(old, fresh.drain(..).chain(incoming));
+            return self.len() - survivors;
+        }
         let mut first = self.block(old.start);
-        if self.blocks.is_empty()
-            || (old.len() == self.len() && (self.blocks.len() > 1 || fresh.len() > BLOCK * 2))
-        {
+        if self.blocks.is_empty() || (old.len() == self.len() && self.blocks.len() > 1) {
             self.blocks.clear();
             self.blocks.push(Block {
                 mixed_widths: false,
@@ -176,6 +186,38 @@ impl Paragraphs {
             });
             self.blocks.splice(first..=first, split);
         }
+        self.reindex(first..first + count);
+        inserted
+    }
+
+    // stream long drafts into their destination blocks. only the two
+    // boundary blocks can contribute survivors to the replacement.
+    fn replace_blocks(&mut self, old: Range<usize>, incoming: impl Iterator<Item = Para>) {
+        let first = self.block(old.start);
+        let (end, head, tail) = if self.blocks.is_empty() {
+            (0, Vec::new(), Vec::new())
+        } else {
+            let last = self.block(old.end - 1);
+            let lo = old.start - self.blocks[first].base.index;
+            let hi = old.end - self.blocks[last].base.index;
+            let tail = self.blocks[last].paras.split_off(hi);
+            let mut head = std::mem::take(&mut self.blocks[first].paras);
+            head.truncate(lo);
+            (last + 1, head, tail)
+        };
+        let mut remaining = head.into_iter().chain(incoming).chain(tail).peekable();
+        let mut count = 0;
+        let split = std::iter::from_fn(|| {
+            remaining.peek()?;
+            let mut paras = Vec::with_capacity(BLOCK);
+            paras.extend(remaining.by_ref().take(BLOCK));
+            count += 1;
+            Some(Block {
+                paras,
+                ..Block::default()
+            })
+        });
+        self.blocks.splice(first..end, split);
         self.reindex(first..first + count);
     }
 
