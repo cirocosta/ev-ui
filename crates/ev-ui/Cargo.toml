@@ -30,6 +30,8 @@ objc2-metal = { version = "0.3", default-features = false, features = ["std", "M
 ev-ui = { path = ".", features = ["probe"] }
 ev-gauge.workspace = true
 png = "0.18"
+serde.workspace = true
+serde_json.workspace = true
 
 [[example]]
 name = "gallery"
