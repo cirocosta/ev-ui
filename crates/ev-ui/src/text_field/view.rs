@@ -19,6 +19,7 @@
 //! Shaping is contextual across a whole paragraph. Text is left to right.
 
 mod paragraphs;
+mod worker;
 
 use std::ops::Range;
 use std::sync::{Arc, Weak};
@@ -158,6 +159,7 @@ pub(super) struct Source<'a> {
     pub shaper: &'a dyn Shaper,
 }
 
+#[derive(Clone)]
 struct Built {
     rev: u64,
     style: TextStyle,
@@ -244,7 +246,9 @@ impl LongWrap {
 #[derive(Default)]
 pub(crate) struct Layout {
     paras: Paragraphs,
-    pool: Weak<Pool>,
+    pool: Option<Weak<Pool>>,
+    batch: Option<worker::Batch>,
+    failed: bool,
     built: Option<Built>,
     next_generation: u64,
     /// paragraphs before this cursor are measured at the target width
@@ -351,15 +355,20 @@ fn same_width(a: Option<f32>, b: Option<f32>) -> bool {
 }
 
 impl Layout {
-    pub fn share_pool(&mut self, pool: &Arc<Pool>) {
-        if self.pool.as_ptr() != Arc::as_ptr(pool) {
-            self.pool = Arc::downgrade(pool);
+    pub fn share_pool(&mut self, pool: Option<&Arc<Pool>>) {
+        match (&self.pool, pool) {
+            (None, None) => return,
+            (Some(old), Some(new)) if old.as_ptr() == Arc::as_ptr(new) => return,
+            _ => {}
         }
+        // font ids and pending completions belong to one window.
+        *self = Self::default();
+        self.pool = pool.map(Arc::downgrade);
     }
 
     fn release_large_table(&mut self) {
         if self.len() >= 1024
-            && let Some(pool) = self.pool.upgrade()
+            && let Some(pool) = self.pool.as_ref().and_then(Weak::upgrade)
         {
             pool.release_draft(std::mem::take(&mut self.paras).release());
         }
@@ -552,6 +561,7 @@ impl Layout {
             .as_ref()
             .is_none_or(|b| b.rev != rev || b.style != *style || b.mask != mask);
         if rewrap {
+            self.cancel_batch();
             self.next_wrap = Some(0);
             self.long = None;
         }
@@ -568,6 +578,8 @@ impl Layout {
             let (old, bytes) = self.changed(buf, style, mask);
             let replaced_all = old.len() == self.len();
             let replace = if replaced_all {
+                self.cancel_batch();
+                self.failed = false;
                 self.release_large_table();
                 0..self.len()
             } else {
@@ -595,6 +607,11 @@ impl Layout {
                 Entry::new(len, style.line_height, para)
             });
             let added = self.paras.splice(replace, &mut self.fresh, fresh);
+            if let Some(batch) = &mut self.batch
+                && !batch.rebase(&old, added)
+            {
+                self.cancel_batch();
+            }
             if let Some(long) = &mut self.long {
                 if old.contains(&long.index) {
                     self.long = None;
@@ -887,8 +904,13 @@ impl Layout {
         true
     }
 
+    #[cfg(test)]
+    fn refine(&mut self, source: Source<'_>, scroll: &mut f32, page: f32) -> Work {
+        self.progress(source, scroll, page, None).0
+    }
+
     /// called once per frame after input and before revealing the caret
-    pub fn refine(&mut self, source: Source<'_>, scroll: &mut f32, page: f32) -> Work {
+    fn inline(&mut self, source: Source<'_>, scroll: &mut f32, page: f32, worker: bool) -> Work {
         let Some(start) = self.next_wrap else {
             return Work::default();
         };
@@ -904,6 +926,9 @@ impl Layout {
         while end < self.len() && end - start < WRAP_PARAGRAPHS {
             let entry = self.paras.entry(end);
             let Some(p) = entry.body else {
+                if worker && entry.len <= worker::BATCH_BYTES {
+                    break;
+                }
                 shapes += 1;
                 bytes += entry.len;
                 if shapes > SHAPE_PARAGRAPHS || (end > start && bytes > SHAPE_BYTES) {
@@ -931,18 +956,31 @@ impl Layout {
         let mut work = self.rewrap(source, start..end);
         let advanced = self.advance_long(width);
         work.wrapped += u32::from(advanced);
+        work += self.restore_anchor(source, scroll, page, first, before, advanced);
+        self.next_wrap = self.paras.next_wrap(end, width);
+        work
+    }
+
+    fn restore_anchor(
+        &mut self,
+        source: Source<'_>,
+        scroll: &mut f32,
+        page: f32,
+        first: usize,
+        before: f32,
+        advanced: bool,
+    ) -> Work {
         let after = self.para(first).top;
         if (advanced || before.to_bits() != after.to_bits())
             && let Some(anchor) = self.anchor
         {
             // a different absolute position can expose a fractional
             // row. a long wrap can move the byte inside its paragraph.
-            work += self.cover(source, anchor, scroll, page);
+            self.cover(source, anchor, scroll, page)
         } else {
             *scroll = self.clamp_scroll(*scroll + (after - before), page);
+            Work::default()
         }
-        self.next_wrap = self.paras.next_wrap(end, width);
-        work
     }
 
     /// The paragraph that `at` belongs to: the one it is in or the end of.
@@ -1131,6 +1169,8 @@ impl Layout {
 
 #[cfg(test)]
 mod tests {
+    mod drafts;
+
     use ev_draw::color::Paint;
     use ev_draw::text::{FixedShaper, FontId, Lines};
 

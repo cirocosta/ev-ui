@@ -391,9 +391,9 @@ pub struct FrameStats {
     pub frames: u64,
     /// Nodes declared, the implicit root included.
     pub nodes: u32,
-    /// Texts shaped (a string or style changed).
+    /// texts shaped on the UI thread, excluding worker results.
     pub texts_shaped: u32,
-    /// Texts broken into lines again (a width changed).
+    /// texts wrapped on the UI thread, excluding worker results.
     pub texts_wrapped: u32,
     /// Ids declared twice under one parent. Debug builds stop at the
     /// first; release builds give the later node a derived id and count
@@ -1182,7 +1182,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             let mut ui = Ui {
                 core: &mut self.core,
                 shaper: &*self.shaper,
-                draft_pool: self.draft_pool.as_ref(),
+                draft_pool: self.draft_pool.as_ref().map(|pool| (pool, &frame_wake)),
             };
             self.app.build(&mut ui);
         }

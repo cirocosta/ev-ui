@@ -281,12 +281,17 @@ impl Paragraphs {
     /// on a resize back to the previous width, skip blocks we never touched
     pub fn next_wrap(&self, mut from: usize, width: Option<f32>) -> Option<usize> {
         for b in &self.blocks[self.block(from)..] {
-            if b.mixed_widths || !b.paras[0].ready(width) {
-                break;
+            if b.mixed_widths {
+                let local = from - b.base.index;
+                if let Some(offset) = b.paras[local..].iter().position(|p| !p.ready(width)) {
+                    return Some(from + offset);
+                }
+            } else if !b.paras[0].ready(width) {
+                return (from < self.len()).then_some(from);
             }
             from = b.base.index + b.paras.len();
         }
-        (from < self.len()).then_some(from)
+        None
     }
 
     /// update line breaks, adjusting positions once for the entire range

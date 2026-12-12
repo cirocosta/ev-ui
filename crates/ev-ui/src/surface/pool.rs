@@ -26,7 +26,7 @@
 //! a row prepare that unwinds reports a failure to its surface. the worker
 //! starts its next job with a fresh builder.
 
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -37,6 +37,12 @@ use ev_draw::chunk::ChunkBuilder;
 use ev_draw::text::Shaper;
 
 use super::state::{HeldBox, Retired};
+use crate::frame_wake::FrameWake;
+
+// at most four snapshots per window, including those on worker threads.
+// a step returns true to rejoin the back of this queue, behind surfaces.
+const DRAFT_LIMIT: usize = 4;
+type DraftStep = Box<dyn FnMut(&dyn Shaper) -> bool + Send>;
 
 pub(super) enum PoolWake {
     Callback(Arc<dyn Fn() + Send + Sync>),
@@ -165,6 +171,10 @@ struct Queue {
     // one large field can be reclaimed in blocks between prepares.
     releasing: bool,
     release: Option<Box<dyn FnMut() -> bool + Send>>,
+    drafts: VecDeque<DraftStep>,
+    active_drafts: usize,
+    // all fields waiting for capacity share one frame ticket.
+    draft_wait: Option<FrameWake>,
 }
 
 impl Queue {
@@ -181,6 +191,9 @@ impl Queue {
             retired: None,
             releasing: false,
             release: None,
+            drafts: VecDeque::new(),
+            active_drafts: 0,
+            draft_wait: None,
         }
     }
 
@@ -434,6 +447,21 @@ impl Shared {
         target.run(token, &mut worker);
     }
 
+    fn step(&self, mut draft: DraftStep) {
+        if draft(&*self.shaper) {
+            locked(&self.queue).drafts.push_back(draft);
+            return;
+        }
+        let wake = {
+            let mut q = locked(&self.queue);
+            q.active_drafts -= 1;
+            q.draft_wait.take()
+        };
+        if let Some(wake) = wake {
+            wake.wake();
+        }
+    }
+
     fn work(&self) {
         let mut builder = ChunkBuilder::new();
         let mut spent: Vec<HeldBox> = Vec::with_capacity(64);
@@ -447,10 +475,12 @@ impl Shared {
                         let grave = std::mem::take(&mut q.grave);
                         let retired = q.retired.take();
                         let release = q.release.take();
+                        let drafts = std::mem::take(&mut q.drafts);
                         drop(q);
                         drop(grave);
                         drop(retired);
                         drop(release);
+                        drop(drafts);
                         return;
                     }
                     spent.append(&mut q.grave);
@@ -469,6 +499,11 @@ impl Shared {
                         } else {
                             locked(&self.queue).releasing = false;
                         }
+                        break None;
+                    }
+                    if let Some(draft) = q.drafts.pop_front() {
+                        drop(q);
+                        self.step(draft);
                         break None;
                     }
                     if !spent.is_empty() {
@@ -573,6 +608,21 @@ pub struct Pool {
 }
 
 impl Pool {
+    /// build a snapshot only after reserving room. a full window pool
+    /// requests a single frame on completion, without polling for a slot.
+    pub(crate) fn schedule_draft(&self, wake: &FrameWake, make: impl FnOnce() -> DraftStep) {
+        let mut q = self.shared.ui_locked();
+        if q.active_drafts >= DRAFT_LIMIT {
+            q.draft_wait = Some(wake.clone());
+            return;
+        }
+        q.active_drafts += 1;
+        drop(q);
+        let step = make();
+        self.shared.ui_locked().drafts.push_back(step);
+        self.shared.wake_workers.notify_one();
+    }
+
     /// hand one large table to an idle worker. like a closed surface,
     /// release it on the calling thread if the slot is already occupied.
     pub(crate) fn release_draft(&self, release: impl FnMut() -> bool + Send + 'static) {
@@ -684,11 +734,17 @@ impl Pool {
         let mut ran = 0;
         self.shared.free_spent();
         while ran < max {
-            let Some((target, token)) = locked(&self.shared.queue).pop() else {
+            let mut q = locked(&self.shared.queue);
+            if let Some((target, token)) = q.pop() {
+                drop(q);
+                self.shared
+                    .run(&*target, token, &mut locked(&self.shared.inline_builder));
+            } else if let Some(draft) = q.drafts.pop_front() {
+                drop(q);
+                self.shared.step(draft);
+            } else {
                 break;
-            };
-            self.shared
-                .run(&*target, token, &mut locked(&self.shared.inline_builder));
+            }
             ran += 1;
         }
         ran
@@ -719,7 +775,7 @@ impl Pool {
     /// Jobs waiting to run, not counting cancelled ones.
     pub fn queued(&self) -> usize {
         let q = locked(&self.shared.queue);
-        q.heap.len() - q.dead
+        q.heap.len() - q.dead + q.drafts.len()
     }
 
     pub(super) fn shared(&self) -> &Arc<Shared> {
@@ -782,6 +838,37 @@ mod tests {
         resume.send(()).unwrap();
         done.recv_timeout(timeout).unwrap();
         assert_eq!(*locked(&log.0), [1, 2, 3]);
+    }
+
+    #[test]
+    fn draft_steps_share_capacity_and_yield_to_all_surface_priorities() {
+        let (s, a, r) = parts();
+        let pool = Pool::inline(s, a, r);
+        let log = Arc::new(Log::default());
+        let frames = crate::frame_wake::FrameWakes::default();
+        let wake = frames.begin(ev_host::Waker::new(Arc::default(), Arc::new(|| {})));
+        for number in 0..DRAFT_LIMIT {
+            let records = Arc::clone(&log);
+            pool.schedule_draft(&wake, || {
+                let mut left = 2;
+                Box::new(move |_| {
+                    locked(&records.0).push(u32::try_from(number).unwrap());
+                    left -= 1;
+                    left != 0
+                })
+            });
+        }
+        assert_eq!(pool.run_pending(1), 1);
+        assert_eq!(pool.queued(), DRAFT_LIMIT);
+        submit(&pool, vec![job(u32::MAX, &log, 42)]);
+        pool.schedule_draft(&wake, || panic!("no snapshot without capacity"));
+        assert_eq!(pool.run_pending(DRAFT_LIMIT), DRAFT_LIMIT);
+        assert!(!frames.take());
+        assert_eq!(pool.run_pending(1), 1);
+        assert!(frames.take());
+        assert_eq!(pool.run_pending(100), DRAFT_LIMIT - 1);
+        assert!(!frames.take());
+        assert_eq!(*locked(&log.0), [0, 42, 1, 2, 3, 0, 1, 2, 3]);
     }
 
     /// Records the tokens it ran.

@@ -46,6 +46,9 @@
 //! use. a distant scroll can land on an estimated paragraph. subsequent
 //! height changes keep the visible text anchored. single-line and secret
 //! fields, small drafts and uncapped fields measure the whole text.
+//! native windows prepare bounded runs of offscreen paragraphs on the
+//! window's workers. a custom driver without that pool measures them in
+//! later frames. a single hard line always shapes as one unit.
 //!
 //! Long drafts rewrap the viewport and selection first. Offscreen
 //! paragraphs retain their previous heights until later frames update
@@ -852,9 +855,9 @@ impl Ui<'_> {
     ) -> TextFieldResponse {
         let full = self.core.scoped(id);
         let viewport = Id::within(full, VIEWPORT);
-        if let Some(pool) = self.draft_pool {
-            state.layout.share_pool(pool);
-        }
+        state
+            .layout
+            .share_pool(self.draft_pool.map(|(pool, _)| pool));
         let now = self.core.input.time;
         state.clock = now;
         let rect = self.core.prev.rect_of(viewport);
@@ -1054,10 +1057,16 @@ impl Ui<'_> {
         // a frame already requested before the window hid can still run.
         if state.layout.pending() && self.core.presentation_visible && self.core.window_visible {
             let source = cx.source(&state.buf);
-            state.work += state.layout.refine(source, &mut state.scroll, max_h);
-            if state.layout.pending() {
+            let worker = self.draft_pool.map(|(pool, wake)| (&**pool, wake));
+            let (work, more) = state
+                .layout
+                .progress(source, &mut state.scroll, max_h, worker);
+            state.work += work;
+            if more {
                 self.request_frame();
             }
+        } else {
+            state.layout.cancel_batch();
         }
 
         // size
