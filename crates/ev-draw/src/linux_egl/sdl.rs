@@ -29,6 +29,7 @@ unsafe extern "C" {
     fn SDL_InitSubSystem(flags: u32) -> i32;
     fn SDL_QuitSubSystem(flags: u32);
     fn SDL_GetVersion(v: *mut u8);
+    fn SDL_WasInit(flags: u32) -> u32;
     fn SDL_GetError() -> *const c_char;
     fn SDL_ClearError();
     fn SDL_GetCurrentVideoDriver() -> *const c_char;
@@ -219,13 +220,29 @@ impl Sdl {
     // This constructor must be the process's first Xlib use.
     // Reject other SDL backends rather than assuming the X11 handoff is
     // valid on Wayland or a future platform.
+    #[cfg(test)]
     pub(super) unsafe fn new_x11_checkout(
         w: i32,
         h: i32,
         title: &CStr,
     ) -> Result<(Self, DetachedGl), String> {
+        // SAFETY: the isolated renderer test owns the process's SDL video.
+        unsafe { Self::new_x11_checkout_with_options(w, h, title, (420, 360), true) }
+    }
+
+    pub(super) unsafe fn new_x11_checkout_with_options(
+        w: i32,
+        h: i32,
+        title: &CStr,
+        min_size: (i32, i32),
+        resizable: bool,
+    ) -> Result<(Self, DetachedGl), String> {
         if std::env::var_os("SDL_VIDEODRIVER").as_deref() != Some(std::ffi::OsStr::new("x11")) {
             return Err("explicit SDL_VIDEODRIVER=x11 required for GL handoff".into());
+        }
+        // SAFETY: this queries SDL's subsystem flags before we start video.
+        if unsafe { SDL_WasInit(INIT_VIDEO) } != 0 {
+            return Err("this launcher requires ownership of SDL video startup".into());
         }
         // SAFETY: requested before the SDL video subsystem initializes.
         if unsafe { XInitThreads() } == 0 {
@@ -234,7 +251,8 @@ impl Sdl {
         let owner = Self::open(w, h, title)?;
         // SAFETY: frontend owns the shown SDL window and its event pump.
         unsafe {
-            SDL_SetWindowMinimumSize(owner.window, 420, 360);
+            SDL_SetWindowMinimumSize(owner.window, min_size.0, min_size.1);
+            SDL_SetWindowResizable(owner.window, i32::from(resizable));
             SDL_SetWindowMaximumSize(owner.window, 4096, 4096);
         }
         if unsafe { SDL_GL_MakeCurrent(owner.window, null_mut()) } != 0 {
@@ -297,14 +315,6 @@ impl Sdl {
         // SAFETY: the UI thread owns the SDL window. The caller validates dimensions.
         unsafe {
             SDL_SetWindowSize(self.window, size.0, size.1);
-        }
-    }
-
-    pub(super) fn set_window_options(&self, min_size: (i32, i32), resizable: bool) {
-        // SAFETY: the UI thread owns the SDL window.
-        unsafe {
-            SDL_SetWindowMinimumSize(self.window, min_size.0, min_size.1);
-            SDL_SetWindowResizable(self.window, i32::from(resizable));
         }
     }
 

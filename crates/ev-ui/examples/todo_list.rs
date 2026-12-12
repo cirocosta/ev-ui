@@ -4,7 +4,11 @@
     all(target_os = "linux", feature = "linux-preview")
 ))]
 mod app {
-    use ev_ui::{Align, App, Id, Role, Sizing, Style, TextFieldState, TextFieldStyle, Ui};
+    use ev_ui::host::{Event, Key, KeyState};
+    use ev_ui::{
+        Align, App, Id, Role, Sizing, Style, Submit, TextFieldHook, TextFieldState, TextFieldStyle,
+        Ui,
+    };
 
     pub const PAGE: Id = Id::new("page");
     pub const INPUT: Id = Id::new("new-task");
@@ -21,12 +25,40 @@ mod app {
         done: bool,
     }
 
+    struct AddTask<'a>(&'a mut Vec<Task>);
+
+    impl TextFieldHook for AddTask<'_> {
+        fn event(&mut self, _: usize, event: &Event, draft: &mut TextFieldState) -> bool {
+            let Event::Key(key) = event else {
+                return false;
+            };
+            if key.key != Key::Enter || key.state != KeyState::Down || !key.modifiers.is_empty() {
+                return false;
+            }
+            // Process Enter where it occurs, not once after the whole frame's input.
+            if !key.repeat && draft.composition().is_none() {
+                let title = draft.text().trim();
+                if !title.is_empty() {
+                    self.0.push(Task {
+                        title: title.into(),
+                        done: false,
+                    });
+                    draft.clear();
+                }
+            }
+            true
+        }
+    }
+
     impl App for Todo {
         fn build(&mut self, ui: &mut Ui) {
             let theme = ui.theme();
             let (heading, body, accent, muted) =
                 (theme.heading, theme.body, theme.accent, theme.caption.paint);
-            let field = TextFieldStyle::from_theme(theme).single_line();
+            let field = TextFieldStyle {
+                submit: Submit::Never,
+                ..TextFieldStyle::from_theme(theme).single_line()
+            };
             let page = Style::column()
                 .grow()
                 .pad(24.0)
@@ -43,26 +75,13 @@ mod app {
 
             ui.container(PAGE, &page, |ui| {
                 ui.label(Id::new("title"), "To-do", &heading, false);
-                if ui
-                    .text_field(
-                        INPUT,
-                        &mut self.draft,
-                        "New task. Press Enter to add.",
-                        &field,
-                    )
-                    .submitted
-                {
-                    let title = self.draft.text().trim();
-                    if !title.is_empty() {
-                        self.tasks.push(Task {
-                            title: title.into(),
-                            done: false,
-                        });
-                        self.draft.clear();
-                        // The field already built this frame. Paint its cleared value next.
-                        ui.request_frame();
-                    }
-                }
+                ui.text_field_with_hook(
+                    INPUT,
+                    &mut self.draft,
+                    "New task. Press Enter to add.",
+                    &field,
+                    &mut AddTask(&mut self.tasks),
+                );
 
                 ui.scroll(LIST, &list, |ui| {
                     for (index, Task { title, done }) in self.tasks.iter_mut().enumerate() {

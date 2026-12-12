@@ -39,6 +39,7 @@ struct OpenGl {
     serial: u64,
     stalled: bool,
     error: Option<String>,
+    atlas_retry: AtlasRetry,
 }
 
 impl Presenter for OpenGl {
@@ -129,7 +130,7 @@ impl WindowConfig {
         // in its loader constructor. Raw handles never leave the worker.
         #[allow(unsafe_code)]
         let mut graphics = unsafe {
-            GraphicsWorker::start_x11_with_title(
+            GraphicsWorker::start_x11_with_options(
                 GraphicsConfig {
                     blocks,
                     arena: arena.clone(),
@@ -138,6 +139,8 @@ impl WindowConfig {
                     images: images.clone(),
                 },
                 &title,
+                min,
+                options.resizable,
                 move || {
                     if let Some(signal) = notify.get() {
                         signal.signal();
@@ -145,7 +148,6 @@ impl WindowConfig {
                 },
             )?
         };
-        graphics.set_window_options(min, options.resizable);
         let wake = graphics.native_events()?;
         let _ = signal.set(wake.clone());
         let pending = Arc::new(AtomicBool::new(false));
@@ -199,6 +201,7 @@ impl WindowConfig {
                 serial: 0,
                 stalled: false,
                 error: None,
+                atlas_retry: AtlasRetry::default(),
             },
             shaper,
             atlas,
@@ -259,6 +262,7 @@ fn desktop_loop<A: App>(
         }
         reap(driver, host, graphics)?;
         if pending.swap(false, Ordering::AcqRel) {
+            driver.presenter_mut().atlas_retry.reset();
             driver.wake(host);
         }
         for _ in 0..64 {
@@ -324,21 +328,62 @@ fn desktop_loop<A: App>(
     Ok(())
 }
 
+// A discarded stale scene is not upload progress. Retry one redraw for
+// the current request, then wait for actual new input or a resource wake.
+#[derive(Default)]
+struct AtlasRetry {
+    spent: bool,
+}
+
+impl AtlasRetry {
+    fn allows(
+        &mut self,
+        newest: u64,
+        returned: u64,
+        discard: Option<DiscardCause>,
+        upload_pending: bool,
+    ) -> bool {
+        if newest != returned {
+            return false;
+        }
+        if discard == Some(DiscardCause::Atlas) {
+            return !std::mem::replace(&mut self.spent, true);
+        }
+        upload_pending
+    }
+
+    fn reset(&mut self) {
+        self.spent = false;
+    }
+}
+
 fn reap<A: App>(
     driver: &mut Driver<A, OpenGl>,
     host: &mut Desktop,
     graphics: &Graphics,
 ) -> Result<(), String> {
     let mut returned = false;
-    while let Some(report) = graphics.borrow_mut().try_reap()? {
+    let mut graphics = graphics.borrow_mut();
+    let presenter = driver.presenter_mut();
+    while let Some(report) = graphics.try_reap()? {
         returned = true;
-        if report.discarded == Some(DiscardCause::Atlas) || report.image_upload_pending {
+        host.window.requested |= presenter.atlas_retry.allows(
+            presenter.serial,
+            report.serial,
+            report.discarded,
+            report.image_upload_pending,
+        );
+    }
+    // The image-capacity wake may precede the worker return that records
+    // its deferred image epoch. Recheck after reclaim, not only on App::wake.
+    if returned {
+        if presenter.stalled {
+            presenter.stalled = false;
             host.window.requested = true;
         }
-    }
-    if returned && driver.presenter().stalled {
-        driver.presenter_mut().stalled = false;
-        host.window.requested = true;
+        if host.window.visible && graphics.images_need_retry() {
+            host.window.requested = true;
+        }
     }
     Ok(())
 }
@@ -375,9 +420,12 @@ fn dispatch<A: App>(
         }
         // A new drawable makes an earlier admission miss obsolete, even
         // if there is no in-flight worker packet left to wake the host.
-        driver.presenter_mut().stalled = false;
+        let presenter = driver.presenter_mut();
+        presenter.stalled = false;
+        presenter.atlas_retry.reset();
     }
     if let Some(event) = input.event(sdl, host.now()) {
+        driver.presenter_mut().atlas_retry.reset();
         driver.event(host, WINDOW, event);
     }
     Ok(())
@@ -410,5 +458,18 @@ mod tests {
     fn startup_off_the_initial_thread_is_rejected_before_any_native_calls() {
         let result = std::thread::spawn(check_initial_thread).join().unwrap();
         assert!(result.is_err());
+    }
+    #[test]
+    fn stale_atlas_replies_cannot_spin_or_reopen_a_superseded_scene() {
+        let mut policy = AtlasRetry::default();
+        assert!(!policy.allows(2, 1, Some(DiscardCause::Atlas), true));
+        assert!(policy.allows(2, 2, Some(DiscardCause::Atlas), false));
+        assert!(!policy.allows(3, 3, Some(DiscardCause::Atlas), false));
+        assert!(
+            policy.allows(4, 4, None, true),
+            "actual partial uploads must continue"
+        );
+        policy.reset();
+        assert!(policy.allows(5, 5, Some(DiscardCause::Atlas), false));
     }
 }
