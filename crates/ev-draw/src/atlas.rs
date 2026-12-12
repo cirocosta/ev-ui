@@ -409,11 +409,6 @@ pub struct GlyphRollover<'a> {
 }
 
 impl GlyphRollover<'_> {
-    /// Whether a color glyph overflowed a page shared with images.
-    pub fn color(&self) -> bool {
-        self.kind == Some(COLOR)
-    }
-
     /// Start fresh only if the same glyph rollover is still current.
     /// Returns false for image rollovers or intervening producers.
     pub fn retry(self) -> bool {
@@ -933,7 +928,8 @@ impl Inner {
         core.epoch += 1;
         core.rollover = (!shared).then_some((owner, producer.and(kind)));
         if kind == Some(COLOR) {
-            self.last_color_overflow.store(core.epoch, Ordering::Relaxed);
+            self.last_color_overflow
+                .store(core.epoch, Ordering::Relaxed);
         }
         open.reset = true;
         open.epoch = core.epoch;

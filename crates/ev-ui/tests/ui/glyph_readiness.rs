@@ -448,7 +448,7 @@ fn an_app_packing_an_image_each_frame_cannot_keep_an_oversized_label_retrying() 
 
 #[test]
 fn unrelated_clips_cannot_restart_an_oversized_label() {
-    let mut rig = cold_text(Atlas::with_page_limit(16, 1));
+    let mut rig = cold_text(Atlas::with_page_limit(240, 1));
     let line: String = (0x4e00..0x4e00 + 321).filter_map(char::from_u32).collect();
     let mut offset = 0.0;
     rig.app().build = Box::new(move |ui| {
@@ -527,8 +527,7 @@ fn fill_remaining_space(atlas: &Atlas) {
 }
 
 struct Competing {
-    atlas: Atlas,
-    bursts: u64,
+    before: Box<dyn Fn() + Send + Sync>,
     color: bool,
 }
 
@@ -546,12 +545,7 @@ impl Shaper for Competing {
     }
 
     fn rasterize(&self, key: GlyphKey, out: &mut Bitmap) {
-        let stats = self.atlas.stats();
-        if (1..=self.bursts).contains(&stats.epoch) && stats.slots == 128 {
-            std::thread::scope(|scope| {
-                scope.spawn(|| fill_remaining_space(&self.atlas));
-            });
-        }
+        (self.before)();
         FixedShaper.rasterize(key, out);
         if self.color {
             out.color = true;
@@ -564,12 +558,11 @@ impl Shaper for Competing {
 fn images_filling_the_color_page_cannot_strand_color_glyphs() {
     let atlas = Atlas::with_page_limit(256, 1);
     let color = Competing {
-        atlas: atlas.clone(),
-        bursts: 0,
+        before: Box::new(|| {}),
         color: true,
     };
     let mut rig = cold_with(atlas.clone(), Arc::new(color), 0x4e00);
-    for n in 0..8 {
+    for n in 0..32 {
         assert!(rig.frame(), "stalled after {n} bursts");
         assert_eq!(atlas.epoch(), n);
         for _ in 128..19 * 18 {
@@ -647,11 +640,18 @@ fn cold_text_recovers_after_eight_bursts() {
 
 #[test]
 fn other_producers_during_rasterization_cannot_strand_cold_text() {
-    for bursts in [1, 8] {
+    for bursts in [1, 8, 16] {
         let atlas = full_atlas();
+        let worker = atlas.clone();
         let shaper = Competing {
-            atlas: atlas.clone(),
-            bursts,
+            before: Box::new(move || {
+                let stats = worker.stats();
+                if (1..=bursts).contains(&stats.epoch) && stats.slots == 128 {
+                    std::thread::scope(|scope| {
+                        scope.spawn(|| fill_remaining_space(&worker));
+                    });
+                }
+            }),
             color: false,
         };
         let mut rig = cold_with(atlas.clone(), Arc::new(shaper), 0x4e00);
@@ -759,13 +759,12 @@ fn an_empty_clip_cannot_spend_the_next_visible_layers_budget() {
     assert_eq!(drawn(&rig).len(), 1);
 }
 
-fn late_worker_fill(color: bool) {
+fn late_fill(color: bool, worker: bool, mut bursts: Option<usize>) {
     let (atlas, mut rig) = if color {
         let atlas = Atlas::with_page_limit(256, 1);
         atlas.image(256, 256, &vec![0; 256 * 256 * 4]);
         let shaper = Competing {
-            atlas: atlas.clone(),
-            bursts: 0,
+            before: Box::new(|| {}),
             color,
         };
         (atlas.clone(), cold_with(atlas, Arc::new(shaper), 0x4e00))
@@ -773,47 +772,270 @@ fn late_worker_fill(color: bool) {
         let atlas = full_atlas();
         (atlas.clone(), cold_text(atlas))
     };
-    let mut bursts = 2;
     rig.app().paint = Some(Box::new(move |_| {
-        if bursts > 0 {
-            bursts -= 1;
+        if let Some(left) = &mut bursts {
+            if *left == 0 {
+                return;
+            }
+            *left -= 1;
+        }
+        let fill = || {
+            if color {
+                let epoch = atlas.epoch();
+                for _ in 128..19 * 18 {
+                    atlas.image(12, 10, &[255; 12 * 10 * 4]);
+                }
+                if bursts.is_some() {
+                    assert_eq!(atlas.epoch(), epoch);
+                }
+            } else {
+                fill_remaining_space(&atlas);
+            }
+        };
+        if worker {
             std::thread::scope(|scope| {
-                scope.spawn(|| {
-                    if color {
-                        let epoch = atlas.epoch();
-                        for _ in 128..19 * 18 {
-                            atlas.image(12, 10, &[255; 12 * 10 * 4]);
-                        }
-                        assert_eq!(atlas.epoch(), epoch);
-                    } else {
-                        fill_remaining_space(&atlas);
-                    }
-                });
+                scope.spawn(fill);
             });
+        } else {
+            fill();
         }
     }));
     let frames = rig.settle();
-    assert_eq!(
-        drawn(&rig).len(),
-        321,
-        "color = {color}, stopped after {frames} callbacks"
-    );
+    if bursts.is_some() {
+        assert_eq!(
+            drawn(&rig).len(),
+            321,
+            "color = {color}, worker = {worker}, stopped after {frames} callbacks"
+        );
+    } else {
+        assert!(frames <= 64, "the app kept this label retrying");
+        // a subsequent request after the pressure stops gets a new trial.
+        rig.app().paint = None;
+        rig.send(Event::Visibility(true));
+        rig.settle();
+        assert_eq!(drawn(&rig).len(), 321);
+    }
     assert!(!rig.script.wake_pending());
 }
 
 #[test]
 fn late_mask_uploads_cannot_strand_cold_text() {
-    late_worker_fill(false);
+    late_fill(false, true, Some(2));
 }
 
 #[test]
 fn late_image_uploads_cannot_strand_color_glyphs() {
-    late_worker_fill(true);
+    late_fill(true, true, Some(2));
+}
+
+#[test]
+fn two_late_app_color_fills_cannot_strand_color_glyphs() {
+    late_fill(true, false, Some(2));
+}
+
+#[test]
+fn an_interrupted_label_gets_a_quiet_attempt_when_uploads_stop() {
+    late_fill(true, false, Some(17));
+}
+
+#[test]
+fn progress_buys_more_time_for_an_interrupted_label() {
+    let atlas = Atlas::with_page_limit(256, 1);
+    atlas.image(256, 256, &vec![0; 256 * 256 * 4]);
+    let color = Competing {
+        before: Box::new(|| {}),
+        color: true,
+    };
+    let mut rig = cold_with(atlas.clone(), Arc::new(color), 0x4e00);
+    let mut fills = 0;
+    let app = atlas.clone();
+    rig.app().paint = Some(Box::new(move |_| {
+        // let twice as many glyphs fit in each of the later attempts.
+        let slots = app.stats().slots;
+        if fills >= 24 || (fills >= 12 && slots < 256) {
+            return;
+        }
+        for _ in slots..19 * 18 {
+            app.image(12, 10, &[255; 480]);
+        }
+        fills += 1;
+    }));
+    rig.settle();
+    assert_eq!(atlas.epoch(), 25);
+    assert_eq!(drawn(&rig).len(), 321);
+    assert!(!rig.script.wake_pending());
+}
+
+#[test]
+fn ongoing_color_app_uploads_still_bound_recovery() {
+    late_fill(true, false, None);
+}
+
+#[test]
+fn a_later_local_rollover_cannot_hide_a_worker_image_during_repair() {
+    for all_color in [true, false] {
+        let atlas = Atlas::with_page_limit(24, 1);
+        let upload = move |atlas: &Atlas| {
+            if all_color {
+                atlas.image(12, 10, &[255; 480]);
+            } else {
+                atlas.image(24, 24, &[255; 24 * 24 * 4]);
+            }
+        };
+        upload(&atlas);
+        let worker = atlas.clone();
+        let shaper = Competing {
+            before: Box::new(move || {
+                // fill part of the empty page on the first natural-order
+                // retry. two later rollovers discard the shared color page.
+                if worker.stats().slots == 0 && worker.submissions().1 == 1 {
+                    std::thread::scope(|scope| {
+                        scope.spawn(|| upload(&worker));
+                    });
+                }
+            }),
+            color: all_color,
+        };
+        let mut rig = cold_with(atlas.clone(), Arc::new(shaper), 0x4e00);
+        rig.app().build = Box::new(move |ui| {
+            // in the mixed label the emoji rolls the color page. the
+            // next two masks overflow without the shelf started by a.
+            let line = if all_color { "a一二" } else { "a🐀一二" };
+            let at = line.find('一').unwrap();
+            let middle = at..at + '一'.len_utf8();
+            let taller = TextStyle {
+                size: 11.0,
+                ..text()
+            };
+            ui.label_styled(
+                Id::new("mixed"),
+                line,
+                &text(),
+                (&[middle], &[taller]),
+                false,
+            );
+        });
+        let frames = rig.settle();
+        assert_eq!(atlas.submissions().1, 2, "the worker ran exactly once");
+        let ink: Vec<_> = drawn(&rig).iter().map(|&s| atlas.entry(s).w).collect();
+        let expected: &[u16] = if all_color {
+            &[6, 14, 12]
+        } else {
+            &[6, 12, 14, 12]
+        };
+        assert_eq!(ink, expected, "{frames} frames, {} epochs", atlas.epoch());
+        assert!(!rig.script.wake_pending());
+    }
+}
+
+fn extra_mask(atlas: &Atlas, width: u16, height: u16) {
+    let key = GlyphKey {
+        font: FontId(9),
+        glyph: 23,
+        size_q: 40,
+        subpixel: 0,
+    };
+    atlas.glyph(key, &mut |out| {
+        out.width = width;
+        out.height = height;
+        out.data
+            .resize(usize::from(width) * usize::from(height), 255);
+    });
+}
+
+#[test]
+fn a_late_mask_does_not_end_the_next_mixed_order_attempt() {
+    // color glyphs use the first budget. the three masks fit only
+    // in natural order on their own page, just like the 24px case.
+    let atlas = Atlas::with_page_limit(256, 1);
+    extra_mask(&atlas, 152, 126);
+    let mut rig = cold_text(atlas.clone());
+    rig.send(resized(4000.0, 300.0, 1.0));
+    let mut line: String = (0x1f400..0x1f480).filter_map(char::from_u32).collect();
+    let i = line.len();
+    line.push_str("a一二");
+    rig.app().build = Box::new(move |ui| {
+        let base = TextStyle {
+            line_height: 130.0,
+            ..text()
+        };
+        let normal = TextStyle {
+            size: 126.0,
+            ..base
+        };
+        let tall = TextStyle {
+            size: 127.0,
+            ..base
+        };
+        ui.label_styled(
+            Id::new("mixed"),
+            &line,
+            &base,
+            (
+                &[i..i + 1, i + 1..i + 4, i + 4..i + 7],
+                &[normal, tall, normal],
+            ),
+            false,
+        );
+    });
+    let worker = atlas.clone();
+    let mut calls = 0;
+    rig.app().paint = Some(Box::new(move |_| {
+        calls += 1;
+        if calls == 2 {
+            std::thread::scope(|scope| {
+                scope.spawn(|| extra_mask(&worker, 152, 126));
+            });
+        }
+    }));
+    let frames = rig.settle();
+    let ink: Vec<_> = drawn(&rig).iter().map(|&s| atlas.entry(s).w).collect();
+    assert_eq!(ink.len(), 131, "{frames} frames, {} epochs", atlas.epoch());
+    assert!(ink[..128].iter().all(|w| *w == 12));
+    assert_eq!(&ink[128..], &[76, 153, 152]);
+    assert!(!rig.script.wake_pending());
+}
+
+#[test]
+fn repeated_late_worker_key_cannot_restart_an_oversized_label() {
+    // try a mask in the rollover callback and one callback later.
+    for (delay, images) in [(0, false), (1, false), (0, true)] {
+        let atlas = Atlas::with_page_limit(240, 1);
+        let mut rig = cold_text(atlas.clone());
+        let worker = atlas.clone();
+        let mut epoch = None;
+        let mut frames = 0;
+        rig.app().paint = Some(Box::new(move |_| {
+            if epoch != Some(worker.epoch()) {
+                epoch = Some(worker.epoch());
+                frames = 0;
+            }
+            if frames >= delay {
+                std::thread::scope(|scope| {
+                    scope.spawn(|| extra_mask(&worker, 12, 10));
+                });
+            }
+            frames += 1;
+        }));
+        for _ in 0..64 {
+            if !rig.frame() {
+                break;
+            }
+            if images {
+                atlas.image(1, 1, &[0; 4]);
+            }
+        }
+        assert!(
+            !rig.wants_frame(),
+            "delay = {delay}, images = {images}, still retrying at epoch {}",
+            atlas.epoch()
+        );
+    }
 }
 
 #[test]
 fn unrelated_fills_cannot_restart_an_oversized_label() {
-    let mut rig = cold_text(Atlas::with_page_limit(16, 1));
+    let mut rig = cold_text(Atlas::with_page_limit(240, 1));
     let line: String = (0x4e00..0x4e00 + 321).filter_map(char::from_u32).collect();
     let mut dark = false;
     rig.app().build = Box::new(move |ui| {
@@ -824,17 +1046,12 @@ fn unrelated_fills_cannot_restart_an_oversized_label() {
             .fill(Paint::indexed(if dark { 1 } else { 2 }));
         ui.container(Id::new("unrelated"), &style, |_| {});
     });
-    for _ in 0..64 {
-        if !rig.frame() {
-            break;
-        }
-    }
-    assert!(!rig.wants_frame(), "still retrying after 64 callbacks");
+    assert_eq!(rig.settle(), 3);
 }
 
 #[test]
 fn recoloring_cannot_restart_an_oversized_label() {
-    let mut rig = cold_text(Atlas::with_page_limit(16, 1));
+    let mut rig = cold_text(Atlas::with_page_limit(240, 1));
     let line: String = (0x4e00..0x4e00 + 321).filter_map(char::from_u32).collect();
     let mut dark = false;
     rig.app().build = Box::new(move |ui| {
@@ -845,10 +1062,5 @@ fn recoloring_cannot_restart_an_oversized_label() {
         };
         ui.label(Id::new("cold"), &line, &style, false);
     });
-    for _ in 0..64 {
-        if !rig.frame() {
-            break;
-        }
-    }
-    assert!(!rig.wants_frame(), "still retrying after 64 callbacks");
+    assert_eq!(rig.settle(), 3);
 }

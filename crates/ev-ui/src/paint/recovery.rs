@@ -1,0 +1,237 @@
+//! cold glyph retries. a rollover can leave a suffix of a label on
+//! the first shelf. only an uninterrupted pass from an empty atlas in
+//! paint order can tell us the visible glyphs do not fit.
+
+use ev_draw::atlas::Atlas;
+use ev_draw::geom::Rect;
+
+use super::{COLD_GLYPHS, Glyphs, PaintEnv, local_clip, mix, pack, text_clip};
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Order {
+    #[default]
+    Unknown,
+    Suffix,
+    Natural,
+}
+
+#[derive(Default)]
+pub(super) struct Recovery {
+    demand: Option<u64>,
+    // submissions at the last frame boundary or the start of a retry.
+    submitted: (u64, u64),
+    epoch: u64,
+    order: Order,
+    // any image can disrupt a color trial. only uploads between
+    // callbacks provide evidence of independent demand.
+    other_images: bool,
+    incoming_images: bool,
+    app_resets: u8,
+    progress: Progress,
+    yield_left: u8,
+    displaced: bool,
+    quiet: u8,
+    burst: u8,
+}
+
+impl Recovery {
+    // first observed after a cold pass. a warm frame never samples the
+    // packer counters. a previously empty atlas gives a natural trial.
+    pub(super) fn first(env: &PaintEnv, epoch: u64, spent: u64) -> Self {
+        let (glyphs, images) = env.atlas.submissions();
+        Self {
+            demand: Some(label_demand(env)),
+            submitted: (glyphs.wrapping_sub(spent), images),
+            epoch,
+            order: if glyphs == spent && images == 0 {
+                Order::Natural
+            } else {
+                Order::Unknown
+            },
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn begin(&mut self, atlas: &Atlas) {
+        let submitted = atlas.submissions();
+        let epoch = atlas.epoch();
+        let changed = epoch != self.epoch;
+        let quiet = submitted.0 == self.submitted.0 && !changed;
+        if submitted.1 != self.submitted.1 {
+            self.other_images = true;
+            self.incoming_images = true;
+        }
+        self.submitted = submitted;
+        if quiet {
+            self.quiet = self.quiet.saturating_add(1);
+            self.yield_left = self.yield_left.saturating_sub(1);
+            return;
+        }
+        // fresh demand arrived independently of this callback.
+        self.order = Order::Unknown;
+        self.progress = Progress::default();
+        self.app_resets = 0;
+        self.epoch = epoch;
+        // after two losses to another window, let it keep packing.
+        // the host may deliver several callbacks to one window in a row.
+        // wait for a longer quiet stretch than we saw between producers.
+        self.burst = self.burst.max(self.quiet).max(1);
+        self.quiet = 0;
+        if self.yield_left != 0 || (changed && self.displaced) {
+            self.yield_left = self.burst.saturating_add(1);
+        }
+        self.displaced |= changed;
+    }
+
+    pub(super) fn budget(&mut self, env: &PaintEnv) -> usize {
+        let demand = label_demand(env);
+        if self.demand.replace(demand).is_some_and(|d| d != demand) {
+            self.order = Order::Unknown;
+            self.yield_left = 0;
+        }
+        if self.yield_left == 0 { COLD_GLYPHS } else { 0 }
+    }
+
+    // several pages can roll over in a single pass. a local writer on
+    // the last one cannot rule out an earlier interruption.
+    fn order(&self, now: (u64, u64), spent: u64, color: bool) -> Order {
+        if now.0.wrapping_sub(self.submitted.0) != spent
+            || (color && (self.other_images || now.1 != self.submitted.1))
+        {
+            Order::Unknown
+        } else {
+            self.order
+        }
+    }
+
+    pub(super) fn repair_order(
+        &mut self,
+        atlas: &Atlas,
+        epoch: u64,
+        after: u64,
+        spent: u64,
+    ) -> bool {
+        let Some(rollover) = atlas.local_rollover(after) else {
+            return false;
+        };
+        let now = atlas.submissions();
+        match self.order(now, spent, atlas.color_overflow_since(self.epoch)) {
+            Order::Natural => return false,
+            Order::Unknown if after.wrapping_sub(epoch) == 1 => return false,
+            _ => {}
+        }
+        if !rollover.retry() {
+            return false;
+        }
+        // count all interference starting now. the foreground budget
+        // still includes the first pass.
+        self.submitted = (now.0.wrapping_sub(spent), now.1);
+        self.order = Order::Natural;
+        self.other_images = false;
+        true
+    }
+
+    pub(super) fn advance(&mut self, atlas: &Atlas, glyphs: &Glyphs, late: bool) -> bool {
+        let now = atlas.submissions();
+        let epoch = atlas.epoch();
+        let before = std::mem::replace(&mut self.epoch, epoch);
+        let rolled = epoch != before;
+        let color = rolled && atlas.color_overflow_since(before);
+        if rolled {
+            if color && self.incoming_images {
+                self.progress = Progress::default();
+            }
+            self.incoming_images = false;
+        }
+        let other_glyphs = now.0.wrapping_sub(self.submitted.0) != glyphs.spent;
+        let other_images = now.1 != self.submitted.1;
+        let busy = late || other_glyphs || other_images;
+        if !self.progress.advance(glyphs.spent, rolled, busy) {
+            return false;
+        }
+        if !late && !glyphs.repair {
+            if other_glyphs {
+                self.order = Order::Unknown;
+            }
+            self.other_images |= other_images;
+            self.submitted = now;
+            return true;
+        }
+        if atlas.local_rollover(epoch).is_some() {
+            if late {
+                // app paint can evict an already complete frame each time.
+                self.app_resets += 1;
+                if self.app_resets >= 4 {
+                    return false;
+                }
+            } else if self.order(now, glyphs.spent, color) == Order::Natural {
+                return false;
+            }
+        }
+        self.order = if late || other_glyphs {
+            Order::Unknown
+        } else {
+            Order::Suffix
+        };
+        self.other_images = other_images;
+        self.submitted = now;
+        true
+    }
+}
+
+// a callback can itself cause the uploads that prevent it finishing.
+// allow bursts while bounding repeated attempts at the same working set.
+// measure cold work across every frame up to the next lost epoch.
+#[derive(Default)]
+struct Progress {
+    spent: u64,
+    best: u64,
+    stalls: u8,
+}
+
+impl Progress {
+    fn advance(&mut self, spent: u64, rolled: bool, busy: bool) -> bool {
+        const MAX_STALLS: u8 = 16;
+        self.spent += spent;
+        if rolled {
+            let work = std::mem::take(&mut self.spent);
+            if work > self.best {
+                self.best = work;
+                self.stalls = 0;
+            } else {
+                self.stalls += 1;
+            }
+        }
+        // if the burst just ended, let the quiet attempt finish.
+        self.stalls <= MAX_STALLS || (!busy && self.stalls == MAX_STALLS + 1)
+    }
+}
+
+// a scroll can expose new ink with the same unit hash, and unrelated
+// decoration can change that hash. only recovery frames compare demand.
+fn label_demand(env: &PaintEnv) -> u64 {
+    let t = env.table;
+    let mut h = u64::from(env.scale.to_bits());
+    for label in &t.labels {
+        let i = label.node as usize;
+        let unit = &t.units[t.decl[i].unit as usize];
+        if unit.clip.is_empty() {
+            continue;
+        }
+        let rect = Rect::new(
+            t.pos[i][0] - unit.origin.x,
+            t.pos[i][1] - unit.origin.y,
+            t.size[i][0],
+            t.size[i][1],
+        );
+        h = mix(h, env.texts.glyph_rev(label.slot));
+        h = mix(h, pack(rect.x, rect.y));
+        let (_, lines) = env.texts.parts(label.slot);
+        if let Some(clip) = text_clip(rect, lines.size, local_clip(unit)) {
+            let bits = |a: f32, b: f32| u64::from(a.to_bits()) << 32 | u64::from(b.to_bits());
+            h = mix(h, bits(clip.x, clip.y));
+            h = mix(h, bits(clip.w, clip.h));
+        }
+    }
+    h
+}

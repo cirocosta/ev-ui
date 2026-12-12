@@ -43,7 +43,9 @@
 //! the UI thread. a label or field block missing a glyph defers its ink.
 //! the driver asks for another frame when the budget runs out. if another
 //! thread owns the glyph, the visible content waits for a completion wake.
-//! the visible working set must fit in the atlas.
+//! the visible working set must fit in the atlas. if a callback keeps
+//! displacing the same glyphs without making progress, the driver stops
+//! requesting retries. a later frame or glyph wake gets a fresh attempt.
 //!
 //! Limits: one window; the first `Resized` event of the window starts the
 //! first frame.

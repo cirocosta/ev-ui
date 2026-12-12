@@ -49,6 +49,7 @@
 mod field;
 #[cfg(test)]
 mod field_test;
+mod recovery;
 
 use std::sync::Arc;
 
@@ -62,6 +63,7 @@ use ev_draw::instance::Instance;
 use ev_draw::text::Shaper;
 use rustc_hash::FxHashMap;
 
+use self::recovery::Recovery;
 use crate::frame_wake::FrameWake;
 use crate::id::Id;
 use crate::interact::Interaction;
@@ -99,35 +101,6 @@ fn text_clip(rect: Rect, lines: Size, clip: Rect) -> Option<Rect> {
     (bounds.intersect(clip) != bounds).then_some(clip)
 }
 
-// only a recovery frame compares demand. a scroll can expose new ink
-// with the same unit hash, and unrelated decoration can change that hash.
-fn label_demand(env: &PaintEnv) -> u64 {
-    let t = env.table;
-    let mut h = u64::from(env.scale.to_bits());
-    for label in &t.labels {
-        let i = label.node as usize;
-        let unit = &t.units[t.decl[i].unit as usize];
-        if unit.clip.is_empty() {
-            continue;
-        }
-        let rect = Rect::new(
-            t.pos[i][0] - unit.origin.x,
-            t.pos[i][1] - unit.origin.y,
-            t.size[i][0],
-            t.size[i][1],
-        );
-        h = mix(h, env.texts.glyph_rev(label.slot));
-        h = mix(h, pack(rect.x, rect.y));
-        let (_, lines) = env.texts.parts(label.slot);
-        if let Some(clip) = text_clip(rect, lines.size, local_clip(unit)) {
-            let bits = |a: f32, b: f32| u64::from(a.to_bits()) << 32 | u64::from(b.to_bits());
-            h = mix(h, bits(clip.x, clip.y));
-            h = mix(h, bits(clip.w, clip.h));
-        }
-    }
-    h
-}
-
 /// Which layer of the frame the painter works on.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Scope {
@@ -161,51 +134,7 @@ pub(crate) struct PaintEnv<'a> {
 const COLD_GLYPHS: usize = 128;
 
 #[derive(Default)]
-struct Recovery {
-    // actual packer state after the application and presenter finished.
-    frame_end: u64,
-    images: u64,
-    epoch: u64,
-    // submissions expected if only our own glyphs filled the new page.
-    expected: Option<u64>,
-    other_images: bool,
-    retried: bool,
-    app_resets: u8,
-    yield_left: u8,
-    displaced: bool,
-    quiet: u8,
-    burst: u8,
-}
-
-impl Recovery {
-    fn begin(&mut self, atlas: &Atlas) {
-        let (glyphs, images) = atlas.submissions();
-        self.other_images |= images != self.images;
-        let changed = self.epoch != atlas.epoch();
-        if self.frame_end == glyphs && !changed {
-            self.quiet = self.quiet.saturating_add(1);
-            self.yield_left = self.yield_left.saturating_sub(1);
-            return;
-        }
-        // other submissions between callbacks invalidate a size estimate.
-        self.expected = None;
-        self.retried = false;
-        self.app_resets = 0;
-        // after two losses to another window, let it keep packing.
-        // the host may deliver several callbacks to one window in a row.
-        // wait for a longer quiet stretch than we saw between producers.
-        self.burst = self.burst.max(self.quiet).max(1);
-        self.quiet = 0;
-        if self.yield_left != 0 || (changed && self.displaced) {
-            self.yield_left = self.burst.saturating_add(1);
-        }
-        self.displaced |= changed;
-    }
-}
-
-#[derive(Default)]
 struct Glyphs {
-    demand: Option<u64>,
     remaining: usize,
     spent: u64,
     more: bool,
@@ -469,127 +398,54 @@ impl Painter {
     }
 
     pub fn build(&mut self, env: &PaintEnv) {
-        let demand = self.recovery.as_ref().map(|_| label_demand(env));
-        if self.glyphs.demand.is_some() && self.glyphs.demand != demand {
-            self.recovery = None;
-        }
-        let yielding = self.recovery.as_ref().is_some_and(|r| r.yield_left != 0);
-        let before = self.recovery.as_ref().map(|_| env.atlas.submissions());
-        let budget = if yielding { 0 } else { COLD_GLYPHS };
+        let budget = self
+            .recovery
+            .as_mut()
+            .map_or(COLD_GLYPHS, |r| r.budget(env));
         self.glyphs = Glyphs {
-            demand,
             remaining: budget,
             ..Glyphs::default()
         };
         let epoch = env.atlas.epoch();
         self.build_units(env);
-        let mut after = env.atlas.epoch();
+        let after = env.atlas.epoch();
         self.glyphs.epoch = after;
+        self.glyphs.spent = (budget - self.glyphs.remaining) as u64;
+        if after == epoch && !self.glyphs.more {
+            return;
+        }
+        let recovery = self
+            .recovery
+            .get_or_insert_with(|| Recovery::first(env, epoch, self.glyphs.spent));
         if after != epoch {
             // a later chunk can evict glyphs in an earlier one. repair
             // once with the remaining budget and rearm visible interests.
             self.glyphs.more = false;
             self.glyphs.wake = None;
-            if self.repair_order(env.atlas, before, budget, epoch, after) {
-                after = env.atlas.epoch();
-            }
+            let fresh = recovery.repair_order(env.atlas, epoch, after, self.glyphs.spent);
+            let start = after.wrapping_add(u64::from(fresh));
             self.build_units(env);
+            self.glyphs.spent = (budget - self.glyphs.remaining) as u64;
             self.glyphs.epoch = env.atlas.epoch();
-            self.glyphs.repair = self.glyphs.epoch != after || self.glyphs.more;
+            self.glyphs.repair = self.glyphs.epoch != start || (!fresh && self.glyphs.more);
         }
-        if self.glyphs.more || self.glyphs.repair {
-            self.glyphs.demand.get_or_insert_with(|| label_demand(env));
-        }
-        self.glyphs.spent = (budget - self.glyphs.remaining) as u64;
-        if let Some((start, images)) = before {
-            // workers may also fill the page while we rasterize.
-            let (glyphs, end_images) = env.atlas.submissions();
-            if glyphs.wrapping_sub(start) != self.glyphs.spent {
-                self.recovery = None;
-            } else if let Some(r) = &mut self.recovery {
-                r.other_images |= end_images != images;
-            }
-        }
-    }
-
-    fn repair_order(
-        &mut self,
-        atlas: &Atlas,
-        before: Option<(u64, u64)>,
-        budget: usize,
-        epoch: u64,
-        after: u64,
-    ) -> bool {
-        let Some(rollover) = atlas.local_rollover(after) else {
-            self.recovery = None;
-            return false;
-        };
-        let recovery = self.recovery.get_or_insert_default();
-        if let Some((start, start_images)) = before {
-            let (glyphs, images) = atlas.submissions();
-            recovery.other_images |= images != start_images;
-            if glyphs.wrapping_sub(start) != (budget - self.glyphs.remaining) as u64
-                || (rollover.color() && recovery.other_images)
-            {
-                self.recovery = None;
-                return false;
-            }
-        }
-        // starting the shelves with an arbitrary suffix can overflow
-        // even when these glyphs fit in natural paint order.
-        if recovery.retried || (after.wrapping_sub(epoch) == 1 && recovery.expected.is_none()) {
-            return false;
-        }
-        if !rollover.retry() {
-            self.recovery = None;
-            return false;
-        }
-        recovery.retried = true;
-        recovery.expected = None;
-        true
     }
 
     /// app paint or another producer can invalidate the slots after
     /// building the chunks. check once the presenter has used them.
     pub fn needs_frame(&mut self, atlas: &Atlas, frame: &Frame) -> bool {
-        let epoch = atlas.epoch();
-        let late_reset =
-            (self.glyphs.more || frame.atlas_slot_limit() != 0) && self.glyphs.epoch != epoch;
-        let reset = self.glyphs.repair || late_reset;
-        if !reset && !self.glyphs.more {
-            self.recovery = None;
-            return false;
-        }
-        if reset && atlas.local_rollover(epoch).is_none() {
-            // a worker displaced this frame during repair or app paint.
-            self.recovery = None;
+        let late = (self.glyphs.more || frame.atlas_slot_limit() != 0)
+            && self.glyphs.epoch != atlas.epoch();
+        if (self.glyphs.more || self.glyphs.repair || late)
+            && self
+                .recovery
+                .get_or_insert_default()
+                .advance(atlas, &self.glyphs, late)
+        {
             return true;
         }
-        let (glyphs, images) = atlas.submissions();
-        let recovery = self.recovery.get_or_insert_with(|| Recovery {
-            // an empty atlas already gave us a natural-order attempt.
-            retried: !reset && glyphs == self.glyphs.spent && images == 0,
-            ..Recovery::default()
-        });
-        recovery.frame_end = glyphs;
-        recovery.images = images;
-        recovery.epoch = epoch;
-        if let Some(expected) = &mut recovery.expected {
-            *expected = expected.wrapping_add(self.glyphs.spent);
-            if reset {
-                // bound app resets and stop when our own glyphs do not
-                // fit even after starting in natural order.
-                if (!late_reset && *expected == recovery.frame_end) || recovery.app_resets >= 2 {
-                    self.recovery = None;
-                    return false;
-                }
-                recovery.app_resets += 1;
-            }
-        }
-        if reset {
-            recovery.expected = Some(recovery.frame_end);
-        }
-        true
+        self.recovery = None;
+        false
     }
 
     fn build_units(&mut self, env: &PaintEnv) {
