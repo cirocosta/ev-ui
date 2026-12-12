@@ -191,7 +191,7 @@ impl Paragraphs {
     }
 
     /// update line breaks, adjusting positions once for the entire range
-    pub fn update(&mut self, range: Range<usize>, mut visit: impl FnMut(&mut Para) -> bool) {
+    pub fn update(&mut self, range: Range<usize>, mut visit: impl FnMut(usize, &mut Para) -> bool) {
         if range.is_empty() {
             return;
         }
@@ -201,8 +201,8 @@ impl Paragraphs {
             let lo = range.start.saturating_sub(b.base.index);
             let hi = (range.end - b.base.index).min(b.paras.len());
             let mut changed = false;
-            for p in &mut b.paras[lo..hi] {
-                changed |= visit(p);
+            for (j, p) in b.paras[lo..hi].iter_mut().enumerate() {
+                changed |= visit(b.base.index + lo + j, p);
                 moved |= p.height.to_bits() != p.lines.size.h.to_bits();
                 p.height = p.lines.size.h;
             }

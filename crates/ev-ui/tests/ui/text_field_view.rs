@@ -599,3 +599,41 @@ fn paging_into_unseen_paragraphs_uses_the_new_wraps() {
     assert!(f.rig.frame());
     assert_eq!(f.selection(), (at, at));
 }
+
+#[test]
+fn a_deferred_resize_keeps_clicks_on_the_painted_text_and_parks_when_hidden() {
+    // 70k glyphs but only 10k inked glyphs, within the test arena.
+    let mut f = field(&"x      ".repeat(10_000), 0, 0);
+    f.rig.send(resized(150.0, 400.0, 1.0));
+    assert!(f.rig.frame());
+    f.rig
+        .send(pointer_down_n(Field::x_of(1), Field::y_of(1), 1));
+    f.rig.send(pointer_up_n(Field::x_of(1), Field::y_of(1), 1));
+    assert!(f.rig.frame());
+    assert_eq!(f.rig.stats().texts_wrapped, 0);
+    assert_eq!(f.selection(), (50, 50), "seven words on the old line");
+
+    f.rig.send(Event::Visibility(false));
+    assert!(f.rig.settle() <= 1);
+    assert!(!f.rig.wants_frame());
+    f.rig.send(Event::Visibility(true));
+    assert!(f.rig.settle() < 10);
+    assert_eq!(f.state.borrow().multiline_caret().unwrap().y, LINE);
+    f.click_at(Field::x_of(1), Field::y_of(1));
+    assert_eq!(f.selection(), (29, 29), "four words on the new line");
+}
+
+#[test]
+fn a_wheel_step_during_a_long_wrap_changes_the_anchor() {
+    let mut f = field(&"x      ".repeat(10_000), 0, 0);
+    f.send(scroll(50.0, 20.0, 0.0, -(20.0 * LINE + 3.0)));
+    f.rig.send(resized(150.0, 400.0, 1.0));
+    assert!(f.rig.frame());
+    assert!(f.rig.frame());
+    assert_eq!(f.rig.stats().texts_wrapped, 0);
+    f.send(scroll(50.0, 20.0, 0.0, -LINE));
+    // row 21 at 49 bytes per row falls in row 36 at 28 bytes per row.
+    assert_eq!(f.state.borrow().scroll_offset(), 36.0 * LINE + 3.0);
+    f.send(resized(300.0, 400.0, 1.0));
+    assert_eq!(f.state.borrow().scroll_offset(), 21.0 * LINE + 3.0);
+}

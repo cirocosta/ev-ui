@@ -41,8 +41,12 @@
 //!
 //! Long drafts rewrap the viewport and selection first. Offscreen
 //! paragraphs retain their previous heights until later frames update
-//! them. The scroll offset tracks a visible text position as those
-//! heights change.
+//! them. Once a paragraph has a wrap width, a change of width for
+//! more than 65,536 glyphs takes several frames. Painting, input and
+//! the input method use the same previous lines until the new ones are
+//! complete. The scroll offset tracks a visible text position through
+//! the change. Initial layout and edits still shape and wrap the whole
+//! affected paragraph.
 //!
 //! # Input method
 //!
@@ -963,7 +967,7 @@ impl Ui<'_> {
         }
         state.ensure_layout(&cx);
         if state.layout.pending() && self.core.presentation_visible {
-            state.work.wrapped += state.layout.refine(&mut state.scroll);
+            state.work.wrapped += state.layout.refine(&mut state.scroll, page);
             if state.layout.pending() {
                 self.request_frame();
             }
