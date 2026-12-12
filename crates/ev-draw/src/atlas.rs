@@ -381,6 +381,8 @@ struct Inner {
     /// stored last when an epoch starts, after the old keys and pages were
     /// dropped.
     epoch: AtomicU64,
+    // a later mask overflow can otherwise hide image pressure.
+    last_color_overflow: AtomicU64,
     shards: [Shard; SHARDS],
     core: Mutex<Core>,
     pool: Mutex<Vec<Bitmap>>,
@@ -478,6 +480,7 @@ impl Atlas {
                 page_size,
                 max_pages,
                 epoch: AtomicU64::new(0),
+                last_color_overflow: AtomicU64::new(0),
                 shards: std::array::from_fn(|_| Shard::default()),
                 core: Mutex::new(Core::default()),
                 pool: Mutex::new(Vec::new()),
@@ -493,6 +496,12 @@ impl Atlas {
     /// nothing; see the module docs.
     pub fn epoch(&self) -> u64 {
         self.inner.epoch.load(Ordering::Acquire)
+    }
+
+    /// Whether a color page overflowed after `epoch`, even if a mask
+    /// page overflowed later. Only color pages compete with images.
+    pub fn color_overflow_since(&self, epoch: u64) -> bool {
+        self.inner.last_color_overflow.load(Ordering::Relaxed) > epoch
     }
 
     /// Counts of glyph rasterizations and image uploads that reached
@@ -923,6 +932,9 @@ impl Inner {
         open.clear();
         core.epoch += 1;
         core.rollover = (!shared).then_some((owner, producer.and(kind)));
+        if kind == Some(COLOR) {
+            self.last_color_overflow.store(core.epoch, Ordering::Relaxed);
+        }
         open.reset = true;
         open.epoch = core.epoch;
         open.slot_base = core.base;

@@ -332,6 +332,20 @@ fn a_glyph_rollover_is_retried_only_once_and_only_while_unchanged() {
 }
 
 #[test]
+fn a_mask_rollover_keeps_the_epoch_of_the_last_color_overflow() {
+    let atlas = Atlas::with_page_limit(8, 1);
+    for _ in 0..2 {
+        atlas.image(8, 8, &[0; 8 * 8 * 4]);
+    }
+    let color = atlas.epoch();
+    atlas.glyph(key(1), &mut filled(8, 8, 1));
+    atlas.glyph(key(2), &mut filled(8, 8, 2));
+    assert_eq!(atlas.epoch(), color + 1);
+    assert!(atlas.color_overflow_since(0));
+    assert!(!atlas.color_overflow_since(color));
+}
+
+#[test]
 fn a_glyph_retry_releases_waiters_outside_the_packer_lock() {
     let atlas = Atlas::with_page_limit(8, 1);
     atlas.glyph(key(2), &mut filled(8, 8, 1));
