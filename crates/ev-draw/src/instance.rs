@@ -198,8 +198,8 @@ impl Instance {
         decode(self.fill, self.shape & FILL_INDEXED != 0)
     }
 
-    // only rule out fixed properties here. opaque_vertex checks the
-    // current palette, slot opacity and device-pixel alignment.
+    // only plain fills request depth. opaque_vertex checks the palette,
+    // slot opacity and alignment and can then include rounded interiors.
     #[cfg(target_os = "macos")]
     pub(crate) fn opaque_candidate(&self) -> bool {
         let alpha = match self.fill_paint() {

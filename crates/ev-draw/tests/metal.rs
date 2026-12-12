@@ -54,6 +54,64 @@ fn oversized_backs_keep_the_blended_coverage_inside_a_small_clip() {
 }
 
 #[test]
+fn rounded_backs_over_a_page_match_blending_through_the_rim_and_clip() {
+    let Some(mut env) = env(64, 64) else { return };
+    let size = Size::new(112.0, 96.0);
+    // keep depth active even when the only card is translucent or off grid.
+    let page = env.quads(&[(Rect::new(0.0, 0.0, size.w, size.h), RED)]);
+    let mut builder = ChunkBuilder::new();
+    let mut palette = Palette::default();
+    let card = |rect| Instance::quad(rect, Paint::indexed(7)).radius(7.25);
+    let whole = card(Rect::new(8.0, 8.0, 96.0, 80.0));
+    let clip = Rect::new(3.25, 5.5, 86.375, 61.75);
+    for quad in [
+        whole,
+        whole.radius(0.25),
+        whole.border(12.0, BLUE.into()),
+        whole.round_ends(7.25, true, false),
+        card(Rect::new(8.25, 8.0, 96.5, 80.0)),
+        // expose opposite edges on either side of the precision limit.
+        card(Rect::new(-8_388_507.0, 8.0, 8_388_607.0, 80.0)),
+        card(Rect::new(8.0, 8.0, 96.0, 67_108_864.0)),
+    ] {
+        builder.back(quad);
+        let chunk = builder.finish(size, &env.arena);
+        for scale in [1.0, 1.5, 2.0] {
+            for (alpha, opacity, bounds) in [
+                (255, 1.0, Rect::default()),
+                (255, 1.0, clip),
+                (254, 1.0, clip),
+                (255, 0.9995, clip),
+                (255, 0.5, clip),
+            ] {
+                palette.set(PaletteIndex(7), GREEN.with_alpha(alpha));
+                let mut draw = |back| {
+                    env.begin(size.w, size.h, scale, Rgba::TRANSPARENT);
+                    let base = env.slot(0.0, 0.0);
+                    env.frame.draw(&page, base);
+                    let slot = env.slot(0.0, 0.0);
+                    if back {
+                        env.frame.draw(&chunk, slot);
+                    } else {
+                        env.frame.mid(quad, slot);
+                    }
+                    *env.frame.slot_mut(slot) = Slot::new(Point::new(0.375, -1.5), bounds, opacity);
+                    let (pixels, stats) = env.render(&palette);
+                    assert_eq!(stats.instances, 2);
+                    assert_eq!(stats.draw_calls, if back { 2 } else { 3 });
+                    pixels
+                };
+                let blended = draw(false);
+                draw(true).assert_same(
+                    &blended,
+                    &format!("{quad:?} scale {scale} alpha {alpha} opacity {opacity} {bounds:?}"),
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn a_plain_middle_between_two_rounded_caps_can_enable_depth_on_its_own() {
     let Some(mut env) = env(64, 64) else { return };
     let mut builder = ChunkBuilder::new();

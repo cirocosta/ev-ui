@@ -15,11 +15,12 @@
 //!   `[L0 back][L0 fore][L1 back][L1 fore]...` and rewritten only when the
 //!   spans or the layer boundaries change (`Frame::spans_signature`, then
 //!   an exact comparison). A pure scroll writes the slot table.
-//! - In the same render pass, a first draw per back run writes opaque
-//!   pixel-aligned fills and their depths. The blended draws then keep
-//!   paint order and skip covered fragments. The blended draws alone
-//!   paint frames without opaque candidates, without depth storage or
-//!   above 2^24 retained entries.
+//! - A potentially opaque plain back enables a first draw per back run
+//!   in the same render pass. It writes opaque pixel-aligned fills and
+//!   the solid centers of large rounded backs with their depths. The
+//!   blended draws keep paint order, including the antialiased rims,
+//!   and skip covered fragments. They run alone without a plain candidate
+//!   or depth storage, or above 2^24 retained entries.
 //! - `render_to` never waits for the GPU. A completion handler on each
 //!   command buffer records the finished serial. the next call hands it to
 //!   `Arena::collect_frame` and picks buffers whose last frame is done.

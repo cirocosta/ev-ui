@@ -122,8 +122,8 @@ vertex OpaqueOut opaque_vertex(uint vertex_id [[vertex_id]],
   out.position = float4(2.0, 2.0, 0.0, 1.0);
   uint2 pair = index[entry_id];
   Instance in = instances[pair.x];
-  // only plain fills. The low 24 bits encode radius and border width.
-  if (in.glyph != 0 || (in.shape & (SOFT | SEGMENT | 0xFFFFFFu)) != 0) {
+  // allow ordinary rounded cards in an already active depth pass.
+  if (in.glyph != 0 || (in.shape & (SOFT | SEGMENT | SQUARE_TOP | SQUARE_BOTTOM | 0xFF0000u)) != 0) {
     return out;
   }
   Slot slot = slots[pair.y];
@@ -138,6 +138,16 @@ vertex OpaqueOut opaque_vertex(uint vertex_id [[vertex_id]],
   // no antialiasing outset here. Every covered pixel writes depth.
   float2 low = rect.xy + floor(float2(slot.offset) * u.scale + 0.5);
   float2 high = low + rect.zw;
+  if ((in.shape & 0xFFFFu) != 0) {
+    float radius = float(in.shape & 0xFFFFu) * (1.0 / 16.0) * u.scale;
+    if (!all(rect.zw > 4.0 * radius) || rect.z * rect.w < 6400.0) {
+      return out;
+    }
+    // leave the original blended geometry in charge of the full rim.
+    float inset = ceil(max(radius, 1.0)) + 1.0;
+    low += inset;
+    high -= inset;
+  }
   if (!clip_quad(low, high, slot, u.scale)) {
     return out;
   }
