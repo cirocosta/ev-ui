@@ -432,18 +432,22 @@ fn cached_fields_keep_all_marks_for_their_viewport_only() {
 fn a_copied_focused_field_preserves_its_blink_timer_without_continuous_frames() {
     let mut w = Window::new(16_777_216.5, 2.0);
     w.focus();
-    w.script.handler_mut().app_mut().cache = true;
+    let page = w.script.handler_mut().app_mut();
+    page.cache = true;
+    page.popup = true; // retained spans after the caret
     w.frame();
     assert!(w.script.handler().app().drawn_caret.is_some());
     w.script.advance(std::time::Duration::from_millis(500));
     assert!(w.script.frame(w.id));
     assert!(w.script.handler().stats().nodes_cached > 0);
     assert!(w.script.handler().app().drawn_caret.is_none());
+    assert!(w.script.handler().stats().render.index_list_reused);
     assert!(w.script.window(w.id).unwrap().text_input().is_some());
     assert!(!w.script.frame(w.id));
     w.script.advance(std::time::Duration::from_millis(500));
     assert!(w.script.frame(w.id));
     assert!(w.script.handler().app().drawn_caret.is_some());
+    assert!(w.script.handler().stats().render.index_list_reused);
     assert!(!w.script.frame(w.id));
 }
 

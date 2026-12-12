@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::layout::Env;
 use crate::node::{NONE, Table, flag};
+use crate::text_field::Caret;
 use crate::{Id, Response, Role, Style, Ui};
 
 #[derive(Clone, Copy)]
@@ -26,13 +27,17 @@ pub(crate) struct TextClaim {
 }
 
 impl TextClaim {
-    pub fn blink(&self, now: Time) -> (Option<Rect>, Option<Time>) {
+    pub fn blink(&self, now: Time) -> Option<(Caret, Time)> {
         if !self.collapsed || !self.presentation_visible {
-            return (None, None);
+            return None;
         }
         let n = now.since(self.epoch).as_nanos() / crate::text_field::BLINK.as_nanos();
         let next = self.epoch + crate::text_field::BLINK * u32::try_from(n + 1).unwrap_or(u32::MAX);
-        (n.is_multiple_of(2).then_some(self.caret), Some(next))
+        let caret = Caret {
+            rect: self.caret,
+            visible: n.is_multiple_of(2),
+        };
+        Some((caret, next))
     }
 }
 

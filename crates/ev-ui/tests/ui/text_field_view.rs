@@ -452,10 +452,13 @@ fn the_caret_blinks_half_a_second_on_and_off_and_restarts_on_input() {
     let mut f = field("abc", 3, 3);
     let on = |f: &Field| f.drawn.borrow().caret.len();
     assert_eq!(on(&f), 1);
+    let slots = f.rig.stats().render.slot_bytes;
     f.advance(Duration::from_millis(520));
     assert_eq!(on(&f), 0, "off after 500 ms");
+    assert_eq!(f.rig.stats().render.slot_bytes, slots);
     f.advance(Duration::from_millis(500));
     assert_eq!(on(&f), 1, "on again after 1000 ms");
+    assert_eq!(f.rig.stats().render.slot_bytes, slots);
     f.advance(Duration::from_millis(500));
     assert_eq!(on(&f), 0);
     // an edit restarts it solid
