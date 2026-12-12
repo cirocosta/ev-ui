@@ -29,10 +29,24 @@ fn an_idle_drop_waits_for_a_new_tick_at_startup_and_after_resize() {
 
 #[test]
 fn a_window_can_lose_its_first_two_draws_but_stops_after_the_third() {
+    startup_drops(false);
+}
+
+#[test]
+fn deferred_uploads_do_not_spend_the_startup_drop_retry() {
+    startup_drops(true);
+}
+
+fn startup_drops(deferred: bool) {
     let mut script = script_with(true, Atlas::default());
     let window = script.windows()[0];
     let tick = Duration::from_millis(10);
     script.set_refresh_interval(tick);
+    if deferred {
+        script.handler_mut().presenter_mut().next = Presentation::Deferred;
+        assert!(script.frame(window));
+        assert_eq!(script.handler().presenter().serial(), 0);
+    }
     assert!(script.frame(window));
     for serial in 1..=2 {
         let dropped_at = script.host().now();

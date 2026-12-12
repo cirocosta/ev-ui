@@ -465,15 +465,16 @@ enum PendingSubmission {
 struct DropWatch {
     signal: Option<Arc<dyn Fn() + Send + Sync>>,
     serial: Option<NonZeroU64>,
+    opportunities: u8,
 }
 
 impl DropWatch {
-    fn eligible(&self, pending: Option<PendingSubmission>, frames: u64) -> bool {
+    fn eligible(&self, pending: Option<PendingSubmission>) -> bool {
         match pending {
             None | Some(PendingSubmission::Parked | PendingSubmission::Uploading) => true,
             // a new window can lose both its first draw and the next
             // tick. only that first retry can request one more tick.
-            Some(PendingSubmission::DropRetry) => frames == 1 && self.serial.is_some(),
+            Some(PendingSubmission::DropRetry) => self.opportunities == 1 && self.serial.is_some(),
             Some(PendingSubmission::Retry) => false,
         }
     }
@@ -1741,7 +1742,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             if !visible {
                 revision = None;
             }
-            let watch = visible && self.drop_watch.eligible(self.pending, self.stats.frames);
+            let watch = visible && self.drop_watch.eligible(self.pending);
             // a draw trace needs the presenter's actual outcome and timing
             // even when the window could keep showing the same pixels.
             #[cfg(feature = "perf")]
@@ -1832,6 +1833,11 @@ impl<A: App, P: Presenter> Driver<A, P> {
         scene_current: bool,
     ) {
         self.last_presentation = disposition;
+        // an upload yields before a drawable can be requested. a miss
+        // or a reused frame still counts as a display opportunity.
+        if disposition != Some(Presentation::Deferred) {
+            self.drop_watch.opportunities = self.drop_watch.opportunities.saturating_add(1);
+        }
         self.stats.oldest_input = self.oldest_input;
         self.pending = match disposition {
             None | Some(Presentation::Submitted | Presentation::Failed) => {
