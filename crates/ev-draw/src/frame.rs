@@ -1,0 +1,614 @@
+//! A frame: what one window draws. It is an index list and a slot table:
+//! for each chunk in view the UI thread appends the chunk's instance ranges
+//! with a slot, which holds the offset, clip, and opacity. Nothing is sorted
+//! or flattened, and when the same chunks stay in view a scroll step
+//! rewrites only the slot table.
+//!
+//! A frame is an ordered list of layers, so that overlapping content (a
+//! menu above a feed, a button above a surface) paints in the right order.
+//! [`Frame::begin`] starts layer 0 and [`Frame::layer`] starts another
+//! above all earlier ones; `draw`, `mid` and `over` go to the current
+//! layer, and slots stay frame-global, so a slot may be used from any
+//! layer.
+//!
+//! Draw order: for each layer in order, its `back` spans in call order,
+//! its image draws in call order (see `crate::image`), its `mid` instances, its `fore` spans in call order, its `over`
+//! instances. Within a layer, rows of one list never overlap, so one
+//! `back`-then-`fore` pass is right for them; between layers, everything
+//! of a higher layer is above everything of a lower one. `mid` and `over`
+//! are transient (selection, hover, carets, focus rings): the frame holds
+//! the instances themselves, not arena ranges.
+//!
+//! A `Frame` is reused: `begin` clears it and keeps its capacity, so a
+//! steady frame allocates nothing. Layers share flat vectors with
+//! per-layer start indexes, not a vector each.
+
+use crate::arena::Range;
+use crate::chunk::Chunk;
+use crate::color::Rgba;
+use crate::geom::{Point, Rect, Scale, Size};
+use crate::image::ImageDraw;
+use crate::instance::Instance;
+
+/// Per-draw state that retained chunks do not carry.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[repr(C)]
+pub struct Slot {
+    /// Added to the chunk's local coordinates, in window logical pixels. A
+    /// GPU renderer rounds `offset * scale` to whole device pixels (halves
+    /// round up) and applies it to every instance of the chunk alike, so
+    /// text stays on the pixel grid at any scale (1 logical pixel at scale
+    /// 1.5 moves a chunk by 2 device pixels) and a chunk keeps its shape.
+    pub offset: [f32; 2],
+    /// x, y, w, h in window logical pixels; fragments outside are not
+    /// drawn. A width or height of zero or less means no clip at all, so
+    /// `Rect::default()` is the unclipped slot. A chunk scrolled entirely
+    /// out of its clip must be skipped by the caller, not given an empty
+    /// clip.
+    pub clip: [f32; 4],
+    pub opacity: f32,
+    #[allow(clippy::pub_underscore_fields)] // keeps the GPU layout at 32 bytes
+    pub _pad: f32,
+}
+
+impl Slot {
+    pub fn new(offset: Point, clip: Rect, opacity: f32) -> Self {
+        Self {
+            offset: [offset.x, offset.y],
+            clip: [clip.x, clip.y, clip.w, clip.h],
+            opacity,
+            _pad: 0.0,
+        }
+    }
+}
+
+/// A layer of a frame: its position, counting from the bottom (0).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct LayerId(pub u32);
+
+/// What one layer of a frame holds, in the order it is drawn:
+/// `back`, `images`, `mid`, `fore`, `over`.
+#[derive(Copy, Clone, Debug)]
+pub struct Layer<'a> {
+    pub back: &'a [Span],
+    pub images: &'a [(ImageDraw, SlotId)],
+    pub mid: &'a [(Instance, SlotId)],
+    pub fore: &'a [Span],
+    pub over: &'a [(Instance, SlotId)],
+}
+
+/// Where a layer starts in the frame's flat lists.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+struct Start {
+    back: u32,
+    image: u32,
+    mid: u32,
+    fore: u32,
+    over: u32,
+}
+
+/// The layers of a frame, bottom first: see [`Frame::layers`].
+#[derive(Clone)]
+pub struct Layers<'a> {
+    frame: &'a Frame,
+    next: usize,
+}
+
+impl<'a> Iterator for Layers<'a> {
+    type Item = Layer<'a>;
+
+    fn next(&mut self) -> Option<Layer<'a>> {
+        let frame = self.frame;
+        let at = self.next;
+        let start = *frame.starts.get(at)?;
+        // a layer ends where the next begins; the last one at the lists' ends
+        let end = frame.starts.get(at + 1).copied().unwrap_or(Start {
+            back: len32(frame.back.len()),
+            image: len32(frame.images.len()),
+            mid: len32(frame.mid.len()),
+            fore: len32(frame.fore.len()),
+            over: len32(frame.over.len()),
+        });
+        self.next += 1;
+        Some(Layer {
+            back: &frame.back[start.back as usize..end.back as usize],
+            images: &frame.images[start.image as usize..end.image as usize],
+            mid: &frame.mid[start.mid as usize..end.mid as usize],
+            fore: &frame.fore[start.fore as usize..end.fore as usize],
+            over: &frame.over[start.over as usize..end.over as usize],
+        })
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let left = self.frame.starts.len() - self.next;
+        (left, Some(left))
+    }
+}
+
+impl ExactSizeIterator for Layers<'_> {}
+
+fn len32(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// An index into the frame's slot table.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SlotId(pub u32);
+
+/// A chunk's range drawn with a slot.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Span {
+    pub range: Range,
+    pub slot: SlotId,
+}
+
+const SEED: u64 = 0x243F_6A88_85A3_08D3;
+
+/// What one window draws.
+pub struct Frame {
+    size: Size,
+    scale: Scale,
+    clear: Rgba,
+    slots: Vec<Slot>,
+    /// Every layer's spans and transients, one after another.
+    back: Vec<Span>,
+    fore: Vec<Span>,
+    mid: Vec<(Instance, SlotId)>,
+    over: Vec<(Instance, SlotId)>,
+    images: Vec<(ImageDraw, SlotId)>,
+    /// Where each layer starts in the five lists; never empty after `begin`.
+    starts: Vec<Start>,
+    signature: u64,
+    /// One more than the highest atlas slot id any instance names; 0 for
+    /// none.
+    slot_limit: u32,
+    #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+    slot_min: u32,
+}
+
+impl Default for Frame {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A 64-bit mix that order-sensitively folds `a` and `b` into `hash`. Each
+/// step multiplies by an odd constant, so every input bit reaches the
+/// result. It is still a hash: renderers confirm a match by comparing the
+/// span lists themselves.
+fn mix(hash: u64, a: u64, b: u64) -> u64 {
+    const K1: u64 = 0x9E37_79B9_7F4A_7C15;
+    const K2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+    let h = (hash ^ a).wrapping_mul(K1);
+    let h = (h ^ (h >> 29) ^ b).wrapping_mul(K2);
+    h ^ (h >> 32)
+}
+
+impl Frame {
+    // Copies only submission metadata, not the instances in the Arena.
+    // Caller must reserve their lifetime before it hands this away.
+    #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+    pub(crate) fn copy_submission_from(&mut self, src: &Self) {
+        self.size = src.size;
+        self.scale = src.scale;
+        self.clear = src.clear;
+        self.slots.clone_from(&src.slots);
+        self.back.clone_from(&src.back);
+        self.fore.clone_from(&src.fore);
+        self.mid.clone_from(&src.mid);
+        self.over.clone_from(&src.over);
+        self.images.clone_from(&src.images);
+        self.starts.clone_from(&src.starts);
+        self.signature = src.signature;
+        self.slot_limit = src.slot_limit;
+        self.slot_min = src.slot_min;
+    }
+
+    pub fn new() -> Self {
+        Self {
+            size: Size::default(),
+            scale: Scale::default(),
+            clear: Rgba::TRANSPARENT,
+            slots: Vec::new(),
+            back: Vec::new(),
+            fore: Vec::new(),
+            mid: Vec::new(),
+            over: Vec::new(),
+            images: Vec::new(),
+            starts: vec![Start::default()],
+            signature: SEED,
+            slot_limit: 0,
+            #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+            slot_min: 0,
+        }
+    }
+
+    /// Starts a frame for a window of `size` logical pixels, keeping the
+    /// buffers' capacity. The frame has one layer, layer 0.
+    pub fn begin(&mut self, size: Size, scale: Scale, clear: Rgba) {
+        self.size = size;
+        self.scale = scale;
+        self.clear = clear;
+        self.slots.clear();
+        self.back.clear();
+        self.fore.clear();
+        self.mid.clear();
+        self.over.clear();
+        self.images.clear();
+        self.starts.clear();
+        self.starts.push(Start::default());
+        self.signature = SEED;
+        self.slot_limit = 0;
+        #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+        {
+            self.slot_min = 0;
+        }
+    }
+
+    /// Starts a new layer above all earlier ones, which becomes the
+    /// current layer: later `draw`, `mid` and `over` calls go to it. A
+    /// layer left empty draws nothing.
+    pub fn layer(&mut self) -> LayerId {
+        let start = Start {
+            back: len32(self.back.len()),
+            image: len32(self.images.len()),
+            mid: len32(self.mid.len()),
+            fore: len32(self.fore.len()),
+            over: len32(self.over.len()),
+        };
+        self.starts.push(start);
+        let id = self.starts.len() - 1;
+        // the boundary is part of the signature: moving a span to another
+        // layer changes the paint order
+        self.signature = mix(
+            self.signature,
+            3 << 48 | id as u64,
+            u64::from(start.back) << 32 | u64::from(start.fore),
+        );
+        LayerId(len32(id))
+    }
+
+    /// The layer that `draw`, `mid` and `over` add to now.
+    pub fn current_layer(&self) -> LayerId {
+        LayerId(len32(self.starts.len() - 1))
+    }
+
+    /// The layers, bottom first; at least one. A renderer draws, for each,
+    /// its `back` spans, `mid`, `fore` spans, then `over`.
+    pub fn layers(&self) -> Layers<'_> {
+        Layers {
+            frame: self,
+            next: 0,
+        }
+    }
+
+    /// Adds a slot and returns its id.
+    pub fn slot(&mut self, slot: Slot) -> SlotId {
+        let id = SlotId(u32::try_from(self.slots.len()).unwrap_or(u32::MAX));
+        self.slots.push(slot);
+        id
+    }
+
+    /// A slot to rewrite: the latest scroll offset can be latched just
+    /// before the frame is committed. Panics on an id this frame never
+    /// returned.
+    pub fn slot_mut(&mut self, id: SlotId) -> &mut Slot {
+        &mut self.slots[id.0 as usize]
+    }
+
+    /// Appends the chunk's back and fore ranges to the current layer,
+    /// skipping empty ones.
+    pub fn draw(&mut self, chunk: &Chunk, slot: SlotId) {
+        self.draw_spans(chunk, slot);
+        self.images(chunk.images(), slot);
+    }
+
+    pub fn draw_spans(&mut self, chunk: &Chunk, slot: SlotId) {
+        let (back, fore) = (chunk.back(), chunk.fore());
+        self.slot_limit = self.slot_limit.max(chunk.atlas_slot_limit());
+        #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+        self.note_slot_min(chunk.atlas_slot_min());
+        if !back.is_empty() {
+            self.back.push(Span { range: back, slot });
+            self.signature = fold(self.signature, 1, back, slot);
+        }
+        if !fore.is_empty() {
+            self.fore.push(Span { range: fore, slot });
+            self.signature = fold(self.signature, 2, fore, slot);
+        }
+    }
+
+    pub fn images(&mut self, draws: &[ImageDraw], slot: SlotId) {
+        self.images.extend(draws.iter().map(|draw| (*draw, slot)));
+    }
+
+    /// An image draw of the current layer, between its backs and its
+    /// transient `mid` instances: a picture that belongs to no chunk.
+    pub fn image(&mut self, draw: ImageDraw, slot: SlotId) {
+        self.images.push((draw, slot));
+    }
+
+    /// The image draws of every layer, bottom layer first.
+    pub fn image_draws(&self) -> &[(ImageDraw, SlotId)] {
+        &self.images
+    }
+
+    /// A transient instance of the current layer, between its backs and
+    /// its fores, such as a selection or hover highlight.
+    pub fn mid(&mut self, instance: Instance, slot: SlotId) {
+        self.note_glyph(&instance);
+        self.mid.push((instance, slot));
+    }
+
+    /// A transient instance of the current layer, above its fores, such as
+    /// a caret or focus ring. A higher layer still draws above it.
+    pub fn over(&mut self, instance: Instance, slot: SlotId) {
+        self.note_glyph(&instance);
+        self.over.push((instance, slot));
+    }
+
+    fn note_glyph(&mut self, instance: &Instance) {
+        self.slot_limit = self.slot_limit.max(instance.glyph);
+        #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+        self.note_slot_min(instance.glyph);
+    }
+
+    #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+    fn note_slot_min(&mut self, id: u32) {
+        if id != 0 && (self.slot_min == 0 || id < self.slot_min) {
+            self.slot_min = id;
+        }
+    }
+
+    /// Inclusive bounds on slot IDs plus one. Zero means no glyphs.
+    #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+    pub(crate) fn atlas_slot_bounds(&self) -> (u32, u32) {
+        (self.slot_min, self.slot_limit)
+    }
+
+    /// One more than the highest atlas slot id any chunk or transient of
+    /// this frame names, or 0 when none names one. A renderer that uploads
+    /// atlas pixels in batches (`Atlas::take_batches`) uploads at least up to
+    /// that slot before it draws the frame.
+    pub fn atlas_slot_limit(&self) -> u32 {
+        self.slot_limit
+    }
+
+    /// A hash of the back and fore span lists and of where the layers
+    /// begin in them (not slot values, not transients). Different
+    /// signatures mean different span lists or layers. Equal ones almost
+    /// always mean equal ones: a renderer that keeps its index list must
+    /// also compare the spans and the layers' span counts themselves.
+    pub fn spans_signature(&self) -> u64 {
+        self.signature
+    }
+
+    pub fn slots(&self) -> &[Slot] {
+        &self.slots
+    }
+
+    /// The `back` spans of every layer, bottom layer first.
+    pub fn back(&self) -> &[Span] {
+        &self.back
+    }
+
+    /// The `fore` spans of every layer, bottom layer first.
+    pub fn fore(&self) -> &[Span] {
+        &self.fore
+    }
+
+    /// The `mid` transients of every layer, bottom layer first.
+    pub fn mid_instances(&self) -> &[(Instance, SlotId)] {
+        &self.mid
+    }
+
+    /// The `over` transients of every layer, bottom layer first.
+    pub fn over_instances(&self) -> &[(Instance, SlotId)] {
+        &self.over
+    }
+
+    pub fn size(&self) -> Size {
+        self.size
+    }
+
+    pub fn scale(&self) -> Scale {
+        self.scale
+    }
+
+    pub fn clear(&self) -> Rgba {
+        self.clear
+    }
+}
+
+/// Folds one instance range into a frame's signature; `list` tells the
+/// back list (1) from the fore list (2), so equal ranges of the two do not
+/// cancel out.
+fn fold(hash: u64, list: u64, range: Range, slot: SlotId) -> u64 {
+    let place = u64::from(range.block) << 32 | u64::from(range.start);
+    let extent = u64::from(range.len) << 32 | u64::from(slot.0);
+    mix(hash, place ^ list << 48, extent ^ SEED)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::arena::{Arena, HeapBlocks};
+    use crate::chunk::ChunkBuilder;
+    use crate::color::Paint;
+
+    fn chunk(arena: &Arena, back: usize, fore: usize) -> Chunk {
+        let mut b = ChunkBuilder::new();
+        let quad = Instance::quad(Rect::new(0.0, 0.0, 1.0, 1.0), Paint::indexed(1));
+        (0..back).for_each(|_| b.back(quad));
+        (0..fore).for_each(|_| b.fore(quad));
+        b.finish(Size::new(1.0, 1.0), arena)
+    }
+
+    #[test]
+    fn custom_image_append_keeps_retained_draws_unchanged() {
+        use crate::image::ImageKey;
+        let arena = Arena::new(Arc::new(HeapBlocks::new()), 64);
+        let draw = ImageDraw::new(Rect::new(2.0, 3.0, 4.0, 5.0), ImageKey(7));
+        let mut builder = ChunkBuilder::new();
+        builder.image(draw);
+        let chunk = builder.finish(Size::new(10.0, 10.0), &arena);
+        let mut frame = Frame::new();
+        let slot = frame.slot(Slot::new(Point::default(), Rect::default(), 1.0));
+        frame.draw(&chunk, slot);
+        let clipped = frame.slot(Slot::new(
+            Point::default(),
+            Rect::new(1.0, 2.0, 10.0, 20.0),
+            1.0,
+        ));
+        frame.draw_spans(&chunk, slot);
+        let mut image = chunk.images()[0];
+        image.rect.w *= 2.0;
+        frame.images(&[image], clipped);
+        assert_eq!(frame.image_draws().len(), 2);
+        assert_eq!(chunk.images(), &[draw], "retained data never changes");
+        assert_eq!(frame.image_draws()[0], (draw, slot));
+        let (image, mapped) = frame.image_draws()[1];
+        assert_eq!(image.rect.w, 8.0);
+        assert_eq!(
+            frame.slots()[mapped.0 as usize].clip,
+            [1.0, 2.0, 10.0, 20.0]
+        );
+    }
+
+    #[test]
+    fn draw_skips_empty_ranges_and_signature_tracks_spans() {
+        let arena = Arena::new(Arc::new(HeapBlocks::new()), 64);
+        let (a, b) = (chunk(&arena, 2, 0), chunk(&arena, 0, 3));
+        let mut frame = Frame::new();
+        frame.begin(Size::new(10.0, 10.0), Scale(2.0), Rgba::TRANSPARENT);
+        let slot = frame.slot(Slot::new(Point::default(), Rect::default(), 1.0));
+        frame.draw(&a, slot);
+        frame.draw(&b, slot);
+        assert_eq!((frame.back().len(), frame.fore().len()), (1, 1));
+        let sig = frame.spans_signature();
+
+        // slot values and transients do not change it
+        frame.slot_mut(slot).offset = [5.0, 5.0];
+        frame.mid(Instance::default(), slot);
+        assert_eq!(frame.spans_signature(), sig);
+
+        // order and slot do
+        frame.begin(Size::new(10.0, 10.0), Scale(2.0), Rgba::TRANSPARENT);
+        let slot = frame.slot(Slot::new(Point::default(), Rect::default(), 1.0));
+        frame.draw(&b, slot);
+        frame.draw(&a, slot);
+        assert_ne!(frame.spans_signature(), sig);
+    }
+
+    #[test]
+    fn the_atlas_slot_limit_follows_chunks_and_transients_and_resets() {
+        use crate::atlas::GlyphSlot;
+        let arena = Arena::new(Arc::new(HeapBlocks::new()), 64);
+        let glyph = |slot| {
+            Instance::glyph(
+                Rect::new(0.0, 0.0, 1.0, 1.0),
+                GlyphSlot(slot),
+                Paint::indexed(1),
+            )
+        };
+        let mut builder = ChunkBuilder::new();
+        builder.back(glyph(4));
+        builder.fore(glyph(9));
+        let chunk = builder.finish(Size::new(1.0, 1.0), &arena);
+        assert_eq!(chunk.atlas_slot_limit(), 10);
+        let plain = self::tests::chunk(&arena, 1, 1);
+        assert_eq!(plain.atlas_slot_limit(), 0);
+
+        let mut frame = Frame::new();
+        frame.begin(Size::new(10.0, 10.0), Scale(1.0), Rgba::TRANSPARENT);
+        let slot = frame.slot(Slot::new(Point::default(), Rect::default(), 1.0));
+        assert_eq!(frame.atlas_slot_limit(), 0);
+        frame.draw(&plain, slot);
+        assert_eq!(frame.atlas_slot_limit(), 0);
+        frame.draw(&chunk, slot);
+        assert_eq!(frame.atlas_slot_limit(), 10);
+        frame.mid(glyph(30), slot);
+        assert_eq!(frame.atlas_slot_limit(), 31);
+        frame.over(glyph(12), slot);
+        assert_eq!(frame.atlas_slot_limit(), 31, "the highest wins");
+        frame.begin(Size::new(10.0, 10.0), Scale(1.0), Rgba::TRANSPARENT);
+        assert_eq!(frame.atlas_slot_limit(), 0);
+    }
+
+    #[test]
+    fn every_bit_of_the_slot_id_changes_the_signature() {
+        let arena = Arena::new(Arc::new(HeapBlocks::new()), 64);
+        let a = chunk(&arena, 2, 2);
+        let signature = |id: u32| {
+            let mut frame = Frame::new();
+            frame.begin(Size::new(10.0, 10.0), Scale(1.0), Rgba::TRANSPARENT);
+            let ids: Vec<SlotId> = (0..=id)
+                .map(|_| frame.slot(Slot::new(Point::default(), Rect::default(), 1.0)))
+                .collect();
+            frame.draw(&a, ids[id as usize]);
+            frame.spans_signature()
+        };
+        let all: Vec<u64> = (0..64).map(signature).collect();
+        for (i, x) in all.iter().enumerate() {
+            for (j, y) in all.iter().enumerate().skip(i + 1) {
+                assert_ne!(x, y, "slots {i} and {j} collide");
+            }
+        }
+    }
+
+    #[test]
+    fn a_layer_boundary_changes_the_signature_and_begin_resets_it() {
+        let arena = Arena::new(Arc::new(HeapBlocks::new()), 64);
+        let (a, b) = (chunk(&arena, 1, 1), chunk(&arena, 2, 2));
+        let signature = |split: bool| {
+            let mut frame = Frame::new();
+            frame.begin(Size::new(10.0, 10.0), Scale(1.0), Rgba::TRANSPARENT);
+            let slot = frame.slot(Slot::new(Point::default(), Rect::default(), 1.0));
+            frame.draw(&a, slot);
+            if split {
+                frame.layer();
+            }
+            frame.draw(&b, slot);
+            frame.spans_signature()
+        };
+        assert_ne!(signature(true), signature(false));
+        assert_eq!(signature(true), signature(true));
+
+        let mut frame = Frame::new();
+        frame.begin(Size::new(10.0, 10.0), Scale(1.0), Rgba::TRANSPARENT);
+        let plain = frame.spans_signature();
+        frame.layer();
+        assert_ne!(frame.spans_signature(), plain, "an empty layer counts");
+        frame.begin(Size::new(10.0, 10.0), Scale(1.0), Rgba::TRANSPARENT);
+        assert_eq!(frame.spans_signature(), plain);
+        assert_eq!(frame.layers().len(), 1);
+    }
+
+    #[test]
+    fn layers_split_the_flat_lists_without_copying() {
+        let arena = Arena::new(Arc::new(HeapBlocks::new()), 64);
+        let (a, b, c) = (
+            chunk(&arena, 1, 1),
+            chunk(&arena, 2, 2),
+            chunk(&arena, 3, 3),
+        );
+        let mut frame = Frame::new();
+        frame.begin(Size::new(10.0, 10.0), Scale(1.0), Rgba::TRANSPARENT);
+        let slot = frame.slot(Slot::new(Point::default(), Rect::default(), 1.0));
+        frame.draw(&a, slot);
+        frame.layer();
+        frame.draw(&b, slot);
+        frame.draw(&c, slot);
+        let lens: Vec<(usize, usize)> = frame
+            .layers()
+            .map(|l| (l.back.len(), l.fore.len()))
+            .collect();
+        assert_eq!(lens, vec![(1, 1), (2, 2)]);
+        assert_eq!(frame.back().len(), 3);
+        let flat: Vec<_> = frame.layers().flat_map(|l| l.back).copied().collect();
+        assert_eq!(flat, frame.back());
+    }
+}

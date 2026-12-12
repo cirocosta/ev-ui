@@ -1,0 +1,207 @@
+//! A steady frame allocates nothing, and neither does a scroll frame over
+//! prepared rows. `set_rows` with a small change allocates a constant, not
+//! something proportional to the list. The counting allocator counts per
+//! thread, so each test sees only its own allocations.
+//!
+//! This is its own test target, not a module of the combined binary: it
+//! installs a global allocator that counts allocations, which no other
+//! test may share.
+
+#[path = "ui/surface_support/mod.rs"]
+mod common;
+
+use std::time::Duration;
+
+use common::*;
+use ev_gauge::alloc::{Counting, thread_counts};
+use ev_ui::surface::{Anchor, Change};
+
+#[global_allocator]
+static ALLOC: Counting = Counting;
+
+fn counted<R>(work: impl FnOnce() -> R) -> (u64, u64, R) {
+    let (allocs, bytes) = thread_counts();
+    let value = work();
+    let (after, bytes_after) = thread_counts();
+    (after - allocs, bytes_after - bytes, value)
+}
+
+#[test]
+fn a_steady_frame_allocates_nothing() {
+    let mut rig = Rig::new();
+    let pool = rig.inline_pool();
+    let mut surface = rig.surface(&pool);
+    let list = rows(5000);
+    surface.set_rows(list.clone(), &everything(&list));
+    surface.scroll_to(Anchor::Row {
+        id: 2500,
+        offset: 10.0,
+    });
+    let layout = settle(&mut rig, &mut surface, &pool, VIEW);
+    assert!(layout.rows_in_view.len() > 10);
+    // warm every buffer, the sweep's visit of the chunks included
+    for _ in 0..400 {
+        rig.frame(&mut surface, VIEW, Duration::ZERO);
+    }
+    let (count, bytes, ()) = counted(|| {
+        for _ in 0..200 {
+            let layout = rig.frame(&mut surface, VIEW, Duration::ZERO);
+            assert!(!layout.needs_frame);
+        }
+    });
+    assert_eq!((count, bytes), (0, 0), "steady frames");
+    assert!(rig.renderer.resolved().count() > 100);
+}
+
+#[test]
+fn a_scroll_frame_over_prepared_rows_allocates_nothing() {
+    let mut rig = Rig::new();
+    let pool = rig.inline_pool();
+    let mut surface = rig.surface(&pool);
+    // a list that fits its reach: every row gets prepared
+    surface.set_reach(1000.0, 1000.0, 1000.0);
+    let list = rows(400);
+    surface.set_rows(list.clone(), &everything(&list));
+    surface.scroll_to(Anchor::Row { id: 1, offset: 0.0 });
+    settle(&mut rig, &mut surface, &pool, VIEW);
+    assert_eq!(surface.stats().chunks_retained, 400);
+    // warm the buffers for a frame that scrolls both ways
+    for _ in 0..30 {
+        surface.scroll_by(40.0);
+        rig.frame(&mut surface, VIEW, Duration::ZERO);
+    }
+    for _ in 0..30 {
+        surface.scroll_by(-40.0);
+        rig.frame(&mut surface, VIEW, Duration::ZERO);
+    }
+    let (count, bytes, ()) = counted(|| {
+        for step in 0..300 {
+            surface.scroll_by(if step < 150 { 40.0 } else { -40.0 });
+            let layout = rig.frame(&mut surface, VIEW, Duration::ZERO);
+            assert_eq!(layout.placeholders, 0);
+        }
+    });
+    assert_eq!((count, bytes), (0, 0), "scroll frames");
+}
+
+/// Scheduling jobs, absorbing their results and retiring chunks happen on
+/// the UI thread's side of the pool: none of it may allocate once the
+/// queue and the maps have grown to the working size.
+#[test]
+fn scrolling_over_unprepared_rows_allocates_nothing_while_the_pool_prepares() {
+    let mut rig = Rig::new();
+    let pool = rig.inline_pool();
+    let mut surface = rig.surface(&pool);
+    let list = rows(20_000);
+    surface.set_rows(list.clone(), &everything(&list));
+    surface.scroll_to(Anchor::Row { id: 1, offset: 0.0 });
+    settle(&mut rig, &mut surface, &pool, VIEW);
+    let step = |rig: &mut Rig, surface: &mut TestSurface| {
+        surface.scroll_by(35.0);
+        let (count, _, _) = counted(|| rig.frame(surface, VIEW, Duration::ZERO));
+        // the workers' side, outside the count
+        pool.run_pending(usize::MAX);
+        count
+    };
+    // far enough that the retention sweep frees chunks, which warms the
+    // buffers of the spent chunks
+    for _ in 0..900 {
+        step(&mut rig, &mut surface);
+    }
+    let mut allocating = Vec::new();
+    for n in 0..900 {
+        if step(&mut rig, &mut surface) > 0 {
+            allocating.push(n);
+        }
+    }
+    assert!(surface.stats().prepares_pool > 500, "the pool did the work");
+    assert!(
+        allocating.is_empty(),
+        "frames that allocated: {allocating:?}"
+    );
+}
+
+#[test]
+fn set_rows_with_a_small_change_allocates_nothing_proportional_to_the_list() {
+    let measure = |n: usize| {
+        let mut rig = Rig::new();
+        let pool = rig.inline_pool();
+        let mut surface = rig.surface(&pool);
+        let list = rows(n);
+        surface.set_rows(list.clone(), &everything(&list));
+        surface.scroll_to(Anchor::Row {
+            id: 500,
+            offset: 0.0,
+        });
+        settle(&mut rig, &mut surface, &pool, VIEW);
+        // a revision bump and one insertion, built outside the count
+        let (grown, _) = grow(&list, 700, 3);
+        let (next, _) = insert(&grown, 100, vec![row(1_000_000, 0)]);
+        let changes = [
+            Change {
+                old: 100..100,
+                new: 100..101,
+            },
+            Change {
+                old: 700..701,
+                new: 701..702,
+            },
+        ];
+        let (count, bytes, ()) = counted(|| surface.set_rows(next, &changes));
+        (count, bytes)
+    };
+    // an insertion grows the buffers of one index chunk: a few KiB, whatever n is
+    let sizes = [1_000, 30_000, 300_000].map(measure);
+    for (n, (count, bytes)) in [1_000, 30_000, 300_000].iter().zip(sizes) {
+        assert!(
+            bytes <= 32 * 1024,
+            "{bytes} bytes in {count} allocations for {n} rows"
+        );
+        assert!(count <= 40, "{count} allocations for {n} rows");
+    }
+}
+
+/// A stream tick: the row at the tail gets a new revision, and every few
+/// ticks a row is appended. The index grows by a chunk every so many
+/// rows; nothing else may allocate.
+#[test]
+fn a_stream_tick_allocates_only_when_the_index_splits_a_chunk() {
+    let mut rig = Rig::new();
+    let pool = rig.inline_pool();
+    let mut surface = rig.surface(&pool);
+    let mut list = rows(2_000);
+    surface.set_rows(list.clone(), &everything(&list));
+    surface.scroll_to(Anchor::Tail);
+    settle(&mut rig, &mut surface, &pool, VIEW);
+    let tick = |list: &mut TestList, surface: &mut TestSurface, n: u64| {
+        let len = list.len();
+        let (grown, mut changes) = grow(list, len - 1, 2);
+        let next = if n.is_multiple_of(4) {
+            let (next, more) = insert(&grown, len, vec![row(10_000 + n, 0)]);
+            changes.extend(more);
+            next
+        } else {
+            grown
+        };
+        *list = next.clone();
+        let (count, _, ()) = counted(|| surface.set_rows(next, &changes));
+        count
+    };
+    for n in 1..400 {
+        tick(&mut list, &mut surface, n);
+        rig.frame(&mut surface, VIEW, Duration::ZERO);
+        pool.run_pending(usize::MAX);
+    }
+    let mut counts = Vec::new();
+    for n in 400..1_400 {
+        counts.push(tick(&mut list, &mut surface, n));
+        rig.frame(&mut surface, VIEW, Duration::ZERO);
+        pool.run_pending(usize::MAX);
+    }
+    let busy = counts.iter().filter(|&&c| c > 0).count();
+    // a chunk grows its buffers or splits once per few dozen appended
+    // rows, and 250 rows were appended: about one tick in 64
+    assert!(busy <= 16, "{busy} of 1000 ticks allocated");
+    let most = counts.iter().max();
+    assert!(most <= Some(&8), "{most:?} allocations in one tick");
+}

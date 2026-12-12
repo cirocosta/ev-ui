@@ -1,0 +1,730 @@
+//! Perf cases for `ev-gauge`, under the `perf` feature. Run them with
+//! `cargo run --release -p ev-draw --features perf --example perf_draw`.
+//!
+//! Every fixture is built once (or before the first sample), so a sample
+//! measures only the work its name states.
+
+// fixture arithmetic on counts far below any precision or width limit
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
+
+use std::sync::{Arc, OnceLock};
+
+use ev_gauge::{Case, Run};
+
+use crate::arena::{Arena, Completed, HeapBlocks};
+use crate::atlas::{Atlas, GlyphKey};
+use crate::chunk::{Chunk, ChunkBuilder};
+use crate::color::{Paint, Palette, Rgba};
+use crate::frame::{Frame, Slot};
+use crate::geom::{Point, Rect, Scale, Size};
+use crate::instance::Instance;
+use crate::render::{NullRenderer, Renderer};
+use crate::text::{FixedShaper, FontId, Lines, ShapeCache, Shaped, StyleRun, TextStyle, shape};
+
+/// The cases of this crate, with p95 budgets in microseconds.
+pub const CASES: &[Case] = &[
+    Case::new("draw.frame.steady", 50, frame_steady).zero_alloc(),
+    Case::new("draw.frame.scroll", 100, frame_scroll).zero_alloc(),
+    Case::new("draw.chunk.build", 200, chunk_build),
+    Case::new("draw.text.shape", 500, text_shape),
+    Case::new("draw.text.wrap", 100, text_wrap).zero_alloc(),
+    Case::new("draw.atlas.hit", 20, atlas_hit).zero_alloc(),
+    Case::new("draw.atlas.hit_mt", 400, atlas_hit_mt),
+    Case::new("draw.text.cache_hit", 1, text_cache_hit).zero_alloc(),
+    Case::new("draw.arena.churn", 5, arena_churn),
+    Case::new("draw.image.sweep.1k", 5, sweep_1k).zero_alloc(),
+    Case::new("draw.image.sweep.10k", 5, sweep_10k).zero_alloc(),
+    Case::new("draw.image.sweep.100k", 5, sweep_100k).zero_alloc(),
+    #[cfg(target_os = "macos")]
+    Case::new("draw.metal.steady", 150, crate::perf_metal::steady).zero_alloc(),
+    #[cfg(target_os = "macos")]
+    Case::new("draw.metal.layers", 150, crate::perf_metal::layers).zero_alloc(),
+    #[cfg(target_os = "macos")]
+    Case::new("draw.metal.scroll", 250, crate::perf_metal::scroll).zero_alloc(),
+    #[cfg(target_os = "macos")]
+    Case::new(
+        "draw.metal.atlas_contention",
+        250,
+        crate::perf_metal::atlas_contention,
+    ),
+    #[cfg(target_os = "macos")]
+    Case::new(
+        "draw.metal.atlas_staging.1",
+        0,
+        crate::perf_metal::atlas_staging::<1>,
+    )
+    .report_only(),
+    #[cfg(target_os = "macos")]
+    Case::new(
+        "draw.metal.atlas_staging.8",
+        0,
+        crate::perf_metal::atlas_staging::<8>,
+    )
+    .report_only(),
+    #[cfg(target_os = "macos")]
+    Case::new(
+        "draw.metal.atlas_staging.64",
+        0,
+        crate::perf_metal::atlas_staging::<64>,
+    )
+    .report_only(),
+    #[cfg(target_os = "macos")]
+    Case::new("draw.metal.full", 400, crate::perf_metal::full).zero_alloc(),
+    #[cfg(target_os = "macos")]
+    Case::new("draw.image.steady", 150, crate::perf_metal::images).zero_alloc(),
+    #[cfg(target_os = "macos")]
+    Case::new("draw.metal.upload", 300, crate::perf_metal::upload),
+    #[cfg(target_os = "macos")]
+    Case::new("draw.coretext.shape", 1500, coretext::shape).zero_alloc(),
+    #[cfg(target_os = "macos")]
+    Case::new("draw.coretext.shape_short", 30, coretext::shape_short).zero_alloc(),
+    #[cfg(target_os = "macos")]
+    Case::new("draw.coretext.raster", 100, coretext::raster),
+    #[cfg(target_os = "macos")]
+    Case::new("draw.coretext.chunk", 300, coretext::chunk),
+];
+
+const CHUNKS: usize = 5_000;
+const IN_VIEW: usize = 200;
+const SLOTS: usize = 50;
+
+struct World {
+    heap: Arc<HeapBlocks>,
+    arena: Arena,
+    atlas: Atlas,
+    chunks: Vec<Chunk>,
+}
+
+fn world() -> &'static World {
+    static WORLD: OnceLock<World> = OnceLock::new();
+    WORLD.get_or_init(|| {
+        let heap = Arc::new(HeapBlocks::new());
+        let arena = Arena::new(heap.clone(), 1 << 16);
+        let mut builder = ChunkBuilder::new();
+        let chunks = (0..CHUNKS)
+            .map(|c| {
+                // a row: 20 backgrounds, and 60 glyph-like foreground instances
+                for i in 0..20u16 {
+                    let rect = Rect::new(f32::from(i) * 8.0, 0.0, 8.0, 20.0);
+                    builder.back(Instance::quad(rect, Paint::indexed(1)));
+                }
+                for i in 0..60u16 {
+                    let rect = Rect::new(f32::from(i) * 6.0, 4.0, 6.0, 10.0);
+                    let slot = crate::atlas::GlyphSlot(u32::from(i) + (c as u32 & 7));
+                    builder.fore(Instance::glyph(rect, slot, Paint::indexed(2)));
+                }
+                builder.finish(Size::new(480.0, 20.0), &arena)
+            })
+            .collect();
+        World {
+            heap,
+            arena,
+            atlas: Atlas::default(),
+            chunks,
+        }
+    })
+}
+
+/// One steady frame: slots, `IN_VIEW` draws starting at `first`, transients,
+/// and a render.
+fn build_frame(
+    frame: &mut Frame,
+    renderer: &mut NullRenderer,
+    chunks: &[Chunk],
+    first: usize,
+    tick: usize,
+) -> u32 {
+    frame.begin(Size::new(1280.0, 800.0), Scale(2.0), Rgba::hex(0xffff_ffff));
+    let clip = Rect::new(0.0, 0.0, 1280.0, 800.0);
+    let mut slots = [crate::frame::SlotId(0); SLOTS];
+    for (i, slot) in slots.iter_mut().enumerate() {
+        let y = (i * 20) as f32 - (tick % 20) as f32;
+        *slot = frame.slot(Slot::new(Point::new(0.0, y), clip, 1.0));
+    }
+    for i in 0..IN_VIEW {
+        frame.draw(&chunks[first + i], slots[i % SLOTS]);
+    }
+    let marker = Instance::quad(Rect::new(0.0, 0.0, 100.0, 20.0), Paint::indexed(3));
+    for slot in &slots[..20] {
+        frame.mid(marker, *slot);
+        frame.over(marker, *slot);
+    }
+    renderer.render(frame, &Palette::default()).instances
+}
+
+fn frame_case(run: &mut Run, step: usize) {
+    let w = world();
+    let mut renderer = NullRenderer::new(w.arena.clone(), w.heap.clone(), w.atlas.clone());
+    let mut frame = Frame::new();
+    let span = CHUNKS - IN_VIEW;
+    // warm the buffers outside the samples
+    build_frame(&mut frame, &mut renderer, &w.chunks, 0, 0);
+    let mut first = 0;
+    for tick in 1..=300 {
+        first = (first + step) % span;
+        run.sample(|| build_frame(&mut frame, &mut renderer, &w.chunks, first, tick));
+    }
+    run.note("instances", (IN_VIEW * 80 + 40) as f64);
+}
+
+fn frame_steady(run: &mut Run) {
+    frame_case(run, 0);
+}
+
+fn frame_scroll(run: &mut Run) {
+    frame_case(run, 3);
+}
+
+/// Deterministic mixed ASCII: words, punctuation, hyphens.
+fn sample_text(bytes: usize) -> String {
+    const WORDS: &[&str] = &[
+        "lorem",
+        "ipsum",
+        "dolor",
+        "sit",
+        "amet,",
+        "consectetur",
+        "well-known",
+        "adipiscing",
+        "elit;",
+        "sed",
+        "do",
+        "eiusmod",
+        "tempor",
+        "incididunt",
+        "ut",
+        "labore",
+        "et",
+        "dolore.",
+    ];
+    let mut text = String::with_capacity(bytes + 16);
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    while text.len() < bytes {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        text.push_str(WORDS[(state % (WORDS.len() as u64)) as usize]);
+        text.push(' ');
+    }
+    text.truncate(bytes);
+    text
+}
+
+fn style(size: f32) -> TextStyle {
+    TextStyle {
+        font: FontId(0),
+        size,
+        line_height: size * 1.25,
+        paint: Paint::indexed(2),
+        underline: false,
+        strike: false,
+        background: None,
+    }
+}
+
+fn single_run(text: &str) -> Vec<StyleRun> {
+    vec![StyleRun {
+        len: u32::try_from(text.len()).unwrap_or(u32::MAX),
+        style: style(10.0),
+    }]
+}
+
+fn chunk_build(run: &mut Run) {
+    let text = sample_text(900);
+    let shaped = Arc::new(shape(&FixedShaper, &text, &single_run(&text)));
+    let heap = Arc::new(HeapBlocks::new());
+    let arena = Arena::new(heap, 1 << 16);
+    let atlas = Atlas::default();
+    let mut builder = ChunkBuilder::new();
+    let build = |builder: &mut ChunkBuilder| {
+        let mut lines = Lines::default();
+        shaped.wrap(Some(450.0), &mut lines);
+        builder.text(
+            Point::new(4.0, 4.0),
+            &shaped,
+            &Arc::new(lines),
+            &FixedShaper,
+            &atlas,
+            Scale(2.0),
+        );
+        builder.finish(Size::new(460.0, 160.0), &arena)
+    };
+    drop(build(&mut builder)); // fills the atlas: samples are all hits
+    for _ in 0..300 {
+        let chunk = run.sample(|| build(&mut builder));
+        drop(chunk);
+        let serial = arena.begin_frame();
+        arena.collect(Completed::new(serial));
+    }
+    run.note("glyphs", f64::from(shaped.glyphs().len() as u32));
+}
+
+fn text_shape(run: &mut Run) {
+    let text = sample_text(4096);
+    let runs: Vec<StyleRun> = (0..8)
+        .map(|i| StyleRun {
+            len: 512,
+            style: style(if i % 2 == 0 { 10.0 } else { 14.0 }),
+        })
+        .collect();
+    for _ in 0..200 {
+        run.sample(|| shape(&FixedShaper, &text, &runs));
+    }
+    run.note("glyphs", 4096.0);
+}
+
+fn text_wrap(run: &mut Run) {
+    static SHAPED: OnceLock<Shaped> = OnceLock::new();
+    let shaped = SHAPED.get_or_init(|| {
+        let text = sample_text(4096);
+        let runs: Vec<StyleRun> = (0..8)
+            .map(|i| StyleRun {
+                len: 512,
+                style: style(if i % 2 == 0 { 10.0 } else { 14.0 }),
+            })
+            .collect();
+        shape(&FixedShaper, &text, &runs)
+    });
+    let mut lines = Lines::default();
+    let widths: Vec<f32> = (0..300u16)
+        .map(|n| 200.0 + f32::from(n * 37 % 600))
+        .collect();
+    // `Lines` grows for each new maximum of lines or paragraphs: break at
+    // every width once first, so that a sample never grows it
+    for width in &widths {
+        shaped.wrap(Some(*width), &mut lines);
+    }
+    for width in &widths {
+        run.sample(|| shaped.wrap(Some(*width), &mut lines));
+    }
+}
+
+/// 10 lookups of 40 character labels that the cache already holds: what a
+/// feed pays to shape a screenful of labels again.
+fn text_cache_hit(run: &mut Run) {
+    let cache = ShapeCache::default();
+    let body = sample_text(128);
+    let labels: Vec<String> = (0..64)
+        .map(|i| format!("{i:02} {}", &body[i..i + 37]))
+        .collect();
+    let runs: Vec<Vec<StyleRun>> = labels.iter().map(|l| single_run(l)).collect();
+    for (label, runs) in labels.iter().zip(&runs) {
+        cache.shape(&FixedShaper, label, runs);
+    }
+    for n in 0..2000usize {
+        let first = n * 10 % labels.len();
+        run.sample(|| {
+            let mut glyphs = 0;
+            for k in 0..10 {
+                let i = (first + k) % labels.len();
+                glyphs += cache
+                    .shape(&FixedShaper, &labels[i], &runs[i])
+                    .glyphs()
+                    .len();
+            }
+            std::hint::black_box(glyphs)
+        });
+    }
+    run.note("hits", cache.stats().hits as f64);
+}
+
+fn atlas_hit(run: &mut Run) {
+    let atlas = Atlas::default();
+    let keys: Vec<GlyphKey> = (0..1000u32)
+        .map(|i| GlyphKey {
+            font: FontId(0),
+            glyph: 0x21 + i % 250,
+            size_q: 40 + u16::try_from(i / 250).unwrap_or(0) * 8,
+            subpixel: u8::try_from(i % 4).unwrap_or(0),
+        })
+        .collect();
+    let mut rasterize = |bitmap: &mut crate::atlas::Bitmap| {
+        crate::text::Shaper::rasterize(&FixedShaper, keys[0], bitmap);
+    };
+    for key in &keys {
+        atlas.glyph(*key, &mut rasterize);
+    }
+    for _ in 0..300 {
+        run.sample(|| {
+            let mut sum = 0u32;
+            for key in &keys {
+                sum = sum.wrapping_add(atlas.glyph(*key, &mut rasterize).0);
+            }
+            std::hint::black_box(sum)
+        });
+    }
+}
+
+/// 1,000 hits on the sample thread while 8 other threads hit the same
+/// atlas as fast as they can: what shared cache lines between the shards
+/// cost.
+fn atlas_hit_mt(run: &mut Run) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const THREADS: usize = 8;
+    let atlas = Atlas::default();
+    let keys: Arc<Vec<GlyphKey>> = Arc::new(
+        (0..1000u32)
+            .map(|i| GlyphKey {
+                font: FontId(0),
+                glyph: 0x21 + i % 250,
+                size_q: 40 + u16::try_from(i / 250).unwrap_or(0) * 8,
+                subpixel: u8::try_from(i % 4).unwrap_or(0),
+            })
+            .collect(),
+    );
+    let mut rasterize = |bitmap: &mut crate::atlas::Bitmap| {
+        crate::text::Shaper::rasterize(&FixedShaper, keys[0], bitmap);
+    };
+    for key in keys.iter() {
+        atlas.glyph(*key, &mut rasterize);
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let workers: Vec<_> = (0..THREADS)
+        .map(|t| {
+            let (atlas, keys, stop) = (atlas.clone(), Arc::clone(&keys), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                let mut sum = 0u32;
+                let mut at = t * 97;
+                while !stop.load(Ordering::Relaxed) {
+                    for _ in 0..256 {
+                        at = (at + 1) % keys.len();
+                        let slot = atlas.glyph(keys[at], &mut |_| unreachable!("a hit"));
+                        sum = sum.wrapping_add(slot.0);
+                    }
+                }
+                sum
+            })
+        })
+        .collect();
+    for _ in 0..300 {
+        run.sample(|| {
+            let mut sum = 0u32;
+            for key in keys.iter() {
+                sum = sum.wrapping_add(atlas.glyph(*key, &mut rasterize).0);
+            }
+            std::hint::black_box(sum)
+        });
+    }
+    stop.store(true, Ordering::Relaxed);
+    for worker in workers {
+        std::hint::black_box(worker.join().ok());
+    }
+    run.note("threads", THREADS as f64);
+}
+
+/// Blocks that keep nothing, so a fixture can hold 100,000 chunks of
+/// thousands of instances without the memory they would take.
+struct NullBlocks;
+
+struct NullBlock(u32);
+
+impl crate::arena::Block for NullBlock {
+    fn capacity(&self) -> u32 {
+        self.0
+    }
+
+    fn write(&self, _: crate::arena::Grant, _: &[Instance]) {}
+}
+
+impl crate::arena::Blocks for NullBlocks {
+    fn new_block(&self, _: u16, capacity: u32) -> Box<dyn crate::arena::Block> {
+        Box::new(NullBlock(capacity))
+    }
+}
+
+struct XorShift(u64);
+
+impl XorShift {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    /// A chunk size in 2..=4000, skewed to small: many small chunks and a few
+    /// big ones, as rows and tables are.
+    fn chunk_len(&mut self) -> usize {
+        let unit = (self.next() >> 11) as f64 / (1u64 << 53) as f64;
+        (2.0 * 2000.0f64.powf(unit.powf(1.5))) as usize
+    }
+}
+
+/// 100 mixed uploads and releases and a collect, on an arena that holds
+/// 100,000 live chunks and a fragmented free list.
+fn arena_churn(run: &mut Run) {
+    const LIVE: usize = 100_000;
+    let arena = Arena::new(Arc::new(NullBlocks), 1 << 22);
+    let data = vec![Instance::default(); 4000];
+    let mut rng = XorShift(0x2545_F491_4F6C_DD1D);
+    // sizes and victims come from tables, so a sample times the arena and
+    // not the random numbers
+    let sizes: Vec<usize> = (0..4096).map(|_| rng.chunk_len()).collect();
+    let victims: Vec<u64> = (0..4096).map(|_| rng.next()).collect();
+    let mut live: Vec<crate::arena::Lease> = Vec::with_capacity(LIVE + 100);
+    let mut doomed = Vec::new();
+    for i in 0..LIVE * 2 {
+        let range = arena.upload(&data[..sizes[i % sizes.len()]]);
+        if i % 2 == 0 {
+            live.push(range);
+        } else {
+            doomed.push(range);
+        }
+    }
+    drop(doomed);
+    let serial = arena.begin_frame();
+    arena.collect(Completed::new(serial));
+    let holes = arena.stats().free_ranges;
+    let mut step = 0;
+    let mut churn = || {
+        for _ in 0..50 {
+            step = (step + 1) % sizes.len();
+            live.push(arena.upload(&data[..sizes[step]]));
+            let at = (victims[step] % live.len() as u64) as usize;
+            drop(live.swap_remove(at));
+        }
+        let serial = arena.begin_frame();
+        arena.collect(Completed::new(serial));
+    };
+    // reach a steady state first: until big holes reappear, big uploads
+    // come from the end of the arena, which touches memory for the first time
+    for _ in 0..3000 {
+        churn();
+    }
+    for _ in 0..300 {
+        run.sample(&mut churn);
+    }
+    run.note("free_ranges", holes as f64);
+}
+
+/// Cases for the CoreText backend, which exist on macOS only.
+#[cfg(target_os = "macos")]
+mod coretext {
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use ev_gauge::Run;
+
+    use super::{sample_text, style};
+    use crate::arena::{Arena, HeapBlocks};
+    use crate::atlas::{Atlas, Bitmap, GlyphKey};
+    use crate::chunk::ChunkBuilder;
+    use crate::geom::{Point, Scale, Size};
+    use crate::text::{CoreTextShaper, Lines, Shaper, StyleRun, shape as shape_text};
+
+    const WORDS: &[&str] = &["session", "branch", "running", "tool", "output", "waiting"];
+
+    fn runs_of(shaper: &CoreTextShaper, total: usize, parts: usize) -> Vec<StyleRun> {
+        let font = shaper.font("system-ui", 400, false);
+        let bold = shaper.font("system-ui", 700, false);
+        (0..parts)
+            .map(|i| {
+                let mut s = style(if i % 2 == 0 { 13.0 } else { 15.0 });
+                s.font = if i % 4 == 3 { bold } else { font };
+                StyleRun {
+                    len: u32::try_from(total / parts).unwrap_or(u32::MAX),
+                    style: s,
+                }
+            })
+            .collect()
+    }
+
+    /// `shape` of a 4 KiB paragraph in 8 style runs.
+    pub fn shape(run: &mut Run) {
+        let shaper = CoreTextShaper::new();
+        let text = sample_text(4096);
+        let runs = runs_of(&shaper, 4096, 8);
+        let mut out = Vec::with_capacity(4096);
+        shaper.shape(&text, &runs, &mut out); // fonts and caches
+        let glyphs = out.len();
+        for _ in 0..200 {
+            out.clear();
+            run.sample(|| shaper.shape(&text, &runs, &mut out));
+        }
+        // the per-glyph cost, over a batch so the clock does not matter
+        let start = Instant::now();
+        for _ in 0..50 {
+            out.clear();
+            shaper.shape(&text, &runs, &mut out);
+        }
+        let nanos = start.elapsed().as_nanos() as f64 / 50.0;
+        run.note("glyphs", glyphs as f64);
+        run.note("ns_per_glyph", nanos / glyphs as f64);
+    }
+
+    /// `shape` of a 40-character label: chrome and tool lines.
+    pub fn shape_short(run: &mut Run) {
+        let shaper = CoreTextShaper::new();
+        let font = shaper.font("system-ui", 400, false);
+        let labels: Vec<String> = (0..64usize)
+            .map(|i| {
+                let mut label = String::new();
+                let mut k = i;
+                while label.len() < 40 {
+                    label.push_str(WORDS[k % WORDS.len()]);
+                    label.push(' ');
+                    k = k * 7 + 3;
+                }
+                label.truncate(40);
+                label
+            })
+            .collect();
+        let runs: Vec<[StyleRun; 1]> = labels
+            .iter()
+            .map(|l| {
+                let mut s = style(13.0);
+                s.font = font;
+                [StyleRun {
+                    len: u32::try_from(l.len()).unwrap_or(0),
+                    style: s,
+                }]
+            })
+            .collect();
+        let mut out = Vec::with_capacity(64);
+        for (l, r) in labels.iter().zip(&runs) {
+            shaper.shape(l, r, &mut out);
+        }
+        for n in 0..2000 {
+            out.clear();
+            let i = n % labels.len();
+            run.sample(|| shaper.shape(&labels[i], &runs[i], &mut out));
+        }
+        run.note("glyphs", out.len() as f64);
+    }
+
+    /// Rasterizing one glyph at 26 px that no earlier sample drew.
+    pub fn raster(run: &mut Run) {
+        let shaper = CoreTextShaper::new();
+        let font = shaper.font("system-ui", 400, false);
+        // one 26 px glyph is under 32 x 32 pixels; the buffer is warm
+        let mut bitmap = Bitmap::default();
+        bitmap.data.reserve(4096);
+        // the font at this size is sized once, on first use
+        shaper.rasterize(
+            GlyphKey {
+                font,
+                glyph: 19,
+                size_q: 104,
+                subpixel: 0,
+            },
+            &mut bitmap,
+        );
+        // glyph ids in the Latin block of the system font
+        for n in 0..300u32 {
+            let key = GlyphKey {
+                font,
+                glyph: 20 + n,
+                size_q: 104,
+                subpixel: u8::try_from(n % 4).unwrap_or(0),
+            };
+            run.sample(|| shaper.rasterize(key, &mut bitmap));
+        }
+    }
+
+    /// `wrap`, `ChunkBuilder::text` and `finish` for a 12-line paragraph.
+    pub fn chunk(run: &mut Run) {
+        let shaper = CoreTextShaper::new();
+        let text = sample_text(900);
+        let runs = runs_of(&shaper, text.len(), 1);
+        let layout = Arc::new(shape_text(&shaper, &text, &runs));
+        let heap = Arc::new(HeapBlocks::new());
+        let arena = Arena::new(heap, 1 << 16);
+        let atlas = Atlas::default();
+        let mut builder = ChunkBuilder::new();
+        let build = |builder: &mut ChunkBuilder| {
+            let mut lines = Lines::default();
+            layout.wrap(Some(450.0), &mut lines);
+            let lines = Arc::new(lines);
+            builder.text(
+                Point::new(4.0, 4.0),
+                &layout,
+                &lines,
+                &shaper,
+                &atlas,
+                Scale(2.0),
+            );
+            (builder.finish(Size::new(460.0, 240.0), &arena), lines)
+        };
+        let (warm, lines) = build(&mut builder); // fills the atlas
+        drop(warm);
+        for _ in 0..300 {
+            let (chunk, _) = run.sample(|| build(&mut builder));
+            drop(chunk);
+            let serial = arena.begin_frame();
+            arena.collect(crate::arena::Completed::new(serial));
+        }
+        run.note("lines", lines.lines.len() as f64);
+        run.note("glyphs", layout.glyphs().len() as f64);
+    }
+}
+
+/// `advance_frame` over budget: a visible set that alone exceeds both
+/// budgets (so nothing is reclaimable), and `offscreen` registered keys
+/// that hold no bytes. The sample is one `advance_frame`, the call that
+/// holds the table's write lock while it sweeps; the visible images are
+/// touched between samples, as a renderer's resolves would.
+fn sweep(run: &mut Run, offscreen: u64) {
+    use crate::image::{Budgets, ImageKey, ImageStore, LoadCtx, Pixels};
+    const VISIBLE: u64 = 32;
+    let store = ImageStore::with_budgets(Budgets {
+        decoded: 64 << 10,
+        textures: 64 << 10,
+    });
+    let loader = |_: &LoadCtx<'_>| Pixels::from_straight(64, 64, vec![9; 64 * 64 * 4]);
+    // the clock must run before the loads, or nothing is protected
+    store.advance_frame();
+    let visible: Vec<ImageKey> = (0..VISIBLE)
+        .map(|n| ImageKey::of(format!("visible:{n}").as_bytes()))
+        .collect();
+    for key in &visible {
+        store.request(*key, loader);
+    }
+    assert!(store.wait_idle(std::time::Duration::from_secs(30)), "loads");
+    for n in 0..offscreen {
+        store.register(ImageKey::of(format!("off:{n}").as_bytes()), None, |_| {
+            Err("never loaded".into())
+        });
+    }
+    let touch = |store: &ImageStore| {
+        for key in &visible {
+            std::hint::black_box(store.resolve(*key));
+        }
+    };
+    // warm the sweep's buffers outside the samples
+    for _ in 0..3 {
+        store.advance_frame();
+        touch(&store);
+    }
+    for _ in 0..300 {
+        run.sample(|| store.advance_frame());
+        touch(&store);
+    }
+    let stats = store.stats();
+    assert_eq!(
+        stats.ready as u64, VISIBLE,
+        "the visible set stays resident"
+    );
+    assert!(
+        stats.texture_bytes > store.budgets().textures,
+        "over budget"
+    );
+    assert_eq!(stats.entries as u64, VISIBLE + offscreen);
+    run.note("registered", offscreen as f64);
+}
+
+fn sweep_1k(run: &mut Run) {
+    sweep(run, 1_000);
+}
+
+fn sweep_10k(run: &mut Run) {
+    sweep(run, 10_000);
+}
+
+fn sweep_100k(run: &mut Run) {
+    sweep(run, 100_000);
+}

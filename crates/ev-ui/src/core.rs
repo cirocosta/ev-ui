@@ -1,0 +1,905 @@
+//! The frame state behind `Ui`: the two node tables (the one being built
+//! and the one on screen), the text cache, retained state, interaction
+//! state, and the stack of open nodes.
+//!
+//! All buffers are reused from frame to frame: starting a frame clears
+//! them and keeps their capacity, so a steady frame allocates nothing.
+
+use ev_draw::geom::{Point, Rect, Scale, Size};
+use ev_host::{Cursor, Event, FrameTime, KeyState, TextInput, Time, WindowId};
+
+use crate::driver::FrameStats;
+use crate::id::{Id, ROOT};
+use crate::input::{Input, KeyPress, Response, UiEvent};
+use crate::interact::Interaction;
+use crate::latency::LatencyRing;
+use crate::node::{
+    CachedRec, Decl, Float, Hot, Label, NONE, ScrollNode, Table, Unit, UnitKind, flag,
+};
+use crate::state::{ScrollState, StateStore};
+use crate::style::{Anchor, Direction, Role, Sizing, Style};
+use crate::text_cache::TextCache;
+use crate::theme::Theme;
+
+/// The id of the implicit root node.
+const ROOT_NODE: Id = Id::new("ev-ui.root");
+
+/// What `Core::open` needs to know about a node.
+pub(crate) struct Spec<'a> {
+    pub id: Id,
+    pub role: Role,
+    pub flags: u16,
+    pub style: &'a Style,
+    pub label: &'a str,
+    pub anchor: Option<Anchor>,
+    pub modal: bool,
+    /// For a float: the node that clips it, by the id it was declared
+    /// with in the scope of the call.
+    pub clip_to: Option<Id>,
+}
+
+/// An open node: its index, whether it started a unit, and the id scope
+/// to go back to when it closes.
+struct Open {
+    index: u32,
+    owns_unit: bool,
+    scope: Id,
+}
+
+/// The host's clipboard as the build can see it. The host is not
+/// reachable while a frame is built: the driver samples paste shortcuts
+/// on arrival and commits the winning copy after the frame.
+#[derive(Default)]
+pub(crate) struct Clipboard {
+    /// Advanced when the user starts a copy, including a deferred one.
+    pub generation: u64,
+    /// Order of the newest accepted clipboard event in this frame.
+    pub order: Option<usize>,
+    /// The last host text retained after a frame.
+    pub text: Option<String>,
+    /// This frame's paste samples are ordered by the input that read them.
+    pub pastes: Vec<(usize, Option<String>)>,
+    /// Text staged for a host write after the frame.
+    pub pending: Option<String>,
+    /// The clipboard's image, read for a paste shortcut that found no text,
+    /// with the field that had the keyboard then: kept for the frame that
+    /// handles that shortcut, for that field only, and no longer.
+    pub image: Option<(crate::Id, ev_host::ClipboardImage)>,
+    /// The widgets that take a pasted image, as the last frame declared
+    /// them: the driver reads the clipboard's image only while one of
+    /// them has the keyboard.
+    pub accepted: Vec<crate::Id>,
+    /// The widgets declared so far in this frame; they become `accepted`
+    /// when it ends, so a widget no longer declared stops taking images.
+    pub accepting: Vec<crate::Id>,
+}
+
+impl Clipboard {
+    pub(crate) fn sample_at(&self, order: usize) -> Option<&str> {
+        let end = self.pastes.partition_point(|(sample, _)| *sample <= order);
+        self.pastes[..end]
+            .last()
+            .map_or(self.text.as_deref(), |(_, text)| text.as_deref())
+    }
+
+    pub(crate) fn forget_paste(&mut self, order: usize) {
+        if let Ok(index) = self
+            .pastes
+            .binary_search_by_key(&order, |(sample, _)| *sample)
+        {
+            self.pastes[index].1 = None;
+        }
+        self.text = None;
+    }
+}
+
+#[allow(clippy::struct_excessive_bools)] // independent frame and input flags
+pub(crate) struct Core {
+    /// The frame being built.
+    pub table: Table,
+    /// The frame on screen: the geometry table input resolves against.
+    pub prev: Table,
+    pub texts: TextCache,
+    pub states: StateStore,
+    pub inter: Interaction,
+    pub input: Input,
+    pub input_suppressed: bool,
+    pub focus_requests_suppressed: bool,
+    pub presentation_visible: bool,
+    pub press_epoch: u64,
+    pub theme: Theme,
+    open: Vec<Open>,
+    unit_stack: Vec<u32>,
+    scope: Id,
+    /// The ids of the open nodes and explicit scopes, outermost first.
+    pub chain: Vec<Id>,
+    /// The first retained ancestor inside the current absolute identity scope.
+    pub chain_start: usize,
+    /// Scratch: style indices of the frame on screen to this frame's.
+    style_map: Vec<u16>,
+    /// The events since the last frame, in arrival order.
+    pub events: Vec<UiEvent>,
+    /// An animation or a state change needs another frame.
+    pub request: bool,
+    /// The first call that set `request`, when it said.
+    pub request_from: Option<&'static std::panic::Location<'static>>,
+    /// The earliest time a frame was asked for this frame, and the call
+    /// that asked.
+    pub wake_at: Option<(Time, &'static std::panic::Location<'static>)>,
+    /// The cursor the application set for this frame, over the one the
+    /// hovered node's style gives.
+    pub cursor: Option<Cursor>,
+    /// The input method description a node published this frame.
+    pub text_input: Option<(Id, TextInput)>,
+    /// A screen reader snapshot the application published this frame, to
+    /// replace the host's (`Some(None)` clears it); `None` leaves it.
+    #[allow(
+        clippy::option_option,
+        reason = "unset, cleared and replaced are three different requests"
+    )]
+    pub semantics: Option<Option<std::sync::Arc<ev_host::Semantics>>>,
+    /// A node says its published input method description is the same as
+    /// the one before.
+    pub text_input_keep: Option<Id>,
+    /// The field that ended marked text while keeping the input method.
+    pub text_input_end: Option<Id>,
+    /// A secret field has the keyboard in this frame: the host is asked
+    /// for secure event input while this holds.
+    pub secret_focus: bool,
+    /// The clipboard, as far as `Ui` can reach it (see `text_field`).
+    pub clipboard: Clipboard,
+    pub window: WindowId,
+    /// What the frame before did, for an application that shows counters.
+    pub stats: FrameStats,
+    /// Input-to-present samples.
+    pub latency: LatencyRing,
+    /// A frame capture the application asked for this frame, by tag.
+    pub capture: Option<u64>,
+    /// Layout guides to paint over the frame, when asked for.
+    pub guides: Option<crate::guides::Guides>,
+    /// Surfaces report their rows here when on, for the dump and guides.
+    pub trace: crate::trace::Trace,
+    /// What the frame on screen traced.
+    pub trace_prev: Vec<crate::trace::TraceSurface>,
+    /// A window size the application asked for this frame.
+    pub resize: Option<(f32, f32)>,
+    /// The menus the application asked for this frame.
+    pub menus: Option<Vec<ev_host::Menu>>,
+    /// The timing of the frame being built.
+    pub frame_time: FrameTime,
+    /// Ids that were declared twice under one parent this frame.
+    pub duplicate_ids: u32,
+    /// Nodes this frame copied from the one before.
+    pub nodes_cached: u32,
+}
+
+impl Core {
+    pub fn new(theme: Theme) -> Self {
+        Self {
+            table: Table::new(),
+            prev: Table::new(),
+            texts: TextCache::new(),
+            states: StateStore::new(),
+            inter: Interaction::new(),
+            input: Input::default(),
+            input_suppressed: false,
+            focus_requests_suppressed: false,
+            presentation_visible: true,
+            press_epoch: 0,
+            theme,
+            open: Vec::new(),
+            unit_stack: Vec::new(),
+            scope: ROOT,
+            chain: Vec::new(),
+            chain_start: 0,
+            style_map: Vec::new(),
+            events: Vec::new(),
+            request: false,
+            request_from: None,
+            wake_at: None,
+            cursor: None,
+            text_input: None,
+            semantics: None,
+            text_input_keep: None,
+            text_input_end: None,
+            secret_focus: false,
+            clipboard: Clipboard::default(),
+            window: WindowId(0),
+            stats: FrameStats::default(),
+            latency: LatencyRing::new(),
+            capture: None,
+            guides: None,
+            trace: crate::trace::Trace::default(),
+            trace_prev: Vec::new(),
+            resize: None,
+            menus: None,
+            frame_time: FrameTime::new(Time::default(), Time::default(), 0),
+            duplicate_ids: 0,
+            nodes_cached: 0,
+        }
+    }
+
+    /// Starts a frame and declares the root, a column as large as the
+    /// window.
+    pub fn begin(&mut self, size: Size, scale: Scale, now: Time, window: WindowId) {
+        self.table.clear();
+        self.open.clear();
+        self.unit_stack.clear();
+        self.chain.clear();
+        self.chain_start = 0;
+        self.focus_requests_suppressed = false;
+        self.presentation_visible = true;
+        self.scope = ROOT;
+        self.texts.begin();
+        self.states.begin();
+        self.input.time = now;
+        self.input.size = size;
+        self.input.scale = scale;
+        self.request = false;
+        self.request_from = None;
+        self.wake_at = None;
+        self.cursor = None;
+        self.text_input = None;
+        self.text_input_keep = None;
+        self.text_input_end = None;
+        self.secret_focus = false;
+        self.clipboard.order = None;
+        self.inter.overlays.clear();
+        self.inter.overlay_rects.clear();
+        self.inter.tabs_in = None;
+        self.window = window;
+        self.duplicate_ids = 0;
+        self.nodes_cached = 0;
+        // the keys of the frame are the key presses nobody consumed yet
+        self.input.keys.clear();
+        for e in &self.events {
+            if let Event::Key(k) = &e.event
+                && k.state == KeyState::Down
+                && !e.consumed()
+            {
+                self.input.keys.push(KeyPress {
+                    key: k.key,
+                    modifiers: k.modifiers,
+                    repeat: k.repeat,
+                });
+            }
+        }
+        let style = Style {
+            direction: Direction::Column,
+            width: Sizing::Fixed(size.w),
+            height: Sizing::Fixed(size.h),
+            ..Style::default()
+        };
+        self.open(&Spec {
+            id: ROOT_NODE,
+            role: Role::None,
+            flags: 0,
+            style: &style,
+            label: "",
+            anchor: None,
+            modal: false,
+            clip_to: None,
+        });
+        // top-level ids stay as the application wrote them
+        self.scope = ROOT;
+    }
+
+    /// The id `id` names in the current scope.
+    pub fn scoped(&self, id: Id) -> Id {
+        Id::within(self.scope, id)
+    }
+
+    pub fn parent(&self) -> u32 {
+        self.open.last().map_or(NONE, |o| o.index)
+    }
+
+    pub fn in_flow(&self) -> bool {
+        self.table
+            .flows
+            .active()
+            .last()
+            .is_some_and(|flow| self.open.iter().any(|open| open.index == flow.root))
+    }
+
+    pub fn push_scope(&mut self, id: Id) -> Id {
+        let saved = self.scope;
+        self.scope = Id::within(self.scope, id);
+        self.chain.push(self.scope);
+        saved
+    }
+
+    pub fn pop_scope(&mut self, saved: Id) {
+        self.chain.pop();
+        self.scope = saved;
+    }
+
+    pub fn push_absolute_scope(&mut self, id: Id) -> (Id, usize) {
+        let saved = (self.scope, self.chain_start);
+        self.scope = id;
+        self.chain_start = self.chain.len();
+        self.chain.push(id);
+        self.table.absolute_claims.push(id);
+        saved
+    }
+
+    pub fn claim_current_absolute_scope(&mut self) {
+        if self.chain_start > 0 {
+            self.table
+                .absolute_claims
+                .push(self.chain[self.chain_start]);
+        }
+    }
+
+    pub fn pop_absolute_scope(&mut self, saved: (Id, usize)) {
+        self.pop_scope(saved.0);
+        self.chain_start = saved.1;
+    }
+
+    /// Opens a node under the innermost open one; returns its index. The
+    /// scope is applied to `spec.id`, and the node's id becomes the scope
+    /// of its children until it closes.
+    pub fn open(&mut self, spec: &Spec) -> usize {
+        if self.in_flow() {
+            crate::logical_flow::check_style(spec.style);
+        }
+        let parent = self.open.last().map_or(NONE, |o| o.index);
+        let id = self.scoped(spec.id);
+        let mut flags = spec.flags;
+        let style = self.table.intern(spec.style);
+        let sty = &self.table.styles[usize::from(style)];
+        let clip = sty.clip;
+        let layer = sty.layer;
+        if spec.anchor.is_some() {
+            flags |= flag::FLOAT | flag::IN_FLOAT;
+        } else if parent != NONE && self.table.has(parent as usize, flag::IN_FLOAT) {
+            flags |= flag::IN_FLOAT;
+        }
+        if clip {
+            flags |= flag::CLIP;
+        }
+        let start = u32::try_from(self.table.strings.len()).unwrap_or(0);
+        self.table.strings.push_str(spec.label);
+        let end = u32::try_from(self.table.strings.len()).unwrap_or(0);
+        let (at, first) = self.table.push(
+            Hot {
+                end: u32::try_from(self.table.len() + 1).unwrap_or(u32::MAX),
+                flags,
+                style,
+            },
+            Decl {
+                id,
+                role: spec.role,
+                pointer_focus: None,
+                parent,
+                unit: NONE,
+                label: NONE,
+                text: (start, end),
+            },
+        );
+        let id = match first {
+            Some(first) => Self::duplicate(&mut self.table, &mut self.duplicate_ids, at, first),
+            None => id,
+        };
+        let index = u32::try_from(at).unwrap_or(u32::MAX - 1);
+        // a float is its own layer; a clip is one too (see the paint module)
+        let kind = if parent == NONE {
+            Some(UnitKind::Root)
+        } else if spec.anchor.is_some() {
+            Some(UnitKind::Float)
+        } else if clip {
+            Some(UnitKind::Clip)
+        } else if layer {
+            Some(UnitKind::Layer)
+        } else {
+            None
+        };
+        let unit = if let Some(kind) = kind {
+            self.table.units.push(Unit {
+                root: index,
+                id,
+                kind,
+                in_float: flags & flag::IN_FLOAT != 0,
+                origin: Point::new(0.0, 0.0),
+                clip: Rect::default(),
+                reuse: NONE,
+            });
+            let u = u32::try_from(self.table.units.len() - 1).unwrap_or(0);
+            self.unit_stack.push(u);
+            u
+        } else {
+            self.unit_stack.last().copied().unwrap_or(0)
+        };
+        self.table.decl[at].unit = unit;
+        if let Some(anchor) = spec.anchor {
+            self.add_float(index, anchor, spec.modal, spec.clip_to);
+        }
+        if flags & flag::SCROLL != 0 {
+            self.table.scrolls.push(ScrollNode {
+                node: index,
+                offset: 0.0,
+                content: 0.0,
+            });
+        }
+        self.open.push(Open {
+            index,
+            owns_unit: kind.is_some(),
+            scope: self.scope,
+        });
+        self.scope = id;
+        self.chain.push(id);
+        at
+    }
+
+    /// Copies the nodes of the frame on screen that `Ui::cached` declared
+    /// under `id` with this `key`, in place of declaring them again,
+    /// when the window, the scale and the kind of parent are as they
+    /// were. Returns whether it did.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "keep the index remapping and cached node copy together"
+    )]
+    pub fn copy_cached(&mut self, id: Id, key: u64) -> bool {
+        let Some(parent) = self.open.last().map(|o| o.index as usize) else {
+            return false;
+        };
+        let in_float = self.table.has(parent, flag::IN_FLOAT);
+        let window = [self.input.size.w, self.input.size.h];
+        let scale = self.input.scale.0;
+        let Some(rec) = self
+            .prev
+            .cached
+            .iter()
+            .find(|r| {
+                r.id == id
+                    && r.key == key
+                    && r.in_float == in_float
+                    && r.presentation_visible == self.presentation_visible
+                    && r.window.map(f32::to_bits) == window.map(f32::to_bits)
+                    && r.scale.to_bits() == scale.to_bits()
+            })
+            .copied()
+        else {
+            return false;
+        };
+        let (ps, pe) = (rec.start as usize, rec.end as usize);
+        // logical pages declare their frame metadata even when their blocks cache
+        if self
+            .prev
+            .flows
+            .active()
+            .iter()
+            .any(|flow| (ps..pe).contains(&(flow.root as usize)))
+        {
+            return false;
+        }
+        if self
+            .prev
+            .flows
+            .containing(&self.prev, ps)
+            .is_some_and(|flow| {
+                flow.blocks
+                    .iter()
+                    .any(|block| (rec.start..rec.end).contains(&block.node))
+            })
+            && self.table.flows.active().last().map(|flow| flow.root) != Some(self.parent())
+        {
+            return false;
+        }
+        let base = self.table.len();
+        let parent_index = u32::try_from(parent).unwrap_or(NONE);
+        let shift = |i: u32| i - rec.start + u32::try_from(base).unwrap_or(0);
+        // units of the range are contiguous in the frame on screen
+        let prev = &self.prev;
+        let u0 = prev.units.partition_point(|u| (u.root as usize) < ps);
+        let u1 = prev.units.partition_point(|u| (u.root as usize) < pe);
+        let new_u0 = self.table.units.len();
+        let outer = self.unit_stack.last().copied().unwrap_or(0);
+        for (k, u) in prev.units[u0..u1].iter().enumerate() {
+            self.table.units.push(Unit {
+                root: shift(u.root),
+                reuse: u32::try_from(u0 + k).unwrap_or(NONE),
+                ..*u
+            });
+        }
+        self.style_map.clear();
+        self.style_map.resize(prev.styles.len(), u16::MAX);
+        let strings_from = prev.decl[ps].text.0;
+        let strings_to = prev.decl[pe - 1].text.1;
+        let strings_base = u32::try_from(self.table.strings.len()).unwrap_or(0);
+        self.table
+            .strings
+            .push_str(&prev.strings[strings_from as usize..strings_to as usize]);
+        let mut dups = Vec::new();
+        self.table.reserve(pe - ps);
+        for (&h, &decl) in prev.hot[ps..pe].iter().zip(&prev.decl[ps..pe]) {
+            let mut dd = decl;
+            let style = &mut self.style_map[usize::from(h.style)];
+            if *style == u16::MAX {
+                *style = self.table.intern(&prev.styles[usize::from(h.style)]);
+            }
+            dd.parent = if (dd.parent as usize) < ps || (dd.parent as usize) >= pe {
+                parent_index
+            } else {
+                shift(dd.parent)
+            };
+            let pu = dd.unit as usize;
+            dd.unit = if (u0..u1).contains(&pu) {
+                u32::try_from(new_u0 + pu - u0).unwrap_or(0)
+            } else {
+                outer
+            };
+            dd.text = (
+                dd.text.0 + strings_base - strings_from,
+                dd.text.1 + strings_base - strings_from,
+            );
+            if dd.label != NONE {
+                let l = prev.labels[dd.label as usize];
+                self.texts.touch(l.slot);
+                dd.label = u32::try_from(self.table.labels.len()).unwrap_or(NONE);
+                self.table.labels.push(Label {
+                    node: shift(l.node),
+                    ..l
+                });
+            }
+            let hot = Hot {
+                end: shift(h.end),
+                flags: h.flags,
+                style: *style,
+            };
+            let (at, first) = self.table.push_reserved(hot, dd);
+            if let Some(first) = first {
+                dups.push((at, first));
+            }
+        }
+        for (at, first) in dups {
+            Self::duplicate(&mut self.table, &mut self.duplicate_ids, at, first);
+        }
+        self.finish_copy(rec, base);
+        true
+    }
+
+    /// What a copied range brings besides its nodes: floats, scroll
+    /// offsets, the claim on state under it, and its record. `base` is
+    /// where its first node landed.
+    fn finish_copy(&mut self, rec: CachedRec, base: usize) {
+        let prev = &self.prev;
+        let (ps, pe) = (rec.start as usize, rec.end as usize);
+        let shift = |i: u32| i - rec.start + u32::try_from(base).unwrap_or(0);
+        if let Some(previous) = prev.flows.containing(prev, ps) {
+            for block in &previous.blocks {
+                if (rec.start..rec.end).contains(&block.node) {
+                    let flow = self
+                        .table
+                        .flows
+                        .active_mut()
+                        .last_mut()
+                        .expect("cached flow block needs its page");
+                    flow.blocks.push(crate::logical_flow::FrameBlock {
+                        node: shift(block.node),
+                        top: 0.0,
+                        ..*block
+                    });
+                }
+            }
+        }
+        for f in &prev.floats {
+            if (rec.start..rec.end).contains(&f.node) {
+                self.table.floats.push(Float {
+                    node: shift(f.node),
+                    ..*f
+                });
+            }
+        }
+        for s in &prev.scrolls {
+            if (rec.start..rec.end).contains(&s.node) {
+                let id = prev.decl[s.node as usize].id;
+                let offset = self.states.get::<ScrollState>(&[], id).offset;
+                self.table.scrolls.push(ScrollNode {
+                    node: shift(s.node),
+                    offset,
+                    content: s.content,
+                });
+            }
+        }
+        for overlay in &prev.flow_overlays {
+            if !prev
+                .find(overlay.viewport)
+                .is_some_and(|at| (ps..pe).contains(&at))
+            {
+                continue;
+            }
+            let rects =
+                &prev.flow_overlay_rects[overlay.rects.start as usize..overlay.rects.end as usize];
+            let mut copied = overlay.clone();
+            if !overlay.marks
+                && let Some(claim) = prev.text_claim.filter(|c| c.viewport == overlay.viewport)
+            {
+                copied.caret = if !self.input_suppressed
+                    && self.presentation_visible
+                    && Some(claim.owner) == self.inter.focus
+                {
+                    claim.blink(self.input.time).0
+                } else {
+                    None
+                };
+            }
+            let from = u32::try_from(self.inter.overlay_rects.len()).expect("overlay index");
+            self.inter.overlay_rects.extend_from_slice(rects);
+            copied.rects =
+                from..u32::try_from(self.inter.overlay_rects.len()).expect("overlay index");
+            self.inter.overlays.push(copied.clone());
+            let from = u32::try_from(self.table.flow_overlay_rects.len()).expect("overlay index");
+            self.table.flow_overlay_rects.extend_from_slice(rects);
+            copied.rects =
+                from..u32::try_from(self.table.flow_overlay_rects.len()).expect("overlay index");
+            self.table.flow_overlays.push(copied);
+        }
+        self.copy_text_claim(ps..pe);
+        let claims = self.retain_copied_state(rec);
+        self.nodes_cached += u32::try_from(pe - ps).unwrap_or(0);
+        self.table.cached.push(CachedRec {
+            start: shift(rec.start),
+            end: shift(rec.end),
+            copied: true,
+            from: rec.start,
+            from_exact: rec.exact,
+            claims,
+            ..rec
+        });
+    }
+
+    fn copy_text_claim(&mut self, range: std::ops::Range<usize>) {
+        let prev = &self.prev;
+        if let Some(claim) = prev.text_claim
+            && Some(claim.owner) == self.inter.focus
+            && prev
+                .find(claim.viewport)
+                .is_some_and(|at| range.contains(&at))
+            && self.table.text_claim.is_none()
+        {
+            self.table.text_claim = Some(claim);
+            self.text_input_keep = Some(claim.owner);
+            self.secret_focus |= claim.secret;
+            if claim.wants_tabs {
+                self.inter.tabs_in = Some(claim.owner);
+            }
+            if !self.input_suppressed
+                && self.presentation_visible
+                && let (_, Some(next)) = claim.blink(self.input.time)
+                && self.wake_at.is_none_or(|(at, _)| next < at)
+            {
+                self.wake_at = Some((next, std::panic::Location::caller()));
+            }
+        }
+    }
+
+    fn retain_copied_state(&mut self, rec: CachedRec) -> (u32, u32) {
+        let prev = &self.prev;
+        let mut at = rec.start as usize;
+        while at < rec.end as usize {
+            self.states.retain(prev.decl[at].id);
+            at = prev.end(at);
+        }
+        let start = self.table.absolute_claims.len();
+        for &scope in &prev.absolute_claims[rec.claims.0 as usize..rec.claims.1 as usize] {
+            self.states.retain(scope);
+            self.table.absolute_claims.push(scope);
+        }
+        (
+            u32::try_from(start).expect("identity claim index"),
+            u32::try_from(self.table.absolute_claims.len()).expect("identity claim index"),
+        )
+    }
+
+    /// Records the range declared since `start` as the subtree of
+    /// `Ui::cached` under `id`, for the next frame to copy.
+    pub fn record_cached(&mut self, id: Id, key: u64, start: usize, claims_start: usize) {
+        let Some(parent) = self.open.last().map(|o| o.index as usize) else {
+            return;
+        };
+        let (Ok(s), Ok(e)) = (u32::try_from(start), u32::try_from(self.table.len())) else {
+            return;
+        };
+        if e == s {
+            return;
+        }
+        self.table.cached.push(CachedRec {
+            id,
+            key,
+            start: s,
+            end: e,
+            claims: (
+                u32::try_from(claims_start).expect("identity claim index"),
+                u32::try_from(self.table.absolute_claims.len()).expect("identity claim index"),
+            ),
+            window: [self.input.size.w, self.input.size.h],
+            scale: self.input.scale.0,
+            in_float: self.table.has(parent, flag::IN_FLOAT),
+            presentation_visible: self.presentation_visible,
+            copied: false,
+            from: NONE,
+            exact: [0.0; 2],
+            from_exact: [0.0; 2],
+        });
+    }
+
+    /// Registers the float rooted at node `index`.
+    fn add_float(&mut self, index: u32, anchor: Anchor, modal: bool, clip_to: Option<Id>) {
+        let anchor = match anchor {
+            // the anchor names a node in the scope of the call
+            Anchor::Node {
+                id,
+                side,
+                align,
+                offset,
+            } => Anchor::Node {
+                id: self.scoped(id),
+                side,
+                align,
+                offset,
+            },
+            Anchor::Inside { id, x, y, offset } => Anchor::Inside {
+                id: self.scoped(id),
+                x,
+                y,
+                offset,
+            },
+            other => other,
+        };
+        let clip_to = clip_to.map(|id| self.scoped(id));
+        self.table.floats.push(Float {
+            node: index,
+            anchor,
+            clip_to,
+            painted_width: None,
+            modal,
+        });
+    }
+
+    /// Words that find node `i` in the application: its role and label,
+    /// the first labeled node declared in it, and the labels of the nodes
+    /// around it, innermost first. For the duplicate-id message: a float
+    /// or a container has no label of its own.
+    fn describe(table: &Table, i: usize) -> String {
+        use std::fmt::Write as _;
+        let decl = &table.decl[i];
+        let mut out = format!("{:?} {:?}", decl.role, table.label(i));
+        let inner = (i + 1..table.decl.len())
+            .take_while(|&j| {
+                let mut up = table.decl[j].parent;
+                while up != NONE && up as usize > i {
+                    up = table.decl[up as usize].parent;
+                }
+                up as usize == i
+            })
+            .map(|j| table.label(j))
+            .find(|label| !label.is_empty());
+        if let Some(inner) = inner {
+            let _ = write!(out, " holding {inner:?}");
+        }
+        let mut up = decl.parent;
+        let mut shown = 0;
+        while up != NONE && shown < 4 {
+            let label = table.label(up as usize);
+            if !label.is_empty() {
+                let _ = write!(out, " in {label:?}");
+                shown += 1;
+            }
+            up = table.decl[up as usize].parent;
+        }
+        out
+    }
+
+    /// The node at `at` shares its id with the earlier node `first`: a
+    /// bug of the application. Debug builds stop with both labels;
+    /// release builds give this node a derived id, so each node still
+    /// has its own text, state and unit. Returns the final id.
+    fn duplicate(table: &mut Table, count: &mut u32, at: usize, first: usize) -> Id {
+        let id = table.decl[at].id;
+        debug_assert!(
+            false,
+            "duplicate id {id:?}: node {first} ({}) and node {at} ({}) are declared \
+             with the same id under the same parent",
+            Self::describe(table, first),
+            Self::describe(table, at),
+        );
+        *count += 1;
+        let mut occurrence = 1u64;
+        loop {
+            let derived = id.with(occurrence);
+            let index = u32::try_from(at).unwrap_or(u32::MAX - 1);
+            if table.map_insert(derived, index) {
+                table.decl[at].id = derived;
+                return derived;
+            }
+            occurrence += 1;
+        }
+    }
+
+    /// Closes the innermost open node.
+    pub fn close(&mut self) {
+        let Some(open) = self.open.pop() else {
+            debug_assert!(false, "close without open");
+            return;
+        };
+        self.table.hot[open.index as usize].end =
+            u32::try_from(self.table.len()).unwrap_or(u32::MAX);
+        self.scope = open.scope;
+        self.chain.pop();
+        if open.owns_unit {
+            self.unit_stack.pop();
+        }
+    }
+
+    /// Finishes the build: closes the root (and anything a panic-free
+    /// caller left open, which is a bug).
+    pub fn finish_build(&mut self) {
+        debug_assert_eq!(self.open.len(), 1, "unbalanced container calls");
+        while !self.open.is_empty() {
+            self.close();
+        }
+    }
+
+    /// The response for the node at `at`, from the last frame's
+    /// rectangle and this frame's interaction state.
+    pub fn response(&self, at: usize) -> Response {
+        let id = self.table.id(at);
+        let rect = self.prev.find_hint(id, at).map(|j| self.prev.rect(j));
+        self.response_for(id, rect)
+    }
+
+    /// read interaction state with the same suppression for early and declared nodes.
+    pub fn response_for(&self, id: Id, rect: Option<Rect>) -> Response {
+        if self.input_suppressed {
+            Response {
+                id,
+                rect,
+                hovered: false,
+                pressed: false,
+                clicks: 0,
+                clicked: false,
+                double_clicked: false,
+                secondary_clicked: false,
+                middle_clicked: false,
+                focused: false,
+                drag: None,
+            }
+        } else {
+            self.inter.response(id, rect)
+        }
+    }
+
+    // fields can be absent when ownership changes; let each invalidate its own
+    // drag on its next declaration, even if the global press already ended.
+    pub fn cancel_press(&mut self) -> bool {
+        self.press_epoch = self.press_epoch.wrapping_add(1);
+        self.inter.cancel_press()
+    }
+
+    /// The retained scroll offset of a scroll container.
+    pub fn scroll_offset(&mut self, id: Id) -> f32 {
+        self.states
+            .get::<ScrollState>(&self.chain[self.chain_start..], id)
+            .offset
+    }
+
+    /// Sets the retained scroll offset of a scroll container.
+    pub fn set_scroll_offset(&mut self, id: Id, offset: f32) {
+        self.states
+            .get::<ScrollState>(&self.chain[self.chain_start..], id)
+            .offset = offset.max(0.0);
+    }
+
+    /// Ends the frame's bookkeeping after layout and paint: writes back
+    /// applied scroll offsets, drops what nothing used, and swaps the
+    /// tables, so the frame just built is the one input resolves against.
+    pub fn commit(&mut self) {
+        for s in &self.table.scrolls {
+            let id = self.table.decl[s.node as usize].id;
+            self.states.get::<ScrollState>(&[], id).offset = s.offset;
+        }
+        self.texts.sweep();
+        self.states.sweep();
+        std::mem::swap(&mut self.table, &mut self.prev);
+    }
+}

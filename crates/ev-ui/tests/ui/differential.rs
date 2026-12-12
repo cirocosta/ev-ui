@@ -1,0 +1,420 @@
+//! Retained versus rebuilt: the same random application is driven through
+//! two rigs with the same events. One keeps every cache (shaped text,
+//! chunks, reused layouts and hashes, copied `cached` subtrees); the other
+//! has every cache cleared before each frame. What the null renderer
+//! resolves, and where every node is, must be identical after every one
+//! of 300 random mutations. This is the test that catches stale pixels.
+
+// the model's numbers are small and exact
+#![allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::too_many_lines
+)]
+
+use crate::common;
+
+use std::cell::RefCell;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+
+use common::Rig;
+use common::events::{key_down, key_up, pointer_down, pointer_move, pointer_up, resized, scroll};
+use ev_draw::color::Paint;
+use ev_draw::geom::Point;
+use ev_draw::text::{FontId, TextStyle};
+use ev_host::{Event, Key};
+use ev_ui::{Align, Anchor, Id, Role, Sizing, Style, Ui};
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+
+    fn float(&mut self, lo: f32, hi: f32) -> f32 {
+        lo + (self.below(1000) as f32 / 1000.0) * (hi - lo)
+    }
+}
+
+#[derive(Clone, Hash)]
+struct Item {
+    text: String,
+    color: u8,
+    /// Bits: underline, strike, background.
+    deco: u8,
+    height: u32,
+    wrap: bool,
+}
+
+#[derive(Clone)]
+struct Panel {
+    visible: bool,
+    cached: bool,
+    width: u32,
+    items: Vec<Item>,
+}
+
+impl Panel {
+    /// Everything the panel's closure reads: its key.
+    fn key(&self) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.width.hash(&mut h);
+        self.items.hash(&mut h);
+        h.finish()
+    }
+}
+
+struct Model {
+    panels: Vec<Panel>,
+    menu: Option<(f32, f32)>,
+    /// A button that floats over the panels, clipped to them.
+    jump: bool,
+    status: String,
+}
+
+const WORDS: [&str; 6] = [
+    "alpha",
+    "beta gamma",
+    "d",
+    "a longer line of text",
+    "x y z",
+    "q",
+];
+
+fn text(color: u8, deco: u8) -> TextStyle {
+    TextStyle {
+        font: FontId(0),
+        size: 10.0,
+        line_height: 12.0,
+        paint: Paint::indexed(color),
+        underline: deco & 1 != 0,
+        strike: deco & 2 != 0,
+        background: (deco & 4 != 0).then(|| Paint::indexed(6)),
+    }
+}
+
+fn body(ui: &mut Ui, index: usize, panel: &Panel) {
+    let style = Style::column()
+        .size(Sizing::Fixed(panel.width as f32), Sizing::GROW)
+        .fill(Paint::indexed(1))
+        .pad(4.0)
+        .gap(2.0);
+    ui.container(Id::new("panel").with(index as u64), &style, |ui| {
+        ui.scroll(
+            Id::new("list"),
+            &Style::column().size(Sizing::GROW, Sizing::GROW).gap(1.0),
+            |ui| {
+                for (i, item) in panel.items.iter().enumerate() {
+                    let row = Style::row()
+                        .size(Sizing::GROW, Sizing::fit(item.height as f32, 1000.0))
+                        .fill(Paint::indexed(item.color % 8))
+                        .radius(2.0)
+                        .gap(3.0)
+                        .align(Align::Start, Align::Center);
+                    ui.clickable(
+                        Id::new("item").with(i as u64),
+                        Role::ListItem,
+                        &item.text,
+                        &row,
+                        |ui, r| {
+                            // an application highlight that follows hover
+                            let dot = Style::row()
+                                .size(Sizing::Fixed(6.0), Sizing::Fixed(6.0))
+                                .fill(Paint::indexed(if r.hovered { 5 } else { 6 }));
+                            ui.container(Id::new("dot"), &dot, |_| {});
+                            ui.label(
+                                Id::new("t"),
+                                &item.text,
+                                &text(3 + item.color % 3, item.deco),
+                                item.wrap,
+                            );
+                        },
+                    );
+                }
+            },
+        );
+    });
+}
+
+fn build(ui: &mut Ui, model: &Model, use_cache: bool) {
+    ui.container(Id::new("row"), &Style::row().grow(), |ui| {
+        for (i, panel) in model.panels.iter().enumerate().filter(|(_, p)| p.visible) {
+            if use_cache && panel.cached {
+                let cid = Id::new("cache").with(i as u64);
+                // the owner rebuilds a subtree the user touched: the
+                // highlight follows which item is hovered
+                let touched = ui.interacted_within(cid);
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                (touched, touched.then(|| ui.hovered())).hash(&mut h);
+                let key = panel.key() ^ h.finish();
+                ui.cached(cid, key, |ui| body(ui, i, panel));
+            } else {
+                body(ui, i, panel);
+            }
+        }
+    });
+    let status = Style::row()
+        .size(Sizing::GROW, Sizing::Fixed(16.0))
+        .layer()
+        .fill(Paint::indexed(2));
+    ui.container(Id::new("status"), &status, |ui| {
+        ui.label(Id::new("s"), &model.status, &text(4, 0), false);
+    });
+    if model.jump {
+        let corner = Anchor::Inside {
+            id: Id::new("row"),
+            x: Align::End,
+            y: Align::End,
+            offset: Point::new(-8.0, -8.0),
+        };
+        ui.floating_clipped(
+            Id::new("jump"),
+            corner,
+            Id::new("row"),
+            &Style::column().fill(Paint::indexed(2)).pad(3.0),
+            |ui| {
+                let style = Style::row().size(Sizing::Fixed(90.0), Sizing::Fixed(24.0));
+                ui.clickable(Id::new("go"), Role::Button, "go", &style, |ui, _| {
+                    ui.label(Id::new("l"), "latest", &text(3, 0), false);
+                });
+            },
+        );
+    }
+    if let Some((x, y)) = model.menu {
+        ui.floating(
+            Id::new("menu"),
+            Anchor::Point(Point::new(x, y)),
+            &Style::column().fill(Paint::indexed(2)).pad(3.0),
+            |ui| {
+                for i in 0..3u64 {
+                    let row = Style::row().size(Sizing::GROW, Sizing::Fixed(14.0));
+                    ui.clickable(Id::new("m").with(i), Role::MenuItem, "m", &row, |ui, _| {
+                        ui.label(Id::new("l"), "menu item", &text(3, 0), false);
+                    });
+                }
+            },
+        );
+    }
+}
+
+fn rig(model: &Rc<RefCell<Model>>, use_cache: bool) -> Rig {
+    let model = model.clone();
+    Rig::new(500.0, 300.0, 2.0, move |ui: &mut Ui| {
+        build(ui, &model.borrow(), use_cache);
+    })
+}
+
+type Pixels = Vec<([f32; 4], [f32; 2], [f32; 4], u32, Paint)>;
+
+/// Every instance with its slot, in draw order, as plain numbers.
+fn pixels(rig: &Rig) -> (Pixels, Vec<String>) {
+    let drawn = rig
+        .driver()
+        .presenter()
+        .0
+        .resolved()
+        .map(|(i, s)| {
+            let r = i.rect();
+            (
+                [r.x, r.y, r.w, r.h],
+                s.offset,
+                s.clip,
+                i.glyph_slot().map_or(u32::MAX, |g| g.0),
+                i.fill_paint(),
+            )
+        })
+        .collect();
+    let nodes = rig
+        .driver()
+        .geometry()
+        .iter()
+        .map(|n| format!("{:?} {:?}", n.id(), n.rect()))
+        .collect();
+    (drawn, nodes)
+}
+
+fn mutate(rng: &mut Rng, model: &mut Model, events: &mut Vec<Event>) -> usize {
+    let panels = model.panels.len();
+    let p = rng.below(panels);
+    let kind = rng.below(18);
+    match kind {
+        0 => {
+            let panel = &mut model.panels[p];
+            if !panel.items.is_empty() {
+                let i = rng.below(panel.items.len());
+                panel.items[i].text = WORDS[rng.below(WORDS.len())].repeat(1 + rng.below(3));
+            }
+        }
+        1 => {
+            let panel = &mut model.panels[p];
+            if !panel.items.is_empty() {
+                let i = rng.below(panel.items.len());
+                panel.items[i].color = u8::try_from(rng.below(8)).unwrap_or(0);
+            }
+        }
+        2 => {
+            let panel = &mut model.panels[p];
+            if !panel.items.is_empty() {
+                let i = rng.below(panel.items.len());
+                panel.items[i].height = 8 + u32::try_from(rng.below(30)).unwrap_or(0);
+            }
+        }
+        3 => {
+            let at = rng.below(model.panels[p].items.len() + 1);
+            let item = Item {
+                text: WORDS[rng.below(WORDS.len())].to_string(),
+                color: u8::try_from(rng.below(8)).unwrap_or(0),
+                deco: 0,
+                height: 10 + u32::try_from(rng.below(20)).unwrap_or(0),
+                wrap: rng.below(2) == 0,
+            };
+            model.panels[p].items.insert(at, item);
+        }
+        4 => {
+            let panel = &mut model.panels[p];
+            if panel.items.len() > 1 {
+                let i = rng.below(panel.items.len());
+                panel.items.remove(i);
+            }
+        }
+        5 => model.panels[p].visible ^= true,
+        6 => {
+            model.menu = if rng.below(3) == 0 {
+                None
+            } else {
+                Some((rng.float(0.0, 480.0), rng.float(0.0, 280.0)))
+            };
+        }
+        7 => events.push(pointer_move(rng.float(0.0, 500.0), rng.float(0.0, 300.0))),
+        8 => events.push(scroll(
+            rng.float(0.0, 500.0),
+            rng.float(0.0, 300.0),
+            0.0,
+            rng.float(-80.0, 80.0),
+        )),
+        9 => {
+            let w = [500.0, 420.0, 560.0][rng.below(3)];
+            events.push(resized(w, 300.0, 2.0));
+        }
+        10 => model.status = WORDS[rng.below(WORDS.len())].to_string(),
+        11 => {
+            let (x, y) = (rng.float(0.0, 500.0), rng.float(0.0, 300.0));
+            events.push(pointer_down(x, y));
+            events.push(pointer_up(x, y));
+        }
+        12 => events.push(Event::Visibility(true)),
+        13 => model.panels[p].cached ^= true,
+        14 => model.panels[p].width = 60 + u32::try_from(rng.below(120)).unwrap_or(0),
+        15 => {
+            // a focus ring somewhere, possibly under the menu or the button
+            events.push(key_down(Key::Tab));
+            events.push(key_up(Key::Tab));
+        }
+        16 => model.jump ^= true,
+        _ => {
+            // toggle one decoration of a label: its text, font and color stay
+            let panel = &mut model.panels[p];
+            if !panel.items.is_empty() {
+                let i = rng.below(panel.items.len());
+                panel.items[i].deco ^= 1 << rng.below(3);
+            }
+        }
+    }
+    kind
+}
+
+fn run(seed: u64) -> u32 {
+    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let panels = (0..4)
+        .map(|_| Panel {
+            visible: true,
+            cached: rng.below(4) != 0,
+            width: 60 + u32::try_from(rng.below(100)).unwrap_or(0),
+            items: (0..6)
+                .map(|i| Item {
+                    text: WORDS[i % WORDS.len()].to_string(),
+                    color: u8::try_from(i).unwrap_or(0),
+                    deco: 0,
+                    height: 14,
+                    wrap: i % 2 == 0,
+                })
+                .collect(),
+        })
+        .collect();
+    let model = Rc::new(RefCell::new(Model {
+        panels,
+        menu: None,
+        jump: false,
+        status: "ready".into(),
+    }));
+    let mut retained = rig(&model, true);
+    let mut rebuilt = rig(&model, true);
+    let mut copied = 0;
+    let mut last;
+    for step in 0..300 {
+        let mut events = Vec::new();
+        let kind = mutate(&mut rng, &mut model.borrow_mut(), &mut events);
+        // a change of the model needs a frame whatever else happens
+        events.push(Event::Visibility(true));
+        last = format!("{events:?}");
+        for e in events {
+            retained.send(e.clone());
+            rebuilt.send(e);
+        }
+        let n = retained.settle();
+        // the reference starts every frame from nothing
+        let mut m = 0;
+        loop {
+            rebuilt.driver_mut().clear_caches();
+            if !rebuilt.frame() {
+                break;
+            }
+            m += 1;
+        }
+        let _ = (n, m);
+        copied += retained.stats().nodes_cached;
+        let (a, b) = (pixels(&retained), pixels(&rebuilt));
+        let off = a.1.iter().zip(&b.1).position(|(x, y)| x != y);
+        assert!(
+            a.1 == b.1,
+            "seed {seed} step {step} (mutation {kind}): geometry differs: {} vs {} nodes, first at {off:?}: {:?} vs {:?}",
+            a.1.len(),
+            b.1.len(),
+            off.map(|i| &a.1[i]),
+            off.map(|i| &b.1[i]),
+        );
+        let first = a.0.iter().zip(&b.0).position(|(x, y)| x != y);
+        assert!(
+            a.0 == b.0,
+            "seed {seed} step {step} (mutation {kind}): pixels differ ({} vs {} instances), \
+             first at {first:?}: {:?} vs {:?}; cached {} frames {} {} events {}",
+            a.0.len(),
+            b.0.len(),
+            first.map(|i| &a.0[i]),
+            first.map(|i| &b.0[i]),
+            retained.stats().nodes_cached,
+            retained.stats().frames,
+            rebuilt.stats().frames,
+            last,
+        );
+    }
+    copied
+}
+
+#[test]
+fn the_retained_path_draws_what_a_rebuild_draws() {
+    let mut copied = 0;
+    for seed in 1..=12 {
+        copied += run(seed);
+    }
+    assert!(copied > 500, "the cached path was exercised: {copied}");
+}

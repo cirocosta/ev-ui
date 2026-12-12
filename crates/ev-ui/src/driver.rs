@@ -1,0 +1,1686 @@
+//! The driver joins a host window, a [`Presenter`] and an [`App`]: it
+//! implements `ev_host::Handler`.
+//!
+//! A frame, in order: **input** (pointer, wheel and Tab are resolved the
+//! moment they arrive against the geometry table of the frame on screen;
+//! every event also goes into the frame's ordered queue), **build**
+//! (`App::build` declares nodes; widgets consume the events they use),
+//! **layout**, **hover** (re-resolved against the new layout, so the
+//! frame shows the right one), **paint** (layer 0: the tree's retained
+//! chunks and transients, then `App::paint`; then one layer per float, in
+//! float order; see the `paint` module), **commit** (the geometry
+//! table is replaced by this frame's), the frame goes to the presenter,
+//! and last the events nobody consumed go to `App::event`.
+//!
+//! Scheduling (an idle window draws nothing). The driver asks the host
+//! for a frame only when something can change pixels:
+//!
+//! - an input event changed interaction state (hover, press, focus, a
+//!   drag, a click, a scroll offset) or is queued for the application
+//!   (a primary press or release on nothing is queued without asking, so
+//!   an idle window stays idle; the next frame lists it);
+//! - `App::wake` returned true, or `App::command` ran;
+//! - the last frame called `Ui::request_frame` or `PaintCx::request_frame`;
+//! - a time asked for with `request_frame_at` arrived: the driver keeps
+//!   the earliest and arms one host timer ([`Driver::frame_timer`]), so tooltips,
+//!   caret blink and delays do not spin frames;
+//! - the window was resized, changed scale, or became visible, or the
+//!   appearance changed;
+//! - a layout change moved a different node under a stationary pointer
+//!   (that frame already shows the new hover; a focus or press change
+//!   asks for one more).
+//!
+//! A pointer move that changes no hover state requests nothing, and a
+//! frame with none of these reasons requests no next frame. The cursor
+//! follows the hovered node's `Style::cursor` on every pointer move
+//! without a frame.
+//!
+//! Limits: one window; the first `Resized` event of the window starts the
+//! first frame.
+
+use std::panic::Location;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use ev_draw::arena::Arena;
+use ev_draw::atlas::Atlas;
+use ev_draw::frame::Frame;
+use ev_draw::geom::{Scale, Size};
+use ev_draw::render::RenderStats;
+use ev_draw::text::{Lines, Shaped, Shaper};
+use ev_host::{
+    Button, Command, Cursor, Event, FrameTime, Handler, Host, PointerKind, Time, Window, WindowId,
+    WindowOptions,
+};
+
+use crate::core::Core;
+use crate::geometry::Geometry;
+use crate::id::Id;
+use crate::input::UiEvent;
+use crate::interact::{Interaction, Routed};
+use crate::latency::Latency;
+use crate::layout::{self, Env};
+use crate::node::flag;
+use crate::paint::{PaintCx, PaintEnv, Painter, Scope};
+use crate::present::{Capture, Presenter};
+use crate::scene_guard::SelectionHit;
+use crate::theme::Theme;
+use crate::ui::Ui;
+
+/// Upper bound of the host timer tokens reserved for the driver.
+/// The built-in hosts assign small increasing window ids. Use small
+/// application tokens and route driver timers by [`Driver::frame_timer`].
+pub const FRAME_TIMER: u64 = u64::MAX;
+
+/// How many events a window keeps while no frame drains them (it is
+/// hidden, say): the oldest go first.
+const EVENT_LIMIT: usize = 4096;
+
+fn next_event_order(events: &[UiEvent]) -> usize {
+    events.last().map_or(0, |event| event.order + 1)
+}
+
+/// What the application implements.
+pub trait App {
+    /// Declares this frame's chrome. [`Ui::window`] names the window.
+    fn build(&mut self, ui: &mut Ui);
+
+    /// Flushes deferred host requests after declaration and before layout.
+    /// Runs once per requested frame; resolved geometry is not available yet.
+    /// The default schedules no additional frame.
+    fn after_build(&mut self, _cx: &mut EventCx) {}
+
+    /// Synchronizes native browser placement with the committed geometry.
+    /// Include every visible browser and omit any covered by app chrome.
+    fn place_native_browsers(&mut self, _cx: &mut EventCx) {}
+
+    /// observes pointer, scroll, magnify, key and text input before routing,
+    /// clipboard reads or queuing; also notifies of `Focus(false)`.
+    /// `target` names the presented node at the event's position, or the
+    /// focused node for keys/text. Call `EventCx::handled` to own input:
+    /// it is not routed or delivered again and cancels existing toolkit
+    /// presses and field drags, preserving actual and requested focus.
+    /// [`EventCx::handled_preserving_press`] owns only scroll without ending
+    /// capture; a normal handled claim always cancels.
+    /// A field observes cancellation on its next declaration, even if hidden
+    /// now. Visible press cancellation requests a frame; otherwise only the
+    /// callback can request one. A handled event that requests a visible frame
+    /// retains its timestamp for input-to-present latency.
+    /// focus loss is notification only: press cancellation and ordinary
+    /// `App::event` delivery still run even if this callback handles it.
+    fn pre_input(&mut self, _cx: &mut EventCx, _target: Option<Id>, _event: &Event) {}
+
+    /// A previously admitted primary gesture ended without an actionable
+    /// release in the app. Clear app-owned captures; do not activate a
+    /// target. The toolkit may still complete a private text selection.
+    fn pointer_gesture_canceled(&mut self, _cx: &mut EventCx) {}
+
+    /// Resolves one opt-in logical page after measurement and before paint.
+    /// Runs once per page in declaration order. The context names its root.
+    /// No call is made for ordinary chrome; existing applications need no hook.
+    fn logical_layout(&mut self, _cx: &mut crate::LogicalLayoutCx) {}
+
+    /// Draws custom content (surfaces) into the rectangles `build`
+    /// reserved. It runs after the toolkit's tree and before floating
+    /// layers.
+    fn paint(&mut self, _cx: &mut PaintCx) {}
+
+    /// Draws custom content into the layer of a floating layer, after
+    /// the layer's own nodes, so it lies above their fills: an icon in a
+    /// float's button, which `paint` would draw under the float. `float`
+    /// is the id the float was declared with, in full scoped form, as
+    /// `PaintCx::rect` takes it. Called once for each float, in float
+    /// order.
+    fn paint_float(&mut self, _cx: &mut PaintCx, _float: Id) {}
+
+    /// An event nobody consumed during the build (keys with no widget
+    /// that wants them, scroll over a reserved node, magnify, files dropped,
+    /// text from the input method, appearance changes), with the id of the node
+    /// under the pointer or holding focus. Of the pointer events only
+    /// button downs and ups come here (a middle click, a secondary click
+    /// on a surface, a press on nothing), unless the toolkit used them: a
+    /// primary press or release on an interactive node, or anything a
+    /// modal float swallowed; moves never do. It runs after the frame is
+    /// on its way, so what it changes shows in the next frame, which
+    /// delivering an event requests, except for a pointer event, which
+    /// the frame already showed: call `cx.request_frame()` for those.
+    fn event(&mut self, _cx: &mut EventCx, _target: Option<Id>, _event: &Event) {}
+
+    /// Another thread woke the UI: check published state and return true
+    /// if a frame is needed.
+    fn wake(&mut self) -> bool {
+        false
+    }
+
+    /// Process a wake with access to the host, even with no visible window.
+    fn drain_input_before_wake(&self) -> bool {
+        false
+    }
+
+    fn host_wake(&mut self, _host: &mut dyn Host) -> bool {
+        self.wake()
+    }
+
+    /// Runs once, after the window exists and before the first frame, with
+    /// the host in reach: install menus here (`cx.host().set_menus`),
+    /// focus a node, or ask for a first frame.
+    fn start(&mut self, _cx: &mut EventCx) {}
+
+    /// A menu item (`Command::Menu(id)`), a timer, or a system request
+    /// (`QuitRequested`, `Reopen`, `OpenUrls`). The context reaches the
+    /// host, so a quit request can flush state and then call
+    /// `cx.host().quit()`. A command asks for a frame unless the handler
+    /// leaves it be; the driver's own frame timer is not delivered.
+    fn command(&mut self, _cx: &mut EventCx, _command: Command) {}
+
+    /// The pixels of a frame that `Ui::capture` or `PaintCx::capture`
+    /// asked for, with the tag given there. Called after the frame was
+    /// presented; only a presenter that can read pixels back delivers it.
+    fn captured(&mut self, _tag: u64, _capture: &Capture) {}
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputDisposition {
+    Unhandled,
+    PreservePress,
+    CancelPress,
+    Field(Id),
+}
+
+/// What `App::start`, `App::after_build`, `App::event` and `App::command` can do besides
+/// reading what they were given.
+pub struct EventCx<'a> {
+    host: &'a mut dyn Host,
+    window: WindowId,
+    request: bool,
+    request_at: Option<(Time, &'static Location<'static>)>,
+    disposition: InputDisposition,
+    theme: Option<Theme>,
+    focus: Option<FocusRequest>,
+    geometry: Geometry<'a>,
+    primary_click: Option<Id>,
+    tab_destination: Option<Id>,
+}
+
+enum FocusRequest {
+    NextFrame(Id),
+    Presented(Id),
+}
+
+impl EventCx<'_> {
+    /// The last presented tree, including actual layout ancestry.
+    pub fn geometry(&self) -> Geometry<'_> {
+        self.geometry
+    }
+
+    /// The target a primary release would click if `pre_input` lets it through.
+    pub fn primary_click(&self) -> Option<Id> {
+        self.primary_click
+    }
+    /// The host, for the clipboard, timers, menus and the like.
+    pub fn host(&mut self) -> &mut dyn Host {
+        self.host
+    }
+
+    /// The window the call is for: the driver's only window.
+    pub fn window(&self) -> WindowId {
+        self.window
+    }
+
+    /// The host's window, for its title, size and the like.
+    pub fn native_window(&mut self) -> Option<&mut dyn Window> {
+        self.host.window(self.window)
+    }
+
+    /// Sends a command to the window's native browser.
+    pub fn browser_command(
+        &mut self,
+        id: ev_host::BrowserId,
+        command: ev_host::BrowserCommand,
+    ) -> Result<(), ev_host::BrowserError> {
+        self.native_window()
+            .ok_or(ev_host::BrowserError::Missing)?
+            .browser_command(id, command)
+    }
+
+    /// Applies the browser rectangles from the just-committed layout.
+    pub fn place_browsers(&mut self, placements: &[ev_host::BrowserPlacement]) {
+        if let Some(window) = self.native_window() {
+            window.place_browsers(placements);
+        }
+    }
+
+    /// The host's current time.
+    pub fn now(&self) -> Time {
+        self.host.now()
+    }
+
+    /// Asks for a frame. Delivering an event to the application already
+    /// does, so this matters only for state that changes later.
+    pub fn request_frame(&mut self) {
+        self.request = true;
+    }
+
+    /// Asks for a frame at `time`: the driver keeps the earliest such
+    /// time and arms one host timer for it.
+    #[track_caller]
+    pub fn request_frame_at(&mut self, time: Time) {
+        if self.request_at.is_none_or(|(t, _)| time < t) {
+            self.request_at = Some((time, Location::caller()));
+        }
+    }
+
+    /// Moves keyboard focus to a node; it takes effect when the next
+    /// frame commits, which finds a node declared in that frame too.
+    pub fn focus(&mut self, id: Id) {
+        self.focus = Some(FocusRequest::NextFrame(id));
+    }
+
+    /// The destination of the current Tab key in the committed focus order.
+    pub fn tab_destination(&self) -> Option<Id> {
+        self.tab_destination
+    }
+
+    /// Transfers focus at a native keyboard boundary without waiting for a
+    /// frame. The following key must already see the new focus owner.
+    pub fn focus_presented(&mut self, id: Id) {
+        if self.geometry.get(id).is_some_and(|node| node.focusable()) {
+            self.focus = Some(FocusRequest::Presented(id));
+            self.request_frame();
+        }
+    }
+
+    /// Replaces the theme before the next frame: appearance changes are
+    /// handled here. A switch of palette alone rebuilds no chunk.
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.theme = Some(theme);
+    }
+
+    /// Says the application dealt with the event. For `CloseRequested`
+    /// this keeps the window open; without it the driver closes the window
+    /// and quits.
+    pub fn handled(&mut self) {
+        self.disposition = InputDisposition::CancelPress;
+    }
+
+    /// Owns a scroll or magnify packet before toolkit routing while retaining
+    /// pointer capture. Other input kinds still cancel capture. A normal
+    /// [`Self::handled`] claim always wins, in either call order.
+    pub fn handled_preserving_press(&mut self) {
+        if self.disposition == InputDisposition::Unhandled {
+            self.disposition = InputDisposition::PreservePress;
+        }
+    }
+
+    /// Routes the current key or text event from `pre_input` to a field
+    /// that the next frame will declare. The owner still requests focus
+    /// and stops forwarding if another control takes input.
+    pub fn forward_field_input(&mut self, field: Id) {
+        self.disposition = InputDisposition::Field(field);
+    }
+}
+
+/// How long each phase of the last frame took, in nanoseconds.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PhaseTimes {
+    /// Resolving the events that arrived since the frame before.
+    pub input: u64,
+    /// `App::build`.
+    pub build: u64,
+    /// The layout passes.
+    pub layout: u64,
+    /// Hashing the paint units.
+    pub hash: u64,
+    /// Rebuilding chunks, assembling the frame, `App::paint`, commit.
+    pub paint: u64,
+    /// `Presenter::present`.
+    pub render: u64,
+}
+
+/// Why the driver drew a frame: the first thing that asked for it since
+/// the frame before. A trace line names it, so a window that draws while
+/// nothing changes says who keeps asking.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Cause {
+    /// What asked: `input`, `wake`, `build` (`Ui::request_frame`), `paint`
+    /// (`PaintCx::request_frame`), `hover` (the layout moved a node under
+    /// the pointer), `timer`, `event`, `command`, `resize`, `focus`,
+    /// `visible`, `start`, `pre_input`, or `host` for a frame nobody asked for.
+    pub kind: &'static str,
+    /// The call that asked, for `build`, `paint` and `timer`.
+    pub at: Option<&'static Location<'static>>,
+}
+
+impl Cause {
+    const fn of(kind: &'static str) -> Self {
+        Self { kind, at: None }
+    }
+}
+
+impl std::fmt::Display for Cause {
+    /// The kind, and the file name and line of the call that asked.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.kind)?;
+        if let Some(at) = self.at {
+            let file = at.file();
+            let name = file.rsplit(['/', '\\']).next().unwrap_or(file);
+            write!(f, " {name}:{}", at.line())?;
+        }
+        Ok(())
+    }
+}
+
+/// What the last frame did.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct FrameStats {
+    /// Why this frame was drawn. It is known when the frame starts, so
+    /// unlike the other fields the frame being built reads its own.
+    pub cause: Cause,
+    /// Frames drawn so far.
+    pub frames: u64,
+    /// Nodes declared, the implicit root included.
+    pub nodes: u32,
+    /// Texts shaped (a string or style changed).
+    pub texts_shaped: u32,
+    /// Texts broken into lines again (a width changed).
+    pub texts_wrapped: u32,
+    /// Ids declared twice under one parent. Debug builds stop at the
+    /// first; release builds give the later node a derived id and count
+    /// it here.
+    pub duplicate_ids: u32,
+    /// Nodes copied from the frame before by `Ui::cached` instead of
+    /// declared.
+    pub nodes_cached: u32,
+    /// Paint units in the frame.
+    pub layers: u32,
+    /// Chunks rebuilt because their hash changed or they were new.
+    pub layers_rebuilt: u32,
+    /// Instances emitted: those of rebuilt chunks and the transients.
+    pub instances_emitted: u32,
+    /// What the renderer reported.
+    pub render: RenderStats,
+    /// Time per phase.
+    pub phases: PhaseTimes,
+    /// The host's timestamp of the oldest input event processed for this
+    /// frame, for input-to-screen latency; `None` when no event came or
+    /// the host does not stamp events yet (see `event_time`).
+    pub oldest_input: Option<ev_host::Time>,
+    /// The GPU time of the newest completed frame, when the presenter
+    /// knows it. It lags the frame being drawn.
+    pub gpu_time: Option<Duration>,
+    /// When the eight frames before this one reached the screen (newest
+    /// first), for those whose time is known yet; they lag the draw by a
+    /// refresh or two, more with a deeper drawable queue. Only a presenter
+    /// that tracks presentation fills them.
+    pub presented: [Option<Time>; 8],
+}
+
+/// Joins a host window, a presenter and an application.
+pub struct Driver<A: App, P: Presenter> {
+    app: A,
+    presenter: P,
+    shaper: Arc<dyn Shaper>,
+    atlas: Atlas,
+    arena: Arena,
+    options: WindowOptions,
+    window: Option<WindowId>,
+    /// `App::start` ran.
+    started: bool,
+    core: Core,
+    painter: Painter,
+    frozen: Vec<bool>,
+    laid: layout::Laid,
+    frame: Frame,
+    size: Size,
+    scale: Scale,
+    stats: FrameStats,
+    cursor: Option<Cursor>,
+    text_input: Option<ev_host::TextInput>,
+    /// What the host was last asked of secure event input.
+    secure: bool,
+    /// The node that owns the host's text input: the one whose
+    /// description the host holds.
+    text_owner: Option<Id>,
+    /// When the host timer for `request_frame_at` fires, if armed, and
+    /// the call that asked for that time.
+    timer: Option<(Time, &'static Location<'static>)>,
+    /// What first asked for the next frame.
+    cause: Option<Cause>,
+    input_nanos: u64,
+    oldest_input: Option<ev_host::Time>,
+    scene_guard: Option<Box<crate::scene_guard::SceneGuard>>,
+}
+
+fn nanos(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+impl<A: App, P: Presenter> Driver<A, P> {
+    /// A driver for one window. `atlas` and `arena` must be the ones the
+    /// presenter draws from.
+    pub fn new(
+        app: A,
+        presenter: P,
+        shaper: Arc<dyn Shaper>,
+        atlas: Atlas,
+        arena: Arena,
+        options: WindowOptions,
+        theme: Theme,
+    ) -> Self {
+        let scene_guard = presenter.has_pointer_scene().then(Box::default);
+        Self {
+            app,
+            presenter,
+            shaper,
+            atlas,
+            arena,
+            options,
+            window: None,
+            started: false,
+            core: Core::new(theme),
+            painter: Painter::new(),
+            frozen: Vec::new(),
+            laid: layout::Laid::default(),
+            frame: Frame::new(),
+            size: Size::default(),
+            scale: Scale::default(),
+            stats: FrameStats::default(),
+            cursor: None,
+            text_input: None,
+            secure: false,
+            text_owner: None,
+            timer: None,
+            cause: None,
+            input_nanos: 0,
+            oldest_input: None,
+            scene_guard,
+        }
+    }
+
+    /// The application.
+    pub fn app(&self) -> &A {
+        &self.app
+    }
+
+    /// Applies text and widget input before the window's owner checks for
+    /// unsaved edits. Widgets consume their queued events during a frame.
+    pub fn flush_pending_input(&mut self, host: &mut dyn Host) {
+        if !self.core.events.is_empty() {
+            let now = host.now();
+            self.run_frame(host, &FrameTime::new(now, now, 0));
+        }
+    }
+
+    /// The application, mutably.
+    pub fn app_mut(&mut self) -> &mut A {
+        &mut self.app
+    }
+
+    /// What the last frame did.
+    pub fn stats(&self) -> &FrameStats {
+        &self.stats
+    }
+
+    /// The presenter, for tests that read back what it drew.
+    pub fn presenter(&self) -> &P {
+        &self.presenter
+    }
+
+    /// The presenter, mutably.
+    pub fn presenter_mut(&mut self) -> &mut P {
+        &mut self.presenter
+    }
+
+    /// Input-to-present latency over the last 256 frames that showed an
+    /// input event, from the event's OS timestamp to the frame reaching
+    /// the screen. It stays empty with a presenter that does not track
+    /// presentation.
+    pub fn latency(&self) -> Latency {
+        self.core.latency.summary()
+    }
+
+    /// Forgets the latency samples, to measure a new span.
+    pub fn reset_latency(&mut self) {
+        self.core.latency.reset();
+    }
+
+    /// Uses a window that the host already opened, instead of opening one
+    /// in `Handler::start`: for an owner that needs the window's scale
+    /// before it builds the application.
+    pub fn adopt_window(&mut self, window: WindowId) {
+        self.window = Some(window);
+    }
+
+    /// The current key focus identity, including accepted pointer changes
+    /// since the last build.
+    pub fn focused_node_id(&self) -> Option<Id> {
+        self.core.inter.focus
+    }
+
+    /// The nodes of the frame on screen.
+    pub fn geometry(&self) -> Geometry<'_> {
+        Geometry::new(&self.core.prev)
+    }
+
+    /// Calls to the actual child-positioning pass for this node in the frame.
+    #[cfg(feature = "probe")]
+    pub fn position_children_calls(&self, id: Id) -> Option<u32> {
+        let at = self.core.prev.find(id)?;
+        Some(self.core.prev.position_calls.get(at).copied().unwrap_or(0))
+    }
+
+    /// The frame on screen as JSON, for measuring layout from outside
+    /// the process: every node's rectangle, padding, gap and, for text,
+    /// its baseline. The format is described in the `dump` module. It
+    /// walks the whole table, so call it for a screenshot or a test,
+    /// never from a frame.
+    pub fn layout_json(&self) -> String {
+        let mut out = String::new();
+        crate::dump::write(
+            &self.core.prev,
+            &self.core.texts,
+            &self.core.trace_prev,
+            self.scale.0,
+            &mut out,
+        );
+        out
+    }
+
+    /// Drops every cache the frame pipeline keeps to avoid work: shaped
+    /// text, retained chunks, reused layouts and paint hashes, and the
+    /// copies `Ui::cached` would make. Interaction, retained state and
+    /// the geometry table stay. The next frame is rendered from scratch,
+    /// which makes it the reference for tests that compare what the
+    /// retained path draws with what a rebuild draws.
+    pub fn clear_caches(&mut self) {
+        self.core.texts = crate::text_cache::TextCache::new();
+        self.core.prev.cached.clear();
+        self.painter = Painter::new();
+        self.laid = layout::Laid::default();
+    }
+
+    /// Weak references to the glyph and line payloads of every live text
+    /// of the cache, for tests that check what the cache keeps alive.
+    pub fn text_payloads(&self) -> Vec<(std::sync::Weak<Shaped>, std::sync::Weak<Lines>)> {
+        self.core.texts.payloads()
+    }
+
+    /// The theme.
+    pub fn theme(&self) -> &Theme {
+        &self.core.theme
+    }
+
+    /// Replaces the theme; it takes effect at the next frame, which this
+    /// does not request (`EventCx::set_theme` does).
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.core.theme = theme;
+    }
+
+    /// Asks the host for a frame; `cause` is kept when it is the first
+    /// since the frame before.
+    fn want(&mut self, host: &mut dyn Host, cause: Cause) {
+        self.cause.get_or_insert(cause);
+        if let Some(w) = self.window.and_then(|id| host.window(id)) {
+            w.request_frame();
+        }
+    }
+
+    /// Timer tokens are process-wide; each native window needs its own.
+    pub fn frame_timer(&self) -> u64 {
+        // Keep the selection measurement timer at FRAME_TIMER - 1 separate.
+        self.window
+            .map_or(FRAME_TIMER, |window| FRAME_TIMER - 2 - window.0)
+    }
+
+    /// Wakes a frame at `at`, which `from` asked for: now when it is not
+    /// in the future, else through the one host timer, kept at the
+    /// earliest time asked.
+    fn schedule(&mut self, host: &mut dyn Host, (at, from): (Time, &'static Location<'static>)) {
+        if at <= host.now() {
+            self.want(
+                host,
+                Cause {
+                    kind: "timer",
+                    at: Some(from),
+                },
+            );
+        } else if self.timer.is_none_or(|(armed, _)| at < armed) {
+            host.set_timer(at, self.frame_timer());
+            self.timer = Some((at, from));
+        }
+    }
+
+    /// Runs `call` with a context for the window and applies what it
+    /// asked for; returns whether it said `handled`. A call asks for a
+    /// frame by default; `kind` names the call in the frame's cause.
+    fn with_cx(
+        &mut self,
+        host: &mut dyn Host,
+        (window, kind): (WindowId, &'static str),
+        request: bool,
+        call: impl FnOnce(&mut A, &mut EventCx),
+    ) -> bool {
+        let mut cx = EventCx {
+            host,
+            window,
+            request,
+            request_at: None,
+            disposition: InputDisposition::Unhandled,
+            theme: None,
+            focus: None,
+            geometry: Geometry::new(&self.core.prev),
+            primary_click: None,
+            tab_destination: None,
+        };
+        call(&mut self.app, &mut cx);
+        let EventCx {
+            request,
+            request_at,
+            disposition,
+            theme,
+            focus,
+            ..
+        } = cx;
+        if let Some(theme) = theme {
+            self.core.theme = theme;
+        }
+        match focus {
+            Some(FocusRequest::NextFrame(id)) => {
+                self.core.inter.pending_focus = Some((id, 1));
+            }
+            Some(FocusRequest::Presented(id)) => {
+                self.core.inter.focus = Some(id);
+                self.core.inter.focus_visible = true;
+                self.core.inter.pending_focus = None;
+            }
+            None => {}
+        }
+        if let Some(at) = request_at {
+            self.schedule(host, at);
+        }
+        if request {
+            self.want(host, Cause::of(kind));
+        }
+        disposition != InputDisposition::Unhandled
+    }
+
+    fn deliver(&mut self, host: &mut dyn Host, target: Option<Id>, event: &Event) -> bool {
+        let Some(window) = self.window else {
+            return false;
+        };
+        // a pointer event was built into a frame already: the application
+        // asks for another one if it changes something
+        let request = !matches!(event, Event::Pointer(_));
+        self.with_cx(host, (window, "event"), request, |app, cx| {
+            app.event(cx, target, event);
+        })
+    }
+
+    /// Calls `App::start` once, as soon as the window exists. Whoever
+    /// opens the window (`Handler::start`, or an owner that adopted one)
+    /// reaches this through the first callback.
+    fn ensure_started(&mut self, host: &mut dyn Host) {
+        if self.started {
+            return;
+        }
+        let Some(window) = self.window else {
+            return;
+        };
+        self.started = true;
+        self.with_cx(host, (window, "start"), true, A::start);
+    }
+
+    /// Hands the application what nobody consumed, and empties the queue.
+    fn deliver_events(&mut self, host: &mut dyn Host) {
+        let mut events = std::mem::take(&mut self.core.events);
+        for e in &events {
+            let moved = matches!(&e.event, Event::Pointer(p)
+                if !matches!(p.kind, ev_host::PointerKind::Down | ev_host::PointerKind::Up));
+            if !e.consumed() && !moved {
+                self.deliver(host, e.target, &e.event);
+            }
+        }
+        events.clear();
+        self.core.events = events;
+    }
+
+    fn queue(&mut self, event: &Event, target: Option<Id>, consumed: bool) -> &mut UiEvent {
+        let events = &mut self.core.events;
+        let order = next_event_order(events);
+        if events.len() >= EVENT_LIMIT {
+            let oldest = events.remove(0).order;
+            let pastes = &mut self.core.clipboard.pastes;
+            if pastes.first().is_some_and(|(sample, _)| *sample == oldest) {
+                pastes.remove(0);
+            }
+        }
+        events.push(UiEvent::new(event.clone(), order, target, consumed));
+        events.last_mut().expect("queued event")
+    }
+
+    /// The cursor for the node under the pointer, from the frame on
+    /// screen: its own, else its nearest ancestor's, else the pointing
+    /// hand for clickable nodes.
+    fn cursor_for(&self, hover: Option<Id>) -> Cursor {
+        if let Some(cursor) = self.capture_cursor() {
+            return cursor;
+        }
+        let t = &self.core.prev;
+        let mut at = hover.and_then(|id| t.find(id));
+        while let Some(i) = at {
+            if let Some(c) = t.style(i).cursor {
+                return c;
+            }
+            if t.has(i, flag::HIGHLIGHT) {
+                return Cursor::PointingHand;
+            }
+            let parent = t.decl[i].parent;
+            at = (parent != crate::node::NONE).then_some(parent as usize);
+        }
+        Cursor::Arrow
+    }
+
+    fn capture_cursor(&self) -> Option<Cursor> {
+        let table = &self.core.prev;
+        let mut at = table.find(self.core.inter.pressed?)?;
+        if !table.has(at, flag::DRAG_HANDLE) {
+            return None;
+        }
+        loop {
+            if let Some(cursor) = table.style(at).cursor {
+                return Some(cursor);
+            }
+            let parent = table.decl[at].parent;
+            if parent == crate::node::NONE {
+                return None;
+            }
+            at = parent as usize;
+        }
+    }
+
+    fn set_cursor(&mut self, host: &mut dyn Host, cursor: Cursor) {
+        if self.cursor != Some(cursor) {
+            if let Some(w) = self.window.and_then(|id| host.window(id)) {
+                w.set_cursor(cursor);
+            }
+            self.cursor = Some(cursor);
+        }
+    }
+
+    /// Keeps the time of the oldest input a frame will show.
+    fn note_input(&mut self, event: &Event) {
+        if let Some(t) = event.time() {
+            self.oldest_input = Some(self.oldest_input.map_or(t, |oldest| oldest.min(t)));
+        }
+    }
+
+    /// Queues a pinch for the node it goes to; it asks for a frame.
+    fn magnify(&mut self, event: &Event, m: &ev_host::Magnify) -> bool {
+        let target = magnify_target(&mut self.core, m);
+        self.queue(event, target, false);
+        true
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "keep routing and frame requests together for each input kind"
+    )]
+    fn input(&mut self, host: &mut dyn Host, event: &Event, selection_scene: Option<SelectionHit>) {
+        let started = Instant::now();
+        let core = &mut self.core;
+        let order = next_event_order(&core.events);
+        // whether this event asks for a frame: only then is its time the
+        // start of an input-to-present measurement
+        let mut wanted = false;
+        match event {
+            Event::Pointer(p) => {
+                let hover = core.inter.hover;
+                let pressed_before = core.inter.pressed;
+                let threshold = core.theme.drag_threshold;
+                let checked_hit = selection_scene.map(|selection| selection.node);
+                let (changed, hit) = core.inter.pointer(
+                    &core.prev,
+                    &mut core.input,
+                    p,
+                    threshold,
+                    order,
+                    checked_hit,
+                );
+                let at = core.input.pointer;
+                let hover_changed = hover != core.inter.hover;
+                // a press may close a menu: with floats about, someone
+                // may want to know even when nothing under it changed
+                let outside = p.kind == ev_host::PointerKind::Down && !core.prev.floats.is_empty();
+                // reserved surfaces track motion so hover and cursor stay
+                // current even when a move hits the same node
+                let tracked =
+                    hit.is_some_and(|i| core.prev.has(i, flag::WHEEL | flag::TRACK_POINTER));
+                // every button down and up is listed, whoever uses it: a
+                // middle click or a press on nothing is the application's
+                let edge = matches!(
+                    p.kind,
+                    ev_host::PointerKind::Down | ev_host::PointerKind::Up
+                );
+                let primary = matches!(p.button, Some(ev_host::Button::Left) | None);
+                let press_owner = if primary && p.kind == ev_host::PointerKind::Up {
+                    pressed_before
+                } else {
+                    core.inter.pressed
+                };
+                // the primary press or release an interactive node took
+                // is in its response already
+                // a modal float swallows what lands outside it
+                let blocked = at.is_some() && hit.is_none() && core.prev.modal_root().is_some();
+                let used = edge && (blocked || primary && press_owner.is_some());
+                let used = used || selection_scene.is_some();
+                // a primary press or release on nothing is queued for the
+                // next frame without asking for one (an idle window stays
+                // idle); the other buttons have no response to wait for
+                // on every node, so they ask
+                let urgent = changed || outside || tracked || (edge && !primary);
+                if edge || urgent {
+                    // moves that change nothing are not worth queueing
+                    let target = hit.and_then(|i| Interaction::target_for_hit(&core.prev, i));
+                    let epoch = core.press_epoch;
+                    let dragging = core.inter.dragging(press_owner);
+                    let queued = self.queue(event, target, used);
+                    queued.pointer_press = press_owner;
+                    queued.pointer_dragging = dragging;
+                    queued.pointer_epoch = epoch;
+                    {
+                        queued.selection_scene = selection_scene.map(|selection| selection.token);
+                    }
+                    wanted |= urgent;
+                }
+                if hover_changed {
+                    let cursor = self.cursor_for(self.core.inter.hover);
+                    self.set_cursor(host, cursor);
+                }
+            }
+            Event::Scroll(s) => {
+                let line = core.theme.scroll_line;
+                let routed =
+                    core.inter
+                        .scroll(&core.prev, &mut core.states, &mut core.input, s, line);
+                // the scroll hit-tested where the wheel is
+                let target = core.inter.under;
+                match routed {
+                    Routed::Consumed { changed } => {
+                        self.queue(event, target, true);
+                        wanted |= changed;
+                    }
+                    Routed::ToApp { target } => {
+                        self.queue(event, target, false);
+                        wanted = true;
+                    }
+                }
+            }
+            Event::Magnify(m) => wanted = self.magnify(event, m),
+            Event::Key(k) => {
+                // the host is out of reach while a frame is built, so a
+                // paste shortcut reads the clipboard now, for the field
+                // that will handle it in the build
+                if crate::text_field::is_paste(k) {
+                    let text = host.clipboard_text();
+                    // a copied image has no text: it goes to whoever asks
+                    // for it in the frame (`Ui::take_pasted_image`)
+                    // and only while the widget that takes it has the keyboard:
+                    // reading costs the UI thread, and nobody else wants it
+                    let taker = core
+                        .inter
+                        .focus
+                        .filter(|focus| core.clipboard.accepted.contains(focus));
+                    core.clipboard.image = match taker {
+                        Some(field) if text.is_none() => {
+                            host.clipboard_image().map(|image| (field, image))
+                        }
+                        _ => None,
+                    };
+                    core.clipboard.pastes.push((order, text));
+                }
+                let routed = core.inter.key(&core.prev, &mut core.input, k, order);
+                match routed {
+                    Routed::Consumed { changed } => {
+                        let focus = self.core.inter.focus;
+                        self.queue(event, focus, true);
+                        if changed || self.core.inter.dismissed.is_some() {
+                            wanted = true;
+                        }
+                    }
+                    Routed::ToApp { target } => {
+                        self.queue(event, target, false);
+                        wanted = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        if wanted {
+            self.want(host, Cause::of("input"));
+            self.note_input(event);
+        }
+        self.input_nanos += nanos(started);
+    }
+
+    // interception uses presented geometry before interaction or clipboard work.
+    fn pre_input(&mut self, host: &mut dyn Host, window: WindowId, event: &Event) -> bool {
+        let target = match event {
+            Event::Pointer(p) if p.kind != PointerKind::Left => self.target_at(p.position),
+            Event::Scroll(s) => self.target_at(s.position),
+            Event::Magnify(m) => self.target_at(m.position),
+            Event::Key(_) | Event::Text(..) => self.core.inter.focus,
+            _ => None,
+        };
+        let mut requested = false;
+        let mut disposition = InputDisposition::Unhandled;
+        let primary_click = match event {
+            Event::Pointer(p)
+                if p.kind == PointerKind::Up && p.button.is_none_or(|b| b == Button::Left) =>
+            {
+                self.core.inter.primary_click(
+                    target,
+                    crate::interact::point(p.position),
+                    self.core.theme.drag_threshold,
+                )
+            }
+            _ => None,
+        };
+        let tab_destination = match event {
+            Event::Key(key) => self.core.inter.tab_destination(&self.core.prev, key),
+            _ => None,
+        };
+        let handled = self.with_cx(host, (window, "pre_input"), false, |app, cx| {
+            cx.primary_click = primary_click;
+            {
+                cx.tab_destination = tab_destination;
+            }
+            app.pre_input(cx, target, event);
+            disposition = cx.disposition;
+            requested = cx.request || cx.request_at.is_some_and(|(at, _)| at <= cx.now());
+        });
+        if let InputDisposition::Field(field) = disposition
+            && matches!(event, Event::Key(_) | Event::Text(..))
+        {
+            let queued = self.queue(event, Some(field), false);
+            queued.forwarded = true;
+            let order = queued.order;
+            if let Event::Key(key) = event
+                && crate::text_field::is_paste(key)
+            {
+                self.core
+                    .clipboard
+                    .pastes
+                    .push((order, host.clipboard_text()));
+            }
+            self.want(host, Cause::of("input"));
+            self.note_input(event);
+            return true;
+        }
+        if handled && !matches!(event, Event::Focus(false)) {
+            let canceled = if disposition == InputDisposition::PreservePress
+                && matches!(event, Event::Scroll(_) | Event::Magnify(_))
+            {
+                false
+            } else {
+                self.core.cancel_press()
+            };
+            if canceled {
+                self.want(host, Cause::of("input"));
+            }
+            if requested || canceled {
+                self.note_input(event);
+            }
+            // ownership hides actions, not the latest physical input sample.
+            let input = &mut self.core.input;
+            match event {
+                Event::Pointer(p) => {
+                    input.pointer =
+                        (p.kind != PointerKind::Left).then(|| crate::interact::point(p.position));
+                    input.modifiers = p.modifiers;
+                }
+                Event::Scroll(s) => {
+                    input.pointer = Some(crate::interact::point(s.position));
+                    input.modifiers = s.modifiers;
+                }
+                Event::Magnify(m) => {
+                    input.pointer = Some(crate::interact::point(m.position));
+                    input.modifiers = m.modifiers;
+                }
+                Event::Key(k) => input.modifiers = k.modifiers,
+                _ => {}
+            }
+        }
+        handled
+    }
+
+    fn cancel_async_pointer(&mut self, host: &mut dyn Host, window: WindowId, had_press: bool) {
+        if self.core.cancel_press() {
+            self.want(host, Cause::of("input-scene-canceled"));
+        }
+        if had_press {
+            self.end_app_pointer_capture(host, window);
+        }
+    }
+
+    fn end_app_pointer_capture(&mut self, host: &mut dyn Host, window: WindowId) {
+        self.with_cx(
+            host,
+            (window, "input-scene-app-release"),
+            false,
+            |app, cx| {
+                app.pointer_gesture_canceled(cx);
+            },
+        );
+    }
+
+    /// Where a position falls, for events that carry one.
+    fn target_at(&self, (x, y): (f32, f32)) -> Option<Id> {
+        Interaction::target(&self.core.prev, crate::interact::point((x, y)))
+    }
+
+    // the phases of a frame read best in one place, in order.
+    #[allow(clippy::too_many_lines)]
+    fn run_frame(&mut self, host: &mut dyn Host, time: &FrameTime) {
+        let Some(window) = self.window else {
+            return;
+        };
+        #[cfg(feature = "perf")]
+        crate::selection_measure::frame_start(window);
+        let now = time.now;
+        let mut phases = PhaseTimes {
+            input: std::mem::take(&mut self.input_nanos),
+            ..PhaseTimes::default()
+        };
+        let t = Instant::now();
+        let frame_start = t;
+        self.core.begin(self.size, self.scale, now, window);
+        self.stats.cause = self.cause.take().unwrap_or(Cause::of("host"));
+        self.core.stats = self.stats;
+        self.core.frame_time = *time;
+        {
+            let mut ui = Ui {
+                core: &mut self.core,
+                shaper: &*self.shaper,
+            };
+            self.app.build(&mut ui);
+        }
+        self.with_cx(host, (window, "after build"), false, A::after_build);
+        self.core.finish_build();
+        self.core.inter.end_frame();
+        phases.build = nanos(t);
+
+        let t = Instant::now();
+        let env = Env {
+            window: self.size,
+            scale: self.scale.0,
+        };
+        let core = &mut self.core;
+        let unchanged = if core.table.flows.active().is_empty() {
+            layout::layout(
+                &mut core.table,
+                &mut core.prev,
+                &mut self.frozen,
+                &mut core.texts,
+                env,
+                &mut self.laid,
+            )
+        } else {
+            layout::measure_flow(
+                &mut core.table,
+                &core.prev,
+                &mut self.frozen,
+                &mut core.texts,
+                env,
+                &mut self.laid,
+            );
+            for index in 0..core.table.flows.active().len() {
+                self.app.logical_layout(&mut crate::LogicalLayoutCx {
+                    table: &mut core.table,
+                    index,
+                    env,
+                    now,
+                    target: time.target,
+                    started: frame_start,
+                    request: &mut core.request,
+                    request_from: &mut core.request_from,
+                });
+                assert!(
+                    core.table.flows.active()[index].resolved,
+                    "logical page must be resolved before painting"
+                );
+            }
+            layout::finish_flows(&mut core.table, &core.prev, env);
+            false
+        };
+        // hover follows the new layout before anything is painted
+        let moved = core.inter.refresh(&core.table, &core.input);
+        phases.layout = nanos(t);
+
+        let t = Instant::now();
+        self.painter.begin();
+        let paint_env = PaintEnv {
+            table: &core.table,
+            texts: &core.texts,
+            shaper: &*self.shaper,
+            atlas: &self.atlas,
+            arena: &self.arena,
+            scale: self.scale.0,
+        };
+        if !unchanged {
+            self.painter.hash(&paint_env);
+        }
+        phases.hash = nanos(t);
+
+        let t = Instant::now();
+        self.painter.build(&paint_env);
+        self.frame
+            .begin(self.size, self.scale, core.theme.clear_color());
+        self.painter.assign(&core.table);
+        self.painter.draw(&paint_env, &mut self.frame, Scope::Tree);
+        self.painter.transients(
+            &paint_env,
+            &mut self.frame,
+            &core.inter,
+            &core.theme,
+            Scope::Tree,
+        );
+        let mut paint_request = None;
+        let mut paint_at = None;
+        core.trace.surfaces.clear();
+        if let Some(guard) = &mut self.scene_guard {
+            guard.begin_paint();
+        }
+        self.app.paint(&mut PaintCx {
+            table: &core.table,
+            frame: &mut self.frame,
+            scale: self.scale,
+            request: &mut paint_request,
+            request_at: &mut paint_at,
+            capture: &mut core.capture,
+            trace: core.trace.on.then_some(&mut core.trace),
+            scene: self.scene_guard.as_deref_mut(),
+            window,
+            now,
+            target: time.target,
+            started: frame_start,
+        });
+        for k in 0..core.table.floats.len() {
+            let scope = Scope::Float(k);
+            self.frame.layer();
+            self.painter.draw(&paint_env, &mut self.frame, scope);
+            self.painter
+                .transients(&paint_env, &mut self.frame, &core.inter, &core.theme, scope);
+            let root = core.table.floats[k].node as usize;
+            self.app.paint_float(
+                &mut PaintCx {
+                    table: &core.table,
+                    frame: &mut self.frame,
+                    scale: self.scale,
+                    request: &mut paint_request,
+                    request_at: &mut paint_at,
+                    capture: &mut core.capture,
+                    trace: None,
+                    // Proof is limited to main-tree SurfaceViews.
+                    scene: None,
+                    window,
+                    now,
+                    target: time.target,
+                    started: frame_start,
+                },
+                core.table.decl[root].id,
+            );
+        }
+        if let Some(guides) = core.guides {
+            crate::guides::paint(
+                guides,
+                &core.table,
+                &core.texts,
+                &core.trace.surfaces,
+                &mut self.frame,
+                self.scale.0,
+            );
+        }
+        if core.trace.on {
+            std::mem::swap(&mut core.trace.surfaces, &mut core.trace_prev);
+        }
+        self.painter.sweep();
+        self.stats.nodes = u32::try_from(core.table.len()).unwrap_or(u32::MAX);
+        self.stats.texts_shaped = core.texts.shaped;
+        self.stats.texts_wrapped = core.texts.wrapped;
+        self.stats.duplicate_ids = core.duplicate_ids;
+        self.stats.nodes_cached = core.nodes_cached;
+        self.stats.layers = u32::try_from(core.table.units.len()).unwrap_or(u32::MAX);
+        self.stats.layers_rebuilt = self.painter.rebuilt;
+        self.stats.instances_emitted = self.painter.emitted;
+        core.commit();
+        phases.paint = nanos(t);
+
+        let t = Instant::now();
+        let oldest = self.present(
+            host,
+            window,
+            time,
+            #[cfg(feature = "perf")]
+            phases,
+        );
+        phases.render = nanos(t);
+        #[cfg(feature = "perf")]
+        let placement = crate::selection_measure::observing(window, None).then(Instant::now);
+        self.with_cx(
+            host,
+            (window, "native browser placement"),
+            false,
+            A::place_native_browsers,
+        );
+        #[cfg(feature = "perf")]
+        let placement = placement.map(nanos);
+        self.stats.frames += 1;
+        self.stats.phases = phases;
+        self.stats.oldest_input = oldest;
+        let again = if self.core.request {
+            Some(Cause {
+                kind: "build",
+                at: self.core.request_from,
+            })
+        } else if paint_request.is_some() {
+            Some(Cause {
+                kind: "paint",
+                at: paint_request,
+            })
+        } else {
+            moved.then_some(Cause::of("hover"))
+        };
+        self.capture_requested();
+        self.presenter.finish_frame(&mut self.frame);
+        self.after_frame(host, again, paint_at);
+        #[cfg(feature = "perf")]
+        if let Some(placement) = placement {
+            crate::selection_measure::frame_finished(window, now, placement, nanos(frame_start));
+        }
+    }
+
+    /// Hands the frame to the presenter and does the latency accounting;
+    /// returns the oldest input the frame processed.
+    fn present(
+        &mut self,
+        host: &mut dyn Host,
+        window: WindowId,
+        time: &FrameTime,
+        #[cfg(feature = "perf")] phases: PhaseTimes,
+    ) -> Option<Time> {
+        #[cfg(feature = "perf")]
+        let measure_begin = crate::selection_measure::observing(window, None).then(|| {
+            crate::selection_measure::poll(window, &self.presenter);
+            host.now()
+        });
+        let palette = &self.core.theme.palette;
+        let previous = self.presenter.serial();
+        #[cfg(feature = "perf")]
+        let mut render_timing = None;
+        self.stats.render = match host.window(window) {
+            #[cfg(feature = "perf")]
+            Some(w) if measure_begin.is_some() => {
+                let (stats, timing) =
+                    self.presenter
+                        .present_measured(&self.frame, palette, w, time);
+                render_timing = timing;
+                stats
+            }
+            Some(w) => self.presenter.present(&self.frame, palette, w, time),
+            None => RenderStats::default(),
+        };
+        let serial = self.presenter.serial();
+        if let Some(guard) = &mut self.scene_guard {
+            let submitted =
+                (serial != 0 && serial != previous && !self.stats.render.skipped).then_some(serial);
+            guard.commit(submitted, &self.core.prev);
+        }
+        #[cfg(feature = "perf")]
+        if let Some(begin) = measure_begin {
+            crate::selection_measure::draw(
+                window,
+                crate::selection_measure::Draw {
+                    time: *time,
+                    phases,
+                    begin,
+                    end: host.now(),
+                    serial: (serial != previous && serial != 0).then_some(serial),
+                    skipped: self.stats.render.skipped,
+                    render_timing,
+                    highlight: None,
+                    presented: None,
+                    browser_placement_ns: None,
+                    driver_ns: None,
+                },
+            );
+        }
+        let oldest = self.oldest_input.take();
+        let (presenter, latency) = (&self.presenter, &mut self.core.latency);
+        if serial != previous {
+            latency.submit(serial, oldest);
+        }
+        latency.poll(|s| presenter.presented_at(s));
+        self.stats.gpu_time = presenter.gpu_time();
+        self.stats.presented =
+            [1, 2, 3, 4, 5, 6, 7, 8].map(|back| presenter.presented_at(serial.checked_sub(back)?));
+        oldest
+    }
+
+    /// Reads the frame back for a capture the application asked for.
+    fn capture_requested(&mut self) {
+        let Some(tag) = self.core.capture.take() else {
+            return;
+        };
+        if let Some(pixels) = self
+            .presenter
+            .capture(&self.frame, &self.core.theme.palette)
+        {
+            self.app.captured(tag, &pixels);
+        }
+    }
+
+    fn apply_window_requests(&mut self, host: &mut dyn Host) {
+        let core = &mut self.core;
+        if let Some((width, height)) = core.resize.take()
+            && let Some(w) = self.window.and_then(|id| host.window(id))
+        {
+            w.set_size(width, height);
+        }
+        if let Some(menus) = core.menus.take() {
+            host.set_menus(&menus);
+        }
+        if let Some(semantics) = core.semantics.take()
+            && let Some(w) = self.window.and_then(|id| host.window(id))
+        {
+            w.set_semantics(semantics);
+        }
+    }
+
+    /// What follows a frame that is on its way to the screen: the next
+    /// frame and timer, the cursor, the input method, and the events
+    /// nobody consumed.
+    fn after_frame(
+        &mut self,
+        host: &mut dyn Host,
+        again: Option<Cause>,
+        paint_at: Option<(Time, &'static Location<'static>)>,
+    ) {
+        self.apply_window_requests(host);
+        let core = &mut self.core;
+        let wake_at = [core.wake_at.take(), paint_at]
+            .into_iter()
+            .flatten()
+            .min_by_key(|(at, _)| *at);
+        let override_cursor = core.cursor.take();
+        let published = core.text_input.take();
+        let kept = core.text_input_keep.take();
+        let ended = core.text_input_end.take();
+        let focus = core.inter.focus;
+        let secret_focus = core.secret_focus;
+        if let Some(text) = core.clipboard.pending.take() {
+            host.set_clipboard_text(&text);
+            core.clipboard.text = Some(text);
+        } else if let Some((_, text)) = core.clipboard.pastes.pop() {
+            core.clipboard.text = text;
+        }
+        core.clipboard.pastes.clear();
+        // the paste that read an image was handled in this frame or by
+        // no one; what this frame declared takes the next paste
+        core.clipboard.image = None;
+        let clipboard = &mut core.clipboard;
+        std::mem::swap(&mut clipboard.accepted, &mut clipboard.accepting);
+        clipboard.accepting.clear();
+        let local_rect = core
+            .prev
+            .text_claim
+            .filter(|c| Some(c.owner) == focus)
+            .and_then(|claim| {
+                crate::logical_flow::text_geometry(&core.prev, claim, self.scale.0, self.size)
+            });
+        let hover = core.inter.hover;
+        let cursor = self
+            .capture_cursor()
+            .or(override_cursor)
+            .unwrap_or_else(|| self.cursor_for(hover));
+        self.set_cursor(host, cursor);
+        let mut wanted = published
+            .filter(|(id, _)| Some(*id) == focus)
+            .map(|(_, input)| input);
+        // a node that says its description did not change leaves the host's
+        // copy alone: nothing is built or compared
+        let mut unchanged = wanted.is_none() && kept.is_some() && kept == focus;
+        if let Some(rect) = local_rect {
+            if let Some(input) = &mut wanted {
+                input.rect = rect;
+            } else if unchanged
+                && self.text_owner == focus
+                && let Some(input) = self.text_input.as_ref().filter(|input| input.rect != rect)
+            {
+                let mut input = input.clone();
+                input.rect = rect;
+                wanted = Some(input);
+                unchanged = false;
+            }
+        }
+        let owner = if wanted.is_some() {
+            focus
+        } else if unchanged && self.text_input.is_some() {
+            self.text_owner
+        } else {
+            None
+        };
+        // another node (or none) owns the input method now: whatever the
+        // old owner was composing is over. Its field took the marked text
+        // as typed when it lost focus (the commit policy of `AppKit`), so
+        // the host drops its own copy before the new owner describes
+        // itself; equal descriptions of two nodes do not skip the update
+        let handover = owner != self.text_owner;
+        // undo can end marked text without moving its keyboard owner.
+        let end_composition = (handover && self.text_input.is_some())
+            || ended.is_some_and(|id| {
+                self.text_owner.is_none_or(|owner| owner == id) || focus == Some(id)
+            });
+        if end_composition && let Some(w) = self.window.and_then(|id| host.window(id)) {
+            w.end_composition();
+        }
+        if !(unchanged && self.text_input.is_some() && !handover)
+            && (wanted != self.text_input || handover)
+        {
+            if let Some(w) = self.window.and_then(|id| host.window(id)) {
+                w.set_text_input(wanted.clone());
+            }
+            self.text_input = wanted;
+        }
+        self.text_owner = owner;
+        // secure event input follows the keyboard: on while a secret field
+        // has it, off the frame after it left (or the field was removed)
+        let secure = secret_focus;
+        if secure != self.secure
+            && let Some(w) = self.window.and_then(|id| host.window(id))
+        {
+            w.set_secure_input(secure);
+            self.secure = secure;
+        }
+        if let Some(cause) = again {
+            self.want(host, cause);
+        }
+        if let Some(at) = wake_at {
+            self.schedule(host, at);
+        }
+        self.deliver_events(host);
+    }
+}
+
+impl<A: App, P: Presenter> Handler for Driver<A, P> {
+    fn start(&mut self, host: &mut dyn Host) {
+        self.window = Some(host.open_window(self.options.clone()));
+        self.ensure_started(host);
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "keep window event ordering and asynchronous routing in one place"
+    )]
+    fn event(&mut self, host: &mut dyn Host, window: WindowId, event: Event) {
+        if self.window != Some(window) {
+            return;
+        }
+        #[cfg(feature = "perf")]
+        if let Event::Pointer(pointer) = &event {
+            crate::selection_measure::received(window, *pointer, || host.now());
+        }
+        // an adopted window never passed through `start`
+        self.ensure_started(host);
+        let mut selection_scene = None;
+        if let Some(guard) = &mut self.scene_guard {
+            let had_press = guard.has_press();
+            if matches!(
+                event,
+                Event::Focus(false) | Event::Visibility(false) | Event::Resized { .. }
+            ) {
+                guard.invalidate();
+                self.cancel_async_pointer(host, window, had_press);
+            } else if let Event::Pointer(p) = &event {
+                use crate::scene_guard::Route;
+                match guard.route(
+                    &self.presenter,
+                    &self.core.prev,
+                    p,
+                    &self.core.inter,
+                    self.core.theme.drag_threshold,
+                ) {
+                    Route::Ordinary => {}
+                    Route::Selection(hit) => selection_scene = Some(hit),
+                    Route::Reject => {
+                        self.cancel_async_pointer(host, window, had_press);
+                        return;
+                    }
+                }
+            }
+        }
+        let ordinary_input = selection_scene.is_none();
+        if ordinary_input
+            && matches!(
+                event,
+                Event::Pointer(_)
+                    | Event::Scroll(_)
+                    | Event::Magnify(_)
+                    | Event::Key(_)
+                    | Event::Text(..)
+                    | Event::Focus(false)
+            )
+            && self.pre_input(host, window, &event)
+            && !matches!(event, Event::Focus(false))
+        {
+            return;
+        }
+        match &event {
+            Event::Frame(time) => self.run_frame(host, time),
+            Event::Resized { size, scale } => {
+                let size = Size::new(size.0.max(0.0), size.1.max(0.0));
+                let scale = Scale(if *scale > 0.0 { *scale } else { 1.0 });
+                self.size = size;
+                self.scale = scale;
+                self.want(host, Cause::of("resize"));
+            }
+            Event::Pointer(_) | Event::Scroll(_) | Event::Magnify(_) | Event::Key(_) => {
+                self.input(host, &event, selection_scene);
+                if selection_scene.is_some()
+                    && matches!(&event, Event::Pointer(p) if p.kind == ev_host::PointerKind::Up)
+                {
+                    self.end_app_pointer_capture(host, window);
+                }
+            }
+            Event::Focus(focused) => {
+                // losing key focus cancels a press: no click can follow
+                if !focused && self.core.cancel_press() {
+                    self.want(host, Cause::of("focus"));
+                }
+                // the application hears of a loss too: what it holds for
+                // the keyboard (a recorder) ends with the window's focus
+                if !focused {
+                    self.queue(&event, None, false);
+                    self.want(host, Cause::of("focus"));
+                }
+            }
+            Event::Visibility(true) => self.want(host, Cause::of("visible")),
+            Event::Visibility(false) => {}
+            Event::Browser(_) => {
+                self.with_cx(host, (window, "native browser"), false, |app, cx| {
+                    app.event(cx, None, &event);
+                });
+            }
+            Event::FilesDropped { position, .. } | Event::FilesHover { position } => {
+                let target = self.target_at(*position);
+                self.queue(&event, target, false);
+                self.want(host, Cause::of("input"));
+            }
+            Event::Text(..) => {
+                let target = self.core.inter.focus;
+                self.queue(&event, target, false);
+                self.note_input(&event);
+                self.want(host, Cause::of("input"));
+            }
+            Event::FilesLeft | Event::Appearance(_) | Event::Semantic { .. } => {
+                self.queue(&event, None, false);
+                self.want(host, Cause::of("event"));
+            }
+            Event::CloseRequested => {
+                self.flush_pending_input(host);
+                if !self.deliver(host, None, &event) {
+                    host.close_window(window);
+                    host.quit();
+                }
+            }
+        }
+    }
+
+    fn wake(&mut self, host: &mut dyn Host) {
+        self.ensure_started(host);
+        if self.app.drain_input_before_wake() {
+            self.flush_pending_input(host);
+        }
+        if self.app.host_wake(host) {
+            self.want(host, Cause::of("wake"));
+        }
+    }
+
+    fn command(&mut self, host: &mut dyn Host, command: Command) {
+        self.ensure_started(host);
+        if matches!(command, Command::Menu(_)) {
+            // AppKit delivers menu actions before widgets see earlier key input.
+            self.flush_pending_input(host);
+        }
+        #[cfg(feature = "perf")]
+        if command == Command::Timer(crate::selection_measure::DRAIN_TIMER)
+            && let Some(window) = self.window
+        {
+            crate::selection_measure::poll(window, &self.presenter);
+            self.with_cx(host, (window, "selection measure"), false, |app, cx| {
+                app.command(cx, command);
+            });
+            return;
+        }
+        if command == Command::Timer(self.frame_timer()) {
+            let at = self.timer.take().map(|(_, from)| from);
+            self.want(host, Cause { kind: "timer", at });
+        } else if let Some(window) = self.window {
+            self.with_cx(host, (window, "command"), true, |app, cx| {
+                app.command(cx, command);
+            });
+        }
+    }
+}
+
+/// Where a pinch goes: where the wheel would, the node under the pointer
+/// that wants the wheel, else what is under it. The pointer moves there.
+fn magnify_target(core: &mut Core, m: &ev_host::Magnify) -> Option<Id> {
+    let at = crate::interact::point(m.position);
+    core.input.pointer = Some(at);
+    core.input.modifiers = m.modifiers;
+    core.prev
+        .wheel_target(at)
+        .filter(|&i| core.prev.has(i, crate::node::flag::WHEEL))
+        .map(|i| core.prev.id(i))
+        .or_else(|| Interaction::target(&core.prev, at))
+}

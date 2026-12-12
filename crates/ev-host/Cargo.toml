@@ -1,0 +1,145 @@
+[package]
+name = "ev-host"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "OS layer: run loop, windows, input, wakes"
+
+[lib]
+doctest = false
+
+[features]
+perf = ["dep:ev-gauge"]
+
+[dependencies]
+ev-gauge = { workspace = true, optional = true }
+
+# every objc2 crate is listed with default-features off: the defaults
+# enable all of AppKit and Foundation and slow every build.
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+dispatch2 = "0.3"
+libc = "0.2"
+objc2 = { version = "0.6", features = ["exception"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-quartz-core",
+    "NSAccessibility",
+    "NSAccessibilityConstants",
+    "NSAccessibilityCustomAction",
+    "NSAccessibilityElement",
+    "NSAppearance",
+    "NSApplication",
+    "NSButton",
+    "NSControl",
+    "NSCursor",
+    "NSDragging",
+    "NSEvent",
+    "NSGraphics",
+    "NSGraphicsContext",
+    "NSMenu",
+    "NSMenuItem",
+    "NSPasteboard",
+    "NSPasteboardItem",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSTextInputClient",
+    "NSTextInputContext",
+    "NSTrackingArea",
+    "NSView",
+    "NSWindow",
+    "NSWorkspace",
+    "block2",
+] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "block2",
+    "CFDate",
+    "CFRunLoop",
+] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+    "std",
+    "libc",
+    "CGEvent",
+    "CGEventTypes",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "block2",
+    "objc2-core-foundation",
+    "NSArray",
+    "NSAttributedString",
+    "NSData",
+    "NSDate",
+    "NSDictionary",
+    "NSEnumerator",
+    "NSGeometry",
+    "NSError",
+    "NSException",
+    "NSNotification",
+    "NSObject",
+    "NSObjCRuntime",
+    "NSProcessInfo",
+    "NSRange",
+    "NSRunLoop",
+    "NSString",
+    "NSTimer",
+    "NSUndoManager",
+    "NSURL",
+    "NSURLResponse",
+    "NSUserDefaults",
+    "NSValue",
+] }
+objc2-metal = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-core-foundation", "MTLDrawable"] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = [
+    "std",
+    "objc2-core-foundation",
+    "objc2-metal",
+    "CABase",
+    "CAFrameRateRange",
+    "CALayer",
+    "CADisplayLink",
+    "CAMetalLayer",
+    "CATransaction",
+] }
+objc2-web-kit = { version = "0.3.2", default-features = false, features = [
+    "std", "block2", "objc2-app-kit", "WKFrameInfo", "WKNavigation",
+    "WKNavigationAction", "WKNavigationDelegate", "WKNavigationResponse", "WKOpenPanelParameters",
+    "WKPreferences", "WKSecurityOrigin", "WKUIDelegate", "WKWebView", "WKWebViewConfiguration",
+    "WKWebsiteDataStore", "WKWindowFeatures",
+] }
+
+# the example clears a drawable with a render pass: it needs more of
+# Metal than the host, which only names the drawable's type.
+[dev-dependencies]
+ev-gauge = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+# a flags-changed event for the regression test is made from a CGEvent.
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGEvent", "CGEventTypes", "CGRemoteOperation"] }
+objc2-metal = { version = "0.3", default-features = false, features = [
+    "std",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLDevice",
+    "MTLDrawable",
+    "MTLRenderCommandEncoder",
+    "MTLRenderPass",
+    "MTLResource",
+    "MTLTexture",
+    "MTLTypes",
+] }
+
+[[example]]
+name = "host_demo"
+
+[[test]]
+name = "mac_window"
+harness = false
+
+[lints]
+workspace = true

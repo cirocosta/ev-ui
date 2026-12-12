@@ -1,0 +1,15 @@
+<!doctype html><meta charset="utf-8"><title>Document roots</title>
+<main>Notebook roots</main>
+<div id="open-box"></div><div id="closed-box"></div>
+<iframe title="Editor" srcdoc="<button>Frame action</button><input aria-label='Review field'>"></iframe>
+<iframe title="Opaque frame" sandbox srcdoc="<button>Opaque action</button>"></iframe>
+<iframe title="Sandboxed same-origin" sandbox="allow-same-origin" srcdoc="<button>Sandboxed action</button>"></iframe>
+<div id="slot-box"><button>Hidden assigned button</button></div>
+<script>
+document.querySelector('#slot-box').attachShadow({mode:'open'}).innerHTML =
+  '<span aria-hidden="true"><slot></slot></span>';
+for (const mode of ['open','closed']) {
+ const host = document.getElementById(mode + '-box');
+ host.attachShadow({mode}).innerHTML = '<button>' + mode + ' action</button>';
+}
+</script>

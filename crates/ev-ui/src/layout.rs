@@ -1,0 +1,982 @@
+//! Layout: three passes over the node array.
+//!
+//! 1. **Widths.** Bottom-up, every node gets an *intrinsic* width (what
+//!    its content asks for, clamped by its own limits) and a *minimum*
+//!    width (how far it can shrink). Top-down, each parent hands widths to
+//!    its children.
+//! 2. **Wrapping.** Each text is broken at its resolved width, which gives
+//!    its height.
+//! 3. **Heights and positions.** The same two sweeps on the vertical axis,
+//!    then positions with alignment, gaps and padding, rounded to device
+//!    pixels so text never lands on a fractional pixel.
+//!
+//! Sizing rules, per child, along a parent's content box:
+//!
+//! - `Fixed(v)`: `v`.
+//! - `Fit { min, max }`: the sum (main axis) or maximum (cross axis) of the
+//!   children's contributions, plus padding and gaps, clamped to
+//!   `min..=max`. A `Fixed` child contributes its size, a `Fit` or `Grow`
+//!   child its intrinsic size (the content, clamped by its limits), a
+//!   `Percent` child nothing. A `Grow` child's `min` is only how far it
+//!   can shrink.
+//! - `Percent(p)`: `p` percent of the parent's content box.
+//! - `Grow { weight, min, max }`: on the main axis, a share of what the
+//!   other children leave, by weight. A share outside `min..=max` is
+//!   clamped and frozen, and the space it frees or takes is shared again
+//!   until none changes. On the cross axis it fills the content box,
+//!   clamped.
+//!
+//! Shrinking: when the fixed, fit and percent children and the minimums of
+//! the grow children together exceed the content box, `Fit` children give
+//! up size toward their minimum, in proportion to how much each can give.
+//! A minimum is the node's own `min`, or for text the longest unbreakable
+//! segment when it wraps (the whole text when it does not), or the sum
+//! (main) or maximum (cross) of the children's minimums. A node that
+//! clips or scrolls has minimum zero. Heights never shrink: a text's
+//! height follows from its wrapped width.
+//!
+//! Overflow: a child that still does not fit overflows its parent, from
+//! the start edge whatever the alignment, and is clipped when a clipping
+//! ancestor says so. Sizes are never negative and never NaN: styles are
+//! sanitized when declared and every clamp tolerates inverted bounds.
+//!
+//! Scrolling: along its main axis a scroll container lays its children out
+//! unbounded (a `Grow` child takes its intrinsic size, a `Percent` child
+//! its share of the viewport) and shifts them by the retained offset,
+//! clamped to the content and rounded to device pixels.
+//!
+//! Floating layers are separate trees: sized against the window, then
+//! placed by their anchor after the main tree. A float whose anchor node
+//! neither this frame nor the one on screen has is not shown that frame,
+//! and neither is one whose `clip_to` node no frame has. A float is
+//! clamped to keep its top-left corner inside the window, then to keep its
+//! far edges inside when it fits; its clip is the window, or the
+//! `clip_to` node's rectangle intersected with its inherited clip within it.
+
+// `i` (node), `a` (axis), `m` and `c` (main and cross axes) are the notation
+// of every pass; longer names would hide the symmetry between them.
+#![allow(clippy::many_single_char_names)]
+
+use ev_draw::geom::{Point, Rect, Size};
+
+use crate::id::Id;
+use crate::node::{NONE, Span, Table, flag};
+use crate::style::{Align, Anchor, Side, Sizing};
+use crate::text_cache::TextCache;
+
+/// Differences below this are noise, not violations.
+const EPS: f32 = 1e-4;
+
+/// `v` limited to `lo..=hi`; inverted bounds give `hi`, NaN gives `lo`.
+fn clamp(v: f32, lo: f32, hi: f32) -> f32 {
+    v.max(lo).min(hi)
+}
+
+/// Rounds a length to a device pixel.
+fn px(v: f32, scale: f32) -> f32 {
+    (v * scale).round() / scale
+}
+
+/// Walks the non-floating children of a node without borrowing the table
+/// between steps, so the caller can write to the children it visits.
+struct Kids {
+    next: usize,
+    end: usize,
+}
+
+impl Kids {
+    fn of(t: &Table, parent: usize) -> Kids {
+        Kids {
+            next: parent + 1,
+            end: t.hot[parent].end as usize,
+        }
+    }
+
+    fn advance(&mut self, t: &Table) -> Option<usize> {
+        while self.next < self.end {
+            let c = self.next;
+            self.next = t.hot[c].end as usize;
+            if t.hot[c].flags & flag::FLOAT == 0 {
+                return Some(c);
+            }
+        }
+        None
+    }
+}
+
+/// What a child adds to a fit parent along axis `a`: its size and its
+/// minimum.
+fn contribution(t: &Table, c: usize, a: usize) -> (f32, f32) {
+    match t.style(c).sizing(a) {
+        Sizing::Fixed(v) => (v, v),
+        Sizing::Fit { .. } | Sizing::Grow { .. } => (t.intrinsic[c][a], t.min[c][a]),
+        Sizing::Percent(_) => (0.0, 0.0),
+    }
+}
+
+/// Bottom-up: intrinsic and minimum size along axis `a` for every node.
+fn fit(t: &mut Table, spans: &[Span], a: usize) {
+    let (mut i, mut k) = (t.len(), spans.len());
+    while i > 0 {
+        i -= 1;
+        // a copied range already has its results, when they still hold
+        while k > 0 && spans[k - 1].start as usize > i {
+            k -= 1;
+        }
+        if k > 0 && i < spans[k - 1].end as usize && (a == 0 || spans[k - 1].w_same) {
+            i = spans[k - 1].start as usize;
+            continue;
+        }
+        let sizing = t.style(i).sizing(a);
+        // a fixed or percent node does not look at its content
+        let (intrinsic, min) = match sizing {
+            Sizing::Fixed(v) => (v, v),
+            Sizing::Percent(_) => (0.0, 0.0),
+            Sizing::Fit { min, max } | Sizing::Grow { min, max, .. } => {
+                let (mut ci, mut cm) = content(t, i, a);
+                if t.hot[i].flags & (flag::CLIP | flag::SCROLL) != 0 {
+                    cm = 0.0;
+                }
+                let (ps, pe) = t.style(i).padding.axis(a);
+                ci += ps + pe;
+                cm += ps + pe;
+                if matches!(sizing, Sizing::Fit { .. }) {
+                    (clamp(ci, min, max), clamp(cm, min, max))
+                } else {
+                    (clamp(ci, min, max), min)
+                }
+            }
+        };
+        t.intrinsic[i][a] = intrinsic;
+        t.min[i][a] = min;
+    }
+}
+
+/// What the content of node `i` asks for along axis `a`, without padding.
+fn content(t: &Table, i: usize, a: usize) -> (f32, f32) {
+    if t.hot[i].flags & flag::TEXT != 0 {
+        let l = &t.labels[t.decl[i].label as usize];
+        return if a == 0 { (l.w, l.min) } else { (l.h, l.h) };
+    }
+    let style = t.style(i);
+    let main = style.direction.axis() == a;
+    let gap = style.gap;
+    let (mut sum, mut sum_min, mut most, mut most_min, mut count) =
+        (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0u32);
+    let mut kids = Kids::of(t, i);
+    while let Some(c) = kids.advance(t) {
+        let (extent, shrunk) = contribution(t, c, a);
+        sum += extent;
+        sum_min += shrunk;
+        most = most.max(extent);
+        most_min = most_min.max(shrunk);
+        count += 1;
+    }
+    if main {
+        #[allow(clippy::cast_precision_loss)] // child counts are small
+        let gaps = gap * count.saturating_sub(1) as f32;
+        (sum + gaps, sum_min + gaps)
+    } else {
+        (most, most_min)
+    }
+}
+
+/// Top-down: the size of a tree's root against the window.
+fn root_size(t: &Table, i: usize, a: usize, window: f32) -> f32 {
+    match t.style(i).sizing(a) {
+        Sizing::Fixed(v) => v,
+        Sizing::Fit { .. } => t.intrinsic[i][a],
+        Sizing::Grow { min, max, .. } => clamp(window, min, max),
+        Sizing::Percent(p) => p / 100.0 * window,
+    }
+}
+
+/// Top-down: sizes along axis `a` for every node.
+fn size(
+    t: &mut Table,
+    spans: &mut [Span],
+    prev: &Table,
+    frozen: &mut [bool],
+    a: usize,
+    window: [f32; 2],
+) {
+    let (mut i, mut k) = (0, 0);
+    while i < t.len() {
+        if k < spans.len() && spans[k].start as usize == i {
+            k += 1;
+            if skip_span(t, prev, &mut spans[k - 1], a, window) {
+                i = spans[k - 1].end as usize;
+                continue;
+            }
+        }
+        if t.decl[i].parent == NONE || t.hot[i].flags & flag::FLOAT != 0 {
+            t.size[i][a] = root_size(t, i, a, window[a]);
+        }
+        if t.hot[i].flags & flag::TEXT == 0 && t.hot[i].end as usize > i + 1 {
+            place(t, frozen, i, a);
+        }
+        i += 1;
+    }
+}
+
+/// Takes the sizes of a copied range along axis `a` from the frame it
+/// came from when its roots got the same size as there: everything inside
+/// follows from that and from the content. Along y this also needs the
+/// widths to be the same, since texts wrap by width.
+fn skip_span(t: &mut Table, prev: &Table, s: &mut Span, a: usize, window: [f32; 2]) -> bool {
+    if a == 1 && !s.w_same {
+        return false;
+    }
+    let (start, end, from) = (s.start as usize, s.end as usize, s.from as usize);
+    let mut r = start;
+    while r < end {
+        if t.hot[r].flags & flag::FLOAT != 0 {
+            t.size[r][a] = root_size(t, r, a, window[a]);
+        }
+        if t.size[r][a].to_bits() != prev.xsize[from + (r - start)][a].to_bits() {
+            return false;
+        }
+        r = t.hot[r].end as usize;
+    }
+    for j in 0..end - start {
+        t.size[start + j][a] = prev.xsize[from + j][a];
+    }
+    if a == 0 {
+        s.w_same = true;
+        for j in 0..end - start {
+            t.intrinsic[start + j][1] = prev.intrinsic[from + j][1];
+            t.min[start + j][1] = prev.min[from + j][1];
+        }
+    } else {
+        s.same = true;
+    }
+    true
+}
+
+/// Sizes the children of `i` along axis `a`.
+fn place(t: &mut Table, frozen: &mut [bool], i: usize, a: usize) {
+    let style = t.style(i);
+    let main = style.direction.axis() == a;
+    let (ps, pe) = style.padding.axis(a);
+    let gap = style.gap;
+    let avail = (t.size[i][a] - ps - pe).max(0.0);
+    let scrolls = t.hot[i].flags & (flag::SCROLL | flag::FLOW) != 0;
+    let mut kids = Kids::of(t, i);
+    if !main {
+        while let Some(c) = kids.advance(t) {
+            t.size[c][a] = match t.style(c).sizing(a) {
+                Sizing::Fixed(v) => v,
+                Sizing::Fit { .. } => t.intrinsic[c][a].min(avail.max(t.min[c][a])),
+                Sizing::Grow { min, max, .. } => clamp(avail, min, max),
+                Sizing::Percent(p) => p / 100.0 * avail,
+            };
+        }
+        return;
+    }
+
+    let (mut used, mut grow_min, mut weight, mut count, mut grows) =
+        (0.0f32, 0.0f32, 0.0f32, 0u32, 0u32);
+    while let Some(c) = kids.advance(t) {
+        count += 1;
+        let sizing = t.style(c).sizing(a);
+        let v = match sizing {
+            Sizing::Fixed(v) => v,
+            Sizing::Fit { .. } => t.intrinsic[c][a],
+            Sizing::Percent(p) => p / 100.0 * avail,
+            Sizing::Grow { weight: w, min, .. } => {
+                grow_min += min;
+                weight += w;
+                grows += 1;
+                // provisional; the grow loop settles it
+                min
+            }
+        };
+        t.size[c][a] = v;
+        frozen[c] = false;
+        if !matches!(sizing, Sizing::Grow { .. }) {
+            used += v;
+        }
+    }
+    #[allow(clippy::cast_precision_loss)] // child counts are small
+    let gaps = gap * count.saturating_sub(1) as f32;
+    if scrolls {
+        // unbounded: nothing is left to share, grow children take their content
+        let mut kids = Kids::of(t, i);
+        while let Some(c) = kids.advance(t) {
+            if let Sizing::Grow { min, max, .. } = t.style(c).sizing(a) {
+                t.size[c][a] = clamp(t.intrinsic[c][a], min, max);
+            }
+        }
+        return;
+    }
+    let excess = used + gaps + grow_min - avail;
+    if excess > EPS {
+        used -= shrink(t, i, a, excess);
+    }
+    if grows > 0 {
+        grow(t, frozen, i, a, (avail - used - gaps).max(0.0), weight);
+    }
+}
+
+/// Takes `excess` out of the `Fit` children of `i`, each in proportion to
+/// how far it is above its minimum. Returns how much it took.
+fn shrink(t: &mut Table, i: usize, a: usize, excess: f32) -> f32 {
+    let room = |t: &Table, c: usize| {
+        if matches!(t.style(c).sizing(a), Sizing::Fit { .. }) {
+            (t.size[c][a] - t.min[c][a]).max(0.0)
+        } else {
+            0.0
+        }
+    };
+    let mut total = 0.0;
+    let mut kids = Kids::of(t, i);
+    while let Some(c) = kids.advance(t) {
+        total += room(t, c);
+    }
+    if total <= 0.0 {
+        return 0.0;
+    }
+    let share = (excess / total).min(1.0);
+    let mut kids = Kids::of(t, i);
+    while let Some(c) = kids.advance(t) {
+        let r = room(t, c);
+        t.size[c][a] -= r * share;
+    }
+    total * share
+}
+
+/// Shares `space` among the grow children of `i` by weight, as CSS
+/// flexbox resolves flexible lengths. Each round gives every unfrozen
+/// child its share and clamps it; when the clamps add space (positive
+/// violation) only the children that hit their minimum freeze, when they
+/// take space only those that hit their maximum. The space of frozen
+/// children leaves the pool and the rest share what remains. When the
+/// violations cancel, the current sizes are final.
+fn grow(t: &mut Table, frozen: &mut [bool], i: usize, a: usize, mut space: f32, mut weight: f32) {
+    loop {
+        let mut violation = 0.0f32;
+        let mut kids = Kids::of(t, i);
+        while let Some(c) = kids.advance(t) {
+            let Sizing::Grow {
+                weight: w,
+                min,
+                max,
+            } = t.style(c).sizing(a)
+            else {
+                continue;
+            };
+            if frozen[c] {
+                continue;
+            }
+            let share = if weight > 0.0 {
+                space * w / weight
+            } else {
+                0.0
+            };
+            let v = clamp(share, min, max);
+            t.size[c][a] = v;
+            violation += v - share;
+        }
+        let freeze_min = violation > EPS;
+        let freeze_max = violation < -EPS;
+        if !freeze_min && !freeze_max {
+            return;
+        }
+        let (mut taken, mut gone) = (0.0f32, 0.0f32);
+        let mut kids = Kids::of(t, i);
+        while let Some(c) = kids.advance(t) {
+            let Sizing::Grow {
+                weight: w,
+                min,
+                max,
+            } = t.style(c).sizing(a)
+            else {
+                continue;
+            };
+            if frozen[c] {
+                continue;
+            }
+            let v = t.size[c][a];
+            let share = if weight > 0.0 {
+                space * w / weight
+            } else {
+                0.0
+            };
+            let freeze = if freeze_min {
+                v > share && (v - min).abs() <= EPS
+            } else {
+                v < share && (v - max).abs() <= EPS
+            };
+            if freeze {
+                frozen[c] = true;
+                taken += v;
+                gone += w;
+            }
+        }
+        space = (space - taken).max(0.0);
+        weight -= gone;
+    }
+}
+
+/// Breaks every text at its resolved width and records its height.
+fn wrap(t: &mut Table, spans: &[Span], texts: &mut TextCache) {
+    let mut k = 0;
+    for l in &mut t.labels {
+        while k < spans.len() && spans[k].end <= l.node {
+            k += 1;
+        }
+        // a copied range at the same widths has the heights it had
+        if k < spans.len() && spans[k].start <= l.node && spans[k].w_same {
+            continue;
+        }
+        l.h = texts.wrap_to(l.slot, t.size[l.node as usize][0]);
+    }
+}
+
+/// Where along an edge of `extent` a box of `size` sits.
+fn align(align: Align, free: f32) -> f32 {
+    match align {
+        Align::Start => 0.0,
+        Align::Center => free.max(0.0) / 2.0,
+        Align::End => free.max(0.0),
+    }
+}
+
+/// Positions the children of `i` (absolute, exact), their clips, and the
+/// scroll offset of `i` if it scrolls. `snap` rounds the results later.
+fn position_children(t: &mut Table, i: usize, scale: f32) {
+    #[cfg(feature = "probe")]
+    {
+        t.position_calls.resize(t.len(), 0);
+        t.position_calls[i] += 1;
+    }
+    let style = t.style(i);
+    let m = style.direction.axis();
+    let c = 1 - m;
+    let (pms, pme) = style.padding.axis(m);
+    let (pcs, pce) = style.padding.axis(c);
+    let (gap, align_m, align_c) = (style.gap, style.align_main, style.align_cross);
+    let avail_m = (t.size[i][m] - pms - pme).max(0.0);
+    let avail_c = (t.size[i][c] - pcs - pce).max(0.0);
+    let (at, clip) = (t.pos[i], t.clip[i]);
+    let scrolls = t.hot[i].flags & flag::SCROLL != 0;
+
+    let total = if scrolls || align_m != Align::Start {
+        let (mut total, mut count) = (0.0f32, 0u32);
+        let mut kids = Kids::of(t, i);
+        while let Some(k) = kids.advance(t) {
+            total += t.size[k][m];
+            count += 1;
+        }
+        #[allow(clippy::cast_precision_loss)] // child counts are small
+        let gaps = gap * count.saturating_sub(1) as f32;
+        total + gaps
+    } else {
+        0.0
+    };
+    let start = if scrolls {
+        let requested = t.scroll_of(i).map_or(0.0, |s| s.offset);
+        let offset = px(clamp(requested, 0.0, (total - avail_m).max(0.0)), scale);
+        if let Some(s) = t.scroll_of_mut(i) {
+            s.offset = offset;
+            s.content = total + pms + pme;
+        }
+        pms - offset
+    } else {
+        pms + align(align_m, avail_m - total)
+    };
+
+    // each child starts where the one before ends, computed the way the
+    // rounding computes that end, so that without a gap two siblings
+    // round to the same device pixel line
+    let mut edge = at[m] + start;
+    let mut kids = Kids::of(t, i);
+    while let Some(k) = kids.advance(t) {
+        t.pos[k][m] = edge;
+        t.pos[k][c] = at[c] + pcs + align(align_c, avail_c - t.size[k][c]);
+        t.clip[k] = if t.hot[k].flags & flag::CLIP != 0 {
+            clip.intersect(t.rect(k))
+        } else {
+            clip
+        };
+        edge = (edge + t.size[k][m]) + gap;
+    }
+}
+
+/// Positions the tree under `root`, leaving other floats' trees alone.
+fn position_tree(t: &mut Table, root: usize, scale: f32) {
+    let end = t.hot[root].end as usize;
+    let mut i = root;
+    while i < end {
+        if t.hot[i].flags & flag::FLOW != 0 {
+            i = t.hot[i].end as usize;
+            continue;
+        }
+        if i != root && t.hot[i].flags & flag::FLOAT != 0 {
+            i = t.hot[i].end as usize;
+            continue;
+        }
+        // a node without children has nothing to place, unless it scrolls
+        // (its offset and content size are still set)
+        if t.hot[i].end as usize > i + 1 || t.hot[i].flags & flag::SCROLL != 0 {
+            position_children(t, i, scale);
+        }
+        i += 1;
+    }
+}
+
+/// Rounds both edges of every node (and of its clip) to device pixels and
+/// takes the size from them, so siblings tile without gaps or overlaps
+/// and no node reaches past its parent: rounding is monotonic, and the
+/// exact edges were already nested.
+fn snap(t: &mut Table, scale: f32) {
+    for i in 0..t.len() {
+        t.xsize[i] = t.size[i];
+        let rect = snap_rect(t.rect(i), scale);
+        t.pos[i] = [rect.x, rect.y];
+        t.size[i] = [rect.w, rect.h];
+        // a node that neither clips nor roots a tree shows what its
+        // parent shows, which is already rounded
+        let parent = t.decl[i].parent as usize;
+        if t.hot[i].flags & (flag::CLIP | flag::FLOAT) == 0 && parent < i {
+            t.clip[i] = t.clip[parent];
+        } else {
+            t.clip[i] = snap_rect(t.clip[i], scale);
+        }
+    }
+}
+
+/// Shared edge arithmetic for predicted work width and final chrome.
+pub(crate) fn snap_rect(rect: Rect, scale: f32) -> Rect {
+    let inverse = 1.0 / scale;
+    let edges = |at: f32, extent: f32| {
+        let lo = (at * scale).round() * inverse;
+        let hi = ((at + extent) * scale).round() * inverse;
+        (lo, hi - lo)
+    };
+    let (x, w) = edges(rect.x, rect.w);
+    let (y, h) = edges(rect.y, rect.h);
+    Rect::new(x, y, w, h)
+}
+
+pub(crate) fn flow_span_rect(root: Rect, clip: Rect, top: f64, extent: f64) -> Rect {
+    let lo = top.max(f64::from(clip.y));
+    let hi = (top + extent).min(f64::from(clip.y + clip.h));
+    #[allow(clippy::cast_possible_truncation)] // intersection is window-local
+    if hi > lo {
+        Rect::new(root.x, lo as f32, root.w, (hi - lo) as f32)
+    } else {
+        Rect::default()
+    }
+}
+
+/// Lists the ranges `Ui::cached` copied, with the axis-0 results they
+/// carry (content only, so they hold whatever the constraints).
+fn copied_ranges(t: &mut Table, prev: &Table, spans: &mut Vec<Span>) {
+    spans.clear();
+    for r in t.cached.iter().filter(|r| r.copied) {
+        let (start, end, from) = (r.start as usize, r.end as usize, r.from as usize);
+        for j in 0..end - start {
+            t.intrinsic[start + j][0] = prev.intrinsic[from + j][0];
+            t.min[start + j][0] = prev.min[from + j][0];
+        }
+        spans.push(Span {
+            start: r.start,
+            end: r.end,
+            from: r.from,
+            w_same: false,
+            same: false,
+        });
+    }
+}
+
+/// A copied range's units keep the paint hash they had when the range
+/// has the same sizes and moved by whole device pixels, if at all: then
+/// every edge inside rounds the same way relative to the range.
+fn keep_hashes(t: &mut Table, spans: &[Span], scale: f32) {
+    let whole = |v: f32| ((v * scale) - (v * scale).round()).abs() < 1e-3;
+    let copied = t.cached.iter().filter(|r| r.copied);
+    for (r, s) in copied.zip(spans) {
+        let moved = [r.exact[0] - r.from_exact[0], r.exact[1] - r.from_exact[1]];
+        if s.same && whole(moved[0]) && whole(moved[1]) {
+            continue;
+        }
+        let first = t.units.partition_point(|u| u.root < r.start);
+        let last = t.units.partition_point(|u| u.root < r.end);
+        for u in &mut t.units[first..last] {
+            u.reuse = NONE;
+        }
+    }
+}
+
+/// Where a float of `size` goes for its anchor.
+fn anchor_position(
+    anchor: &Anchor,
+    size: Size,
+    window: Size,
+    node: impl Fn(Id) -> Option<Rect>,
+) -> Option<Point> {
+    let along = |a: Align, start: f32, extent: f32, own: f32| start + align(a, extent - own);
+    Some(match *anchor {
+        Anchor::Window { x, y, offset } => Point::new(
+            along(x, 0.0, window.w, size.w) + offset.x,
+            along(y, 0.0, window.h, size.h) + offset.y,
+        ),
+        Anchor::Point(p) => p,
+        Anchor::Inside { id, x, y, offset } => {
+            let r = node(id)?;
+            Point::new(
+                along(x, r.x, r.w, size.w) + offset.x,
+                along(y, r.y, r.h, size.h) + offset.y,
+            )
+        }
+        Anchor::Node {
+            id,
+            side,
+            align: a,
+            offset,
+        } => {
+            // an anchor that no frame knows leaves nothing to place
+            let r = node(id)?;
+            let (x, y) = match side {
+                Side::Below => (along(a, r.x, r.w, size.w), r.y + r.h),
+                Side::Above => (along(a, r.x, r.w, size.w), r.y - size.h),
+                Side::Right => (r.x + r.w, along(a, r.y, r.h, size.h)),
+                Side::Left => (r.x - size.w, along(a, r.y, r.h, size.h)),
+            };
+            Point::new(x + offset.x, y + offset.y)
+        }
+    })
+}
+
+/// The window and scale a layout runs for.
+#[derive(Copy, Clone)]
+pub(crate) struct Env {
+    pub window: Size,
+    pub scale: f32,
+}
+
+/// What the last layout was computed for, to tell when a frame can take
+/// its results unchanged.
+#[derive(Default)]
+pub(crate) struct Laid {
+    env: Option<([f32; 2], f32)>,
+    /// The results do not depend on the frame before (no anchor was
+    /// placed from it).
+    reusable: bool,
+}
+
+/// Lays the table out, or takes the results of `prev` when every input
+/// is the same as in the frame that produced them. Returns whether it did
+/// reuse them, which also means every paint hash is the same as before.
+pub(crate) fn layout(
+    table: &mut Table,
+    prev: &mut Table,
+    frozen: &mut Vec<bool>,
+    texts: &mut TextCache,
+    env: Env,
+    laid: &mut Laid,
+) -> bool {
+    let key = Some(([env.window.w, env.window.h], env.scale));
+    let same = laid.reusable && laid.env == key && table.same_inputs(prev);
+    if same {
+        table.take_layout(prev);
+    } else {
+        laid.reusable = !run(table, frozen, texts, env, prev);
+        laid.env = key;
+    }
+    place_units(table);
+    same
+}
+
+/// Runs the three passes and positions every tree. `prev` is the frame on
+/// screen, consulted for anchors whose node this frame has not placed yet.
+/// `frozen` is scratch for the grow pass. Returns whether an anchor used
+/// `prev`.
+pub(crate) fn run(
+    table: &mut Table,
+    frozen: &mut Vec<bool>,
+    texts: &mut TextCache,
+    env: Env,
+    prev: &Table,
+) -> bool {
+    measure(table, frozen, texts, env, prev);
+    table.pos[0] = [0.0, 0.0];
+    table.clip[0] = Rect::new(0.0, 0.0, env.window.w, env.window.h);
+    position_tree(table, 0, env.scale);
+    finish(table, prev, env)
+}
+
+fn measure(
+    table: &mut Table,
+    frozen: &mut Vec<bool>,
+    texts: &mut TextCache,
+    env: Env,
+    prev: &Table,
+) {
+    let window = [env.window.w, env.window.h];
+    let n = table.len();
+    table.intrinsic.resize(n, [0.0; 2]);
+    table.min.resize(n, [0.0; 2]);
+    table.size.resize(n, [0.0; 2]);
+    table.xsize.resize(n, [0.0; 2]);
+    table.pos.resize(n, [0.0; 2]);
+    table.clip.resize(n, Rect::default());
+    frozen.resize(n, false);
+    let mut spans = std::mem::take(&mut table.spans);
+    copied_ranges(table, prev, &mut spans);
+    fit(table, &spans, 0);
+    size(table, &mut spans, prev, frozen, 0, window);
+    wrap(table, &spans, texts);
+    fit(table, &spans, 1);
+    size(table, &mut spans, prev, frozen, 1, window);
+    table.spans = spans;
+}
+
+/// Reuses bounded measurements independently of the final logical offset.
+pub(crate) fn measure_flow(
+    table: &mut Table,
+    prev: &Table,
+    frozen: &mut Vec<bool>,
+    texts: &mut TextCache,
+    env: Env,
+    laid: &mut Laid,
+) {
+    let key = Some(([env.window.w, env.window.h], env.scale));
+    if laid.env == key && !prev.flows.active().is_empty() && table.same_measure_inputs(prev) {
+        table.intrinsic.clone_from(&prev.intrinsic);
+        table.min.clone_from(&prev.min);
+        table.size.clone_from(&prev.xsize);
+        table.xsize.resize(table.len(), [0.0; 2]);
+        table.pos.resize(table.len(), [0.0; 2]);
+        table.clip.resize(table.len(), Rect::default());
+        for (a, b) in table.labels.iter_mut().zip(&prev.labels) {
+            a.h = b.h;
+        }
+        let mut spans = std::mem::take(&mut table.spans);
+        copied_ranges(table, prev, &mut spans);
+        for span in &mut spans {
+            span.same = true;
+            span.w_same = true;
+        }
+        table.spans = spans;
+    } else {
+        measure(table, frozen, texts, env, prev);
+    }
+    laid.env = key;
+    // measurement reuse is not a promise about paint hashes or final clips
+    laid.reusable = false;
+    for flow in table.flows.active() {
+        for b in &flow.blocks {
+            if b.virtual_extent.is_some() {
+                table.size[b.node as usize][1] = 0.0;
+            }
+        }
+    }
+    table.pos[0] = [0.0, 0.0];
+    table.clip[0] = Rect::new(0.0, 0.0, env.window.w, env.window.h);
+    position_tree(table, 0, env.scale);
+    measure_local_blocks(table, env.scale);
+}
+
+fn measure_local_blocks(table: &mut Table, scale: f32) {
+    let len = table.len();
+    table.flows.local_pos.resize(len, [0.0; 2]);
+    table.flows.local_clip.resize(len, Rect::default());
+    for index in 0..table.flows.active().len() {
+        for k in 0..table.flows.active()[index].blocks.len() {
+            let block = table.flows.active()[index].blocks[k];
+            if block.virtual_extent.is_some() {
+                continue;
+            }
+            let at = block.node as usize;
+            let [width, height] = table.size[at];
+            assert!(
+                width.is_finite() && height.is_finite() && width <= 1.0e7 && height <= 1.0e7,
+                "unbounded immediate flow block"
+            );
+            table.pos[at] = [0.0; 2];
+            // the page may later expose any part of this bounded local subtree
+            table.clip[at] = Rect::new(0.0, 0.0, width, height);
+            position_tree(table, at, scale);
+            let end = table.end(at);
+            table.flows.local_pos[at..end].copy_from_slice(&table.pos[at..end]);
+            table.flows.local_clip[at..end].copy_from_slice(&table.clip[at..end]);
+        }
+    }
+}
+
+fn translated_clip(local: Rect, origin_x: f32, top: f64, page: Rect) -> Rect {
+    let x = (f64::from(local.x) + f64::from(origin_x)).max(f64::from(page.x));
+    let y = (f64::from(local.y) + top).max(f64::from(page.y));
+    let right = (f64::from(local.x) + f64::from(local.w) + f64::from(origin_x))
+        .min(f64::from(page.x + page.w));
+    let bottom = (f64::from(local.y) + f64::from(local.h) + top).min(f64::from(page.y + page.h));
+    #[allow(clippy::cast_possible_truncation)]
+    // intersected window coordinates, never document prefixes
+    if !local.is_empty() && right > x && bottom > y {
+        Rect::new(x as f32, y as f32, (right - x) as f32, (bottom - y) as f32)
+    } else {
+        Rect::default()
+    }
+}
+
+/// Translates retained local geometry; never positions children a second time.
+pub(crate) fn place_flow(table: &mut Table, index: usize) {
+    let root = table.flows.active()[index].root as usize;
+    let clip = table.clip[root].intersect(table.rect(root));
+    for k in 0..table.flows.active()[index].blocks.len() {
+        let b = table.flows.active()[index].blocks[k];
+        let at = b.node as usize;
+        if let Some(extent) = b.virtual_extent {
+            let rect = flow_span_rect(table.rect(root), clip, b.top, extent);
+            table.pos[at] = [rect.x, rect.y];
+            table.size[at] = [rect.w, rect.h];
+            table.clip[at] = clip.intersect(rect);
+        } else {
+            let height = table.size[at][1];
+            let visible =
+                b.top < f64::from(clip.y + clip.h) && b.top + f64::from(height) > f64::from(clip.y);
+            let mut node = at;
+            let end = table.end(at);
+            while node < end {
+                if table.has(node, flag::FLOAT) {
+                    node = table.end(node);
+                    continue;
+                }
+                let local = table.flows.local_pos[node];
+                #[allow(clippy::cast_possible_truncation)]
+                // subtract document offset before casting bounded local positions
+                let y = if visible {
+                    (b.top + f64::from(local[1])) as f32
+                } else {
+                    local[1]
+                };
+                table.pos[node] = [table.pos[root][0] + local[0], y];
+                table.clip[node] = if visible {
+                    translated_clip(
+                        table.flows.local_clip[node],
+                        table.pos[root][0],
+                        b.top,
+                        clip,
+                    )
+                } else {
+                    Rect::default()
+                };
+                node += 1;
+            }
+        }
+    }
+}
+
+/// Finishes floats and retained units once after all logical pages are placed.
+pub(crate) fn finish_flows(table: &mut Table, prev: &Table, env: Env) {
+    finish(table, prev, env);
+    place_units(table);
+}
+
+fn finish(table: &mut Table, prev: &Table, env: Env) -> bool {
+    let used_prev = std::cell::Cell::new(false);
+    let full = Rect::new(0.0, 0.0, env.window.w, env.window.h);
+    for k in 0..table.floats.len() {
+        let (at, anchor) = (table.floats[k].node as usize, table.floats[k].anchor);
+        let own = Size::new(table.size[at][0], table.size[at][1]);
+        // a node in a later float has no position yet
+        let placed = |t: &Table, j: usize| {
+            !t.floats[k + 1..]
+                .iter()
+                .any(|g| (g.node as usize..t.end(g.node as usize)).contains(&j))
+        };
+        // a node of this frame is where this layout put it; one inside a
+        // later float is not placed yet, and the frame on screen knows
+        // where it was; a node of no frame there is nothing to anchor to
+        let lookup = |id: Id| {
+            let j = table.find(id)?;
+            if table.flows.containing(table, j).is_some()
+                && (!placed(table, j) || table.clip[j].is_empty())
+            {
+                return None;
+            }
+            if placed(table, j) {
+                let rect = table.rect(j);
+                let rect = if table.has(at, flag::PAINTED_BUTTON) {
+                    snap_rect(rect, env.scale)
+                } else {
+                    rect
+                };
+                return Some((rect, table.clip[j]));
+            }
+            used_prev.set(true);
+            let j = prev.find(id)?;
+            Some((prev.rect(j), prev.clip[j]))
+        };
+        // the clip and rect belong to the same presentation, including fallback.
+        let clip = match table.floats[k].clip_to {
+            Some(id) => lookup(id)
+                .filter(|(rect, _)| {
+                    table.floats[k]
+                        .painted_width
+                        .is_none_or(|width| (width - rect.w).abs() < 0.01)
+                })
+                .map(|(rect, clip)| rect.intersect(clip).intersect(full))
+                .filter(|clip| !clip.is_empty()),
+            None => Some(full),
+        };
+        let place = anchor_position(&anchor, own, env.window, |id| {
+            lookup(id).map(|(rect, _)| rect)
+        });
+        let (Some(p), Some(clip)) = (place, clip) else {
+            // the anchor's node is gone: the float is not shown this frame
+            table.pos[at] = [0.0, 0.0];
+            table.clip[at] = Rect::default();
+            if table.has(at, flag::PAINTED_BUTTON) {
+                table.hot[at].flags &= !flag::FOCUS;
+            }
+            position_tree(table, at, env.scale);
+            continue;
+        };
+        // keep the far edges in the window when the float fits, then the
+        // near edges in regardless
+        if table.has(at, flag::PAINTED_BUTTON) {
+            table.pos[at] = [p.x, p.y];
+            let button = snap_rect(table.rect(at), env.scale);
+            let clip = snap_rect(clip, env.scale);
+            if button.is_empty() || button.intersect(clip) != button {
+                table.hot[at].flags &= !flag::FOCUS;
+            }
+        } else {
+            let x = p.x.min(env.window.w - own.w).max(0.0);
+            let y = p.y.min(env.window.h - own.h).max(0.0);
+            table.pos[at] = [x, y];
+        }
+        table.clip[at] = if table.hot[at].flags & flag::CLIP != 0 {
+            clip.intersect(table.rect(at))
+        } else {
+            clip
+        };
+        position_tree(table, at, env.scale);
+    }
+    for r in &mut table.cached {
+        r.exact = table.pos[r.start as usize];
+    }
+    snap(table, env.scale);
+    let spans = std::mem::take(&mut table.spans);
+    keep_hashes(table, &spans, env.scale);
+    table.spans = spans;
+    used_prev.get()
+}
+
+/// Fills in each unit's origin and clip from the laid out nodes: a
+/// scroll container's chunk origin moves with its offset, so scrolling
+/// changes a slot and rebuilds nothing.
+fn place_units(t: &mut Table) {
+    for u in 0..t.units.len() {
+        let root = t.units[u].root as usize;
+        let mut origin = t.pos[root];
+        if let Some(s) = t.scroll_of(root) {
+            origin[t.style(root).direction.axis()] -= s.offset;
+        }
+        t.units[u].origin = Point::new(origin[0], origin[1]);
+        t.units[u].clip = t.clip[root];
+    }
+}

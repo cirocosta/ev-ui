@@ -1,0 +1,108 @@
+//! Presenters: what turns a [`Frame`] into pixels for a window.
+//!
+//! A [`Driver`](crate::Driver) hands each finished frame to a
+//! [`Presenter`]. [`NullPresenter`] validates and counts (tests, headless
+//! perf cases). `MetalPresenter` (macOS) draws into the window's layer, or
+//! into an offscreen texture for screenshots and perf cases.
+//!
+//! Contract: `present` runs on the UI thread inside the frame callback and
+//! never waits for the GPU, except for a `FrameKind::Resize` frame, which
+//! must be presented inside the resize transaction. The optional methods
+//! report what a platform presenter knows; the defaults say "unknown".
+
+use std::time::Duration;
+
+use ev_draw::color::Palette;
+use ev_draw::frame::Frame;
+#[cfg(feature = "perf")]
+use ev_draw::render::RenderTiming;
+use ev_draw::render::{NullRenderer, RenderStats, Renderer};
+use ev_host::{FrameTime, Time, Window};
+
+/// A frame's pixels, read back from the GPU.
+pub struct Capture {
+    /// Width in device pixels.
+    pub width: u32,
+    /// Height in device pixels.
+    pub height: u32,
+    /// `width * height` pixels, `BGRA` order, rows top to bottom.
+    pub bgra: Vec<u8>,
+}
+
+/// Draws frames for a window.
+pub trait Presenter {
+    /// Draws one frame for a window. `time.kind` says how to present: a
+    /// `Resize` frame must be presented inside the resize transaction.
+    fn present(
+        &mut self,
+        frame: &Frame,
+        palette: &Palette,
+        window: &mut dyn Window,
+        time: &FrameTime,
+    ) -> RenderStats;
+
+    /// Draws one frame and reports render stages when the backend can time them.
+    #[cfg(feature = "perf")]
+    fn present_measured(
+        &mut self,
+        frame: &Frame,
+        palette: &Palette,
+        window: &mut dyn Window,
+        time: &FrameTime,
+    ) -> (RenderStats, Option<RenderTiming>) {
+        (self.present(frame, palette, window, time), None)
+    }
+
+    /// The serial of the frame the last `present` submitted, counting
+    /// from 1; zero when the presenter does not track frames.
+    fn serial(&self) -> u64 {
+        0
+    }
+
+    /// When frame `serial` reached the screen, once it did and if the
+    /// presenter tracks presentation.
+    fn presented_at(&self, _serial: u64) -> Option<Time> {
+        None
+    }
+
+    /// Opt in only if pointer events and display feedback use one clock
+    /// and the event-time scene can be identified. No default path change.
+    fn has_pointer_scene(&self) -> bool {
+        false
+    }
+
+    /// The serial actually displayed at this event time, or unknown.
+    fn pointer_scene_at(&self, _time: Time) -> Option<u64> {
+        None
+    }
+
+    /// The GPU time of the newest completed frame, if known.
+    fn gpu_time(&self) -> Option<Duration> {
+        None
+    }
+
+    /// Renders `frame` again into an offscreen target of the window's
+    /// size and reads the pixels back; waits for the GPU. `None` when the
+    /// presenter cannot.
+    fn capture(&mut self, _frame: &Frame, _palette: &Palette) -> Option<Capture> {
+        None
+    }
+
+    /// Called after on-screen drawing and any capture have used the frame.
+    fn finish_frame(&mut self, _frame: &mut Frame) {}
+}
+
+/// Validates and counts, drawing nothing: for tests and headless cases.
+pub struct NullPresenter(pub NullRenderer);
+
+impl Presenter for NullPresenter {
+    fn present(
+        &mut self,
+        frame: &Frame,
+        palette: &Palette,
+        _window: &mut dyn Window,
+        _time: &FrameTime,
+    ) -> RenderStats {
+        self.0.render(frame, palette)
+    }
+}

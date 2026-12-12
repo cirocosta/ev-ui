@@ -1,0 +1,354 @@
+//! The input method: dead keys, composition with an inner selection,
+//! cancel, the accent menu, composition over a selection, and what the
+//! field tells the host.
+
+// tests build their fixtures with plain arithmetic and formatting
+#![allow(
+    clippy::format_collect,
+    clippy::cast_precision_loss,
+    clippy::similar_names
+)]
+
+use crate::common;
+
+use common::events::{cancel_compose, commit_replacing, compose, pointer_down_n, pointer_up_n};
+use common::field::*;
+use ev_host::Key;
+
+fn field(text: &str, anchor: usize, head: usize) -> Field {
+    let mut f = Field::new();
+    f.focus();
+    f.set(text, anchor, head);
+    f
+}
+
+#[test]
+fn a_dead_key_marks_an_accent_and_the_next_key_commits_the_letter() {
+    let mut f = field("caf", 3, 3);
+    // the dead key: an acute accent is marked
+    f.send(compose("\u{b4}", (1, 1), None));
+    assert_eq!(f.text(), "caf\u{b4}");
+    assert_eq!(f.state.borrow().composition(), Some((3, 5)));
+    assert_eq!(
+        f.selection(),
+        (5, 5),
+        "the caret is at the end of the marked text"
+    );
+    // then 'e': the input method commits the accented letter
+    f.send(common::events::text_commit("\u{e9}"));
+    assert_eq!(f.text(), "caf\u{e9}");
+    assert_eq!(f.state.borrow().composition(), None);
+    assert_eq!(f.selection(), (5, 5));
+}
+
+#[test]
+fn a_multi_step_composition_with_inner_selection_commits_as_one_step() {
+    let mut f = field("ab", 2, 2);
+    f.type_text("c");
+    let steps = f.state.borrow().undo_steps();
+    f.send(compose("k", (1, 1), None));
+    f.send(compose("\u{304b}", (1, 1), None));
+    f.send(compose("\u{304b}\u{3093}", (2, 2), None));
+    f.send(compose("\u{304b}\u{3093}\u{3058}", (3, 3), None));
+    assert_eq!(f.text(), "abc\u{304b}\u{3093}\u{3058}");
+    assert_eq!(f.state.borrow().composition(), Some((3, 12)));
+    // the conversion candidate list selects the last two characters of
+    // the marked text: offsets are UTF-16 units inside it
+    f.send(compose("\u{304b}\u{3093}\u{3058}", (1, 3), None));
+    assert_eq!(f.selection(), (6, 12));
+    f.send(compose("\u{5b57}\u{5e55}", (0, 2), None));
+    assert_eq!(f.text(), "abc\u{5b57}\u{5e55}");
+    assert_eq!(f.selection(), (3, 9));
+    f.send(common::events::text_commit("\u{5b57}\u{5e55}"));
+    assert_eq!(f.text(), "abc\u{5b57}\u{5e55}");
+    assert_eq!(f.selection(), (9, 9));
+    assert_eq!(f.state.borrow().composition(), None);
+    // typing before it joined one step, the composition is one more
+    assert_eq!(f.state.borrow().undo_steps(), steps + 1);
+    f.shortcut('z', META);
+    assert_eq!(f.text(), "abc");
+    assert_eq!(f.selection(), (3, 3));
+}
+
+#[test]
+fn cancel_removes_the_marked_text() {
+    let mut f = field("ab", 1, 1);
+    f.send(compose("xyz", (3, 3), None));
+    assert_eq!(f.text(), "axyzb");
+    f.send(cancel_compose());
+    assert_eq!(f.text(), "ab");
+    assert_eq!(f.selection(), (1, 1));
+    assert_eq!(f.state.borrow().composition(), None);
+    // cancel with nothing marked does nothing
+    f.send(cancel_compose());
+    assert_eq!(f.text(), "ab");
+}
+
+#[test]
+fn composing_over_a_selection_replaces_it() {
+    let mut f = field("abcdef", 4, 1);
+    f.send(compose("\u{3084}", (1, 1), None));
+    assert_eq!(f.text(), "a\u{3084}ef");
+    assert_eq!(f.state.borrow().composition(), Some((1, 4)));
+    f.send(common::events::text_commit("\u{3084}"));
+    assert_eq!(f.text(), "a\u{3084}ef");
+    // one step restores what the composition replaced
+    f.shortcut('z', META);
+    assert_eq!(f.text(), "abcdef");
+    assert_eq!(f.selection(), (4, 1));
+    f.shortcut('z', META | SHIFT);
+    assert_eq!(f.text(), "a\u{3084}ef");
+}
+
+#[test]
+fn undo_during_preedit_restores_the_original_selection_and_ends_the_native_mark() {
+    let mut f = field("", 0, 0);
+    f.type_text("a");
+    f.key_with(Key::Left, SHIFT);
+    f.send(compose("界", (1, 1), None));
+    assert_eq!(f.state.borrow().composition(), Some((0, 3)));
+    let composition_ends = |f: &Field| {
+        f.rig
+            .script
+            .window(f.rig.window)
+            .expect("window")
+            .composition_ends()
+    };
+    let before = composition_ends(&f);
+
+    f.shortcut('z', META);
+    assert_eq!(f.text(), "a");
+    assert_eq!(f.selection(), (1, 0));
+    assert_eq!(f.state.borrow().composition(), None);
+    assert_eq!(composition_ends(&f), before + 1);
+    assert!(f.text_input().is_some());
+
+    f.shortcut('z', META | SHIFT);
+    assert_eq!(f.text(), "界");
+    assert_eq!(f.selection(), (3, 3));
+    assert_eq!(f.state.borrow().composition(), None);
+    assert_eq!(composition_ends(&f), before + 1);
+
+    f.shortcut('z', META);
+    f.send(compose("字", (1, 1), None));
+    f.shortcut('z', META | SHIFT);
+    assert_eq!(
+        f.text(),
+        "字",
+        "the new composition replaces the redo branch"
+    );
+    assert_eq!(f.state.borrow().composition(), None);
+    assert_eq!(composition_ends(&f), before + 2);
+}
+
+#[test]
+fn oversized_ime_input_preserves_the_text_it_would_replace() {
+    let oversized = "日本語";
+    for (preedit, event) in [
+        (false, compose(oversized, (0, 3), None)),
+        (true, compose(oversized, (0, 3), None)),
+        (true, common::events::text_commit(oversized)),
+        (true, commit_replacing(oversized, (1, 2))),
+    ] {
+        let mut f = Field::new();
+        *f.state.borrow_mut() = ev_ui::TextFieldState::bounded(8);
+        f.focus();
+        f.set("abcdef", 4, 1);
+        if preedit {
+            f.send(compose("界", (1, 1), None));
+            assert_eq!(f.text(), "a界ef");
+        }
+        let composition_ends = |f: &Field| {
+            f.rig
+                .script
+                .window(f.rig.window)
+                .expect("window")
+                .composition_ends()
+        };
+        let before = composition_ends(&f);
+
+        f.send(event);
+
+        assert_eq!(f.text(), "abcdef");
+        assert!(f.state.borrow_mut().take_limit_hit());
+        assert_eq!(f.selection(), (4, 1));
+        assert_eq!(f.state.borrow().composition(), None);
+        assert_eq!(f.state.borrow().undo_steps(), 0);
+        assert_eq!(composition_ends(&f), before + 1);
+        let input = f.text_input().expect("the field still owns input");
+        assert_eq!(input.text, "abcdef");
+        assert_eq!(input.selection, (4, 1));
+    }
+}
+
+#[test]
+fn cancel_after_a_selection_keeps_it_deleted() {
+    let mut f = field("abcdef", 1, 4);
+    f.send(compose("x", (1, 1), None));
+    f.send(cancel_compose());
+    assert_eq!(f.text(), "aef");
+    assert_eq!(f.selection(), (1, 1));
+    f.shortcut('z', META);
+    assert_eq!(f.text(), "abcdef", "the loss is one step of the history");
+}
+
+#[test]
+fn the_accent_menu_replaces_the_letter_it_follows() {
+    let mut f = field("", 0, 0);
+    f.type_text("e");
+    // the field told the host its text is "e": the menu replaces (0, 1)
+    assert_eq!(f.text_input().map(|t| t.text), Some("e".to_owned()));
+    f.send(commit_replacing("\u{e8}", (0, 1)));
+    assert_eq!(f.text(), "\u{e8}");
+    assert_eq!(f.selection(), (2, 2));
+    // after astral text: UTF-16 offsets, not bytes
+    f.set("\u{1f600}e", 5, 5);
+    assert_eq!(f.text_input().map(|t| t.selection), Some((3, 3)));
+    f.send(commit_replacing("\u{e9}", (2, 3)));
+    assert_eq!(f.text(), "\u{1f600}\u{e9}");
+    assert_eq!(f.selection(), (6, 6));
+}
+
+#[test]
+fn a_composition_can_name_the_range_it_replaces() {
+    let mut f = field("abc", 3, 3);
+    f.send(compose("X", (1, 1), Some((1, 3))));
+    assert_eq!(f.text(), "aX");
+    assert_eq!(f.state.borrow().composition(), Some((1, 2)));
+    // and again, over exactly the marked range, keeps one composition
+    f.send(compose("YZ", (2, 2), Some((1, 2))));
+    assert_eq!(f.text(), "aYZ");
+    f.send(common::events::text_commit("YZ"));
+    f.shortcut('z', META);
+    assert_eq!(f.text(), "abc");
+}
+
+#[test]
+fn a_commit_without_a_composition_inserts_at_the_selection() {
+    let mut f = field("hello", 1, 3);
+    f.type_text("ipp");
+    assert_eq!(f.text(), "hipplo");
+    assert_eq!(f.selection(), (4, 4));
+}
+
+#[test]
+fn an_empty_composition_is_a_cancel() {
+    let mut f = field("ab", 1, 1);
+    f.send(compose("x", (1, 1), None));
+    f.send(compose("", (0, 0), None));
+    assert_eq!(f.text(), "ab");
+    assert_eq!(f.state.borrow().composition(), None);
+}
+
+#[test]
+fn losing_focus_keeps_the_marked_text() {
+    let mut f = Field::with(style(), 1.0, true);
+    f.focus();
+    f.send(compose("xy", (2, 2), None));
+    assert_eq!(f.state.borrow().composition(), Some((0, 2)));
+    // a click on the button below the field
+    f.send(pointer_down_n(20.0, 30.0, 1));
+    f.send(pointer_up_n(20.0, 30.0, 1));
+    assert!(!f.response().focused);
+    assert_eq!(f.text(), "xy");
+    assert_eq!(f.state.borrow().composition(), None);
+}
+
+#[test]
+fn the_host_is_told_the_caret_rectangle_and_utf16_offsets() {
+    // 'a', an emoji (two UTF-16 units, 12 px wide), 'b'
+    let mut f = field("a\u{1f600}b", 5, 5);
+    let input = f.text_input().expect("a focused field describes itself");
+    assert_eq!(input.text, "a\u{1f600}b");
+    assert_eq!(input.selection, (3, 3));
+    assert!(
+        (input.rect.x - (PAD + CHAR + 2.0 * CHAR)).abs() < 1e-3,
+        "{:?}",
+        input.rect
+    );
+    assert!((input.rect.y - PAD).abs() < 1e-3);
+    assert!((input.rect.height - LINE).abs() < 1e-3);
+    // a backwards selection of the emoji: head before anchor
+    f.set("a\u{1f600}b", 5, 1);
+    let input = f.text_input().expect("described");
+    assert_eq!(input.selection, (3, 1));
+    // the rectangle is the selection's start
+    assert!((input.rect.x - (PAD + CHAR)).abs() < 1e-3);
+}
+
+#[test]
+fn the_rectangle_follows_lines_and_scrolling() {
+    let text: String = (0..20).map(|i| format!("line {i}\n")).collect();
+    let mut f = field(&text, 0, 0);
+    f.key_with(Key::Down, META);
+    let input = f.text_input().expect("described");
+    let scroll = f.state.borrow().scroll_offset();
+    assert!(scroll > 0.0);
+    // the caret is on the last line, which is the field's last visible one
+    assert!(
+        (input.rect.y - (PAD + 3.0 * LINE)).abs() < 1e-3,
+        "{:?}",
+        input.rect
+    );
+}
+
+#[test]
+fn a_long_text_is_described_by_a_window_around_the_selection() {
+    let text: String = (0..1000).map(|i| format!("l{i:04}\n")).collect();
+    assert_eq!(text.len(), 6000);
+    let f = field(&text, 3000, 3000);
+    let input = f.text_input().expect("described");
+    assert!(input.text.len() <= 4096, "{}", input.text.len());
+    assert!(input.text.len() >= 2048);
+    // the window and the offsets agree: the selection is the head's place
+    let window = text
+        .find(&input.text)
+        .expect("the window is a piece of the text");
+    let head: usize = input.text.encode_utf16().count().min(input.selection.1);
+    let byte = input
+        .text
+        .char_indices()
+        .nth(head)
+        .map_or(input.text.len(), |(i, _)| i);
+    assert_eq!(window + byte, 3000);
+    assert_eq!(input.selection.0, input.selection.1);
+}
+
+#[test]
+fn a_selection_inside_a_window_is_clamped_to_it() {
+    let text = "x".repeat(10_000);
+    let f = field(&text, 0, 10_000);
+    let input = f.text_input().expect("described");
+    assert!(input.text.len() <= 4096);
+    assert!(input.selection.0 <= input.text.len() && input.selection.1 <= input.text.len());
+}
+
+#[test]
+fn the_description_goes_when_focus_goes() {
+    let mut f = Field::with(style(), 1.0, true);
+    assert!(f.text_input().is_none(), "unfocused: nothing described");
+    f.focus();
+    assert!(f.text_input().is_some());
+    f.send(pointer_down_n(20.0, 30.0, 1));
+    f.send(pointer_up_n(20.0, 30.0, 1));
+    assert!(f.text_input().is_none(), "the host is told there is none");
+    // and it comes back with focus
+    f.focus();
+    assert!(f.text_input().is_some());
+}
+
+#[test]
+fn the_description_follows_edits_and_moves() {
+    let mut f = field("", 0, 0);
+    f.type_text("ab");
+    assert_eq!(
+        f.text_input().map(|t| (t.text, t.selection)),
+        Some(("ab".to_owned(), (2, 2)))
+    );
+    f.key(Key::Left);
+    assert_eq!(f.text_input().map(|t| t.selection), Some((1, 1)));
+    f.key_with(Key::Right, SHIFT);
+    f.key_with(Key::Left, SHIFT);
+    f.key_with(Key::Left, SHIFT);
+    assert_eq!(f.text_input().map(|t| t.selection), Some((1, 0)));
+}

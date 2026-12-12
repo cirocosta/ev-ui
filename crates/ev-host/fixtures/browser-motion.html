@@ -1,0 +1,8 @@
+<style>
+  .motion { display: grid; grid-template-columns: repeat(3, 1fr); gap: .75rem; margin-top: 2rem; }
+  .motion i { height: 3rem; border-radius: 1rem; background: royalblue;
+    animation: travel 1.2s ease-in-out infinite alternate; }
+  .motion i:nth-child(even) { background: mediumvioletred; animation-delay: -.6s; }
+  @keyframes travel { from { transform: translateY(0); } to { transform: translateY(1.5rem) rotate(12deg); } }
+</style>
+<div class="motion" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></div>

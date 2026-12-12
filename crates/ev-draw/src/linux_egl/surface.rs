@@ -1,0 +1,81 @@
+//! One coherent, atomically published drawable configuration. The window
+//! owner writes; the render worker can reject superseded packets without
+//! consulting the UI or taking a lock.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const BITS: u32 = 13;
+const MASK: u64 = (1 << BITS) - 1;
+const SHIFT: u32 = BITS * 2;
+const MAX_EPOCH: u64 = u64::MAX >> SHIFT;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Configure(u64);
+
+impl Configure {
+    pub(super) fn pixels(self) -> Option<(i32, i32)> {
+        let w = ((self.0 >> BITS) & MASK) as i32;
+        let h = (self.0 & MASK) as i32;
+        (w != 0 && h != 0).then_some((w, h))
+    }
+
+    fn pack(epoch: u64, size: Option<(i32, i32)>) -> Option<Self> {
+        #[allow(clippy::cast_sign_loss)] // the size guard accepts only positive dimensions
+        let dims = match size {
+            Some((w, h)) if (1..=4096).contains(&w) && (1..=4096).contains(&h) => {
+                ((w as u64) << BITS) | h as u64
+            }
+            None => 0,
+            _ => return None,
+        };
+        (epoch <= MAX_EPOCH).then_some(Self((epoch << SHIFT) | dims))
+    }
+}
+
+pub(super) struct Surface(AtomicU64);
+
+impl Surface {
+    pub(super) fn new(size: (i32, i32)) -> Result<Self, String> {
+        let config = Configure::pack(1, Some(size)).ok_or("drawable exceeds 4096 pixels")?;
+        Ok(Self(AtomicU64::new(config.0)))
+    }
+
+    pub(super) fn current(&self) -> Configure {
+        Configure(self.0.load(Ordering::Acquire))
+    }
+
+    /// Only the native event owner may publish. Duplicate native events
+    /// for one geometry do not supersede accepted work.
+    #[cfg(feature = "linux-preview")]
+    pub(super) fn publish(&self, size: Option<(i32, i32)>) -> Result<bool, String> {
+        let previous = self.current();
+        if previous.pixels() == size {
+            return Ok(false);
+        }
+        let next = Configure::pack((previous.0 >> SHIFT) + 1, size)
+            .ok_or("unsupported drawable size or exhausted epoch")?;
+        self.0.store(next.0, Ordering::Release);
+        Ok(true)
+    }
+}
+
+#[cfg(all(test, feature = "linux-preview"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moves_back_to_the_same_pixels_without_reviving_old_packets() {
+        let state = Surface::new((1200, 800)).unwrap();
+        let oldest = state.current();
+        assert!(!state.publish(Some((1200, 800))).unwrap());
+        assert_eq!(oldest, state.current());
+        assert!(state.publish(Some((900, 600))).unwrap());
+        assert_eq!(state.current().pixels(), Some((900, 600)));
+        assert!(state.publish(None).unwrap());
+        assert_eq!(state.current().pixels(), None);
+        assert!(state.publish(Some((1200, 800))).unwrap());
+        assert_ne!(oldest, state.current());
+        assert_eq!(state.current().pixels(), oldest.pixels());
+        assert!(state.publish(Some((4097, 200))).is_err());
+    }
+}

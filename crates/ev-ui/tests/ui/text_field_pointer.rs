@@ -1,0 +1,217 @@
+//! The pointer in a text field: clicks, shift-click, double and triple
+//! click, drags, drags past the edge, and the cursor.
+
+// tests build their fixtures with plain arithmetic and formatting
+#![allow(
+    clippy::format_collect,
+    clippy::cast_precision_loss,
+    clippy::similar_names
+)]
+
+use crate::common;
+
+use common::events::{pointer_down_n, pointer_move, pointer_up_n, pointer_with};
+use common::field::*;
+use ev_host::{Cursor, Modifiers, PointerKind};
+
+fn field(text: &str) -> Field {
+    let mut f = Field::new();
+    f.focus();
+    f.set(text, 0, 0);
+    f
+}
+
+fn long() -> String {
+    "aaaa ".repeat(20)
+}
+
+#[test]
+fn a_click_places_the_caret_at_the_nearest_boundary() {
+    let mut f = field("hello world");
+    // the left half of the fourth character is before it, the right half after
+    f.click_at(Field::x_of(3) + 1.0, Field::y_of(0));
+    assert_eq!(f.selection(), (3, 3));
+    f.click_at(Field::x_of(3) + 4.0, Field::y_of(0));
+    assert_eq!(f.selection(), (4, 4));
+    // past the end of the line: the end
+    f.click_at(250.0, Field::y_of(0));
+    assert_eq!(f.selection(), (11, 11));
+    // the caret is drawn there, 1.5 px wide
+    let caret = f.drawn.borrow().caret.clone();
+    assert_eq!(caret.len(), 1);
+    assert!((caret[0][0] - Field::x_of(11)).abs() < 1.0);
+    assert!(
+        (caret[0][2] - 2.0).abs() < 1e-3,
+        "1.5 px at scale 1 snaps to 2"
+    );
+}
+
+#[test]
+fn a_click_at_a_soft_wrap_keeps_the_side_it_was_on() {
+    // a word wider than the line breaks inside: 48 characters fit
+    let text = "a".repeat(100);
+    let mut f = field(&text);
+    // past the end of the first visual line: the wrap point, upstream
+    f.click_at(299.0, Field::y_of(0));
+    assert_eq!(f.selection(), (48, 48));
+    let up = f.drawn.borrow().caret[0];
+    assert!((up[1] - PAD).abs() < 1e-3, "the caret is on the first line");
+    assert!(up[0] > 280.0, "at the end of it");
+    // the start of the second line: the same index, downstream
+    f.click_at(Field::x_of(0) + 1.0, Field::y_of(1));
+    assert_eq!(f.selection(), (48, 48));
+    let down = f.drawn.borrow().caret[0];
+    assert!(
+        (down[1] - (PAD + LINE)).abs() < 1e-3,
+        "the caret is on the second line"
+    );
+}
+
+#[test]
+fn shift_click_extends_from_the_anchor() {
+    let mut f = field("hello world");
+    f.click_at(Field::x_of(2) + 1.0, Field::y_of(0));
+    f.press_at(Field::x_of(8) + 1.0, Field::y_of(0), 1, SHIFT);
+    assert_eq!(f.selection(), (2, 8));
+    f.press_at(Field::x_of(0) + 1.0, Field::y_of(0), 1, SHIFT);
+    assert_eq!(
+        f.selection(),
+        (2, 0),
+        "the anchor stays when the head crosses it"
+    );
+}
+
+#[test]
+fn double_click_selects_a_word_and_dragging_extends_by_words() {
+    let mut f = field("hello big world");
+    let at = (Field::x_of(7), Field::y_of(0));
+    f.send(pointer_down_n(at.0, at.1, 2));
+    assert_eq!(f.selection(), (6, 9), "the word under the pointer");
+    // drag into the next word: both words, up to its end
+    f.send(pointer_move(Field::x_of(11), Field::y_of(0)));
+    assert_eq!(f.selection(), (6, 15));
+    // and back before the word: down to its start, the origin word kept
+    f.send(pointer_move(Field::x_of(1), Field::y_of(0)));
+    assert_eq!(f.selection(), (9, 0));
+    f.send(pointer_up_n(Field::x_of(1), Field::y_of(0), 2));
+    assert_eq!(f.selection(), (9, 0));
+}
+
+#[test]
+fn triple_click_selects_a_paragraph_and_dragging_extends_by_paragraphs() {
+    let mut f = field("one two\nthree four\nfive");
+    f.send(pointer_down_n(Field::x_of(2), Field::y_of(1), 3));
+    assert_eq!(f.selection(), (8, 19), "the paragraph with its newline");
+    f.send(pointer_move(Field::x_of(2), Field::y_of(2)));
+    assert_eq!(f.selection(), (8, 23));
+    f.send(pointer_move(Field::x_of(2), Field::y_of(0)));
+    assert_eq!(f.selection(), (19, 0));
+    f.send(pointer_up_n(Field::x_of(2), Field::y_of(0), 3));
+    // the fourth click starts over with a caret
+    f.send(pointer_down_n(Field::x_of(2), Field::y_of(0), 4));
+    assert_eq!(f.selection(), (2, 2));
+}
+
+#[test]
+fn dragging_selects_across_wrapped_lines() {
+    let text = long();
+    let mut f = field(&text);
+    f.send(pointer_down_n(Field::x_of(2) + 1.0, Field::y_of(0), 1));
+    f.send(pointer_move(Field::x_of(10) + 1.0, Field::y_of(1)));
+    assert_eq!(f.selection(), (2, 55));
+    let rects = f.drawn.borrow().selection.clone();
+    assert_eq!(rects.len(), 2, "one rectangle per visual line");
+    // the first runs from character 2 to the end of its line, the second
+    // from the start of the next to character 10
+    assert!((rects[0][0] - Field::x_of(2)).abs() < 1e-3);
+    assert!((rects[0][1] - PAD).abs() < 1e-3);
+    assert!((rects[1][0] - PAD).abs() < 1e-3);
+    assert!((rects[1][1] - (PAD + LINE)).abs() < 1e-3);
+    assert!((rects[1][2] - 10.0 * CHAR).abs() < 1e-3);
+    f.send(pointer_up_n(Field::x_of(10) + 1.0, Field::y_of(1), 1));
+    // after the release, moving does nothing
+    f.send(pointer_move(Field::x_of(20), Field::y_of(1)));
+    assert_eq!(f.selection(), (2, 55));
+}
+
+#[test]
+fn dragging_past_the_bottom_edge_scrolls_while_held() {
+    let text: String = (0..20).map(|i| format!("line {i}\n")).collect();
+    let mut f = field(&text);
+    // the field shows four lines
+    assert!((f.rect().h - (4.0 * LINE + 2.0 * PAD)).abs() < 1e-3);
+    f.send(pointer_down_n(Field::x_of(2), Field::y_of(0), 1));
+    let before = f.state.borrow().scroll_offset();
+    f.rig.send(pointer_move(Field::x_of(2), 200.0));
+    // the first frame notices the pointer; the ones after it scroll
+    assert!(f.rig.frame());
+    let mut last = before;
+    let mut head = 0;
+    for _ in 0..6 {
+        assert!(f.rig.frame(), "the held pointer keeps asking for frames");
+        let now = f.state.borrow().scroll_offset();
+        assert!(now > last, "scrolled further: {last} -> {now}");
+        last = now;
+        let (_, h) = f.selection();
+        assert!(h >= head, "the head follows the scroll");
+        head = h;
+    }
+    assert!(head > 14, "the selection grew with the scroll");
+    // the release ends it
+    f.rig.send(pointer_up_n(Field::x_of(2), 200.0, 1));
+    f.rig.settle();
+    assert!(!f.rig.wants_frame());
+    let held = f.state.borrow().scroll_offset();
+    f.advance(std::time::Duration::from_millis(100));
+    assert_eq!(f.state.borrow().scroll_offset(), held);
+}
+
+#[test]
+fn dragging_past_the_top_edge_scrolls_up() {
+    let text: String = (0..20).map(|i| format!("line {i}\n")).collect();
+    let mut f = field(&text);
+    f.key_with(ev_host::Key::Down, META);
+    assert!(f.state.borrow().scroll_offset() > 0.0);
+    let start = f.state.borrow().scroll_offset();
+    f.send(pointer_down_n(Field::x_of(2), Field::y_of(3), 1));
+    f.rig.send(pointer_move(Field::x_of(2), -50.0));
+    for _ in 0..4 {
+        f.rig.frame();
+    }
+    assert!(f.state.borrow().scroll_offset() < start);
+}
+
+#[test]
+fn the_cursor_is_an_i_beam_over_the_field_only() {
+    let mut f = Field::with(style(), 1.0, true);
+    f.send(pointer_move(20.0, 10.0));
+    let cursor = |f: &Field| {
+        f.rig
+            .script
+            .window(f.rig.window)
+            .map(ev_host::ScriptWindow::cursor)
+    };
+    assert_eq!(cursor(&f), Some(Cursor::IBeam));
+    // over the button below it: the pointing hand
+    f.send(pointer_move(20.0, 22.0 + 10.0));
+    assert_ne!(cursor(&f), Some(Cursor::IBeam));
+    f.send(pointer_move(250.0, 200.0));
+    assert_eq!(cursor(&f), Some(Cursor::Arrow));
+}
+
+#[test]
+fn a_secondary_press_does_not_move_the_caret() {
+    let mut f = field("hello");
+    f.send(pointer_with(
+        PointerKind::Down,
+        Field::x_of(2),
+        Field::y_of(0),
+        1,
+        Modifiers::NONE,
+    ));
+    f.send(pointer_up_n(Field::x_of(2), Field::y_of(0), 1));
+    assert_eq!(f.selection(), (2, 2));
+    f.send(common::events::right_down(Field::x_of(4), Field::y_of(0)));
+    f.send(common::events::right_up(Field::x_of(4), Field::y_of(0)));
+    assert_eq!(f.selection(), (2, 2));
+}

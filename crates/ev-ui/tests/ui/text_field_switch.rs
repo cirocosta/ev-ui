@@ -1,0 +1,202 @@
+//! Focus moving while the input method composes: between two text fields,
+//! to a node that takes no text, and between two nodes that describe
+//! identical text input. The policy is to commit, as `AppKit` does when a
+//! field loses focus: the old owner keeps the marked text as typed, the
+//! host is told to end its composition, and the new owner starts clean.
+
+use crate::common;
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use common::Rig;
+use common::events::{cancel_compose, compose, key_down, pointer_down, pointer_up, text_commit};
+use common::field::{BUTTON, single_style};
+use ev_host::{Event, Host, Key, TextInput};
+use ev_ui::{Id, Role, Sizing, Style, TextFieldState, Ui};
+
+#[test]
+fn quit_wake_observes_queued_text_before_checking_receipt() {
+    let mut fixture = two();
+    fixture.click_a();
+    fixture.rig.send(text_commit("last edit"));
+    assert_eq!(
+        Two::text(&fixture.a),
+        "",
+        "no frame has applied the commit yet"
+    );
+    let field = fixture.a.clone();
+    let app = fixture.rig.app();
+    app.drain_before_wake = true;
+    app.on_wake = Some(Box::new(move || assert_eq!(Two::text(&field), "last edit")));
+    fixture.rig.script.host().waker().wake();
+    assert!(fixture.rig.script.wake_pending());
+}
+
+const A: Id = Id::new("a");
+const B: Id = Id::new("b");
+
+struct Two {
+    rig: Rig,
+    a: Rc<RefCell<TextFieldState>>,
+    b: Rc<RefCell<TextFieldState>>,
+}
+
+/// Two single-line fields one above the other, and a button below them.
+fn two() -> Two {
+    let a = Rc::new(RefCell::new(TextFieldState::new()));
+    let b = Rc::new(RefCell::new(TextFieldState::new()));
+    let (sa, sb) = (a.clone(), b.clone());
+    let style = single_style();
+    let rig = Rig::new(300.0, 400.0, 1.0, move |ui: &mut Ui| {
+        ui.text_field(A, &mut sa.borrow_mut(), "a", &style);
+        ui.text_field(B, &mut sb.borrow_mut(), "b", &style);
+        let size = Style::row().size(Sizing::Fixed(80.0), Sizing::Fixed(30.0));
+        ui.clickable(BUTTON, Role::Button, "go", &size, |_, _| {});
+    });
+    Two { rig, a, b }
+}
+
+impl Two {
+    fn send(&mut self, event: Event) {
+        self.rig.send(event);
+        self.rig.settle();
+    }
+
+    fn click(&mut self, x: f32, y: f32) {
+        self.send(pointer_down(x, y));
+        self.send(pointer_up(x, y));
+    }
+
+    fn click_a(&mut self) {
+        self.click(5.0, 5.0);
+    }
+
+    fn click_b(&mut self) {
+        self.click(5.0, 30.0);
+    }
+
+    fn click_button(&mut self) {
+        self.click(5.0, 55.0);
+    }
+
+    fn ends(&self) -> u32 {
+        let w = self.rig.script.window(self.rig.window);
+        w.map_or(0, ev_host::ScriptWindow::composition_ends)
+    }
+
+    fn input(&self) -> Option<TextInput> {
+        let w = self.rig.script.window(self.rig.window);
+        w.and_then(|w| w.text_input().cloned())
+    }
+
+    fn text(field: &Rc<RefCell<TextFieldState>>) -> String {
+        field.borrow().text().to_owned()
+    }
+
+    /// Focuses A and composes `\u{304b}` in it.
+    fn compose_in_a(&mut self) {
+        self.click_a();
+        self.send(compose("\u{304b}", (1, 1), None));
+        assert_eq!(Self::text(&self.a), "\u{304b}");
+        assert!(self.a.borrow().composition().is_some());
+        assert_eq!(self.ends(), 0);
+    }
+
+    /// What must hold after the composition in A ended by a focus move to
+    /// `b` (a field that holds focus now, or `None` for none).
+    fn check_committed(&mut self, b_focused: bool) {
+        assert_eq!(Self::text(&self.a), "\u{304b}", "A keeps the composed text");
+        assert_eq!(self.a.borrow().composition(), None, "A committed it");
+        assert_eq!(Self::text(&self.b), "", "B is empty");
+        assert_eq!(self.b.borrow().composition(), None);
+        assert_eq!(self.ends(), 1, "the host saw one end of composition");
+        assert_eq!(self.input().is_some(), b_focused);
+        // the input method's later text goes to the new owner only
+        if b_focused {
+            self.send(text_commit("x"));
+            assert_eq!(Self::text(&self.b), "x");
+            assert_eq!(Self::text(&self.a), "\u{304b}");
+            self.send(compose("y", (1, 1), None));
+            assert_eq!(Self::text(&self.b), "xy");
+            assert_eq!(Self::text(&self.a), "\u{304b}");
+        }
+    }
+}
+
+#[test]
+fn a_click_on_another_field_commits_the_composition_and_ends_it_at_the_host() {
+    let mut t = two();
+    t.compose_in_a();
+    t.click_b();
+    t.check_committed(true);
+}
+
+#[test]
+fn tab_to_another_field_commits_the_composition_and_ends_it_at_the_host() {
+    let mut t = two();
+    t.compose_in_a();
+    t.send(key_down(Key::Tab));
+    t.check_committed(true);
+}
+
+#[test]
+fn focus_leaving_to_a_node_without_text_commits_and_turns_input_off() {
+    let mut t = two();
+    t.compose_in_a();
+    t.click_button();
+    t.check_committed(false);
+}
+
+#[test]
+fn escape_during_a_composition_still_cancels_it() {
+    let mut t = two();
+    t.compose_in_a();
+    t.send(cancel_compose());
+    assert_eq!(Two::text(&t.a), "");
+    assert_eq!(t.ends(), 0, "no focus move, nothing to end");
+}
+
+#[test]
+fn identical_text_input_in_two_nodes_still_updates_the_owner() {
+    let same = TextInput {
+        rect: ev_host::Rect {
+            x: 1.0,
+            y: 2.0,
+            width: 3.0,
+            height: 4.0,
+        },
+        text: "abc".into(),
+        selection: (1, 1),
+    };
+    let mut rig = Rig::new(400.0, 300.0, 1.0, move |ui: &mut Ui| {
+        for id in [A, B] {
+            let style = Style::row().size(Sizing::Fixed(100.0), Sizing::Fixed(20.0));
+            let r = ui.clickable(id, Role::TextField, "", &style, |_, _| {});
+            if r.focused {
+                ui.set_text_input(id, same.clone());
+            }
+        }
+    });
+    let counts = |rig: &Rig| {
+        let w = rig.script.window(rig.window).expect("window");
+        (w.text_input_updates(), w.composition_ends())
+    };
+    let before = counts(&rig);
+    rig.send(pointer_down(10.0, 10.0));
+    rig.send(pointer_up(10.0, 10.0));
+    rig.settle();
+    let first = counts(&rig);
+    assert_eq!(first.0, before.0 + 1, "A took the input method");
+    assert_eq!(first.1, before.1, "there was nobody to end");
+    rig.send(pointer_down(10.0, 30.0));
+    rig.send(pointer_up(10.0, 30.0));
+    rig.settle();
+    let second = counts(&rig);
+    assert_eq!(
+        second.0,
+        first.0 + 1,
+        "B took it, though the value is equal"
+    );
+    assert_eq!(second.1, first.1 + 1, "A's composition ended first");
+}

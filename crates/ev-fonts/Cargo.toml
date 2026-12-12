@@ -1,0 +1,12 @@
+[package]
+name = "ev-fonts"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "bundled typefaces (IBM Plex Sans and Mono) as bytes"
+
+[lib]
+doctest = false
+
+[lints]
+workspace = true

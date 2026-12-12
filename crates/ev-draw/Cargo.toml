@@ -1,0 +1,79 @@
+[package]
+name = "ev-draw"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "drawing: text, display chunks, frames, renderers"
+
+[lib]
+doctest = false
+
+[features]
+linux-preview = ["dep:glow", "dep:ev-fonts", "dep:rustybuzz", "dep:tiny-skia"]
+perf = ["dep:ev-gauge", "objc2-quartz-core/CABase"]
+
+[dependencies]
+ev-gauge = { workspace = true, optional = true }
+parking_lot = "0.12"
+rustc-hash = "2.1"
+unicode-segmentation.workspace = true
+
+[dev-dependencies]
+ev-gauge.workspace = true
+# the bundled faces the registration tests load
+ev-fonts = { path = "../ev-fonts" }
+
+[[example]]
+name = "perf_draw"
+required-features = ["perf"]
+
+[lints]
+workspace = true
+
+# the Metal renderer and the CoreText backend: only the objc2 types they
+# name, defaults off
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFArray", "CFAttributedString", "CFCGTypes", "CFData", "CFDictionary", "CFNumber", "CFString"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGImage"] }
+objc2-core-text = { version = "0.3.2", default-features = false, features = ["std", "CTFont", "CTFontDescriptor", "CTFontManager", "CTLine", "CTRun", "CTStringAttributes", "CTFontTraits", "objc2-core-graphics"] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSError",
+    "NSObject",
+    "NSRange",
+    "NSString",
+] }
+objc2-metal = { version = "0.3", default-features = false, features = [
+    "std",
+    "block2",
+    "objc2-core-foundation",
+    "MTLBuffer",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLDevice",
+    "MTLDrawable",
+    "MTLLibrary",
+    "MTLPixelFormat",
+    "MTLRenderCommandEncoder",
+    "MTLRenderPass",
+    "MTLRenderPipeline",
+    "MTLResource",
+    "MTLTexture",
+    "MTLTypes",
+] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = [
+    "std",
+    "objc2-core-foundation",
+    "objc2-metal",
+    "CALayer",
+    "CAMetalLayer",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ev-fonts = { path = "../ev-fonts", optional = true }
+rustybuzz = { version = "0.20", optional = true }
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"], optional = true }
+glow = { version = "0.16", optional = true }

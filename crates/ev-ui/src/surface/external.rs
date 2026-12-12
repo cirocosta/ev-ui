@@ -1,0 +1,198 @@
+//! Work hints for an externally positioned surface. They are not presentation.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use ev_draw::geom::{Rect, Scale};
+
+use super::{Prepare, RowList, Surface, SurfaceLayout};
+use crate::SpanViewport;
+
+static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Stamp {
+    instance: u64,
+    work: u64,
+    index: u64,
+    width: u32,
+    scale: u32,
+    atlas: u64,
+}
+
+pub(super) struct External {
+    instance: u64,
+    work: u64,
+    index: u64,
+    placed: Option<Stamp>,
+}
+
+impl External {
+    pub fn new() -> Self {
+        Self {
+            instance: NEXT_INSTANCE
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .expect("surface instance exhausted"),
+            work: 0,
+            index: 0,
+            placed: None,
+        }
+    }
+    pub fn invalidate_work(&mut self) {
+        self.work = self.work.checked_add(1).expect("surface work exhausted");
+        self.placed = None;
+    }
+    pub fn index_revision(&self) -> u64 {
+        self.index
+    }
+    pub fn index_changed(&mut self) {
+        self.index = self.index.checked_add(1).expect("surface index exhausted");
+    }
+}
+
+/// One completed work pass. Consumed by placement, never presentation itself.
+/// A second work pass, indexed mutation or ordinary layout invalidates it.
+pub struct SurfaceWork {
+    stamp: Stamp,
+}
+
+/// Work no longer matches this surface, atlas or final shaping geometry.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ExternalStale;
+
+/// A bounded prepare window chosen before final page resolution.
+/// No rectangle or paint/hit capability is exposed. Placement may expose
+/// different rows after prepares update the index's exact heights.
+pub struct SurfaceWorkArea {
+    pub(crate) width: f32,
+    pub(crate) scale: Scale,
+    pub(crate) height: f32,
+    pub(crate) offset: f64,
+    pub(crate) visible: bool,
+}
+
+impl SurfaceWorkArea {
+    /// Final pixel-snapped full shaping width, independent of clipping.
+    pub fn full_width(&self) -> f32 {
+        self.width
+    }
+    /// Scale used to choose the prepare window and its full width.
+    pub fn scale(&self) -> Scale {
+        self.scale
+    }
+    /// Estimated exposed height; not final presentation geometry.
+    pub fn view_height(&self) -> f32 {
+        self.height
+    }
+    /// Estimated content position at the prepare window's top.
+    pub fn content_offset(&self) -> f64 {
+        self.offset
+    }
+    /// Whether this work window intersects the page, before height updates.
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+}
+
+impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
+    fn external_stamp(&self) -> Stamp {
+        let (width, scale) = self.keys();
+        Stamp {
+            instance: self.external.instance,
+            work: self.external.work,
+            index: self.external.index,
+            width,
+            scale,
+            atlas: self.atlas_epoch(),
+        }
+    }
+
+    /// Absorbs and prepares once against a nonpresentable work window.
+    /// Read live `content_extent` after all surfaces finish work, then freeze
+    /// indexed mutations through final page resolution and placement.
+    pub fn work_external(&mut self, area: &SurfaceWorkArea, budget: Duration) -> SurfaceWork {
+        self.external.invalidate_work();
+        self.viewport = Rect::new(0.0, 0.0, area.width, area.height);
+        self.scale = area.scale;
+        self.epoch = self.atlas_epoch();
+        self.absorb();
+        self.set_external_offset(area.offset);
+        let scroll = self.settle();
+        if area.visible {
+            self.prepare_visible(scroll, budget);
+        } else {
+            self.view.cursor = None;
+            self.view.end = 0;
+        }
+        self.schedule(0);
+        self.plan_sweep();
+        self.sweep_step();
+        self.warm_dirty = false;
+        SurfaceWork {
+            stamp: self.external_stamp(),
+        }
+    }
+
+    /// Publishes final geometry only: no absorb, prepare or scheduling.
+    /// Stale work empties presentation; request a new frame on error.
+    #[allow(clippy::needless_pass_by_value)] // consuming work prevents placement replay
+    pub fn place_external(
+        &mut self,
+        work: SurfaceWork,
+        span: SpanViewport,
+        scale: Scale,
+    ) -> Result<SurfaceLayout, ExternalStale> {
+        if work.stamp != self.external_stamp()
+            || span.full_width.to_bits() != work.stamp.width
+            || scale.0.to_bits() != work.stamp.scale
+        {
+            self.clear_external();
+            return Err(ExternalStale);
+        }
+        self.viewport = Rect::new(span.origin_x, span.clip.y, span.full_width, span.clip.h);
+        self.set_external_offset(span.content_offset);
+        let scroll = self.settle();
+        if span.clip.is_empty() {
+            self.collapse();
+        } else {
+            self.pick_view(scroll);
+            self.present_external();
+            self.shown_view = span.clip;
+        }
+        let (visible, _, unready) = self.survey();
+        let placeholders = self.shown.iter().filter(|row| row.held.is_none()).count();
+        #[allow(clippy::cast_possible_truncation)] // SurfaceLayout's floats are diagnostic
+        let layout = SurfaceLayout {
+            needs_frame: unready > 0,
+            content_height: self.content_extent() as f32,
+            scroll: scroll as f32,
+            rows_in_view: self.view.cursor.map_or(0..0, |c| c.index()..self.view.end),
+            visible_rows: visible,
+            placeholders: u32::try_from(placeholders).expect("visible row count"),
+        };
+        self.dirty = true; // normal layout must not reuse external geometry
+        self.last = layout.clone();
+        self.external.placed = Some(work.stamp);
+        self.pool.apply(&mut self.batch);
+        Ok(layout)
+    }
+
+    /// Checks the last successful placement, not an unconsumed work token.
+    /// On false, presentation is empty and the caller should request a frame.
+    /// A caller must also require its own successful placement THIS frame;
+    /// unsupported/no-area branches must never reuse old shown paint or hits.
+    pub fn external_current(&mut self) -> bool {
+        if self.external.placed == Some(self.external_stamp()) {
+            true
+        } else {
+            self.clear_external();
+            false
+        }
+    }
+
+    pub(crate) fn clear_external(&mut self) {
+        self.external.placed = None;
+        self.collapse();
+        self.pool.apply(&mut self.batch);
+    }
+}

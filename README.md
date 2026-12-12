@@ -1,0 +1,123 @@
+# ev-ui
+
+Build native Rust windows with declarative controls and custom drawing in
+the same frame. The driver retains layout and drawing work across frames.
+An idle window needs no redraw loop.
+
+The native window backend targets macOS with AppKit, CoreText and Metal.
+The scripted host runs without a display. Text layout currently assumes
+left-to-right text. The Linux renderer is experimental.
+
+## First window
+
+Use Rust 2024. From a new binary crate with read access to this repository,
+run the following command. Commit the resulting lockfile to keep the same
+toolkit revision on every machine.
+
+```sh
+cargo add ev-ui --git https://github.com/cirocosta/ev-ui.git
+```
+
+Put this in `src/main.rs` and run `cargo run --release` on macOS.
+
+```rust
+use ev_ui::{App, Context, EventCx, Id, Style, Ui, WindowConfig, host::Command};
+
+struct Toggle(bool);
+
+impl App for Toggle {
+    fn build(&mut self, ui: &mut Ui) {
+        let page = Style::column().grow().pad(16.0).fill(ui.theme().background);
+        ui.container(Id::new("page"), &page, |ui| {
+            let text = if self.0 { "On" } else { "Off" };
+            if ui.button(Id::new("switch"), text).clicked() {
+                self.0 = !self.0;
+                ui.request_frame();
+            }
+        });
+    }
+
+    fn command(&mut self, cx: &mut EventCx, command: Command) {
+        if command == Command::QuitRequested {
+            cx.host().quit();
+        }
+    }
+}
+
+fn main() {
+    let mut window = WindowConfig::default();
+    window.options.title = "Toggle".into();
+    window.run(|_| Toggle(false), Context::system_theme)
+}
+```
+
+The button has the same identity when its label changes. The click changes
+the application state after the label was chosen, so the application asks
+for one more frame. The driver coalesces requests.
+
+## Choose an interface
+
+| Task | Start here |
+| --- | --- |
+| Layout, input and focus | [App and Driver](crates/ev-ui/src/driver.rs), [Ui](crates/ev-ui/src/ui.rs) |
+| Editable text, selection and IME | [Text fields](crates/ev-ui/examples/field_demo.rs) |
+| Long lists with variable heights | [Surface](crates/ev-ui/src/surface/mod.rs) and the [gallery](crates/ev-ui/examples/gallery) |
+| Custom content | Reserve a rectangle with `Ui::reserve`, read it with `PaintCx::rect` and draw in `App::paint` using [ev_ui::draw](crates/ev-draw/src/lib.rs) |
+| Multiple windows, input and timers | [ev_ui::host](crates/ev-host/src/lib.rs) and [WindowConfig::open](crates/ev-ui/src/mac/mod.rs) |
+| Deterministic tests | [Script](crates/ev-host/src/script.rs), [NullPresenter](crates/ev-ui/src/present.rs) and the [test rig](crates/ev-ui/tests/ui/common/mod.rs) |
+| Bundled typefaces | [ev-fonts](crates/ev-fonts/src/lib.rs) supplies IBM Plex under the [SIL Open Font License](crates/ev-fonts/fonts/OFL.txt) |
+| Allocation and timing measurements | [ev-gauge](crates/ev-gauge/src/lib.rs) and the optional `perf` feature |
+
+The `draw` and `host` re-exports use the exact crates linked by the toolkit.
+If you depend directly on more than one crate, use the same Git URL and
+revision for every crate. The API is still evolving.
+
+## Window lifetime and frame cost
+
+Use `WindowConfig::run` on the main thread for a single window. For an
+existing host loop, call `WindowConfig::open` for each window and retain
+the returned driver. Route events by window id and timers by
+`Driver::frame_timer()`. Intercept `CloseRequested` in the outer handler.
+The single-window driver quits the process on an unhandled close. Flush
+pending input before checking for unsaved edits. When closing, cancel the
+timer, close the host window and drop its driver. Decide when to quit
+in the outer handler. Wakes
+are process-wide. Return true from `App::wake` only for a changed window.
+
+Build controls from one snapshot. Keep IDs stable across insertions and
+moves. Input uses the geometry of the previously committed frame. A
+producer can publish a new snapshot and call `Context::waker.wake()`.
+Use `Ui::request_frame_at` for a deadline and `Ui::request_frame` while
+animating. Keep blocking work off the UI thread.
+
+The default renderer uses two drawables and no frame lead. Each window
+has its own arena and preparation pool. For small windows, set
+`arena_block_instances` to `NonZeroU32::new(1 << 17).unwrap()` for 4 MiB
+blocks instead of the default 128 MiB. Size blocks for the largest single
+retained chunk. Set `prepare_threads` to a `NonZeroUsize` to budget workers
+across windows. Both settings apply only at startup.
+
+## Develop and measure
+
+The checkout pins Rust in `rust-toolchain.toml`. From the repository root:
+
+```sh
+cargo run --release -p ev-ui --example toggle
+cargo run --release -p ev-ui --example gallery
+make check
+make native
+make perf
+```
+
+`make check` runs formatting, strict Clippy, rustdoc and tests including
+steady-frame allocation checks. `make native` needs an unlocked macOS
+display. `make perf` measures headless CPU work and offscreen Metal work
+on macOS. Use a quiet machine and compare the same workload and build.
+For input-to-presentation latency, run the gallery with `-- --latency`
+on a visible display. Offscreen timing cannot measure presentation.
+
+For a local change across repositories, use Cargo's
+[patch configuration](https://doc.rust-lang.org/cargo/reference/overriding-dependencies.html#the-patch-section)
+in the consumer. Patch each directly used toolkit crate to its local
+`crates/<name>` path. Remove the patch and verify the Git revision in the
+lockfile before shipping.

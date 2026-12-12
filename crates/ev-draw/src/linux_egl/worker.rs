@@ -1,0 +1,600 @@
+//! Bounded frame handoff to the detached SDL/X11 OpenGL context.
+
+use std::sync::{Arc, mpsc};
+use std::thread::JoinHandle;
+
+use super::{
+    RetainedBlocks,
+    draw::RetainedGl,
+    sdl::{Sdl, SdlCursor, SdlSize, SdlStamped, SdlWake},
+    surface::{Configure, Surface},
+};
+use crate::arena::Arena;
+use crate::atlas::Atlas;
+use crate::color::Palette;
+use crate::frame::Frame;
+use crate::image::ImageStore;
+
+const SLOTS: usize = 2;
+
+#[derive(Default)]
+struct Packet {
+    frame: Frame,
+    palette: Palette,
+    serial: u64,
+    configure: Configure,
+    report: Option<Result<SubmissionReport, String>>,
+}
+
+/// GL completion and resource retirement, not display presentation.
+pub struct SubmissionReport {
+    pub serial: u64,
+    pub discarded: Option<DiscardCause>,
+    pub image_upload_pending: bool,
+    #[cfg(test)]
+    pixel_size: (i32, i32),
+    #[cfg(test)]
+    pixels: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DiscardCause {
+    Atlas,
+    Surface,
+}
+
+impl SubmissionReport {
+    fn for_packet(packet: &Packet) -> Self {
+        Self {
+            serial: packet.serial,
+            discarded: None,
+            image_upload_pending: false,
+            #[cfg(test)]
+            pixel_size: packet.configure.pixels().expect("admitted with a drawable"),
+            #[cfg(test)]
+            pixels: None,
+        }
+    }
+}
+
+/// Single producer and single exclusive rendering context. The two
+/// reusable packets are either free, queued, rendering, or returning.
+/// Only shutdown waits for the thread; no UI frame waits for GL.
+pub struct GraphicsWorker {
+    arena: Arena,
+    surface: Arc<Surface>,
+    tx: Option<mpsc::SyncSender<Box<Packet>>>,
+    rx: mpsc::Receiver<Box<Packet>>,
+    thread: Option<JoinHandle<()>>,
+    free: [Option<Box<Packet>>; SLOTS],
+    window: Sdl,
+}
+
+pub struct GraphicsConfig {
+    pub blocks: Arc<RetainedBlocks>,
+    pub arena: Arena,
+    pub atlas: Atlas,
+    pub pixel_size: (i32, i32),
+    pub images: ImageStore,
+}
+
+impl GraphicsWorker {
+    /// SDL owns the window and event pump on the calling thread; only
+    /// the detached GL context binds to the worker.
+    ///
+    /// # Safety
+    /// Call on the process's initial thread, before SDL video or Xlib use.
+    /// No outside code may touch the window or context while it is owned
+    /// here, or render to the same arena while this worker retires frames.
+    pub unsafe fn start_x11_with_title(
+        config: GraphicsConfig,
+        title: &std::ffi::CStr,
+        notify: impl Fn() + Send + 'static,
+    ) -> Result<Self, String> {
+        // SAFETY: inherited the fresh-process video contract from the caller.
+        unsafe {
+            Self::start(
+                config,
+                title,
+                notify,
+                #[cfg(test)]
+                || {},
+            )
+        }
+    }
+
+    unsafe fn start(
+        config: GraphicsConfig,
+        title: &std::ffi::CStr,
+        notify: impl Fn() + Send + 'static,
+        #[cfg(test)] before_draw: impl Fn() + Send + 'static,
+    ) -> Result<Self, String> {
+        let GraphicsConfig {
+            blocks,
+            arena,
+            atlas,
+            pixel_size,
+            images,
+        } = config;
+        let surface = Arc::new(Surface::new(pixel_size)?);
+        // SAFETY: the caller provides the native video contract; the checkout
+        // detaches and the thread joins before the owner can destroy it.
+        let (window, checkout) =
+            unsafe { Sdl::new_x11_checkout(pixel_size.0, pixel_size.1, title)? };
+        let published = surface.clone();
+        let graphics_arena = arena.clone();
+        let (tx, incoming) = mpsc::sync_channel::<Box<Packet>>(SLOTS);
+        let (outgoing, rx) = mpsc::sync_channel(SLOTS);
+        let (boot, checked) = mpsc::sync_channel(1);
+        let thread = std::thread::Builder::new()
+            .name("desk-linux-gl".to_owned())
+            .spawn(move || {
+                let mut renderer = match RetainedGl::new_x11_worker(
+                    checkout,
+                    blocks,
+                    graphics_arena,
+                    atlas,
+                    pixel_size.0,
+                    pixel_size.1,
+                ) {
+                    Ok(renderer) => renderer.with_images(images),
+                    Err(error) => {
+                        let _ = boot.send(Err(error));
+                        return;
+                    }
+                };
+                if boot.send(Ok(())).is_err() {
+                    return;
+                }
+                while let Ok(mut packet) = incoming.recv() {
+                    #[cfg(test)]
+                    before_draw();
+                    let result = draw(&mut renderer, &published, &packet);
+                    let failed = result.is_err();
+                    packet.report = Some(result);
+                    // Only two packets exist; there is room to return this one.
+                    if outgoing.try_send(packet).is_err() {
+                        break;
+                    }
+                    notify();
+                    if failed {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        match checked.recv() {
+            Ok(Ok(())) => Ok(Self {
+                arena,
+                surface,
+                tx: Some(tx),
+                rx,
+                thread: Some(thread),
+                window,
+                free: std::array::from_fn(|_| Some(Box::default())),
+            }),
+            result => {
+                let _ = thread.join();
+                result.unwrap_or_else(|_| Err("graphics worker did not start".into()))?;
+                unreachable!("success handled above")
+            }
+        }
+    }
+
+    pub fn native_events(&mut self) -> Result<SdlWake, String> {
+        self.window.enable_events()
+    }
+
+    pub fn set_cursor(&self, cursor: SdlCursor) {
+        self.window.set_cursor(cursor);
+    }
+
+    pub fn publish_copy(&self, text: &str) -> Result<(), String> {
+        self.window.publish_copy(text)
+    }
+
+    pub fn window_event(&self, wait_ms: i32) -> Result<Option<SdlStamped>, String> {
+        self.window.event(wait_ms)
+    }
+
+    pub fn native_dimensions(&self) -> SdlSize {
+        self.window.dimensions()
+    }
+
+    pub fn native_configure(&mut self, size: Option<(i32, i32)>) -> Result<bool, String> {
+        self.surface.publish(size)
+    }
+
+    /// Leave the newest frame wanted if both slots are occupied; retry
+    /// after reaping the completed packet on a worker wake.
+    pub fn try_submit(&mut self, frame: &Frame, palette: &Palette) -> Result<Option<u64>, String> {
+        let configure = self.surface.current();
+        let Some((w, h)) = configure.pixels() else {
+            return Ok(None);
+        };
+        let size = frame.size();
+        let scale = frame.scale().0;
+        #[allow(clippy::cast_precision_loss, clippy::float_cmp)]
+        // require an exact match in rounded drawable pixels
+        if (size.w * scale).round() != w as f32 || (size.h * scale).round() != h as f32 {
+            return Ok(None);
+        }
+        let Some(slot) = self.free.iter_mut().find(|s| s.is_some()) else {
+            return Ok(None);
+        };
+        let mut packet = slot.take().expect("checked free packet");
+        // Protect borrowed frame metadata before the foreground can drop
+        // its last chunk and reuse a retained range.
+        let serial = self.arena.begin_frame();
+        packet.serial = serial;
+        packet.configure = configure;
+        packet.frame.copy_submission_from(frame);
+        packet.palette.clone_from(palette);
+        self.tx
+            .as_ref()
+            .expect("worker is open")
+            .try_send(packet)
+            .map_err(|_| "graphics worker unavailable".to_owned())?;
+        Ok(Some(serial))
+    }
+
+    /// Returns an available report and its packet to the free pool.
+    pub fn try_reap(&mut self) -> Result<Option<SubmissionReport>, String> {
+        match self.rx.try_recv() {
+            Ok(packet) => self.reclaim(packet).map(Some),
+            Err(mpsc::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::TryRecvError::Disconnected) => Err("graphics worker disconnected".into()),
+        }
+    }
+
+    fn reclaim(&mut self, mut packet: Box<Packet>) -> Result<SubmissionReport, String> {
+        let report = packet.report.take().expect("completed packet");
+        *self
+            .free
+            .iter_mut()
+            .find(|s| s.is_none())
+            .expect("a submitted slot") = Some(packet);
+        report
+    }
+}
+
+fn draw(
+    renderer: &mut RetainedGl,
+    surface: &Surface,
+    packet: &Packet,
+) -> Result<SubmissionReport, String> {
+    let mut report = SubmissionReport::for_packet(packet);
+    if surface.current() != packet.configure {
+        renderer.discard_reserved(packet.serial);
+        report.discarded = Some(DiscardCause::Surface);
+        return Ok(report);
+    }
+    if !renderer.checkout_reserved_atlas(&packet.frame) {
+        renderer.discard_reserved(packet.serial);
+        report.discarded = Some(DiscardCause::Atlas);
+        return Ok(report);
+    }
+    let size = packet
+        .configure
+        .pixels()
+        .ok_or("admitted only with a drawable")?;
+    renderer.configure(size)?;
+    let outcome = renderer
+        .try_draw_reserved(&packet.frame, &packet.palette, Some(packet.serial))?
+        .ok_or("worker slot invariant")?;
+    let done = renderer.finish_pending()?[0].ok_or("unobserved graphics serial")?;
+    if done != packet.serial {
+        return Err("unexpected retirement serial".into());
+    }
+    if surface.current() != packet.configure {
+        // the fence retired; never publish obsolete geometry.
+        report.discarded = Some(DiscardCause::Surface);
+        return Ok(report);
+    }
+    report.image_upload_pending = outcome.image_upload_pending;
+    #[cfg(test)]
+    if !report.image_upload_pending {
+        #[allow(clippy::cast_sign_loss)] // the drawable dimensions are positive
+        let mut pixels = vec![0; size.0 as usize * size.1 as usize * 4];
+        renderer.read_rgba(&mut pixels)?;
+        report.pixels = Some(pixels);
+    }
+    renderer.swap_window()?;
+    Ok(report)
+}
+
+impl Drop for GraphicsWorker {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(worker) = self.thread.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chunk::ChunkBuilder;
+    use crate::color::Rgba;
+    use crate::frame::Slot;
+    use crate::geom::{Point, Rect, Scale, Size};
+    use crate::instance::Instance;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    fn start_held(
+        blocks: Arc<RetainedBlocks>,
+        arena: Arena,
+        atlas: Atlas,
+        pixel_size: (i32, i32),
+        notify: impl Fn() + Send + 'static,
+        before_draw: impl Fn() + Send + 'static,
+    ) -> Result<GraphicsWorker, String> {
+        // SAFETY: run the ignored X11 tests serially in a fresh test process.
+        unsafe {
+            GraphicsWorker::start(
+                GraphicsConfig {
+                    blocks,
+                    arena,
+                    atlas,
+                    pixel_size,
+                    images: ImageStore::new(),
+                },
+                c"preview worker test",
+                notify,
+                before_draw,
+            )
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
+    fn held_worker_does_not_block_admission_or_lose_the_last_frame() {
+        let blocks = Arc::new(RetainedBlocks::default());
+        let arena = Arena::new(blocks.clone(), 256);
+        let (hold, entered) = mpsc::sync_channel(1);
+        let (release, gate) = mpsc::sync_channel(1);
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let calls = AtomicUsize::new(0);
+        let mut worker = start_held(
+            blocks,
+            arena.clone(),
+            Atlas::default(),
+            (32, 24),
+            {
+                let wakes = wakes.clone();
+                move || {
+                    wakes.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            move || {
+                if calls.fetch_add(1, Ordering::Relaxed) == 0 && hold.send(()).is_ok() {
+                    gate.recv_timeout(Duration::from_secs(3))
+                        .expect("worker test release");
+                }
+            },
+        )
+        .unwrap();
+        let mut f = Frame::new();
+        let size = Size { w: 32.0, h: 24.0 };
+        let color = |v| Rgba::hex(v);
+        let black = color(0x0000_00ff);
+        let p = Palette::default();
+        f.begin(size, Scale(1.0), black);
+        let slot = f.slot(Slot::new(Point::default(), Rect::default(), 1.0));
+        let mut chunk = ChunkBuilder::new();
+        chunk.back(Instance::quad(
+            Rect::new(0.0, 0.0, 32.0, 24.0),
+            color(0x1100_00ff).into(),
+        ));
+        let chunk = chunk.finish(size, &arena);
+        let queued_range = chunk.back();
+        f.draw(&chunk, slot);
+        let first = worker.try_submit(&f, &p);
+        entered.recv_timeout(Duration::from_secs(2)).unwrap();
+        drop(chunk);
+        let pressure = arena.upload(&[Instance::quad(
+            Rect::new(0.0, 0.0, 32.0, 24.0),
+            color(0xcdcd_cdff).into(),
+        )]);
+        f.begin(size, Scale(1.0), color(0x0022_00ff));
+        let second = worker.try_submit(&f, &p);
+        f.begin(size, Scale(1.0), color(0x0000_33ff));
+        let saturated = worker.try_submit(&f, &p);
+        // Always release the held renderer before ordinary assertions.
+        release.send(()).unwrap();
+        assert_ne!(queued_range, pressure.range(), "queued range was reusable");
+        assert_eq!(first.unwrap(), Some(1));
+        assert_eq!(second.unwrap(), Some(2));
+        assert!(saturated.unwrap().is_none());
+        for (serial, expected) in [(1, [0x11, 0, 0, 0xff]), (2, [0, 0x22, 0, 0xff])] {
+            let packet = worker.rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let report = worker.reclaim(packet).unwrap();
+            assert_eq!(report.serial, serial);
+            assert!(
+                report
+                    .pixels
+                    .unwrap()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|p| *p == expected)
+            );
+        }
+        let reused = arena.upload(&[Instance::default()]);
+        assert_eq!(reused.range(), queued_range, "old range was not retired");
+        assert_eq!(worker.try_submit(&f, &p).unwrap(), Some(3));
+        let packet = worker.rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let report = worker.reclaim(packet).unwrap();
+        assert_eq!(report.serial, 3);
+        assert!(
+            report
+                .pixels
+                .unwrap()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| *p == [0, 0, 0x33, 0xff])
+        );
+        drop(worker);
+        assert_eq!(wakes.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
+    fn reset_discards_queued_and_mixed_atlas_slots_but_fresh_frame_draws() {
+        use crate::atlas::{GlyphKey, GlyphSlot};
+        use crate::text::FontId;
+
+        let blocks = Arc::new(RetainedBlocks::default());
+        let arena = Arena::new(blocks.clone(), 256);
+        let atlas = Atlas::with_page_limit(12, 1);
+        let glyph = |id| {
+            atlas.glyph(
+                GlyphKey {
+                    font: FontId(0),
+                    glyph: id,
+                    size_q: 16,
+                    subpixel: 0,
+                },
+                &mut |b| {
+                    b.width = 4;
+                    b.height = 4;
+                    b.data.resize(16, 255);
+                },
+            )
+        };
+        let old = glyph(1);
+        let (hold, entered) = mpsc::sync_channel(1);
+        let (release, gate) = mpsc::sync_channel(1);
+        let calls = AtomicUsize::new(0);
+        let mut worker = start_held(
+            blocks,
+            arena.clone(),
+            atlas.clone(),
+            (16, 16),
+            || {},
+            move || {
+                if calls.fetch_add(1, Ordering::Relaxed) == 0 && hold.send(()).is_ok() {
+                    gate.recv_timeout(Duration::from_secs(3))
+                        .expect("test reset");
+                }
+            },
+        )
+        .unwrap();
+        let mut f = Frame::new();
+        let size = Size { w: 16.0, h: 16.0 };
+        let black = Rgba::hex(0x0000_00ff);
+        let red = Rgba::hex(0xff00_00ff);
+        let paint = |g: GlyphSlot| Instance::glyph(Rect::new(4.0, 4.0, 4.0, 4.0), g, red.into());
+        let p = Palette::default();
+        f.begin(size, Scale(1.0), black);
+        let slot = f.slot(Slot::new(Point::default(), Rect::default(), 1.0));
+        let mut old_spans = ChunkBuilder::new();
+        old_spans.fore(paint(old));
+        let old_spans = old_spans.finish(size, &arena);
+        f.draw_spans(&old_spans, slot);
+        let r = worker.try_submit(&f, &p);
+        entered.recv_timeout(Duration::from_secs(2)).unwrap();
+        let fresh = (2..128)
+            .find_map(|id| {
+                let g = glyph(id);
+                (atlas.epoch() != 0).then_some(g)
+            })
+            .unwrap();
+        // Ensure the retained glyph (fresh max) does not hide the
+        // stale transient (old minimum) when checking the mixed packet.
+        f.begin(size, Scale(1.0), black);
+        let slot = f.slot(Slot::new(Point::default(), Rect::default(), 1.0));
+        f.over(paint(old), slot);
+        let mut chunk = ChunkBuilder::new();
+        chunk.fore(paint(fresh));
+        let chunk = chunk.finish(size, &arena);
+        f.draw(&chunk, slot);
+        let mixed = worker.try_submit(&f, &p);
+        release.send(()).unwrap();
+        assert_eq!(r.unwrap(), Some(1));
+        assert_eq!(mixed.unwrap(), Some(2));
+        for serial in [1, 2] {
+            let packet = worker.rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let report = worker.reclaim(packet).unwrap();
+            assert_eq!(report.serial, serial);
+            assert!(report.discarded == Some(DiscardCause::Atlas) && report.pixels.is_none());
+        }
+        f.begin(size, Scale(1.0), black);
+        let slot = f.slot(Slot::new(Point::default(), Rect::default(), 1.0));
+        f.draw_spans(&chunk, slot);
+        assert_eq!(worker.try_submit(&f, &p).unwrap(), Some(3));
+        let packet = worker.rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let report = worker.reclaim(packet).unwrap();
+        assert_eq!(report.discarded, None);
+        let pixels = report.pixels.unwrap();
+        let at = ((15 - 5) * 16 + 5) * 4;
+        assert_eq!(&pixels[at..at + 4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
+    fn queued_surface_serials_do_not_revive_after_resize_a_b_a() {
+        let blocks = Arc::new(RetainedBlocks::default());
+        let arena = Arena::new(blocks.clone(), 256);
+        let (hold, entered) = mpsc::sync_channel(1);
+        let (release, gate) = mpsc::sync_channel(1);
+        let calls = AtomicUsize::new(0);
+        let mut worker = start_held(
+            blocks,
+            arena,
+            Atlas::default(),
+            (16, 16),
+            || {},
+            move || {
+                if calls.fetch_add(1, Ordering::Relaxed) == 0 && hold.send(()).is_ok() {
+                    gate.recv_timeout(Duration::from_secs(3))
+                        .expect("test configure");
+                }
+            },
+        )
+        .unwrap();
+        let palette = Palette::default();
+        let mut frame = Frame::new();
+        frame.begin(
+            Size { w: 16.0, h: 16.0 },
+            Scale(1.0),
+            Rgba::hex(0x7711_00ff),
+        );
+        let r = worker.try_submit(&frame, &palette);
+        entered.recv_timeout(Duration::from_secs(2)).unwrap();
+        worker.surface.publish(Some((12, 10))).unwrap();
+        let wrong_dimensions = worker.try_submit(&frame, &palette);
+        worker.surface.publish(Some((16, 16))).unwrap();
+        let replacement = worker.try_submit(&frame, &palette);
+        release.send(()).unwrap();
+        assert_eq!(r.unwrap(), Some(1));
+        assert_eq!(
+            wrong_dimensions.unwrap(),
+            None,
+            "old dimensions did not consume a serial"
+        );
+        assert_eq!(replacement.unwrap(), Some(2));
+        let packet = worker.rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let report = worker.reclaim(packet).unwrap();
+        assert_eq!(report.discarded, Some(DiscardCause::Surface));
+        assert!(report.pixels.is_none());
+        let packet = worker.rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let report = worker.reclaim(packet).unwrap();
+        assert_eq!(
+            (report.serial, report.pixel_size, report.discarded),
+            (2, (16, 16), None)
+        );
+        assert!(
+            report
+                .pixels
+                .unwrap()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| *p == [0x77, 0x11, 0, 0xff])
+        );
+    }
+}

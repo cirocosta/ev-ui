@@ -1,0 +1,790 @@
+//! The flat node array and the tables around it.
+//!
+//! A frame declares nodes in pre-order into a [`Table`]: a node's subtree
+//! is the range `index..end`, so children are found by hopping from
+//! `index + 1` to each child's `end`, and no pointers or boxes exist. The
+//! table of the frame on screen stays alive until the next frame commits;
+//! it is the geometry table that input is resolved against, and it is
+//! swapped, not copied, at commit.
+//!
+//! The table is a set of parallel arrays, so that each pass reads only
+//! what it needs: `hot` (subtree end, flags, style index) is what layout
+//! walks; `decl` holds the cold declaration fields; layout results (sizes,
+//! positions, clips) live in arrays of their own that layout sizes at its
+//! start. Each distinct style is stored once per frame and nodes carry a
+//! `u16` index. An id-to-index map is filled as nodes are declared, which
+//! also finds duplicate ids.
+//!
+//! Limits: at most `u32::MAX - 1` nodes and 65,535 distinct styles per
+//! frame (more styles share the last one).
+
+use ev_draw::geom::{Point, Rect};
+
+use crate::id::Id;
+use crate::style::{Anchor, Role, Style};
+
+/// No node, no unit, no text.
+pub(crate) const NONE: u32 = u32::MAX;
+
+/// Bits of `Hot::flags`.
+pub(crate) mod flag {
+    /// A pointer target: it gets hover, press and click.
+    pub const HIT: u16 = 1;
+    /// A scroll container: it consumes the wheel.
+    pub const SCROLL: u16 = 1 << 1;
+    /// Reached by Tab.
+    pub const FOCUS: u16 = 1 << 2;
+    /// Clips its children.
+    pub const CLIP: u16 = 1 << 3;
+    /// The root of a floating layer.
+    pub const FLOAT: u16 = 1 << 4;
+    /// Inside a floating layer (or its root).
+    pub const IN_FLOAT: u16 = 1 << 5;
+    /// Wants the wheel itself (a reserved surface).
+    pub const WHEEL: u16 = 1 << 6;
+    /// Gets hover and press overlays.
+    pub const HIGHLIGHT: u16 = 1 << 7;
+    /// A label: it has an entry in the table's `labels`.
+    pub const TEXT: u16 = 1 << 8;
+    /// Draws no focus ring: the node shows focus itself.
+    pub const NO_RING: u16 = 1 << 9;
+    /// An opt-in logical page; its children are positioned in f64.
+    pub const FLOW: u16 = 1 << 10;
+    /// Keeps keyboard focus and starts a drag on the first nonzero motion.
+    pub const DRAG_HANDLE: u16 = 1 << 11;
+    /// A floating control whose background passes wheel events through.
+    pub const PASS_WHEEL: u16 = 1 << 12;
+    /// Tracks pointer moves within the same hit node.
+    pub const TRACK_POINTER: u16 = 1 << 13;
+    /// A floating decoration passes pointer hits to the surface below.
+    pub const PASS_POINTER: u16 = 1 << 14;
+    /// Keyboard half of a painted pointer target; never shifted into view.
+    pub const PAINTED_BUTTON: u16 = 1 << 15;
+}
+
+/// What layout walks: a subtree's end, its flags and its style.
+#[derive(Copy, Clone, PartialEq)]
+pub(crate) struct Hot {
+    /// One past the last node of the subtree.
+    pub end: u32,
+    pub flags: u16,
+    /// Index into the table's styles.
+    pub style: u16,
+}
+
+/// The declaration fields only paint, input and the geometry table read.
+#[derive(Copy, Clone, PartialEq)]
+pub(crate) struct Decl {
+    pub id: Id,
+    pub role: Role,
+    /// Pointer presses keep their click owner but focus this full node id.
+    pub pointer_focus: Option<Id>,
+    /// The declaring parent, `NONE` for the root.
+    pub parent: u32,
+    /// The paint unit this node belongs to.
+    pub unit: u32,
+    /// The node's entry in `labels` when it is a label, else `NONE`.
+    pub label: u32,
+    /// The node's label bytes in the table's string buffer.
+    pub text: (u32, u32),
+}
+
+/// A label's text entry and what layout needs from it.
+#[derive(Copy, Clone, PartialEq)]
+pub(crate) struct Label {
+    pub node: u32,
+    /// The text cache slot, and the revision of its glyphs and lines when
+    /// the label was declared.
+    pub slot: u32,
+    pub rev: u64,
+    /// Natural width, longest unbreakable segment, and height after
+    /// wrapping.
+    pub w: f32,
+    pub min: f32,
+    pub h: f32,
+}
+
+/// A scroll container of the frame.
+#[derive(Copy, Clone)]
+pub(crate) struct ScrollNode {
+    pub node: u32,
+    /// The offset asked for, then the one applied (clamped and rounded
+    /// to device pixels).
+    pub offset: f32,
+    /// The content extent along the main axis.
+    pub content: f32,
+}
+
+/// An open-addressing map from id to node index. Clearing is one
+/// increment, so a steady frame neither allocates nor sweeps memory.
+pub(crate) struct IdMap {
+    /// `(id, generation << 32 | index)`; an entry of an older generation
+    /// is empty.
+    slots: Vec<(u64, u64)>,
+    generation: u64,
+    len: usize,
+}
+
+impl IdMap {
+    fn new() -> Self {
+        Self {
+            slots: vec![(0, 0); 64],
+            generation: 1,
+            len: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.generation += 1;
+        self.len = 0;
+    }
+
+    #[allow(clippy::cast_possible_truncation)] // a hash folded to a slot number
+    fn home(&self, key: u64) -> usize {
+        ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize) & (self.slots.len() - 1)
+    }
+
+    pub fn get(&self, key: u64) -> Option<u32> {
+        let mask = self.slots.len() - 1;
+        let mut at = self.home(key);
+        loop {
+            let (k, v) = self.slots[at];
+            if v >> 32 != self.generation {
+                return None;
+            }
+            if k == key {
+                #[allow(clippy::cast_possible_truncation)] // the low half is the index
+                return Some(v as u32);
+            }
+            at = (at + 1) & mask;
+        }
+    }
+
+    /// Stores `key -> index`; returns the index already stored for `key`,
+    /// which is kept.
+    pub fn insert(&mut self, key: u64, index: u32) -> Option<u32> {
+        if (self.len + 1) * 2 > self.slots.len() {
+            self.grow();
+        }
+        self.insert_reserved(key, index)
+    }
+
+    fn insert_reserved(&mut self, key: u64, index: u32) -> Option<u32> {
+        debug_assert!(self.len < self.slots.len() / 2);
+        let mask = self.slots.len() - 1;
+        let mut at = self.home(key);
+        loop {
+            let (k, v) = self.slots[at];
+            if v >> 32 != self.generation {
+                self.slots[at] = (key, self.generation << 32 | u64::from(index));
+                self.len += 1;
+                return None;
+            }
+            if k == key {
+                #[allow(clippy::cast_possible_truncation)] // the low half is the index
+                return Some(v as u32);
+            }
+            at = (at + 1) & mask;
+        }
+    }
+
+    /// Grows the table once so that `more` inserts fit.
+    fn reserve(&mut self, more: usize) {
+        while (self.len + more) * 2 > self.slots.len() {
+            self.grow();
+        }
+    }
+
+    fn grow(&mut self) {
+        let bigger = vec![(0, 0); self.slots.len() * 2];
+        let old = std::mem::replace(&mut self.slots, bigger);
+        let generation = self.generation;
+        self.len = 0;
+        let mask = self.slots.len() - 1;
+        for (k, v) in old.into_iter().filter(|e| e.1 >> 32 == generation) {
+            let mut at = self.home(k);
+            while self.slots[at].1 >> 32 == generation {
+                at = (at + 1) & mask;
+            }
+            self.slots[at] = (k, v);
+            self.len += 1;
+        }
+    }
+}
+
+/// The nodes of one frame as parallel arrays, the units and floats the
+/// frame is painted and placed with, and the labels' text.
+pub(crate) struct Table {
+    #[cfg(feature = "probe")]
+    pub position_calls: Vec<u32>,
+    pub flows: crate::logical_flow::FrameFlows,
+    pub text_claim: Option<crate::logical_flow::TextClaim>,
+    pub flow_overlays: Vec<crate::text_field::FieldOverlay>,
+    pub flow_overlay_rects: Vec<Rect>,
+    pub hot: Vec<Hot>,
+    pub decl: Vec<Decl>,
+    /// Each distinct style of the frame once.
+    pub styles: Vec<Style>,
+    pub labels: Vec<Label>,
+    pub scrolls: Vec<ScrollNode>,
+    pub strings: String,
+    pub units: Vec<Unit>,
+    pub floats: Vec<Float>,
+    pub cached: Vec<CachedRec>,
+    /// Absolute namespaces declared or claimed by cached ranges this frame.
+    pub absolute_claims: Vec<Id>,
+    pub spans: Vec<Span>,
+    /// Layout results, indexed by node and sized by layout. Axis arrays
+    /// are indexed 0 for x and 1 for y.
+    pub intrinsic: Vec<[f32; 2]>,
+    pub min: Vec<[f32; 2]>,
+    pub size: Vec<[f32; 2]>,
+    /// The sizes before they were rounded to device pixels: what a copied
+    /// subtree needs from the frame it came from.
+    pub xsize: Vec<[f32; 2]>,
+    /// Window position of the top-left corner.
+    pub pos: Vec<[f32; 2]>,
+    /// The window region each node can show in: ancestors' clips, and its
+    /// own rectangle when it clips.
+    pub clip: Vec<Rect>,
+    map: IdMap,
+}
+
+impl Table {
+    pub fn new() -> Self {
+        Self {
+            #[cfg(feature = "probe")]
+            position_calls: Vec::new(),
+            flows: crate::logical_flow::FrameFlows::default(),
+            text_claim: None,
+            flow_overlays: Vec::new(),
+            flow_overlay_rects: Vec::new(),
+            hot: Vec::new(),
+            decl: Vec::new(),
+            styles: Vec::new(),
+            labels: Vec::new(),
+            scrolls: Vec::new(),
+            strings: String::new(),
+            units: Vec::new(),
+            floats: Vec::new(),
+            cached: Vec::new(),
+            absolute_claims: Vec::new(),
+            spans: Vec::new(),
+            intrinsic: Vec::new(),
+            min: Vec::new(),
+            size: Vec::new(),
+            xsize: Vec::new(),
+            pos: Vec::new(),
+            clip: Vec::new(),
+            map: IdMap::new(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        #[cfg(feature = "probe")]
+        self.position_calls.clear();
+        self.flows.clear();
+        self.text_claim = None;
+        self.flow_overlays.clear();
+        self.flow_overlay_rects.clear();
+        self.hot.clear();
+        self.decl.clear();
+        self.styles.clear();
+        self.labels.clear();
+        self.scrolls.clear();
+        self.strings.clear();
+        self.units.clear();
+        self.floats.clear();
+        self.cached.clear();
+        self.absolute_claims.clear();
+        self.spans.clear();
+        self.map.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.hot.len()
+    }
+
+    /// Whether everything layout reads is the same as in `other`, so that
+    /// `other`'s layout results hold for this table too. The declared
+    /// scroll offsets of this table are what the other one applied.
+    pub fn same_inputs(&self, other: &Table) -> bool {
+        self.same_measure_inputs(other)
+            && self
+                .flows
+                .active()
+                .iter()
+                .zip(other.flows.active())
+                .all(|(a, b)| {
+                    a.offset.to_bits() == b.offset.to_bits()
+                        && a.blocks
+                            .iter()
+                            .zip(&b.blocks)
+                            .all(|(l, r)| l.virtual_extent == r.virtual_extent)
+                })
+    }
+
+    pub fn same_measure_inputs(&self, other: &Table) -> bool {
+        let (left, right) = (self.flows.active(), other.flows.active());
+        self.hot == other.hot
+            && left.len() == right.len()
+            && left.iter().zip(right).all(|(a, b)| {
+                a.root == b.root
+                    && a.blocks.len() == b.blocks.len()
+                    && a.blocks.iter().zip(&b.blocks).all(|(l, r)| {
+                        (l.node, l.id, l.virtual_extent.is_some()) == (r.node, r.id, r.virtual_extent.is_some())
+                    })
+            })
+            // ids matter (anchors, unit ids); the rest of a declaration
+            // follows from the structure or does not reach layout or paint
+            && self.decl.iter().zip(&other.decl).all(|(a, b)| a.id == b.id)
+            && self.styles == other.styles
+            && self.labels == other.labels
+            && self.floats == other.floats
+            && self.scrolls.len() == other.scrolls.len()
+            && self
+                .scrolls
+                .iter()
+                .zip(&other.scrolls)
+                .all(|(a, b)| a.node == b.node && a.offset.to_bits() == b.offset.to_bits())
+    }
+
+    /// Takes `other`'s layout results, which hold for this table when
+    /// `same_inputs` is true. `other` is left with this table's old
+    /// results, which nothing reads.
+    pub fn take_layout(&mut self, other: &mut Table) {
+        std::mem::swap(&mut self.intrinsic, &mut other.intrinsic);
+        std::mem::swap(&mut self.min, &mut other.min);
+        std::mem::swap(&mut self.size, &mut other.size);
+        std::mem::swap(&mut self.xsize, &mut other.xsize);
+        std::mem::swap(&mut self.pos, &mut other.pos);
+        std::mem::swap(&mut self.clip, &mut other.clip);
+        for (a, b) in self.scrolls.iter_mut().zip(&other.scrolls) {
+            a.offset = b.offset;
+            a.content = b.content;
+        }
+        for (a, b) in self.labels.iter_mut().zip(&other.labels) {
+            a.h = b.h;
+        }
+    }
+
+    /// Makes room for `more` nodes in the arrays and in the id map.
+    pub fn reserve(&mut self, more: usize) {
+        self.hot.reserve(more);
+        self.decl.reserve(more);
+        self.map.reserve(more);
+    }
+
+    /// Stores a node's declaration; returns its index and the index of an
+    /// earlier node with the same id, which keeps the id.
+    pub fn push(&mut self, hot: Hot, decl: Decl) -> (usize, Option<usize>) {
+        self.push_node::<false>(hot, decl)
+    }
+
+    /// Stores a node in a range for which `reserve` already made room.
+    pub fn push_reserved(&mut self, hot: Hot, decl: Decl) -> (usize, Option<usize>) {
+        self.push_node::<true>(hot, decl)
+    }
+
+    fn push_node<const RESERVED: bool>(&mut self, hot: Hot, decl: Decl) -> (usize, Option<usize>) {
+        let at = self.hot.len();
+        let index = u32::try_from(at).unwrap_or(u32::MAX - 1);
+        let first = if RESERVED {
+            self.map.insert_reserved(decl.id.raw(), index)
+        } else {
+            self.map.insert(decl.id.raw(), index)
+        };
+        self.hot.push(hot);
+        self.decl.push(decl);
+        (at, first.map(|f| f as usize))
+    }
+
+    /// Maps `id` to node `index` unless another node has it; returns
+    /// whether it did.
+    pub fn map_insert(&mut self, id: Id, index: u32) -> bool {
+        self.map.insert(id.raw(), index).is_none()
+    }
+
+    /// The index of `id`.
+    pub fn find(&self, id: Id) -> Option<usize> {
+        self.map.get(id.raw()).map(|i| i as usize)
+    }
+
+    /// The index of `id`, trying `hint` first.
+    pub fn find_hint(&self, id: Id, hint: usize) -> Option<usize> {
+        match self.decl.get(hint) {
+            Some(d) if d.id == id => Some(hint),
+            _ => self.find(id),
+        }
+    }
+
+    pub fn rect_of(&self, id: Id) -> Option<Rect> {
+        self.find(id).map(|i| self.rect(i))
+    }
+
+    pub fn rect(&self, i: usize) -> Rect {
+        Rect::new(
+            self.pos[i][0],
+            self.pos[i][1],
+            self.size[i][0],
+            self.size[i][1],
+        )
+    }
+
+    pub fn id(&self, i: usize) -> Id {
+        self.decl[i].id
+    }
+
+    pub fn has(&self, i: usize, bits: u16) -> bool {
+        self.hot[i].flags & bits != 0
+    }
+
+    pub fn style(&self, i: usize) -> &Style {
+        &self.styles[usize::from(self.hot[i].style)]
+    }
+
+    pub fn end(&self, i: usize) -> usize {
+        self.hot[i].end as usize
+    }
+
+    /// The index of `style` in this frame's styles, stored on first use.
+    /// Runs of siblings share styles, so the latest few are tried first.
+    pub fn intern(&mut self, style: &Style) -> u16 {
+        let n = self.styles.len();
+        for i in (n.saturating_sub(4)..n).rev() {
+            if self.styles[i] == *style {
+                return u16::try_from(i).unwrap_or(u16::MAX);
+            }
+        }
+        if n >= usize::from(u16::MAX) {
+            return u16::MAX - 1;
+        }
+        self.styles.push(style.sanitized());
+        u16::try_from(n).unwrap_or(u16::MAX)
+    }
+
+    pub fn label(&self, i: usize) -> &str {
+        let (start, end) = (self.decl[i].text.0 as usize, self.decl[i].text.1 as usize);
+        self.strings.get(start..end).unwrap_or("")
+    }
+
+    /// The scroll container record of node `i`.
+    pub fn scroll_of(&self, i: usize) -> Option<&ScrollNode> {
+        let at = u32::try_from(i).ok()?;
+        let k = self.scrolls.binary_search_by_key(&at, |s| s.node).ok()?;
+        Some(&self.scrolls[k])
+    }
+
+    pub fn scroll_of_mut(&mut self, i: usize) -> Option<&mut ScrollNode> {
+        let at = u32::try_from(i).ok()?;
+        let k = self.scrolls.binary_search_by_key(&at, |s| s.node).ok()?;
+        Some(&mut self.scrolls[k])
+    }
+
+    /// The topmost matching node under `p`, in the order
+    /// the frame paints: floating units over the tree's, later units over
+    /// earlier ones, later nodes over earlier ones within a unit. A node
+    /// only counts where it is visible.
+    fn topmost(&self, p: Point, takes_input: impl Fn(u16) -> bool) -> Option<usize> {
+        // below a modal float nothing takes input
+        let floor = self
+            .modal_root()
+            .map_or(0, |root| self.decl[root].unit as usize);
+        for in_float in [true, false] {
+            for (u, unit) in self.units.iter().enumerate().rev() {
+                if unit.in_float != in_float || u < floor {
+                    continue;
+                }
+                let root = unit.root as usize;
+                let u = u32::try_from(u).unwrap_or(NONE);
+                for i in (root..self.end(root)).rev() {
+                    if self.decl[i].unit == u
+                        && takes_input(self.hot[i].flags)
+                        && self.clip[i].contains(p)
+                        && self.rect(i).contains(p)
+                    {
+                        return Some(i);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// The topmost node under `p` that takes pointer input or blocks it.
+    pub fn hit(&self, p: Point) -> Option<usize> {
+        self.topmost(p, |bits| {
+            bits & flag::HIT != 0 || (bits & flag::FLOAT != 0 && bits & flag::PASS_POINTER == 0)
+        })
+    }
+
+    /// The first node under `p` that consumes the wheel, searching from
+    /// the top: a scroll container, a reserved surface that wants the
+    /// wheel, or a floating layer's root, which blocks what lies below.
+    pub fn wheel_target(&self, p: Point) -> Option<usize> {
+        self.topmost(p, |bits| {
+            bits & (flag::SCROLL | flag::WHEEL) != 0
+                || (bits & flag::FLOAT != 0 && bits & flag::PASS_WHEEL == 0)
+        })
+    }
+
+    /// The root of the topmost modal float, if the frame has one.
+    pub fn modal_root(&self) -> Option<usize> {
+        self.floats
+            .iter()
+            .rev()
+            .find(|f| f.modal)
+            .map(|f| f.node as usize)
+    }
+
+    /// The next focusable node after `from` in declaration order, wrapping
+    /// around; `None` when no node is focusable. A modal float confines
+    /// the walk to its own nodes.
+    pub fn focus_step(&self, from: Option<Id>, forward: bool) -> Option<Id> {
+        let (lo, hi) = self
+            .modal_root()
+            .map_or((0, self.len()), |root| (root, self.end(root)));
+        let n = hi - lo;
+        let at = from
+            .and_then(|id| self.find(id))
+            .filter(|i| (lo..hi).contains(i))
+            .map(|i| i - lo);
+        for step in 1..=n {
+            let i = match (forward, at) {
+                (true, Some(a)) => (a + step) % n,
+                (true, None) => step - 1,
+                (false, Some(a)) => (a + n - step % n) % n,
+                (false, None) => n - step,
+            } + lo;
+            if self.has(i, flag::FOCUS) {
+                return Some(self.decl[i].id);
+            }
+        }
+        None
+    }
+}
+
+/// How a paint unit relates to its parent.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum UnitKind {
+    /// The window's own layer.
+    Root,
+    /// A subtree marked `Style::layer`.
+    Layer,
+    /// A floating layer.
+    Float,
+    /// A clipping subtree: its own decoration is painted by the parent
+    /// unit, its children into a chunk that a slot clips and offsets.
+    Clip,
+}
+
+/// A subtree painted into one retained chunk.
+pub(crate) struct Unit {
+    pub root: u32,
+    pub id: Id,
+    pub kind: UnitKind,
+    pub in_float: bool,
+    /// Where chunk-local (0, 0) sits in the window.
+    pub origin: Point,
+    pub clip: Rect,
+    /// The unit of the frame on screen whose hash this unit may take
+    /// when its subtree came from there unchanged, else `NONE`.
+    pub reuse: u32,
+}
+
+/// A subtree range of `Ui::cached`, declared or copied.
+#[derive(Copy, Clone)]
+pub(crate) struct CachedRec {
+    pub id: Id,
+    pub key: u64,
+    pub start: u32,
+    pub end: u32,
+    /// The range's claims in `Table::absolute_claims`.
+    pub claims: (u32, u32),
+    /// What the range was built against: the window and the scale.
+    pub window: [f32; 2],
+    pub scale: f32,
+    /// Whether the parent was inside a float.
+    pub in_float: bool,
+    /// Whether the declaring scope was presented.
+    pub presentation_visible: bool,
+    /// Copied from the frame on screen rather than declared.
+    pub copied: bool,
+    /// Where the range started in that frame.
+    pub from: u32,
+    /// Exact position of the range's first node after layout, and the
+    /// one it had in the frame it was copied from.
+    pub exact: [f32; 2],
+    pub from_exact: [f32; 2],
+}
+
+/// A copied range during layout: what is known to be the same as in the
+/// frame it came from.
+#[derive(Copy, Clone)]
+pub(crate) struct Span {
+    pub start: u32,
+    pub end: u32,
+    pub from: u32,
+    /// The widths of the range's roots are as before, so every width in
+    /// the range is, and so is every wrapped text.
+    pub w_same: bool,
+    /// The sizes of the range are as before on both axes.
+    pub same: bool,
+}
+
+/// A floating layer's root and where it asked to be.
+#[derive(Copy, Clone, PartialEq)]
+pub(crate) struct Float {
+    pub node: u32,
+    pub anchor: Anchor,
+    /// The node whose rectangle clips the float, in full scoped form.
+    pub clip_to: Option<Id>,
+    /// A painted button only fits the surface width it was prepared for.
+    pub painted_width: Option<f32>,
+    /// Input below the float is blocked and Tab stays inside it.
+    pub modal: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use ev_draw::geom::Rect;
+
+    use super::*;
+
+    /// Nodes of 10 x 10 at the origin, each its own unit when it is a
+    /// float; `flags` says what they are.
+    fn table(ids: &[(&str, u16)]) -> Table {
+        let mut t = Table::new();
+        let style = t.intern(&Style::default());
+        for (i, &(key, flags)) in ids.iter().enumerate() {
+            let hot = Hot {
+                end: u32::try_from(i + 1).unwrap_or(0),
+                flags,
+                style,
+            };
+            let decl = Decl {
+                id: Id::new(key),
+                role: Role::None,
+                parent: NONE,
+                unit: 0,
+                label: NONE,
+                text: (0, 0),
+                pointer_focus: None,
+            };
+            t.push(hot, decl);
+            t.size.push([10.0, 10.0]);
+            t.pos.push([0.0, 0.0]);
+            t.clip.push(Rect::new(0.0, 0.0, 100.0, 100.0));
+        }
+        t.units.push(Unit {
+            root: 0,
+            id: Id::new("u"),
+            kind: UnitKind::Root,
+            in_float: false,
+            origin: Point::new(0.0, 0.0),
+            clip: Rect::new(0.0, 0.0, 100.0, 100.0),
+            reuse: NONE,
+        });
+        if let Some(root) = t.hot.first_mut() {
+            root.end = u32::try_from(ids.len()).unwrap_or(0);
+        }
+        t
+    }
+
+    #[test]
+    fn find_uses_the_map_and_the_hint() {
+        let t = table(&[("a", 0), ("b", 0), ("c", 0), ("d", 0)]);
+        assert_eq!(t.find(Id::new("c")), Some(2));
+        assert_eq!(t.find_hint(Id::new("c"), 2), Some(2));
+        assert_eq!(
+            t.find_hint(Id::new("c"), 0),
+            Some(2),
+            "a wrong hint is fine"
+        );
+        assert_eq!(t.find(Id::new("zz")), None);
+    }
+
+    #[test]
+    #[allow(clippy::cast_possible_truncation)] // small counts
+    fn the_map_survives_growth_and_clearing() {
+        let mut t = table(&[]);
+        let style = t.intern(&Style::default());
+        for round in 0..3u64 {
+            t.clear();
+            for i in 0..1000u64 {
+                let decl = Decl {
+                    id: Id::new("n").with(i + round),
+                    role: Role::None,
+                    parent: NONE,
+                    unit: 0,
+                    label: NONE,
+                    text: (0, 0),
+                    pointer_focus: None,
+                };
+                let hot = Hot {
+                    end: 0,
+                    flags: 0,
+                    style,
+                };
+                assert_eq!(t.push(hot, decl).1, None);
+            }
+            for i in 0..1000u64 {
+                assert_eq!(t.find(Id::new("n").with(i + round)), Some(i as usize));
+            }
+            assert_eq!(t.find(Id::new("n").with(5000)), None);
+        }
+    }
+
+    #[test]
+    fn a_duplicate_id_reports_the_first_node() {
+        let mut t = table(&[("a", 0)]);
+        let decl = Decl {
+            id: Id::new("a"),
+            role: Role::None,
+            parent: NONE,
+            unit: 0,
+            label: NONE,
+            text: (0, 0),
+            pointer_focus: None,
+        };
+        let hot = t.hot[0];
+        assert_eq!(t.push(hot, decl).1, Some(0));
+    }
+
+    #[test]
+    fn styles_are_stored_once_per_run() {
+        let mut t = Table::new();
+        let a = Style::default();
+        let b = Style::default().pad(3.0);
+        let ids = [t.intern(&a), t.intern(&a), t.intern(&b), t.intern(&a)];
+        assert_eq!(ids, [0, 0, 1, 0]);
+        assert_eq!(t.styles.len(), 2);
+    }
+
+    #[test]
+    fn focus_steps_wrap_in_both_directions() {
+        let t = table(&[("a", flag::FOCUS), ("b", 0), ("c", flag::FOCUS)]);
+        let (a, c) = (Id::new("a"), Id::new("c"));
+        assert_eq!(t.focus_step(None, true), Some(a));
+        assert_eq!(t.focus_step(None, false), Some(c));
+        assert_eq!(t.focus_step(Some(a), true), Some(c));
+        assert_eq!(t.focus_step(Some(c), true), Some(a));
+        assert_eq!(t.focus_step(Some(a), false), Some(c));
+        assert_eq!(table(&[("a", 0)]).focus_step(None, true), None);
+        assert_eq!(t.focus_step(Some(Id::new("gone")), true), Some(a));
+    }
+
+    #[test]
+    fn hit_prefers_later_nodes_and_respects_the_clip() {
+        let mut t = table(&[
+            ("under", flag::HIT),
+            ("over", flag::HIT),
+            ("late", flag::HIT),
+        ]);
+        let p = Point::new(5.0, 5.0);
+        assert_eq!(t.hit(p), Some(2), "later nodes are above earlier ones");
+        t.clip[2] = Rect::new(50.0, 50.0, 10.0, 10.0);
+        assert_eq!(t.hit(p), Some(1));
+        assert_eq!(t.hit(Point::new(500.0, 5.0)), None);
+    }
+}
