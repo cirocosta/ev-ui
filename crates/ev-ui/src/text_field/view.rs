@@ -907,6 +907,19 @@ impl Layout {
         work
     }
 
+    /// snapping can put the last pointer position just past the logical
+    /// page. include a row starting exactly at the hit without changing
+    /// the logical scroll range.
+    pub fn prepare_hit(&mut self, source: Source<'_>, bottom: f32, y: f32) -> Work {
+        let mut work = Work::default();
+        let mut k = self.paras.partition_point(|p| p.top < bottom);
+        while k < self.len() && self.paras.entry(k).top <= y {
+            work += self.rewrap(source, k..k + 1);
+            k += 1;
+        }
+        work
+    }
+
     /// a line or page motion can cross the edge of the prepared viewport.
     /// use the new line count only for the paragraphs that motion reaches.
     pub fn prepare_motion(

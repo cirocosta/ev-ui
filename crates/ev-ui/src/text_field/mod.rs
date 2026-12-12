@@ -1660,23 +1660,19 @@ impl TextFieldState {
     /// A point of the window in text coordinates, kept inside the viewport
     /// across the scrolling axis: a drag past the edge selects what is at
     /// the edge, and scrolling brings in the rest.
-    fn text_point(&self, at: (f32, f32), viewport: Rect, single: bool) -> Point {
-        let at = (
-            if single {
-                at.0.clamp(viewport.x, viewport.x + viewport.w)
-            } else {
-                at.0
-            },
-            if single {
-                at.1
-            } else {
-                at.1.clamp(viewport.y, viewport.y + viewport.h - 0.5)
-            },
-        );
-        if single {
-            Point::new(at.0 - viewport.x + self.scroll, at.1 - viewport.y)
+    fn text_point(&mut self, at: (f32, f32), viewport: Rect, cx: &Cx) -> Point {
+        self.ensure_layout(cx);
+        if cx.style.single_line {
+            let x = at.0.clamp(viewport.x, viewport.x + viewport.w);
+            Point::new(x - viewport.x + self.scroll, at.1 - viewport.y)
         } else {
-            Point::new(at.0 - viewport.x, at.1 - viewport.y + self.scroll)
+            let y = at.1.clamp(viewport.y, viewport.y + viewport.h - 0.5);
+            let y = y - viewport.y + self.scroll;
+            let bottom = self.scroll + cx.page;
+            if self.layout.pending() && y >= bottom {
+                self.work += self.layout.prepare_hit(cx.source(&self.buf), bottom, y);
+            }
+            Point::new(at.0 - viewport.x, y)
         }
     }
 
@@ -1686,12 +1682,10 @@ impl TextFieldState {
         let Some(viewport) = viewport else {
             return;
         };
-        let single = cx.style.single_line;
         let left = matches!(p.button, Some(Button::Left) | None);
         match p.kind {
             PointerKind::Down if mine && left => {
-                self.ensure_layout(cx);
-                let at = self.text_point(p.position, viewport, single);
+                let at = self.text_point(p.position, viewport, cx);
                 let (index, side) = self.layout.index_at(at);
                 let clicks = (p.clicks.max(1) - 1) % 3 + 1;
                 let (anchor, head, snap, origin) = match clicks {
@@ -1720,8 +1714,7 @@ impl TextFieldState {
                 self.edge_at = None;
             }
             PointerKind::Moved | PointerKind::Entered | PointerKind::Up if self.drag.is_some() => {
-                self.ensure_layout(cx);
-                let at = self.text_point(p.position, viewport, single);
+                let at = self.text_point(p.position, viewport, cx);
                 self.drag_to(at);
                 if p.kind == PointerKind::Up {
                     self.drag = None;
@@ -1801,8 +1794,7 @@ impl TextFieldState {
         }
         if (self.scroll - before).abs() > f32::EPSILON || dt == 0.0 {
             self.layout.forget_anchor();
-            self.ensure_layout(cx);
-            let at = self.text_point((p.x, p.y), vp, single);
+            let at = self.text_point((p.x, p.y), vp, cx);
             self.drag_to(at);
         }
         true

@@ -1,6 +1,8 @@
 //! large draft interaction before the offscreen paragraphs are ready.
 
-use crate::common::events::{compose, key_down, pointer_down, resized, scroll, text_commit};
+use crate::common::events::{
+    compose, key_down, pointer_down, pointer_move, pointer_up, resized, scroll, text_commit,
+};
 use crate::common::field::*;
 use ev_host::{Event, Key};
 
@@ -210,5 +212,39 @@ fn fractional_line_heights_keep_complete_geometry_at_both_clip_edges() {
             assert_eq!(f.selection(), (0, at));
         }
         f.rig.settle();
+    }
+}
+
+#[test]
+fn clicks_and_drags_reach_the_last_pixel_of_a_snapped_page_before_settling() {
+    let text = "a\n".repeat(4096);
+    // four lines take 56.5 points. the viewport snaps up to 57 at 1x
+    // and stays at 56.5 at 2x.
+    for (scale, hit) in [(2.0, 7), (1.5, 7), (1.0, 9)] {
+        for drag in [true, false] {
+            let mut style = style();
+            style.text.line_height = 14.125;
+            let mut f = Field::with(style, scale, false);
+            f.focus();
+            f.state.borrow_mut().set_text(&text);
+            f.state.borrow_mut().select(0, 0);
+            f.rig.send(Event::Visibility(true));
+            assert!(f.rig.frame());
+            assert_eq!(f.rig.stats().texts_shaped, 4);
+            assert!(f.rig.wants_frame());
+
+            let anchor = if drag {
+                f.rig.send(pointer_down(Field::x_of(1), Field::y_of(0)));
+                f.rig.send(pointer_move(Field::x_of(1), PAD + 59.0));
+                f.rig.send(pointer_up(Field::x_of(1), PAD + 59.0));
+                1
+            } else {
+                f.rig.send(pointer_down(Field::x_of(1), PAD + 56.5));
+                hit
+            };
+            assert!(f.rig.frame());
+            assert_eq!(f.selection(), (anchor, hit), "scale {scale}, drag {drag}");
+            assert!(f.rig.stats().texts_shaped < 150);
+        }
     }
 }
