@@ -55,26 +55,29 @@ pub(super) struct Ready {
     pub x11: bool,
 }
 
+/// SAFETY: the caller owns the SDL window through use of the display.
+pub(super) unsafe fn display(window: *mut c_void) -> Result<*mut c_void, String> {
+    let mut info = WmInfo {
+        version: super::sdl::linked_version(),
+        subsystem: 0,
+        payload: [0; 64 / size_of::<usize>()],
+    };
+    // SAFETY: the request/output is ABI-compatible and initialized.
+    if unsafe { SDL_GetWindowWMInfo(window, &raw mut info) } == 0
+        || info.subsystem != 2
+        || info.payload[0] == 0
+    {
+        return Err("explicit native wait requires an SDL2 X11 display".into());
+    }
+    Ok(info.payload[0] as *mut c_void)
+}
+
 impl Wait {
-    /// SAFETY: window is a live SDL2 window owned by the caller through
-    /// use of this result. The borrowed fd never escapes that owner and
-    /// is never read by this code.
-    pub(super) unsafe fn new(window: *mut c_void) -> Result<(Self, Arc<Signal>), String> {
-        let mut info = WmInfo {
-            version: super::sdl::linked_version(),
-            subsystem: 0,
-            payload: [0; 64 / size_of::<usize>()],
-        };
-        // SAFETY: the request/output is ABI-compatible and initialized.
-        let x11 = unsafe {
-            if SDL_GetWindowWMInfo(window, &raw mut info) == 0
-                || info.subsystem != 2
-                || info.payload[0] == 0
-            {
-                return Err("explicit native wait requires an SDL2 X11 display".into());
-            }
-            XConnectionNumber(info.payload[0] as *mut c_void)
-        };
+    /// SAFETY: the caller owns the display through use of this result.
+    /// the borrowed fd never escapes that owner or gets read by this code.
+    pub(super) unsafe fn new(display: *mut c_void) -> Result<(Self, Arc<Signal>), String> {
+        // SAFETY: SDL keeps this display open until the window closes.
+        let x11 = unsafe { XConnectionNumber(display) };
         if x11 < 0 {
             return Err("X11 display returned no connection fd".into());
         }

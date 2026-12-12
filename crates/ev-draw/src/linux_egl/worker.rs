@@ -90,21 +90,40 @@ impl GraphicsWorker {
     /// the detached GL context binds to the worker.
     /// fails before opening a window if the arena already has a renderer
     /// or was built on a different block provider.
+    /// startup rejects an existing SDL event filter. installing the
+    /// worker's filter clears pending SDL events.
     ///
     /// # Safety
     /// Call on the process's initial thread, before SDL video or Xlib use.
-    /// No outside code may touch the window or context while it is owned
-    /// here.
+    /// No outside code may use SDL video, the SDL event queue or filter,
+    /// the window or the context while this worker owns them.
     pub unsafe fn start_x11_with_title(
         config: GraphicsConfig,
         title: &std::ffi::CStr,
         notify: impl Fn() + Send + 'static,
     ) -> Result<Self, String> {
         // SAFETY: inherited the fresh-process video contract from the caller.
+        unsafe { Self::start_x11_with_options(config, title, (420, 360), true, notify) }
+    }
+
+    /// Start X11 with the caller's minimum and resizability from the first setup.
+    ///
+    /// # Safety
+    /// Same startup and ownership contract as [`Self::start_x11_with_title`].
+    pub unsafe fn start_x11_with_options(
+        config: GraphicsConfig,
+        title: &std::ffi::CStr,
+        min_size: (i32, i32),
+        resizable: bool,
+        notify: impl Fn() + Send + 'static,
+    ) -> Result<Self, String> {
+        // SAFETY: the caller owns video startup and the drawable.
         unsafe {
             Self::start(
                 config,
                 title,
+                min_size,
+                resizable,
                 notify,
                 #[cfg(test)]
                 || {},
@@ -115,6 +134,8 @@ impl GraphicsWorker {
     unsafe fn start(
         config: GraphicsConfig,
         title: &std::ffi::CStr,
+        min_size: (i32, i32),
+        resizable: bool,
         notify: impl Fn() + Send + 'static,
         #[cfg(test)] before_draw: impl Fn() + Send + 'static,
     ) -> Result<Self, String> {
@@ -129,8 +150,15 @@ impl GraphicsWorker {
         let surface = Arc::new(Surface::new(pixel_size)?);
         // SAFETY: the caller provides the native video contract; the checkout
         // detaches and the thread joins before the owner can destroy it.
-        let (window, checkout) =
-            unsafe { Sdl::new_x11_checkout(pixel_size.0, pixel_size.1, title)? };
+        let (window, checkout) = unsafe {
+            Sdl::new_x11_checkout_with_options(
+                pixel_size.0,
+                pixel_size.1,
+                title,
+                min_size,
+                resizable,
+            )?
+        };
         let published = surface.clone();
         let graphics_arena = arena.clone();
         let graphics_claim = Arc::clone(&claim);
@@ -212,6 +240,16 @@ impl GraphicsWorker {
 
     pub fn window_event(&self, wait_ms: i32) -> Result<Option<SdlStamped>, String> {
         self.window.event(wait_ms)
+    }
+
+    /// Updates the title of the SDL window on its owner thread.
+    pub fn set_title(&self, title: &str) {
+        self.window.set_title(title);
+    }
+
+    /// Requests a logical size. SDL will report the actual window size.
+    pub fn set_window_size(&self, size: (i32, i32)) {
+        self.window.set_window_size(size);
     }
 
     pub fn native_dimensions(&self) -> SdlSize {
@@ -375,10 +413,37 @@ mod tests {
                     images: ImageStore::new(),
                 },
                 c"preview worker test",
+                (420, 360),
+                true,
                 notify,
                 before_draw,
             )
         }
+    }
+
+    #[test]
+    #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
+    fn startup_keeps_a_requested_size_below_the_legacy_preview_minimum() {
+        let blocks = Arc::new(RetainedBlocks::default());
+        let arena = Arena::new(blocks.clone(), 256);
+        // SAFETY: run this native probe serially in a fresh process.
+        let worker = unsafe {
+            GraphicsWorker::start_x11_with_options(
+                GraphicsConfig {
+                    blocks,
+                    arena,
+                    atlas: Atlas::default(),
+                    pixel_size: (420, 300),
+                    images: ImageStore::new(),
+                },
+                c"preview startup size test",
+                (200, 120),
+                true,
+                || {},
+            )
+        }
+        .unwrap();
+        assert_eq!(worker.native_dimensions().logical, (420, 300));
     }
 
     #[test]
