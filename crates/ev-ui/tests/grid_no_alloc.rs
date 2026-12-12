@@ -52,6 +52,22 @@ fn a_steady_frame_allocates_nothing() {
 }
 
 #[test]
+fn replacing_a_chunk_already_drawn_this_frame_allocates_nothing() {
+    let mut lines = Lines::texts(&["a", "bc", "def"]);
+    lines.lines[2].id = 1;
+    lines.lines[2].rev = 2;
+    let mut g = Grid::quiet(lines);
+    for _ in 0..8 {
+        g.refresh();
+    }
+    for _ in 0..20 {
+        let before = g.built();
+        assert_eq!(allocations(|| g.refresh()), 0);
+        assert_eq!(g.built(), before + 2);
+    }
+}
+
+#[test]
 fn rebuilding_the_ascii_table_does_not_allocate_per_glyph() {
     fn rebuild(text: &str, distinct: u64) -> u64 {
         let mut g = Grid::quiet(Lines::texts(&[text]));
