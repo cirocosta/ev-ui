@@ -23,11 +23,10 @@ pub struct Sample {
     pub instructions: u64,
 }
 
-/// Statistics of one case. p50 and p95 come from its best round: they
-/// are the noise-resistant values the gate compares. The tail comes from
-/// every timed round, so a clean round cannot hide a recurring hitch:
-/// p99, max and the frame counts. Throughput-like notes stay with the
-/// best round.
+/// the best round supplies p50, p95, `samples` and notes. p99, max
+/// and both over-threshold counts span all `pooled_samples` from the
+/// timed rounds. each sample measures the case's unit of work, which
+/// may be a frame or a batch.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Stats {
     pub p50_ns: u64,
@@ -38,6 +37,10 @@ pub struct Stats {
     pub max_ns: u64,
     /// Samples of the best round.
     pub samples: u64,
+    /// samples across all timed rounds, excluding warm-up. zero means
+    /// the baseline predates this count and the denominator is unknown.
+    #[serde(default)]
+    pub pooled_samples: u64,
     /// Samples over 8.333 ms in all timed rounds.
     pub over_8ms: u64,
     /// Samples over 16.667 ms in all timed rounds.
@@ -88,6 +91,7 @@ fn timing(samples: &[Sample]) -> Stats {
         p99_ns: percentile(&nanos, 99),
         max_ns: nanos.last().copied().unwrap_or(0),
         samples: nanos.len() as u64,
+        pooled_samples: nanos.len() as u64,
         over_8ms: nanos.iter().filter(|&&n| n > FRAME_120_NS).count() as u64,
         over_16ms: nanos.iter().filter(|&&n| n > FRAME_60_NS).count() as u64,
         allocs: 0,
@@ -101,7 +105,7 @@ fn timing(samples: &[Sample]) -> Stats {
 
 /// Stats of a case: p50 and p95 from the round with the lowest p95 (the
 /// first on a tie), and its notes. The tail is not the best round's: p99,
-/// max, the frame counts and the allocation extremes span every timed
+/// max, threshold counts and allocation extremes span every timed
 /// round, so a hitch in a discarded round still shows (a clean round
 /// must not hide a recurring one from the gate). Allocation counts are
 /// medians over every sample of every round.
@@ -122,6 +126,7 @@ pub(crate) fn summarize(rounds: &[Round]) -> Option<Stats> {
     let all = || rounds.iter().flat_map(|r| &r.samples);
     let mut pooled: Vec<u64> = all().map(|s| s.nanos).collect();
     pooled.sort_unstable();
+    stats.pooled_samples = pooled.len() as u64;
     stats.p99_ns = percentile(&pooled, 99);
     stats.max_ns = pooled.last().copied().unwrap_or(0);
     stats.over_8ms = all().filter(|s| s.nanos > FRAME_120_NS).count() as u64;

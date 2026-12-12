@@ -14,7 +14,8 @@ use crate::input::{Input, KeyPress, Response, UiEvent};
 use crate::interact::Interaction;
 use crate::latency::LatencyRing;
 use crate::node::{
-    CachedRec, Decl, Float, Hot, Label, NONE, ScrollNode, Table, Unit, UnitKind, flag,
+    CacheKey, CachePosition, CachedRec, Decl, Float, Hot, Label, NONE, ScrollNode, Table, Unit,
+    UnitKind, flag,
 };
 use crate::state::{ScrollState, StateStore};
 use crate::style::{Anchor, Direction, Role, Sizing, Style};
@@ -131,8 +132,8 @@ pub(crate) struct Core {
     pub cursor: Option<Cursor>,
     /// The input method description a node published this frame.
     pub text_input: Option<(Id, TextInput)>,
-    /// A screen reader snapshot the application published this frame, to
-    /// replace the host's (`Some(None)` clears it); `None` leaves it.
+    /// latest screen reader update awaiting submission. `Some(None)`
+    /// clears the host's snapshot. a retry can leave this untouched.
     #[allow(
         clippy::option_option,
         reason = "unset, cleared and replaced are three different requests"
@@ -223,6 +224,7 @@ impl Core {
     /// window.
     pub fn begin(&mut self, size: Size, scale: Scale, now: Time, window: WindowId) {
         self.table.clear();
+        self.style_map.clear();
         self.open.clear();
         self.unit_stack.clear();
         self.chain.clear();
@@ -430,69 +432,70 @@ impl Core {
         at
     }
 
-    /// Copies the nodes of the frame on screen that `Ui::cached` declared
-    /// under `id` with this `key`, in place of declaring them again,
-    /// when the window, the scale and the kind of parent are as they
-    /// were. Returns whether it did.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "keep the index remapping and cached node copy together"
-    )]
-    pub fn copy_cached(&mut self, id: Id, key: u64) -> bool {
-        let Some(parent) = self.open.last().map(|o| o.index as usize) else {
+    pub fn cache_key(&self, id: Id, key: u64) -> Option<CacheKey> {
+        let parent = self.open.last()?.index as usize;
+        Some(CacheKey {
+            id: self.scoped(id),
+            key,
+            in_float: self.table.has(parent, flag::IN_FLOAT),
+            presentation_visible: self.presentation_visible,
+            window: [self.input.size.w, self.input.size.h].map(f32::to_bits),
+            scale: self.input.scale.0.to_bits(),
+        })
+    }
+
+    /// A logical page must redeclare its own frame metadata. Its blocks
+    /// can be copied only directly under a page. Pages never nest and both
+    /// pages and blocks are appended in node order, including on copies.
+    fn copy_flow_blocks(&mut self, start: u32, end: u32, base: u32) -> bool {
+        let pages = self.prev.flows.active();
+        let next = pages.partition_point(|page| page.root < start);
+        if pages.get(next).is_some_and(|page| page.root < end) {
             return false;
+        }
+        let Some(page) = pages[..next].last() else {
+            return true;
         };
-        let in_float = self.table.has(parent, flag::IN_FLOAT);
-        let window = [self.input.size.w, self.input.size.h];
-        let scale = self.input.scale.0;
-        let Some(rec) = self
-            .prev
-            .cached
-            .iter()
-            .find(|r| {
-                r.id == id
-                    && r.key == key
-                    && r.in_float == in_float
-                    && r.presentation_visible == self.presentation_visible
-                    && r.window.map(f32::to_bits) == window.map(f32::to_bits)
-                    && r.scale.to_bits() == scale.to_bits()
-            })
-            .copied()
+        let first = page.blocks.partition_point(|block| block.node < start);
+        let last = page.blocks.partition_point(|block| block.node < end);
+        if first == last {
+            return true;
+        }
+        let parent = self.parent();
+        let Some(flow) = self
+            .table
+            .flows
+            .active_mut()
+            .last_mut()
+            .filter(|flow| flow.root == parent)
         else {
             return false;
         };
-        let (ps, pe) = (rec.start as usize, rec.end as usize);
-        // logical pages declare their frame metadata even when their blocks cache
-        if self
-            .prev
-            .flows
-            .active()
-            .iter()
-            .any(|flow| (ps..pe).contains(&(flow.root as usize)))
-        {
+        for block in &page.blocks[first..last] {
+            flow.blocks.push(crate::logical_flow::FrameBlock {
+                node: block.node - start + base,
+                top: 0.0,
+                ..*block
+            });
+        }
+        true
+    }
+
+    /// Copies a matching range into the current parent, if possible.
+    pub fn copy_cached(&mut self, key: CacheKey) -> bool {
+        let Some(&rec) = self.prev.cached.find(key) else {
+            return false;
+        };
+        let base = self.table.cache_position();
+        if !self.copy_flow_blocks(rec.start.node, rec.end.node, base.node) {
             return false;
         }
-        if self
-            .prev
-            .flows
-            .containing(&self.prev, ps)
-            .is_some_and(|flow| {
-                flow.blocks
-                    .iter()
-                    .any(|block| (rec.start..rec.end).contains(&block.node))
-            })
-            && self.table.flows.active().last().map(|flow| flow.root) != Some(self.parent())
-        {
-            return false;
-        }
-        let base = self.table.len();
-        let parent_index = u32::try_from(parent).unwrap_or(NONE);
-        let shift = |i: u32| i - rec.start + u32::try_from(base).unwrap_or(0);
-        // units of the range are contiguous in the frame on screen
+        let (ps, pe) = (rec.start.node as usize, rec.end.node as usize);
+        let parent_index = self.parent();
+        let shift = |i: u32| i - rec.start.node + base.node;
         let prev = &self.prev;
-        let u0 = prev.units.partition_point(|u| (u.root as usize) < ps);
-        let u1 = prev.units.partition_point(|u| (u.root as usize) < pe);
-        let new_u0 = self.table.units.len();
+        let (u0, u1) = (rec.start.unit as usize, rec.end.unit as usize);
+        let new_u0 = base.unit as usize;
         let outer = self.unit_stack.last().copied().unwrap_or(0);
         for (k, u) in prev.units[u0..u1].iter().enumerate() {
             self.table.units.push(Unit {
@@ -501,7 +504,7 @@ impl Core {
                 ..*u
             });
         }
-        self.style_map.clear();
+        // the same two style tables serve every copied range in this frame
         self.style_map.resize(prev.styles.len(), u16::MAX);
         let strings_from = prev.decl[ps].text.0;
         let strings_to = prev.decl[pe - 1].text.1;
@@ -558,53 +561,48 @@ impl Core {
         true
     }
 
-    /// What a copied range brings besides its nodes: floats, scroll
-    /// offsets, the claim on state under it, and its record. `base` is
-    /// where its first node landed.
-    fn finish_copy(&mut self, rec: CachedRec, base: usize) {
+    /// Copies the range's side tables and records their new positions.
+    fn finish_copy(&mut self, rec: CachedRec, base: CachePosition) {
         let prev = &self.prev;
-        let (ps, pe) = (rec.start as usize, rec.end as usize);
-        let shift = |i: u32| i - rec.start + u32::try_from(base).unwrap_or(0);
-        if let Some(previous) = prev.flows.containing(prev, ps) {
-            for block in &previous.blocks {
-                if (rec.start..rec.end).contains(&block.node) {
-                    let flow = self
-                        .table
-                        .flows
-                        .active_mut()
-                        .last_mut()
-                        .expect("cached flow block needs its page");
-                    flow.blocks.push(crate::logical_flow::FrameBlock {
-                        node: shift(block.node),
-                        top: 0.0,
-                        ..*block
-                    });
-                }
-            }
+        let (ps, pe) = (rec.start.node as usize, rec.end.node as usize);
+        let shift = |i: u32| i - rec.start.node + base.node;
+        let floats = if prev.flows.active().is_empty() {
+            rec.start.float as usize..rec.end.float as usize
+        } else {
+            // discarding a page after declaration can remove floats. the
+            // survivors stay in node order, even across sibling pages.
+            let first = prev.floats.partition_point(|f| f.node < rec.start.node);
+            let last = prev.floats.partition_point(|f| f.node < rec.end.node);
+            first..last
+        };
+        for f in &prev.floats[floats] {
+            self.table.floats.push(Float {
+                node: shift(f.node),
+                ..*f
+            });
         }
-        for f in &prev.floats {
-            if (rec.start..rec.end).contains(&f.node) {
-                self.table.floats.push(Float {
-                    node: shift(f.node),
-                    ..*f
-                });
-            }
+        for s in &prev.scrolls[rec.start.scroll as usize..rec.end.scroll as usize] {
+            let id = prev.decl[s.node as usize].id;
+            let offset = self.states.get::<ScrollState>(&[], id).offset;
+            self.table.scrolls.push(ScrollNode {
+                node: shift(s.node),
+                offset,
+                content: s.content,
+            });
         }
-        for s in &prev.scrolls {
-            if (rec.start..rec.end).contains(&s.node) {
-                let id = prev.decl[s.node as usize].id;
-                let offset = self.states.get::<ScrollState>(&[], id).offset;
-                self.table.scrolls.push(ScrollNode {
-                    node: shift(s.node),
-                    offset,
-                    content: s.content,
-                });
-            }
-        }
-        for overlay in &prev.flow_overlays {
-            if !prev
-                .find(overlay.viewport)
-                .is_some_and(|at| (ps..pe).contains(&at))
+        // all marks and the caret follow their viewport declaration. in
+        // release builds, duplicate node ids can redirect a later field's
+        // overlays to the first viewport, outside the declaring range.
+        let overlays = if prev.cached.duplicate_nodes {
+            &prev.flow_overlays[..]
+        } else {
+            &prev.flow_overlays[rec.start.overlay as usize..rec.end.overlay as usize]
+        };
+        for overlay in overlays {
+            if prev.cached.duplicate_nodes
+                && !prev
+                    .find(overlay.viewport)
+                    .is_some_and(|at| (ps..pe).contains(&at))
             {
                 continue;
             }
@@ -635,15 +633,14 @@ impl Core {
             self.table.flow_overlays.push(copied);
         }
         self.copy_text_claim(ps..pe);
-        let claims = self.retain_copied_state(rec);
-        self.nodes_cached += u32::try_from(pe - ps).unwrap_or(0);
+        self.retain_copied_state(rec);
+        self.nodes_cached += rec.end.node - rec.start.node;
         self.table.cached.push(CachedRec {
-            start: shift(rec.start),
-            end: shift(rec.end),
+            start: base,
+            end: self.table.cache_position(),
             copied: true,
-            from: rec.start,
+            from: rec.start.node,
             from_exact: rec.exact,
-            claims,
             ..rec
         });
     }
@@ -673,49 +670,29 @@ impl Core {
         }
     }
 
-    fn retain_copied_state(&mut self, rec: CachedRec) -> (u32, u32) {
+    fn retain_copied_state(&mut self, rec: CachedRec) {
         let prev = &self.prev;
-        let mut at = rec.start as usize;
-        while at < rec.end as usize {
+        let mut at = rec.start.node as usize;
+        while at < rec.end.node as usize {
             self.states.retain(prev.decl[at].id);
             at = prev.end(at);
         }
-        let start = self.table.absolute_claims.len();
-        for &scope in &prev.absolute_claims[rec.claims.0 as usize..rec.claims.1 as usize] {
+        for &scope in &prev.absolute_claims[rec.start.claim as usize..rec.end.claim as usize] {
             self.states.retain(scope);
             self.table.absolute_claims.push(scope);
         }
-        (
-            u32::try_from(start).expect("identity claim index"),
-            u32::try_from(self.table.absolute_claims.len()).expect("identity claim index"),
-        )
     }
 
-    /// Records the range declared since `start` as the subtree of
-    /// `Ui::cached` under `id`, for the next frame to copy.
-    pub fn record_cached(&mut self, id: Id, key: u64, start: usize, claims_start: usize) {
-        let Some(parent) = self.open.last().map(|o| o.index as usize) else {
-            return;
-        };
-        let (Ok(s), Ok(e)) = (u32::try_from(start), u32::try_from(self.table.len())) else {
-            return;
-        };
-        if e == s {
+    /// Records a newly declared range for the next frame to copy.
+    pub fn record_cached(&mut self, key: CacheKey, start: CachePosition) {
+        let end = self.table.cache_position();
+        if end.node == start.node {
             return;
         }
         self.table.cached.push(CachedRec {
-            id,
             key,
-            start: s,
-            end: e,
-            claims: (
-                u32::try_from(claims_start).expect("identity claim index"),
-                u32::try_from(self.table.absolute_claims.len()).expect("identity claim index"),
-            ),
-            window: [self.input.size.w, self.input.size.h],
-            scale: self.input.scale.0,
-            in_float: self.table.has(parent, flag::IN_FLOAT),
-            presentation_visible: self.presentation_visible,
+            start,
+            end,
             copied: false,
             from: NONE,
             exact: [0.0; 2],
@@ -804,6 +781,7 @@ impl Core {
             Self::describe(table, at),
         );
         *count += 1;
+        table.cached.duplicate_nodes = true;
         let mut occurrence = 1u64;
         loop {
             let derived = id.with(occurrence);

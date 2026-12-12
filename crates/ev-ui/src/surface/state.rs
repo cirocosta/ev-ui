@@ -6,6 +6,7 @@
 //! row's current revision and the current width and scale; otherwise the
 //! chunk (if any) is still drawn until a ready one replaces it.
 
+use std::collections::VecDeque;
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::sync::Arc;
@@ -236,13 +237,14 @@ pub struct Surface<L: RowList, P: Prepare<Row = L::Row>> {
     pub(super) builder: ChunkBuilder,
     pub(super) clock: Clock,
     pub(super) outstanding: FxHashMap<JobKey, Out>,
+    /// failed keys and the last scheduling pass that still wanted each one
+    pub(super) failed: FxHashMap<JobKey, u32>,
     pub(super) view: View,
     /// The rows the last layout presented, top to bottom, and the
     /// viewport they were laid out in.
     pub(super) shown: Vec<Shown>,
     pub(super) shown_view: Rect,
     pub(super) sampled: Option<Sampled>,
-    pub(super) measuring: bool,
     pub(super) replan: bool,
     /// The table of the layout before, while a new one is built.
     pub(super) shown_spare: Vec<Shown>,
@@ -251,6 +253,10 @@ pub struct Surface<L: RowList, P: Prepare<Row = L::Row>> {
     #[cfg(feature = "perf")]
     pub(super) schedule_time: Duration,
     pub(super) last: SurfaceLayout,
+    /// jobs that could change the view or free a needed slot
+    pub(super) waiting: Vec<JobKey>,
+    /// a nonzero budget could make an inline pass useful again
+    pub(super) reconsider_inline: bool,
     pub(super) dirty: bool,
     /// The jobs around the view are out of date: `warm` plans them again.
     pub(super) warm_dirty: bool,
@@ -304,23 +310,26 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             builder: ChunkBuilder::new(),
             clock: Arc::new(move || origin.elapsed()),
             outstanding: FxHashMap::default(),
+            failed: FxHashMap::default(),
             view: View::default(),
             shown: Vec::new(),
             shown_view: Rect::default(),
             sampled: None,
-            measuring: false,
             replan: false,
             shown_spare: Vec::new(),
             #[cfg(feature = "perf")]
             schedule_time: Duration::ZERO,
             last: SurfaceLayout {
                 needs_frame: false,
+                awaiting_worker: false,
                 content_height: 0.0,
                 scroll: 0.0,
                 rows_in_view: 0..0,
                 visible_rows: 0,
                 placeholders: 0,
             },
+            waiting: Vec::new(),
+            reconsider_inline: false,
             dirty: true,
             warm_dirty: true,
             stats: SurfaceStats::default(),
@@ -661,14 +670,36 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     }
 }
 
+// keep the closing surface's chunks together, including rows removed
+// since the last layout and results that never reached the index.
+pub(super) type Retired = (HeightIndex<Entry>, Vec<Shown>, Vec<HeldBox>, VecDeque<Done>);
+
 impl<L: RowList, P: Prepare<Row = L::Row>> Drop for Surface<L, P> {
     /// Jobs that wait for a surface that is gone are not worth running.
     fn drop(&mut self) {
+        let pending = self.exchange.results.close();
+        let spent = std::mem::take(&mut self.batch.spent);
         self.batch
             .cancels
             .extend(self.outstanding.values().map(|out| out.handle));
         self.batch.jobs.clear();
         self.pool.apply(&mut self.batch);
+        // warming a new snapshot can leave the last chunk reference in
+        // the previous presentation. placeholders own no chunks.
+        let presented = self.last.visible_rows > self.last.placeholders;
+        if self.pool.threaded
+            && (self.stats.chunks_retained != 0
+                || presented
+                || !spent.is_empty()
+                || !pending.is_empty())
+        {
+            self.pool.retire((
+                std::mem::take(&mut self.index),
+                std::mem::take(&mut self.shown),
+                spent,
+                pending,
+            ));
+        }
     }
 }
 

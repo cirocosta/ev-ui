@@ -15,7 +15,7 @@ use ev_draw::atlas::Atlas;
 use ev_draw::geom::Rect;
 use ev_draw::render::NullRenderer;
 use ev_draw::text::{FixedShaper, Shaper};
-use ev_host::{Command, Event, Script, WindowId, WindowOptions};
+use ev_host::{Command, Event, Host, Script, WindowId, WindowOptions};
 use ev_ui::{App, Driver, EventCx, FrameStats, Geometry, Id, NullPresenter, PaintCx, Theme, Ui};
 
 pub type Build = Box<dyn FnMut(&mut Ui)>;
@@ -23,6 +23,7 @@ pub type PaintFn = Box<dyn FnMut(&mut PaintCx)>;
 pub type PaintFloatFn = Box<dyn FnMut(&mut PaintCx, Id)>;
 pub type StartFn = Box<dyn FnMut(&mut EventCx)>;
 pub type CommandFn = Box<dyn FnMut(&mut EventCx, &Command)>;
+pub type WakeFn = Box<dyn FnMut(&mut dyn Host)>;
 
 /// An application that builds with a closure and records what the driver
 /// hands it.
@@ -35,7 +36,7 @@ pub struct TestApp {
     pub wakes: u32,
     pub wake_result: bool,
     pub drain_before_wake: bool,
-    pub on_wake: Option<Box<dyn FnMut()>>,
+    pub on_wake: Option<WakeFn>,
     pub builds: u32,
     pub on_start: Option<StartFn>,
     pub after_build: Option<StartFn>,
@@ -76,10 +77,14 @@ impl App for TestApp {
         self.drain_before_wake
     }
 
-    fn wake(&mut self) -> bool {
+    fn host_wake(&mut self, host: &mut dyn Host) -> bool {
         if let Some(check) = &mut self.on_wake {
-            check();
+            check(host);
         }
+        self.wake()
+    }
+
+    fn wake(&mut self) -> bool {
         self.wakes += 1;
         self.wake_result
     }

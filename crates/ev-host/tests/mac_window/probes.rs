@@ -298,6 +298,102 @@ pub fn semantic_snapshot() -> ev_host::Semantics {
     }
 }
 
+/// keep the native item and its independent Remove block through relayout,
+/// disable, withdrawal, removal and key reuse. check the log after dispatch
+/// returns to the main queue, before testing the fresh enabled actions.
+pub fn retained_semantic_actions(window: &mut dyn ev_host::Window) {
+    use std::sync::Arc;
+
+    use objc2::runtime::{AnyObject, Bool};
+    use objc2_foundation::{NSArray, NSRect};
+
+    let Some(env) = Env::new() else {
+        fail("no window for the retained action probe".into());
+        return;
+    };
+    let mut snapshot = semantic_snapshot();
+    snapshot.announcement.clear();
+    snapshot.nodes[0].focused = false;
+    snapshot.nodes[2].focused = true;
+    window.set_semantics(Some(Arc::new(snapshot.clone())));
+    // SAFETY: the same accessibility getters and action signatures used by
+    // semantic_elements. the retained custom action owns its handler block.
+    #[allow(unsafe_code)]
+    unsafe {
+        let children = |parent: &AnyObject| -> Option<Retained<NSArray<AnyObject>>> {
+            objc2::msg_send![parent, accessibilityChildren]
+        };
+        let read_item = || {
+            let list = children(env.view.as_ref())?.iter().nth(1)?;
+            children(&list)?.iter().next()
+        };
+        let Some(item) = read_item() else {
+            fail("no item to retain".into());
+            return;
+        };
+        let first = children(env.view.as_ref());
+        window.set_semantics(Some(Arc::new(snapshot.clone())));
+        let second = children(env.view.as_ref());
+        check(
+            first
+                .zip(second)
+                .is_some_and(|(a, b)| Retained::as_ptr(&a) == Retained::as_ptr(&b)),
+            || "an unchanged snapshot replaced the children".into(),
+        );
+        let actions: Option<Retained<NSArray<AnyObject>>> =
+            objc2::msg_send![&*item, accessibilityCustomActions];
+        let Some(remove) = actions.and_then(|list| list.iter().nth(1)) else {
+            fail("no Remove action to retain".into());
+            return;
+        };
+        let block: *mut block2::DynBlock<dyn Fn() -> Bool> = objc2::msg_send![&*remove, handler];
+        let Some(handler) = block.as_ref() else {
+            fail("Remove has no handler".into());
+            return;
+        };
+        let rejected = || {
+            let pressed: bool = objc2::msg_send![&*item, accessibilityPerformPress];
+            let _: () = objc2::msg_send![&*item, setAccessibilityFocused: true];
+            check(!pressed, || "a stale item accepted Press".into());
+            check(!handler.call(()).as_bool(), || {
+                "a stale item accepted Remove".into()
+            });
+        };
+
+        let before: NSRect = objc2::msg_send![&*item, accessibilityFrame];
+        snapshot.nodes[2].rect.x += 25.0;
+        window.set_semantics(Some(Arc::new(snapshot.clone())));
+        let after: NSRect = objc2::msg_send![&*item, accessibilityFrame];
+        let focused: bool = objc2::msg_send![&*item, isAccessibilityFocused];
+        check(
+            focused
+                && read_item()
+                    .is_some_and(|live| Retained::as_ptr(&live) == Retained::as_ptr(&item))
+                && (after.origin.x - before.origin.x - 25.0).abs() < 1.0,
+            || "the retained item did not follow its relayout".into(),
+        );
+
+        snapshot.nodes[2].enabled = false;
+        window.set_semantics(Some(Arc::new(snapshot.clone())));
+        rejected();
+        snapshot.nodes[2].enabled = true;
+        snapshot.nodes[2].actions.clear();
+        window.set_semantics(Some(Arc::new(snapshot.clone())));
+        check(!handler.call(()).as_bool(), || {
+            "a withdrawn Remove action ran".into()
+        });
+        snapshot.nodes.remove(2);
+        window.set_semantics(Some(Arc::new(snapshot)));
+        rejected();
+        let mut replacement = semantic_snapshot();
+        replacement.announcement.clear();
+        window.set_semantics(Some(Arc::new(replacement)));
+        rejected();
+        window.set_semantics(None);
+        rejected();
+    }
+}
+
 /// After `set_semantics(semantic_snapshot())`: the content view's children
 /// are the snapshot's elements, with their roles, labels and frames, and
 /// pressing Start or an attachment's named action posts

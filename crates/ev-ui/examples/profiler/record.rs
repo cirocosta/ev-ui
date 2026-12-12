@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 
 use ev_host::{Event, Handler, Host, WindowId};
-use ev_ui::{App, Driver, Presenter};
+use ev_ui::{App, Driver, Presentation, Presenter};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
@@ -14,17 +14,53 @@ pub enum Scope {
     Hash,
     Paint,
     Present,
+    Analyze,
+    Header,
+    Timeline,
+    Bars,
+    Flame,
+    Table,
+    Footer,
 }
 
 impl Scope {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 13] = [
         Self::Frame,
         Self::Build,
         Self::Layout,
         Self::Hash,
         Self::Paint,
         Self::Present,
+        Self::Analyze,
+        Self::Header,
+        Self::Timeline,
+        Self::Bars,
+        Self::Flame,
+        Self::Table,
+        Self::Footer,
     ];
+
+    pub fn children(self) -> &'static [Self] {
+        match self {
+            Self::Frame => &[
+                Self::Build,
+                Self::Layout,
+                Self::Hash,
+                Self::Paint,
+                Self::Present,
+            ],
+            Self::Build => &[Self::Analyze],
+            Self::Paint => &[
+                Self::Header,
+                Self::Timeline,
+                Self::Flame,
+                Self::Table,
+                Self::Footer,
+            ],
+            Self::Timeline => &[Self::Bars],
+            _ => &[],
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -33,11 +69,21 @@ pub struct Sample {
     pub ns: [u64; Scope::ALL.len()],
     pub allocs: u64,
     pub bytes: u64,
-    pub skipped: bool,
+    pub presentation: Option<Presentation>,
+    pub interval_ns: u64,
+    pub instructions: u64,
+    pub instances: u32,
+    pub draws: u32,
+    pub input_ns: u64,
+    pub gpu_ns: Option<u64>,
 }
 
 impl Sample {
-    pub fn elapsed(self) -> u64 {
+    pub fn submitted(&self) -> bool {
+        self.presentation == Some(Presentation::Submitted)
+    }
+
+    pub fn elapsed(&self) -> u64 {
         self.ns[Scope::Frame as usize]
     }
 }
@@ -50,20 +96,31 @@ pub fn record<A: App, P: Presenter>(
     window: WindowId,
     event: Event,
 ) -> Option<Sample> {
-    if !matches!(event, Event::Frame(_)) {
+    let Event::Frame(time) = event else {
         driver.event(host, window, event);
         return None;
-    }
+    };
     let before = driver.stats().frames;
     let ((), cost) = ev_gauge::measure(|| driver.event(host, window, event));
     let stats = driver.stats();
     let p = stats.phases;
+    let mut ns = [0; Scope::ALL.len()];
+    ns[..Scope::Analyze as usize]
+        .copy_from_slice(&[cost.nanos, p.build, p.layout, p.hash, p.paint, p.render]);
     (stats.frames != before).then_some(Sample {
         number: stats.frames,
-        ns: [cost.nanos, p.build, p.layout, p.hash, p.paint, p.render],
+        ns,
         allocs: cost.allocs,
         bytes: cost.alloc_bytes,
-        skipped: stats.render.skipped,
+        presentation: Some(driver.presenter().disposition(&stats.render)),
+        interval_ns: time.interval,
+        instructions: cost.instructions,
+        instances: stats.render.instances,
+        draws: stats.render.draw_calls,
+        input_ns: p.input,
+        gpu_ns: stats
+            .gpu_time
+            .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)),
     })
 }
 
@@ -81,8 +138,12 @@ impl History {
         }
     }
 
+    pub fn full(&self) -> bool {
+        self.samples.len() == self.capacity
+    }
+
     pub fn push(&mut self, sample: Sample) {
-        if self.samples.len() == self.capacity {
+        if self.full() {
             self.samples.pop_front();
         }
         self.samples.push_back(sample);

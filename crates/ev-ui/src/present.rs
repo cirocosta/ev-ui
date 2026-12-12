@@ -29,6 +29,19 @@ pub struct Capture {
     pub bgra: Vec<u8>,
 }
 
+/// Outcome of one on-screen attempt, before any offscreen capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Presentation {
+    /// Accepted for drawing. Display time may still be unknown.
+    Submitted,
+    /// Confirmed occlusion. A visibility change will request a fresh scene.
+    Covered,
+    /// The drawable was temporarily unavailable. Allow a paced retry.
+    Unavailable,
+    /// This attempt failed permanently. Drop its input attribution.
+    Failed,
+}
+
 /// Draws frames for a window.
 pub trait Presenter {
     /// Draws one frame for a window. `time.kind` says how to present: a
@@ -53,8 +66,26 @@ pub trait Presenter {
         (self.present(frame, palette, window, time), None)
     }
 
-    /// The serial of the frame the last `present` submitted, counting
-    /// from 1; zero when the presenter does not track frames.
+    /// Classifies the result immediately after `present` or `present_measured`.
+    /// By default a skip means a missing drawable. Presenters that can
+    /// detect occlusion or terminal failure must distinguish those cases
+    /// here so the driver can park or abandon the pending submission.
+    fn disposition(&self, stats: &RenderStats) -> Presentation {
+        if stats.skipped {
+            Presentation::Unavailable
+        } else {
+            Presentation::Submitted
+        }
+    }
+
+    /// whether a visible image turned away by the queue can now retry.
+    /// the driver checks this on a host wake, without polling the store.
+    fn images_need_retry(&self) -> bool {
+        false
+    }
+
+    /// The most recent submission serial. Advance only for submitted
+    /// frames, counting from 1. Return zero without submission tracking.
     fn serial(&self) -> u64 {
         0
     }
@@ -96,6 +127,10 @@ pub trait Presenter {
 pub struct NullPresenter(pub NullRenderer);
 
 impl Presenter for NullPresenter {
+    fn images_need_retry(&self) -> bool {
+        self.0.images_need_retry()
+    }
+
     fn present(
         &mut self,
         frame: &Frame,

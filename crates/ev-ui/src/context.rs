@@ -18,10 +18,10 @@ use crate::surface::Pool;
 /// them); the application keeps a clone for what it builds itself, such as
 /// the first layout of a theme.
 ///
-/// Waking: the pool calls `waker.wake()` when results are ready, which
-/// reaches [`App::wake`](crate::App::wake) on the UI thread; the
-/// application returns true there to get a frame. Any other thread that
-/// publishes state the UI shows does the same through a clone of `waker`.
+/// [`crate::SurfaceView`] schedules its own frame when a visible row is
+/// ready. other threads can publish application state and call
+/// `waker.wake()`. return true from [`crate::App::wake`] when those
+/// changes need a frame.
 #[derive(Clone)]
 pub struct Context {
     /// The text backend.

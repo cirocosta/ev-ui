@@ -185,6 +185,151 @@ fn a_mixed_burst_retains_a_receipt_for_results_beyond_the_pass_limit() {
     assert_eq!(surface.stats().prepares_pool, ran);
 }
 
+#[test]
+fn a_full_view_or_skipped_estimates_wait_for_each_worker_batch() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    for (height, batch) in [(1.0, 512), (0.0, 128)] {
+        let (pool, surface, _) = fixture(2 * batch, height, false);
+        let surface = Rc::new(RefCell::new(surface));
+        let painted = surface.clone();
+        let rect = Rect { h: 1024.0, ..VIEW };
+        let mut rig = crate::common::Rig::new(rect.w, rect.h, 1.0, |_| {});
+        rig.app().paint = Some(Box::new(move |cx| {
+            let mut surface = painted.borrow_mut();
+            let layout = surface.layout_in(cx, rect, BUDGET);
+            let adopted = surface.stats().prepares_pool;
+            assert_eq!(layout.needs_frame, adopted < (2 * batch) as u64);
+            assert_eq!(
+                layout.awaiting_worker,
+                adopted == 0 || adopted == batch as u64
+            );
+        }));
+        rig.send(ev_host::Event::Visibility(true));
+        assert!(rig.frame());
+        for pass in 1..=2 {
+            assert!(!rig.wants_frame(), "waiting on batch {pass} of {batch}");
+            assert_eq!(pool.run_pending(usize::MAX), batch);
+            assert!(rig.script.wake_pending());
+            assert_eq!(rig.settle(), batch.div_ceil(256) as u64);
+            assert_eq!(
+                surface.borrow().stats().prepares_pool,
+                (pass * batch) as u64
+            );
+        }
+        assert_eq!(pool.queued(), 0);
+        let layout = surface.borrow_mut().layout(rect, Scale(1.0), BUDGET);
+        assert!(!layout.needs_frame && !layout.awaiting_worker);
+    }
+}
+
+#[test]
+fn a_failed_estimate_leaves_the_next_measurement_batch_free() {
+    struct FailsLast;
+
+    impl Prepare for FailsLast {
+        type Row = R;
+        fn estimate(&self, _: &R, _: f32) -> f32 {
+            0.0
+        }
+        fn prepare(&self, row: &R, cx: &mut PrepareCx<'_>) -> Prepared {
+            assert!(row.id != 128 || row.rev != 0, "deliberate failed estimate");
+            Painter {
+                middle: 0.0,
+                inline: false,
+            }
+            .prepare(row, cx)
+        }
+    }
+
+    let (pool, _, list) = fixture(256, 0.0, false);
+    let mut surface = Surface::new(Arc::new(FailsLast), &pool);
+    surface.set_rows(list.0.clone(), &crate::surface_support::everything(&list.0));
+    for _ in 0..2 {
+        let layout = surface.layout(VIEW, Scale(1.0), BUDGET);
+        assert!(layout.needs_frame && layout.awaiting_worker);
+        assert_eq!(pool.run_pending(usize::MAX), 128);
+    }
+    assert!(!surface.layout(VIEW, Scale(1.0), BUDGET).needs_frame);
+    assert_eq!(surface.stats().failed_prepares, 1);
+    let (next, changes) = grow(&list.0, 127, 1);
+    surface.set_rows(next, &changes);
+    assert!(surface.layout(VIEW, Scale(1.0), BUDGET).awaiting_worker);
+    assert_eq!(pool.run_pending(usize::MAX), 1);
+    assert_eq!(surface.layout(VIEW, Scale(1.0), BUDGET).visible_rows, 1);
+}
+
+struct Mixed {
+    fail: bool,
+}
+
+impl Prepare for Mixed {
+    type Row = R;
+
+    fn estimate(&self, _: &R, _: f32) -> f32 {
+        1.0
+    }
+
+    fn allow_inline(&self, row: &R) -> bool {
+        if self.fail {
+            row.id >= 512
+        } else {
+            row.id == 1
+        }
+    }
+
+    fn prepare(&self, row: &R, cx: &mut PrepareCx<'_>) -> Prepared {
+        assert!(!self.fail || row.id != 512, "last inline attempt failed");
+        Painter {
+            middle: 1.0,
+            inline: true,
+        }
+        .prepare(row, cx)
+    }
+}
+
+#[test]
+fn a_failed_last_attempt_leaves_room_on_the_next_pass() {
+    let (pool, _, list) = fixture(513, 1.0, false);
+    let mut surface = Surface::new(Arc::new(Mixed { fail: true }), &pool);
+    surface.set_rows(list.0.clone(), &crate::surface_support::everything(&list.0));
+    let view = Rect { h: 513.0, ..VIEW };
+    let first = surface.layout(view, Scale(1.0), BUDGET);
+    assert!(first.needs_frame && !first.awaiting_worker);
+    assert_eq!(surface.stats().failed_prepares, 1);
+    let next = surface.layout(view, Scale(1.0), BUDGET);
+    assert!(next.awaiting_worker);
+    assert_eq!(surface.stats().prepares_inline, 1);
+    assert_eq!(pool.run_pending(usize::MAX), 511);
+    assert!(surface.layout(view, Scale(1.0), BUDGET).needs_frame);
+    let settled = surface.layout(view, Scale(1.0), BUDGET);
+    assert!(!settled.needs_frame);
+    assert_eq!(settled.placeholders, 1);
+}
+
+#[test]
+fn a_full_batch_of_worker_only_blanks_parks_before_a_stale_chunk() {
+    let (pool, _, list) = fixture(513, 1.0, false);
+    let mut surface = Surface::new(Arc::new(Mixed { fail: false }), &pool);
+    surface.set_rows(list.0.clone(), &crate::surface_support::everything(&list.0));
+    surface.scroll_to_top();
+    surface.layout(Rect { h: 1.0, ..VIEW }, Scale(1.0), BUDGET);
+    let view = Rect {
+        h: 513.0,
+        w: 801.0,
+        ..VIEW
+    };
+    let held = surface.layout(view, Scale(1.0), BUDGET);
+    assert_eq!(held.placeholders, 512);
+    assert!(held.awaiting_worker);
+    assert_eq!(pool.run_pending(usize::MAX), 512);
+    assert!(surface.layout(view, Scale(1.0), BUDGET).needs_frame);
+    assert!(surface.layout(view, Scale(1.0), BUDGET).awaiting_worker);
+    assert_eq!(pool.run_pending(usize::MAX), 1);
+    assert!(!surface.layout(view, Scale(1.0), BUDGET).needs_frame);
+}
+
 fn drain(pool: &ev_ui::surface::Pool, surface: &mut List, viewport: Rect) {
     for _ in 0..512 {
         let layout = surface.layout(viewport, Scale(1.0), BUDGET);

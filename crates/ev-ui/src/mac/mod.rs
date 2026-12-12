@@ -32,7 +32,7 @@ use ev_host::{
 };
 
 use crate::context::Context;
-use crate::present::{Capture, Presenter};
+use crate::present::{Capture, Presentation, Presenter};
 use crate::surface::Pool;
 use crate::{App, Driver, Theme};
 
@@ -41,10 +41,12 @@ const CAPTURE_WAIT: Duration = Duration::from_secs(3);
 
 /// Draws frames with Metal.
 ///
-/// The first frame of a window configures its layer (device, pixel format)
-/// once; later frames only render. A `Resize` frame is presented inside
-/// the resize transaction, which blocks until the GPU has scheduled the
-/// work. Presentation is tracked, so [`Presenter::presented_at`] works.
+/// The first frame of a window configures its layer once. Confirmed
+/// occlusion suppresses ordinary draws. A [`FrameKind::Resize`] frame
+/// still draws inside the resize transaction so the new content and
+/// window edge move together. It waits until the GPU schedules the work.
+/// A successful resize submission takes pending input once. Only
+/// [`Presenter::presented_at`] can confirm when it reached the screen.
 pub struct MetalPresenter {
     renderer: MetalRenderer,
     /// The address of the layer that was configured.
@@ -53,7 +55,7 @@ pub struct MetalPresenter {
     offscreen: Option<OffscreenTarget>,
     /// The target `capture` reads back, kept while the size holds.
     scratch: Option<OffscreenTarget>,
-    covered: bool,
+    disposition: Presentation,
 }
 
 impl MetalPresenter {
@@ -66,7 +68,7 @@ impl MetalPresenter {
             layer: None,
             offscreen: None,
             scratch: None,
-            covered: false,
+            disposition: Presentation::Failed,
         }
     }
 
@@ -115,7 +117,7 @@ impl MetalPresenter {
         time: &FrameTime,
         #[cfg(feature = "perf")] timing: Option<&mut RenderTiming>,
     ) -> RenderStats {
-        self.covered = false;
+        self.disposition = Presentation::Failed;
         let present = if time.kind == FrameKind::Resize {
             Present::InTransaction
         } else {
@@ -126,7 +128,7 @@ impl MetalPresenter {
             (Target::Offscreen(target), Present::Now)
         } else {
             if time.kind != FrameKind::Resize && is_confirmed_occluded(window) {
-                self.covered = true;
+                self.disposition = Presentation::Covered;
                 return RenderStats {
                     skipped: true,
                     ..RenderStats::default()
@@ -143,6 +145,7 @@ impl MetalPresenter {
             }
             (Target::Layer(&layer), present)
         };
+        let previous = self.renderer.submitted_serial();
         #[cfg(feature = "perf")]
         let stats = if let Some(timing) = timing {
             let (stats, report) = self
@@ -155,8 +158,12 @@ impl MetalPresenter {
         };
         #[cfg(not(feature = "perf"))]
         let stats = self.renderer.render_to(frame, palette, target, present);
+        if stats.skipped {
+            self.disposition = Presentation::Unavailable;
+        } else if self.renderer.submitted_serial() != previous {
+            self.disposition = Presentation::Submitted;
+        }
         if let Some(error) = self.renderer.take_error() {
-            // nothing above the presenter can act on it, and a frame is lost
             eprintln!("ev-ui: Metal skipped a frame: {error}");
         }
         stats
@@ -164,8 +171,21 @@ impl MetalPresenter {
 }
 
 impl Presenter for MetalPresenter {
+    fn images_need_retry(&self) -> bool {
+        // image resolution precedes drawable acquisition. a missed
+        // drawable can leave a visible scene parked with a deferred key.
+        matches!(
+            self.disposition,
+            Presentation::Submitted | Presentation::Unavailable
+        ) && self.renderer.images_need_retry()
+    }
+
+    fn disposition(&self, _stats: &RenderStats) -> Presentation {
+        self.disposition
+    }
+
     fn finish_frame(&mut self, frame: &mut Frame) {
-        if self.covered {
+        if self.disposition != Presentation::Submitted {
             self.renderer.discard_frame(frame);
         }
     }
@@ -350,6 +370,11 @@ impl WindowConfig {
     /// the application on an unhandled close. Call [`Driver::cancel_frame_timer`]
     /// before parking the driver or closing the window.
     /// Each factory runs once, after font registration and scale discovery.
+    ///
+    /// # Errors
+    /// Returns a startup error before opening the window or invoking either
+    /// factory if Metal or the [`Pool`] cannot start. Workers still finishing
+    /// jobs for closed windows count toward the process limit.
     pub fn open<A: App>(
         self,
         host: &mut dyn Host,
@@ -371,14 +396,16 @@ impl WindowConfig {
         register_fonts(&*shaper, &fonts);
         let cache = Arc::new(ShapeCache::new(DEFAULT_CACHE_BYTES));
         let waker = host.waker();
-        let wake = waker.clone();
-        let pool = Arc::new(Pool::new(
-            prepare_threads.get(),
-            Arc::clone(&shaper),
-            atlas.clone(),
-            arena.clone(),
-            Arc::new(move || wake.wake()),
-        ));
+        let pool = Arc::new(
+            Pool::try_for_window(
+                prepare_threads.get(),
+                Arc::clone(&shaper),
+                atlas.clone(),
+                arena.clone(),
+                waker.clone(),
+            )
+            .map_err(|e| format!("unable to start surface preparation workers ({e})"))?,
+        );
         let mut renderer = MetalRenderer::new(device.clone(), arena.clone(), blocks, atlas.clone())
             .map_err(|e| e.to_string())?;
         // images: the renderer draws and makes textures for the process's
