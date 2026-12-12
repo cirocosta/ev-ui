@@ -20,6 +20,7 @@ use ev_ui::{Driver, Id, Presentation, Presenter, Role, Sizing, Style, Theme, Ui}
 /// Frame `n` is presented at `n` seconds, so a latency is easy to read.
 struct Tracking {
     inner: NullRenderer,
+    retains: bool,
     serial: u64,
     next: Presentation,
     last: Presentation,
@@ -27,6 +28,10 @@ struct Tracking {
 }
 
 impl Presenter for Tracking {
+    fn retains_output(&self) -> bool {
+        self.retains
+    }
+
     fn present(
         &mut self,
         frame: &Frame,
@@ -64,11 +69,15 @@ impl Presenter for Tracking {
 }
 
 fn script() -> Script<Driver<TestApp, Tracking>> {
+    script_with(false, Atlas::default())
+}
+
+fn script_with(retains: bool, atlas: Atlas) -> Script<Driver<TestApp, Tracking>> {
     let heap = Arc::new(HeapBlocks::new());
     let arena = Arena::new(heap.clone(), 1 << 14);
-    let atlas = Atlas::default();
     let presenter = Tracking {
         inner: NullRenderer::new(arena.clone(), heap, atlas.clone()),
+        retains,
         serial: 0,
         next: Presentation::Submitted,
         last: Presentation::Submitted,
@@ -276,6 +285,54 @@ fn repeated_misses_park_until_new_demand() {
     assert!(script.frame(window));
     assert_eq!(script.handler().presenter().serial(), serial + 1);
     assert!(!script.frame(window));
+}
+
+#[test]
+fn a_parked_submission_keeps_its_surface_wait_until_hidden() {
+    use crate::surface_support::{Rig, VIEW, everything, rows};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    for hide in [false, true] {
+        let mut script = script();
+        let window = script.windows()[0];
+        while script.frame(window) {}
+        let serial = script.handler().presenter().serial();
+        let rig = Rig::new();
+        let pool = rig.inline_pool();
+        let mut surface = rig.surface(&pool);
+        let list = rows(1);
+        surface.set_rows(list.clone(), &everything(&list));
+        let waiting = Rc::new(Cell::new(false));
+        let seen = waiting.clone();
+        script.handler_mut().app_mut().paint = Some(Box::new(move |cx| {
+            seen.set(surface.layout_in(cx, VIEW, Duration::ZERO).awaiting_worker);
+        }));
+
+        script.handler_mut().presenter_mut().next = Presentation::Unavailable;
+        script.send(window, at(pointer_move(50.0, 20.0), 1_500_000_000));
+        assert!(script.frame(window));
+        if hide {
+            script.send(window, Event::Visibility(false));
+        } else {
+            script.handler_mut().presenter_mut().next = Presentation::Unavailable;
+        }
+        assert!(script.frame(window));
+        assert!(!script.frame(window));
+        assert!(waiting.get());
+        assert_eq!(script.handler().presenter().serial(), serial);
+        assert_eq!(pool.run_pending(1), 1);
+        assert_eq!(script.wake_pending(), !hide);
+        if hide {
+            assert!(!script.frame(window));
+            script.send(window, Event::Visibility(true));
+        }
+        assert!(script.frame(window));
+        assert!(!waiting.get());
+        assert!(!script.frame(window));
+        assert_eq!(script.handler().presenter().serial(), serial + 1);
+        assert_eq!(script.handler().latency().samples, 1);
+    }
 }
 
 #[test]
@@ -575,3 +632,5 @@ fn semantics_disclose_current_content_without_a_frame() {
     assert_eq!(host.semantics().unwrap().nodes[0].label, "A");
     assert_eq!(host.announcements(), ["A", "Details available"]);
 }
+
+mod elision;

@@ -42,6 +42,11 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     /// anchor to a scroll position, picks the rows in view, prepares
     /// missing rows in view inline while `budget` lasts, and schedules the
     /// pool for the rows around the view.
+    ///
+    /// this low-level call has no window to wake. when painting a visible
+    /// surface, use [`Self::layout_in`] or call [`Self::request_progress`]
+    /// after layout. polling `needs_frame` alone repeats unchanged frames
+    /// during worker waits.
     pub fn layout(&mut self, viewport: Rect, scale: Scale, budget: Duration) -> SurfaceLayout {
         self.sync_layout_inputs(viewport, scale);
         #[cfg(feature = "perf")]
@@ -51,14 +56,13 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         if self.viewport.is_empty() {
             return self.collapse();
         }
-        if !self.dirty {
+        if !self.dirty && (!self.reconsider_inline || budget.is_zero()) {
             self.sweep_step();
             self.free_spent();
             return self.last.clone();
         }
         let scroll = self.settle();
         let scroll = self.prepare_visible(scroll, budget);
-        let (visible, placeholders, unready) = self.survey();
         self.present();
         // the sweep judges chunks against the window of this layout: after a
         // snapshot that moved rows, the window of the last one is off by
@@ -74,19 +78,53 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             self.schedule_time = started.elapsed();
         }
         self.warm_dirty = false;
+        let (visible, placeholders, immediate) = self.frame_demand(!budget.is_zero());
+        let awaiting_worker = !self.waiting.is_empty();
         #[allow(clippy::cast_possible_truncation)] // the lossy f32 values are documented
         let layout = SurfaceLayout {
-            needs_frame: unready > 0,
+            needs_frame: immediate || awaiting_worker,
+            awaiting_worker,
             content_height: self.index.total() as f32,
             scroll: scroll as f32,
             rows_in_view: self.view.cursor.map_or(0..0, |c| c.index()..self.view.end),
             visible_rows: visible,
             placeholders,
         };
-        // rows that wait for a prepare are tried again on the next frame
-        self.dirty = unready > 0;
+        self.dirty = immediate;
         self.last = layout.clone();
         layout
+    }
+
+    /// lay out a visible surface at the paint context's scale and arrange
+    /// the next frame. draw it with [`Self::paint`] or custom paint code.
+    /// a worker wait wakes this window even when [`crate::App::wake`]
+    /// returns false.
+    #[track_caller]
+    pub fn layout_in(
+        &mut self,
+        cx: &mut crate::PaintCx<'_>,
+        viewport: Rect,
+        budget: Duration,
+    ) -> SurfaceLayout {
+        let layout = self.layout(viewport, cx.scale(), budget);
+        self.request_progress(cx);
+        layout
+    }
+
+    /// call on every visible paint after [`Self::layout`] or a successful
+    /// [`Self::place_external`]. [`Self::layout_in`] and [`crate::SurfaceView`]
+    /// handle this automatically. a new frame retires the previous wait,
+    /// even when the layout is unchanged.
+    ///
+    /// outside a driver, service [`super::Pool::new`]'s wake callback or
+    /// run the inline pool manually before laying out again.
+    #[track_caller]
+    pub fn request_progress(&self, cx: &mut crate::PaintCx<'_>) {
+        if self.last.awaiting_worker {
+            self.exchange.results.watch(&self.waiting, cx.frame_wake);
+        } else if self.last.needs_frame {
+            cx.request_frame();
+        }
     }
 
     /// Hands the chunks a quiet frame's sweep released to the pool in the
@@ -103,18 +141,28 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     /// Stages a width change without replacing the last presented rows.
     /// Only the pool prepares the new width, so calling this for several
     /// surfaces does not multiply the frame's synchronous prepare budget.
-    pub(crate) fn stage_reflow(&mut self, viewport: Rect, scale: Scale) {
-        self.sync_layout_inputs(viewport, scale);
+    pub(crate) fn stage_reflow(&mut self, viewport: Rect, cx: &crate::PaintCx<'_>) -> (bool, bool) {
+        self.sync_layout_inputs(viewport, cx.scale());
         let scroll = self.resolve_scroll();
         self.pick_view(scroll);
         self.dirty = true;
         self.schedule(0);
+        let (_, _, immediate) = self.frame_demand(false);
+        let waiting = !self.waiting.is_empty();
+        if waiting {
+            self.exchange.results.watch(&self.waiting, cx.frame_wake);
+        } else if immediate {
+            cx.frame_wake.wake();
+        }
+        (immediate || waiting, waiting)
     }
 
     /// Checks the live atlas as well as the staged rows. A worker result
     /// does not change readiness until the next staging pass absorbs it.
     pub(crate) fn reflow_ready(&self) -> bool {
-        self.survey().2 == 0
+        let mut ready = true;
+        self.survey(|_, _| ready = false);
+        ready
     }
 
     #[allow(clippy::cast_possible_truncation)] // same diagnostics as ordinary layout
@@ -125,11 +173,17 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         self.pool.apply(&mut self.batch);
         self.last = SurfaceLayout {
             needs_frame: false,
+            awaiting_worker: false,
             content_height: self.index.total() as f32,
             scroll: scroll as f32,
             rows_in_view: self.view.cursor.map_or(0..0, |c| c.index()..self.view.end),
             visible_rows: u32::try_from(self.shown.len()).expect("visible row count"),
-            placeholders: 0,
+            // a failed worker can leave a staged row without a prior chunk.
+            placeholders: if self.failed.is_empty() {
+                0
+            } else {
+                self.shown_placeholders()
+            },
         };
         self.last.clone()
     }
@@ -158,6 +212,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         self.dirty = true;
         self.last = SurfaceLayout {
             needs_frame: false,
+            awaiting_worker: false,
             content_height: self.index.total() as f32,
             scroll: self.resolve_scroll() as f32,
             rows_in_view: 0..0,
@@ -240,12 +295,18 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             let current = self.index.find_cursor(key.id).filter(|c| {
                 self.index.row(c).data.rev == key.rev && key.width == width && key.scale == scale
             });
-            if let Some(cursor) = current {
-                self.stats.prepares_pool += 1;
-                self.install(&cursor, result.height, result.held);
-            } else {
-                self.stats.stale_results += 1;
-                self.batch.spent.push(result.held);
+            match (current, result.prepared) {
+                (Some(cursor), Some((height, held))) => {
+                    self.stats.prepares_pool += 1;
+                    self.install(&cursor, height, held);
+                }
+                (Some(_), None) => self.record_failure(key),
+                (None, prepared) => {
+                    self.stats.stale_results += 1;
+                    if let Some((_, held)) = prepared {
+                        self.batch.spent.push(held);
+                    }
+                }
             }
         }
         self.done = done;
@@ -304,6 +365,9 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         budget: Duration,
         started: &mut Option<Duration>,
     ) -> bool {
+        if budget.is_zero() {
+            return false;
+        }
         let Some(first) = self.view.cursor else {
             return false;
         };
@@ -315,11 +379,10 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             while cursor.index() < self.view.end {
                 let row = self.index.row(&cursor);
                 if row.data.needs_inline(width, scale, epoch) && row.data.held.is_none() == blank {
-                    let now = (self.clock)();
-                    if now.saturating_sub(*started.get_or_insert(now)) >= budget {
+                    if started.is_some_and(|start| (self.clock)().saturating_sub(start) >= budget) {
                         return progressed;
                     }
-                    progressed |= self.prepare_inline(&cursor);
+                    progressed |= self.prepare_inline(&cursor, started);
                 }
                 if !self.index.skip(&mut cursor) {
                     break;
@@ -331,7 +394,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
 
     /// Prepares the row at `cursor` now, unless a pool worker already
     /// builds the same key.
-    fn prepare_inline(&mut self, cursor: &Cursor) -> bool {
+    fn prepare_inline(&mut self, cursor: &Cursor, started: &mut Option<Duration>) -> bool {
         let (width, scale) = self.keys();
         let above = if L::READS_ABOVE {
             self.index.above_of(cursor)
@@ -356,6 +419,9 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             width,
             scale,
         };
+        if self.failed.contains_key(&key) {
+            return false;
+        }
         if let Some(out) = self.outstanding.get(&key) {
             // a queued job gives way; a running one will deliver
             if !self.pool.cancel(out.handle) {
@@ -365,6 +431,9 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             self.outstanding.remove(&key);
             self.stats.jobs_dropped += 1;
         }
+        // only start the budget once we own a row. otherwise a failed or
+        // worker-owned row can starve the same eligible row on every frame.
+        started.get_or_insert_with(|| (self.clock)());
         let mut cx = PrepareCx {
             builder: &mut self.builder,
             shaper: &*self.pool.shaper,
@@ -373,32 +442,85 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             scale: self.scale,
             width: self.viewport.w,
         };
-        let prepared = self.prepare.prepare(&row, &mut cx);
+        let Some(prepared) = cx.run(&*self.prepare, &row) else {
+            self.record_failure(key);
+            return false;
+        };
         self.stats.prepares_inline += 1;
         let held = Held::wrap(prepared.chunk, key.rev, key.width, key.scale);
         self.install(cursor, prepared.height, held);
         true
     }
 
-    /// Counts the rows drawn in view, those that draw a placeholder and
-    /// those that are not ready.
-    pub(super) fn survey(&self) -> (u32, u32, u32) {
+    fn record_failure(&mut self, key: JobKey) {
+        self.stats.failed_prepares += 1;
+        self.failed.insert(key, self.pass);
+    }
+
+    /// decide only after admission. external placement can expose a row
+    /// outside the work window. a revision with a drawable chunk is always
+    /// worker-only, even with a large inline budget.
+    pub(super) fn frame_demand(&mut self, budget: bool) -> (u32, u32, bool) {
+        let mut waiting = std::mem::take(&mut self.waiting);
+        waiting.clear();
+        let mut immediate = false;
+        let mut reconsider_inline = false;
+        let (visible, placeholders) = self.survey(|key, inline| {
+            if immediate {
+                return;
+            }
+            let Some(out) = self.outstanding.get(&key) else {
+                immediate = true;
+                return;
+            };
+            if inline
+                && budget
+                && self.exchange.allows_inline(out.token)
+                && self.pool.can_cancel(out.handle)
+            {
+                immediate = true;
+                return;
+            }
+            reconsider_inline |= inline && !budget;
+            waiting.push(key);
+        });
+        if immediate {
+            waiting.clear();
+        }
+        self.waiting = waiting;
+        self.reconsider_inline = reconsider_inline;
+        (visible, placeholders, immediate)
+    }
+
+    /// count visible rows and placeholders. report the exact keys that
+    /// could change those rows, including whether inline work could help.
+    fn survey(&self, mut missing: impl FnMut(JobKey, bool)) -> (u32, u32) {
         let (width, scale) = self.keys();
         let epoch = self.atlas_epoch();
-        let (mut visible, mut placeholders, mut unready) = (0, 0, 0);
+        let (mut visible, mut placeholders) = (0, 0);
         let Some(mut cursor) = self.view.cursor else {
-            return (0, 0, 0);
+            return (0, 0);
         };
         while cursor.index() < self.view.end {
             let row = self.index.row(&cursor);
             visible += 1;
             placeholders += u32::from(row.data.held.is_none());
-            unready += u32::from(!row.data.ready(width, scale, epoch));
+            if !row.data.ready(width, scale, epoch) {
+                let key = JobKey {
+                    id: row.id,
+                    rev: row.data.rev,
+                    width,
+                    scale,
+                };
+                if !self.failed.contains_key(&key) {
+                    missing(key, row.data.needs_inline(width, scale, epoch));
+                }
+            }
             if !self.index.skip(&mut cursor) {
                 break;
             }
         }
-        (visible, placeholders, unready)
+        (visible, placeholders)
     }
 
     /// Hands the chunk references of the table `old` to the pool, except
@@ -440,6 +562,11 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
 
     pub(super) fn present_external(&mut self) {
         self.present_rows(true);
+    }
+
+    pub(super) fn shown_placeholders(&self) -> u32 {
+        let missing = self.shown.iter().filter(|row| row.held.is_none()).count();
+        u32::try_from(missing).expect("visible row count")
     }
 
     #[allow(clippy::cast_possible_truncation)] // row-local positions

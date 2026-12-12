@@ -153,3 +153,85 @@ fn retained_state_under_a_copied_subtree_stays_alive() {
     // the counter went on from 1: its state was kept through the copies
     assert_eq!(shared.count.get(), 2);
 }
+
+#[test]
+fn duplicate_range_ids_keep_the_first_matching_record_and_first_interaction_target() {
+    const SCOPE: Id = Id::new("scope");
+    const CACHE: Id = Id::new("cache");
+    let touched = Rc::new(Cell::new(false));
+    let seen = touched.clone();
+    let mut first = true;
+    let mut rig = Rig::new(400.0, 300.0, 1.0, move |ui: &mut Ui| {
+        let declare = |ui: &mut Ui, key, name: &str| {
+            ui.cached(CACHE, key, |ui| {
+                assert!(first, "unexpected rebuild of {name}");
+                ui.clickable(
+                    Id::new(name),
+                    Role::Button,
+                    name,
+                    &size(40.0, 20.0),
+                    |_, _| {},
+                );
+            });
+        };
+        ui.scope(SCOPE, |ui| {
+            seen.set(ui.interacted_within(CACHE));
+            declare(ui, 0, "first");
+            declare(ui, 1, "second");
+            if first {
+                declare(ui, 1, "later duplicate");
+            }
+            ui.with_presentation_visible(false, |ui| declare(ui, 1, "hidden"));
+        });
+        ui.floating(
+            SCOPE,
+            ev_ui::Anchor::Point(ev_draw::geom::Point::new(200.0, 0.0)),
+            &size(40.0, 20.0),
+            |ui| declare(ui, 1, "floating"),
+        );
+        first = false;
+    });
+    rig.send(pointer_move(10.0, 30.0));
+    rig.settle();
+    assert!(!touched.get(), "only the second range is hovered");
+    assert_eq!(rig.stats().nodes_cached, 4);
+    for name in ["first", "second", "hidden", "floating"] {
+        assert!(
+            rig.rect(Id::within(SCOPE, Id::new(name))).is_some(),
+            "{name}"
+        );
+    }
+    assert!(
+        rig.rect(Id::within(SCOPE, Id::new("later duplicate")))
+            .is_none()
+    );
+    rig.send(pointer_move(10.0, 10.0));
+    rig.settle();
+    assert!(touched.get());
+}
+
+#[test]
+fn copying_an_outer_range_does_not_redeclare_its_inner_record() {
+    let key = Rc::new(Cell::new(0));
+    let revision = key.clone();
+    let mut rig = Rig::new(400.0, 300.0, 1.0, move |ui: &mut Ui| {
+        ui.cached(Id::new("outer"), revision.get(), |ui| {
+            ui.cached(Id::new("inner"), 0, |ui| {
+                ui.container(PANEL, &size(30.0, 20.0), |_| {});
+            });
+            ui.container(BTN, &size(30.0, 20.0), |_| {});
+        });
+    });
+    key.set(1);
+    again(&mut rig);
+    assert_eq!(rig.stats().nodes_cached, 1, "the inner range still matches");
+    again(&mut rig);
+    assert_eq!(rig.stats().nodes_cached, 2, "the outer range matches");
+    key.set(2);
+    again(&mut rig);
+    assert_eq!(
+        rig.stats().nodes_cached,
+        0,
+        "only the outer record remained"
+    );
+}

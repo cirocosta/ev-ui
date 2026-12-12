@@ -3,10 +3,12 @@
 
 mod bench;
 mod canvas;
+mod cli;
 #[cfg(target_os = "macos")]
 mod native;
 mod record;
 mod stats;
+mod trace;
 mod view;
 
 use ev_draw::atlas::Atlas;
@@ -17,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use canvas::{Canvas, Fonts};
+use cli::{Output, Task};
 use record::{History, Scope};
 use view::{View, timed};
 
@@ -31,6 +34,7 @@ struct Profiler {
     history: History,
     view: View,
     fonts: Fonts,
+    viewport: [f32; 3],
     ns: [u64; Scope::ALL.len()],
     latency: Latency,
     screenshot: Option<PathBuf>,
@@ -43,6 +47,7 @@ impl Profiler {
             history: History::new(capacity),
             view: View::new(capacity),
             fonts: Fonts::new(shaper, atlas),
+            viewport: [0.; 3],
             ns: [0; Scope::ALL.len()],
             latency: Latency::default(),
             screenshot: None,
@@ -64,12 +69,14 @@ impl App for Profiler {
         timed(&mut self.ns[Scope::Analyze as usize], || {
             self.view.update(&self.history);
             self.latency = ui.latency();
+            let input = ui.input();
+            self.viewport = [input.size.w, input.size.h, input.scale.0];
         });
         ui.reserve(Id::new("profiler"), Role::None, Sizing::GROW, Sizing::GROW);
         if self.screenshot.is_some() {
             ui.capture(1);
         }
-        if self.view.live {
+        if self.view.live() {
             ui.request_frame();
         }
     }
@@ -91,8 +98,9 @@ impl App for Profiler {
 }
 
 fn write_png(path: &Path, pixels: &Capture) -> std::io::Result<()> {
-    let file = std::fs::File::create_new(path)?;
-    let mut image = png::Encoder::new(std::io::BufWriter::new(file), pixels.width, pixels.height);
+    use std::io::Write;
+    let mut file = std::io::BufWriter::new(std::fs::File::create_new(path)?);
+    let mut image = png::Encoder::new(&mut file, pixels.width, pixels.height);
     image.set_color(png::ColorType::Rgba);
     let mut rgba = pixels.bgra.clone();
     for p in rgba.as_chunks_mut::<4>().0 {
@@ -101,7 +109,7 @@ fn write_png(path: &Path, pixels: &Capture) -> std::io::Result<()> {
     let mut writer = image.write_header()?;
     writer.write_image_data(&rgba)?;
     writer.finish()?;
-    Ok(())
+    file.flush()
 }
 
 struct Session<P: Presenter>(Driver<Profiler, P>);
@@ -111,16 +119,17 @@ impl<P: Presenter> Handler for Session<P> {
         self.0.start(host);
     }
     fn event(&mut self, host: &mut dyn Host, window: WindowId, event: Event) {
-        if !self.0.app().view.live || self.0.app().screenshot.is_some() {
+        if !self.0.app().view.live() || self.0.app().screenshot.is_some() {
             self.0.event(host, window, event);
         } else if let Some(mut sample) = record::record(&mut self.0, host, window, event) {
             let app = self.0.app_mut();
-            if app.view.live {
+            if app.view.live() {
                 let first = Scope::Analyze as usize;
                 sample.ns[first..].copy_from_slice(&app.ns[first..]);
                 if app.history.full() {
                     app.view.evict_first();
                 }
+                sample.viewport = app.viewport;
                 app.history.push(sample);
             }
         }
@@ -143,38 +152,62 @@ fn window_options() -> WindowOptions {
 }
 
 fn main() -> Result<(), String> {
-    let mut args = std::env::args().skip(1);
-    #[cfg(target_os = "macos")]
-    if args.len() == 0 {
-        return native::run();
-    }
-    let mut screenshot = None;
-    let mut frames = 1000;
-    let mut null = !cfg!(target_os = "macos");
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--benchmark" => (),
-            "--null" => null = true,
-            "--screenshot" => {
-                screenshot = Some(PathBuf::from(
-                    args.next().ok_or("--screenshot needs a PNG path")?,
-                ));
-            }
-            "--frames" => {
-                frames = args
-                    .next()
-                    .and_then(|s| s.parse().ok())
-                    .filter(|n| (1..=65536).contains(n))
-                    .ok_or("--frames needs a count between 1 and 65536")?;
-            }
-            "--help" | "-h" => {
-                println!("profiler [--benchmark [--frames N] [--null | --screenshot FILE.png]]");
+    match cli::parse(std::env::args().skip(1))? {
+        Task::Help => {
+            println!("{}", cli::HELP);
+            Ok(())
+        }
+        Task::Benchmark {
+            frames,
+            null,
+            output,
+        } => bench::run(frames, null || !cfg!(target_os = "macos"), &output),
+        Task::Live(save) => live(save),
+        Task::Open {
+            path,
+            baseline,
+            screenshot,
+            summary,
+        } => {
+            let trace = trace::Trace::open(&path)?;
+            let prior = bench::report(trace.backend, &trace.history, baseline.as_deref())?;
+            if summary {
                 return Ok(());
             }
-            _ => return Err(format!("unknown argument {arg}")),
+            inspect(trace.history, prior, screenshot.as_deref())
         }
     }
-    bench::run(frames, null, screenshot.as_deref())
+}
+
+#[cfg(target_os = "macos")]
+fn live(path: Option<PathBuf>) -> Result<(), String> {
+    let save = path.map(trace::Destination::create).transpose()?;
+    native::run(native::Launch::Live(save))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn live(_: Option<PathBuf>) -> Result<(), String> {
+    Err("the live profiler requires macOS".into())
+}
+
+#[cfg(target_os = "macos")]
+fn inspect(
+    history: History,
+    baseline: Option<stats::Summary>,
+    screenshot: Option<&Path>,
+) -> Result<(), String> {
+    if let Some(path) = screenshot {
+        return bench::screenshot(history, baseline, path.to_owned());
+    }
+    native::run(native::Launch::Replay { history, baseline })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn inspect(_: History, _: Option<stats::Summary>, screenshot: Option<&Path>) -> Result<(), String> {
+    if screenshot.is_some() {
+        return Err("--screenshot requires Metal".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -204,6 +237,26 @@ mod tests {
             );
         }
         assert_eq!(script.handler().0.app().history.samples.len(), 16);
+    }
+
+    #[test]
+    fn inspecting_a_recording_never_appends_local_samples() {
+        use ev_host::{Key, KeyEvent, KeyState};
+        let mut script = bench::headless(8);
+        let window = script.windows()[0];
+        for _ in 0..12 {
+            assert!(script.frame(window));
+        }
+        let app = script.handler_mut().0.app_mut();
+        let original = app.history.samples.clone();
+        app.view = View::replay(&app.history, None);
+        assert!(script.frame(window));
+        for key in [Key::Space, Key::Left, Key::Escape, Key::Space, Key::Right] {
+            script.send(window, Event::Key(KeyEvent::new(KeyState::Down, key)));
+            assert!(script.frame(window), "{key:?}");
+            assert_eq!(script.handler().0.app().history.samples, original);
+            assert!(!script.frame(window), "{key:?}");
+        }
     }
 
     #[test]

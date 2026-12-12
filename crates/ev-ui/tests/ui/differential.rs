@@ -418,3 +418,62 @@ fn the_retained_path_draws_what_a_rebuild_draws() {
     }
     assert!(copied > 500, "the cached path was exercised: {copied}");
 }
+
+#[test]
+fn copied_rows_match_rebuilds_after_reordering_removal_and_resizing() {
+    use std::cell::Cell;
+
+    const ROWS: u8 = 64;
+    let order = Rc::new(Cell::new((false, false, false)));
+    let make = || {
+        let order = order.clone();
+        Rig::new(320.0, 800.0, 1.0, move |ui: &mut Ui| {
+            let (reverse, changed, removed) = order.get();
+            for at in 0..ROWS {
+                let i = if reverse { ROWS - 1 - at } else { at };
+                if removed && i == 17 {
+                    continue;
+                }
+                let scroll = Id::new("scroll").with(u64::from(i));
+                ui.set_scroll_offset(scroll, f32::from(i % 8));
+                let key = u8::from(changed && i == 21);
+                ui.cached(Id::new("row").with(u64::from(i)), u64::from(key), |ui| {
+                    let viewport = Style::column().size(Sizing::Fixed(60.0), Sizing::Fixed(12.0));
+                    ui.scroll(scroll, &viewport, |ui| {
+                        let content = Style::column()
+                            .size(Sizing::GROW, Sizing::Fixed(24.0))
+                            .fill(Paint::indexed(i % 5 + key));
+                        ui.container(Id::new("content"), &content, |_| {});
+                    });
+                    ui.floating(
+                        Id::new("badge").with(u64::from(i)),
+                        Anchor::below(scroll),
+                        &Style::row()
+                            .size(Sizing::Fixed(4.0), Sizing::Fixed(4.0))
+                            .fill(Paint::indexed(i % 7)),
+                        |_| {},
+                    );
+                });
+            }
+        })
+    };
+    let (mut retained, mut rebuilt) = (make(), make());
+    let redraw = Event::Visibility(true);
+    for (model, event, copied) in [
+        ((true, false, false), redraw.clone(), ROWS),
+        ((true, true, false), redraw.clone(), ROWS - 1),
+        ((false, true, true), redraw.clone(), ROWS - 1),
+        ((false, true, true), resized(300.0, 800.0, 1.0), 0),
+        ((false, true, true), resized(300.0, 800.0, 2.0), 0),
+        ((true, true, false), redraw, ROWS - 1),
+    ] {
+        order.set(model);
+        rebuilt.driver_mut().clear_caches();
+        retained.send(event.clone());
+        rebuilt.send(event);
+        assert!(retained.frame() && rebuilt.frame());
+        assert_eq!(retained.stats().nodes_cached, 3 * u32::from(copied));
+        assert_eq!(rebuilt.stats().nodes_cached, 0);
+        assert_eq!(pixels(&retained), pixels(&rebuilt), "model {model:?}");
+    }
+}

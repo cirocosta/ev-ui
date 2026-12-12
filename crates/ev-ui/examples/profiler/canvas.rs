@@ -196,14 +196,14 @@ fn index(b: u8) -> usize {
 
 /// Reused by `format_args!` for short numeric labels.
 pub struct Label {
-    bytes: [u8; 128],
+    bytes: [u8; 256],
     len: usize,
 }
 
 impl Label {
     pub fn new() -> Self {
         Self {
-            bytes: [0; 128],
+            bytes: [0; 256],
             len: 0,
         }
     }

@@ -212,19 +212,21 @@ fn push_runs(
         if count == 0 {
             continue;
         }
-        let next = first
+        // repeated draws of the same chunk can outgrow the index list
+        // even though every individual span fits its block.
+        let end = first
             .checked_add(count)
-            .ok_or_else(|| MetalError::new("too many Metal index entries"))?;
+            .ok_or_else(|| MetalError::new("too many entries in the Metal index list"))?;
         let open = runs.len() > start;
         match runs.last_mut() {
-            Some(run) if open && run.block == block => run.count += count,
+            Some(run) if open && run.block == block => run.count = end - run.first,
             _ => runs.push(Run {
                 block,
                 first: *first,
                 count,
             }),
         }
-        *first = next;
+        *first = end;
     }
     Ok(())
 }
@@ -284,7 +286,7 @@ impl IndexLists {
         {
             return Ok((true, 0));
         }
-        // a failed allocation can leave the previous buffer with new runs.
+        // a failed count or allocation can leave the previous buffer with new runs.
         self.signature = None;
         let mut first = 0;
         self.runs.clear();
@@ -454,20 +456,20 @@ mod index_retry {
         bytes[offset..offset + 4].try_into().unwrap()
     }
 
-    fn fixture() -> Option<(Arena, MetalRenderer, OffscreenTarget)> {
+    fn fixture(capacity: u32) -> Option<(Arena, MetalRenderer, OffscreenTarget)> {
         let Some(device) = MetalRenderer::system_device() else {
             eprintln!("skipped: no Metal device");
             return None;
         };
         let blocks = Arc::new(MetalBlocks::new(device.clone()));
-        let arena = Arena::new(blocks.clone(), 256);
+        let arena = Arena::new(blocks.clone(), capacity);
         let renderer = MetalRenderer::new(device, arena.clone(), blocks, Atlas::new(64)).unwrap();
         let target = renderer.create_offscreen(32, 16).unwrap();
         Some((arena, renderer, target))
     }
 
     fn retry(kind: Allocation) {
-        let Some((arena, mut renderer, mut target)) = fixture() else {
+        let Some((arena, mut renderer, mut target)) = fixture(256) else {
             return;
         };
         let mut seed = ChunkBuilder::new();
@@ -561,7 +563,7 @@ mod index_retry {
 
     #[test]
     fn retry_when_slot_bounds_change_without_changing_the_signature() {
-        let Some((arena, mut renderer, mut target)) = fixture() else {
+        let Some((arena, mut renderer, mut target)) = fixture(256) else {
             return;
         };
         let mut quad_builder = ChunkBuilder::new();
@@ -610,5 +612,66 @@ mod index_retry {
     #[test]
     fn retry_after_failed_spare_growth() {
         retry(Allocation::Grow);
+    }
+
+    fn reject_overflow(split: bool) {
+        const BLOCK: u32 = 65_536;
+        let Some((arena, mut renderer, mut target)) = fixture(BLOCK) else {
+            return;
+        };
+        let mut builder = ChunkBuilder::new();
+        for _ in 0..BLOCK {
+            builder.fore(quad(1.0, 5.0, BLUE));
+        }
+        if split {
+            builder.fore(quad(8.0, 5.0, BLUE));
+        }
+        let large = builder.finish(SIZE, &arena);
+        let mut oversized = frame(None);
+        let slot = oversized.slot(Slot::default());
+        for _ in 0..BLOCK {
+            oversized.draw(&large, slot);
+        }
+
+        builder.back(quad(1.0, 5.0, RED));
+        let small = builder.finish(SIZE, &arena);
+        let prior = frame(Some(&small));
+        assert_eq!(draw(&mut renderer, &mut target, &prior).index_bytes, 8);
+        let pixels = target.read().unwrap();
+        assert_eq!(pixel(&pixels, 4), [0, 0, 255, 255]);
+        let serial = renderer.submitted_serial();
+        let list = renderer.lists.current.unwrap();
+
+        // fail before any attempt to allocate the expanded index list.
+        renderer.lists.fail_allocation = Some(Allocation::New);
+        draw(&mut renderer, &mut target, &oversized);
+        assert_eq!(
+            renderer.take_error().unwrap().to_string(),
+            "too many entries in the Metal index list"
+        );
+        assert_eq!(renderer.lists.fail_allocation.take(), Some(Allocation::New));
+        assert_eq!(renderer.submitted_serial(), serial);
+        assert_eq!(renderer.lists.current, Some(list));
+        assert_eq!(renderer.lists.pool[list].serial, serial);
+        assert_eq!(target.read().unwrap(), pixels);
+
+        // the failed update changed the runs, so the old list needs rebuilding.
+        let retry = draw(&mut renderer, &mut target, &prior);
+        assert!(renderer.take_error().is_none());
+        assert!(!retry.index_list_reused);
+        assert_eq!(retry.index_bytes, 8);
+        assert_eq!(target.read().unwrap(), pixels);
+        assert!(draw(&mut renderer, &mut target, &prior).index_list_reused);
+        assert!(renderer.take_error().is_none());
+    }
+
+    #[test]
+    fn rejects_index_overflow_within_one_run() {
+        reject_overflow(false);
+    }
+
+    #[test]
+    fn rejects_index_overflow_across_split_runs() {
+        reject_overflow(true);
     }
 }

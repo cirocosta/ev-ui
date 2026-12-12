@@ -21,8 +21,8 @@
 //!   paint frames without opaque candidates, without depth storage or
 //!   above 2^24 retained entries.
 //! - `render_to` never waits for the GPU. A completion handler on each
-//!   command buffer records the finished serial; the next call hands it to
-//!   `Arena::collect`, and picks per-frame buffers whose last frame is done.
+//!   command buffer records the finished serial. the next call hands it to
+//!   `Arena::collect_frame` and picks buffers whose last frame is done.
 //! - `Target::Layer` asks for the drawable last, just before the render pass
 //!   begins; a layer with none skips the frame (`RenderStats::skipped`).
 //!   A skipped frame is not a frame: it takes no serial (`begin_frame`
@@ -422,6 +422,44 @@ impl MetalRenderer {
         self.store = Some(store.clone());
     }
 
+    /// reuse the last successful draw with identical commands and no
+    /// intervening render attempts. on success, advance the image clock
+    /// and discard the frame. a reported drop, missing or prefetched
+    /// draws, fallbacks and new textures leave it intact for a new render.
+    pub fn reuse_frame(&mut self, frame: &mut Frame) -> bool {
+        if self.completion.ring.last_was_dropped(self.serial) {
+            return false;
+        }
+        let draws = frame.image_draws();
+        if draws.is_empty() {
+            if let Some(store) = &self.store {
+                store.advance_frame();
+            }
+        } else {
+            let Some(store) = &self.store else {
+                return false;
+            };
+            let resolved = self.images.all();
+            if self.images.deferred_at.is_some()
+                || resolved.len() != draws.len()
+                || resolved
+                    .iter()
+                    .any(|last| last.image.gpu::<MetalTexture>().is_none())
+                || !store.reuse_images(resolved)
+            {
+                return false;
+            }
+        }
+        self.discard_frame(frame);
+        true
+    }
+
+    /// a visible image was refused a queue slot and one has since opened.
+    /// check on a store wake. the next render replaces this demand.
+    pub fn images_need_retry(&self) -> bool {
+        self.images.needs_retry(self.store.as_ref())
+    }
+
     /// The system's default device, or `None` without a Metal GPU.
     pub fn system_device() -> Option<Device> {
         MTLCreateSystemDefaultDevice()
@@ -527,9 +565,11 @@ impl MetalRenderer {
 
     /// Clears a frame after its last CPU reader, including offscreen capture.
     pub fn discard_frame(&mut self, frame: &mut Frame) {
-        frame.begin(frame.size(), frame.scale(), frame.clear());
-        let completed = self.completion.serial.load(Ordering::Acquire);
-        self.arena.collect_after_discard(Completed::new(completed));
+        frame.clear_draws();
+        let completed = self.completed_serial();
+        self.images.collect(completed);
+        self.arena
+            .collect_after_discard(Completed::new(completed), &frame.reclaims);
     }
 
     /// Draws `frame` into `target`. Never waits for the GPU, except for
@@ -695,7 +735,8 @@ impl MetalRenderer {
         let completed = self.completion.serial.load(Ordering::Acquire);
         // the completion handlers recorded this serial after the GPU
         // finished the command buffer of that frame and every earlier one
-        self.arena.collect(Completed::new(completed));
+        self.arena
+            .collect_frame(Completed::new(completed), &frame.reclaims);
         self.sync_blocks();
 
         self.images.collect(completed);
