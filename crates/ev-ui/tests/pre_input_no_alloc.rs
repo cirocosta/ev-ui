@@ -29,12 +29,16 @@ fn warm_handled_input_allocates_nothing_and_stays_idle() {
             }),
         );
         for round in 0..12 {
+            let mark = common::events::compose("k", (1, 1), Some((0, 1)));
+            let commit = common::events::text_commit("か");
             let before = thread_counts().0;
             rig.send(pointer_move(10.0, 10.0));
             rig.send(pointer_down(10.0, 10.0));
             rig.send(scroll(10.0, 10.0, 0.0, -20.0));
             rig.send(Event::Magnify(ev_host::Magnify::new(0.2, (10.0, 10.0))));
             rig.send(key_down(Key::Tab));
+            rig.send(mark);
+            rig.send(commit);
             rig.send(pointer_up(10.0, 10.0));
             let count = thread_counts().0 - before;
             assert!(!rig.wants_frame());

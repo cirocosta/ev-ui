@@ -96,7 +96,7 @@ use crate::ui::Ui;
 
 use buffer::Buffer;
 use edit::History;
-pub(crate) use ime::{ImeBatch, ime_binding};
+pub(crate) use ime::{ImeBatch, ime_binding, opens_mark};
 pub(crate) use view::FieldOverlay;
 use view::{Layout, Mask};
 
@@ -609,6 +609,7 @@ pub trait TextFieldHook {
     /// field sees it. True takes it from the field. Replacing the state,
     /// resetting its text or changing its mask invalidates pending edits
     /// tied to the old input description, even when returning false.
+    /// Taking a mark's commit leaves the marked text as typed.
     fn event(&mut self, at: usize, event: &Event, state: &mut TextFieldState) -> bool;
 
     /// Whether the field takes the next Tab press, asked after the frame's
@@ -869,7 +870,7 @@ impl Ui<'_> {
         let mut out = Out::default();
         let mut ended_composition = false;
         let mut earlier_copy: Option<String> = None;
-        let events = std::mem::take(&mut self.core.events);
+        let mut events = std::mem::take(&mut self.core.events);
         let generation = self
             .core
             .text_snapshot
@@ -894,11 +895,21 @@ impl Ui<'_> {
             single_line: single,
             wants_tabs: style.wants_tabs,
         };
-        for (at, e) in events.iter().filter(|e| e.is_public()).enumerate() {
+        for (at, e) in events.iter_mut().filter(|e| e.is_public()).enumerate() {
+            if e.claimed_mark.is_some() {
+                state.end_composition(now);
+            }
             let mine = e.target == Some(full);
             let keyboard = mine && (focused || e.forwarded);
             if let Some(binding) = e.ime {
-                if !mine || e.consumed() {
+                if !mine {
+                    continue;
+                }
+                if e.consumed() {
+                    // the application may have taken a named opener over
+                    // an older mark. its continuation cannot use that mark.
+                    state.end_composition(now);
+                    ended_composition |= keyboard;
                     continue;
                 }
                 // a rewritten state or rejected opener cannot supply a
@@ -931,6 +942,10 @@ impl Ui<'_> {
                 }
                 let lost_mark = had_mark && state.composition.is_none();
                 ended_composition |= lost_mark;
+                if handled && e.ime == Some(ImeBinding::Continuation) {
+                    state.end_composition(now);
+                    ended_composition = true;
+                }
                 if handled || (lost_mark && e.ime == Some(ImeBinding::Continuation)) {
                     e.consume();
                     if let Event::Key(k) = &e.event {
@@ -992,6 +1007,8 @@ impl Ui<'_> {
                 }
                 Event::Text(t, _) if keyboard && !e.consumed() => {
                     ended_composition |= state.text_event(t, e.order, &cx);
+                    // a later overlay can only take unresolved callbacks.
+                    e.ime = None;
                     e.consume();
                 }
                 Event::Pointer(p) => {
@@ -1012,6 +1029,9 @@ impl Ui<'_> {
             }
         }
         self.core.events = events;
+        if self.core.claimed_mark.is_some() {
+            state.end_composition(now);
+        }
         // the request for a forwarded mark may arrive in after_build.
         // the transaction identifies its field before focus is resolved.
         let owns_mark = self.core.ime.active == Some(full);

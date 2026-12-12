@@ -131,7 +131,11 @@ impl Ui<'_> {
         {
             self.core.cancel_press();
         }
+        // removing a shortcut or a claimed callback cannot remove the
+        // boundary before the next replayed edit or the batch end.
+        let mut claimed_mark = None;
         events.retain_mut(|event| {
+            claimed_mark = event.claimed_mark.or(claimed_mark);
             if replay_edits
                 && !suppressed
                 && event.target.is_some_and(|id| {
@@ -150,8 +154,13 @@ impl Ui<'_> {
                     _ => false,
                 };
                 if edit && event.replay() {
+                    event.claimed_mark = claimed_mark.take();
                     return true;
                 }
+            }
+            if event.ime.is_some() {
+                claimed_mark = Some(false);
+                self.core.ime.needs_resync = true;
             }
             !matches!(
                 event.event,
@@ -162,6 +171,7 @@ impl Ui<'_> {
                     | ev_host::Event::Text(..)
             )
         });
+        self.core.claimed_mark = self.core.claimed_mark.or(claimed_mark);
         // only these accepted edits reach the underlay, never the new overlay.
         if replay_edits && !suppressed {
             std::mem::swap(&mut self.core.events, &mut events);

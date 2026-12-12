@@ -221,6 +221,9 @@ pub(crate) struct Core {
     /// when the queue lost field input, whether the evicted prefix left
     /// a mark awaiting its terminal callback.
     pub evicted_mark: Option<bool>,
+    /// the native mark left by text taken in `pre_input` since the last
+    /// queued edit. consumed by the next edit, or at the end of the batch.
+    pub claimed_mark: Option<bool>,
     /// latest screen reader update awaiting submission. `Some(None)`
     /// clears the host's snapshot. a retry can leave this untouched.
     #[allow(
@@ -293,6 +296,7 @@ impl Core {
             ime: crate::text_field::ImeBatch::default(),
             pending_input: None,
             evicted_mark: None,
+            claimed_mark: None,
             semantics: None,
             text_input_keep: None,
             text_input_end: None,
@@ -1008,6 +1012,7 @@ impl Core {
     /// tables, so the frame just built is the one input resolves against.
     pub fn commit(&mut self) {
         self.resolve_pending_input();
+        self.claimed_mark = None;
         for s in &self.table.scrolls {
             let id = self.table.decl[s.node as usize].id;
             self.states.get::<ScrollState>(&[], id).offset = s.offset;

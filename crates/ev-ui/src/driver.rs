@@ -112,6 +112,9 @@ pub trait App {
     /// now. Visible press cancellation requests a frame; otherwise only the
     /// callback can request one. A handled event that requests a visible frame
     /// retains its timestamp for input-to-present latency.
+    /// Taking marked text or its terminal callback ends the field's
+    /// composition as typed on the next frame. Implicit updates of
+    /// a mark taken here cannot edit a field.
     /// focus loss is notification only: press cancellation and ordinary
     /// `App::event` delivery still run even if this callback handles it.
     fn pre_input(&mut self, _cx: &mut EventCx, _target: Option<Id>, _event: &Event) {}
@@ -808,6 +811,9 @@ impl<A: App, P: Presenter> Driver<A, P> {
         }
         if events.len() >= EVENT_LIMIT {
             let oldest = events.pop_front().expect("full queue");
+            if oldest.claimed_mark.is_some() {
+                self.core.evicted_mark = oldest.claimed_mark;
+            }
             let marked = self
                 .core
                 .evicted_mark
@@ -817,9 +823,11 @@ impl<A: App, P: Presenter> Driver<A, P> {
             }
             self.core.clipboard.evict_paste(oldest.order);
         }
-        self.core
-            .events
-            .push_back_mut(UiEvent::new(event.clone(), order, target, consumed))
+        let mut queued = UiEvent::new(event.clone(), order, target, consumed);
+        if matches!(event, Event::Key(_) | Event::Text(..)) {
+            queued.claimed_mark = self.core.claimed_mark.take();
+        }
+        self.core.events.push_back_mut(queued)
     }
 
     // sample before the host changes, after queue eviction has released
@@ -1139,6 +1147,11 @@ impl<A: App, P: Presenter> Driver<A, P> {
             return true;
         }
         if handled && !matches!(event, Event::Focus(false)) {
+            if let Event::Text(text, _) = event {
+                // keep only the transaction boundary, without queuing
+                // the application's text or waking the window.
+                self.core.claimed_mark = Some(crate::text_field::opens_mark(text));
+            }
             // an intercepted event separates two otherwise identical runs.
             self.stationary_scroller = None;
             let canceled = if disposition == InputDisposition::PreservePress
@@ -1227,6 +1240,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             self.core.inter.focus,
             marked,
             self.core.evicted_mark.take(),
+            self.core.claimed_mark,
         );
         self.stats.cause = self.cause.take().unwrap_or(Cause::of("host"));
         self.core.stats = self.stats;

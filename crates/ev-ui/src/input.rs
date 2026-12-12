@@ -72,6 +72,9 @@ pub struct UiEvent {
     // an earlier key or text commit for a field that can have lost focus by frame time
     pub(crate) forwarded: bool,
     pub(crate) ime: Option<ImeBinding>,
+    // whether text claimed in pre_input before this callback left a
+    // native mark open. the claimed text itself never enters the queue.
+    pub(crate) claimed_mark: Option<bool>,
     delivery: Cell<Delivery>,
 }
 
@@ -104,6 +107,7 @@ impl UiEvent {
             selection_scene: None,
             forwarded: false,
             ime: None,
+            claimed_mark: None,
             delivery: Cell::new(if consumed {
                 Delivery::Consumed
             } else {

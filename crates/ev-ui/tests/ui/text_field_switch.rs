@@ -15,6 +15,7 @@ use common::field::{BUTTON, single_style};
 use ev_host::{Event, Host, Key, TextEvent, TextInput};
 use ev_ui::{Id, Role, Sizing, Style, TextFieldState, Ui};
 
+mod interception;
 mod transactions;
 
 #[test]

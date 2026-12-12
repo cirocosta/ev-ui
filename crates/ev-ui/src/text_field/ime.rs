@@ -94,12 +94,16 @@ pub(super) fn named_range(event: &TextEvent) -> Option<(usize, usize)> {
     }
 }
 
+pub(crate) fn opens_mark(text: &TextEvent) -> bool {
+    matches!(text, TextEvent::Compose { text, .. } if !text.is_empty())
+}
+
 /// classify an edit and say whether it leaves a mark open.
 pub(crate) fn ime_binding(event: &UiEvent, marked: bool) -> Option<(ImeBinding, bool)> {
     let Event::Text(text, _) = &event.event else {
         return None;
     };
-    let open = matches!(text, TextEvent::Compose { text, .. } if !text.is_empty());
+    let open = opens_mark(text);
     if named_range(text).is_some() {
         Some((ImeBinding::Named, open))
     } else if marked {
@@ -131,6 +135,7 @@ impl ImeBatch {
         focus: Option<Id>,
         marked: bool,
         evicted: Option<bool>,
+        trailing_claim: Option<bool>,
     ) -> Self {
         let mut batch = Self {
             retire_previous: marked && evicted.is_some(),
@@ -143,6 +148,15 @@ impl ImeBatch {
         let mut first = 0;
         let mut target = owner;
         for i in 0..events.len() {
+            if let Some(open) = events[i].claimed_mark {
+                // pre_input took the preceding callback. retire the
+                // field mark here and reject implicit updates of the
+                // application's mark until its terminal callback.
+                batch.needs_resync |= pending || open;
+                from_previous = false;
+                pending = open;
+                rejected = open;
+            }
             let Some((binding, open)) = ime_binding(&events[i], pending) else {
                 continue;
             };
@@ -175,7 +189,9 @@ impl ImeBatch {
             pending = open;
             from_previous &= open;
         }
-        if pending && !rejected {
+        if let Some(open) = trailing_claim {
+            batch.needs_resync |= pending || open;
+        } else if pending && !rejected {
             // pre_input may forward the opening mark to a field whose
             // focus request will only take effect when this frame commits.
             if target == focus
