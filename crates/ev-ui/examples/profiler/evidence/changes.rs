@@ -27,7 +27,7 @@ fn check_alias(
 ) -> Result<(), String> {
     let has = |side: Selection<'_>, image: &str| {
         side.analysis
-            .hot
+            .hot()
             .iter()
             .any(|&id| detail(side.profile.symbol(id)).0 == image)
     };
@@ -52,7 +52,7 @@ fn pair_symbols<'a>(
 ) -> impl Iterator<Item = Pair<'a>> {
     let mut pairs = BTreeMap::new();
     for (i, side) in [before, after].iter().enumerate() {
-        for &id in &side.analysis.hot {
+        for &id in side.analysis.hot() {
             let symbol = side.profile.symbol(id);
             let (mut image, source) = detail(symbol);
             if i == 0

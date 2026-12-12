@@ -1,7 +1,7 @@
 use super::{
     ACCENT, Action, Bold, Canvas, DIM, Entry, Explorer, FOCUS, LINE, Label, MINT, MUTED, Normal,
-    PAD, PANEL, RAISED, ROW, Rect, SUBTLE, Small, StackId, TEXT, Tab, amount, paint::scrollbar,
-    percent, tint,
+    PAD, PANEL, RAISED, ROW, Rect, SUBTLE, Small, Sort, StackId, TEXT, Tab, amount,
+    paint::scrollbar, percent, tint,
 };
 
 struct Row {
@@ -36,6 +36,15 @@ impl Columns {
             bar,
         }
     }
+
+    fn meter(&self, canvas: &mut Canvas, y: f32, frac: f64, color: u32) {
+        let x = self.direct + 10.;
+        canvas.fill(Rect::new(x, y + 10., self.bar, 5.), LINE, 2.);
+        if frac > 0. {
+            let width = (self.bar * frac as f32 / 100.).max(1.);
+            canvas.fill(Rect::new(x, y + 10., width, 5.), color, 2.);
+        }
+    }
 }
 
 impl Explorer {
@@ -48,8 +57,9 @@ impl Explorer {
         let tab = self.selection.rows.tab;
         let mut x = PAD;
         for (kind, label) in [
-            (Tab::Bottom, "Bottom-up"),
+            (Tab::Functions, "Function list"),
             (Tab::Tree, "Call tree"),
+            (Tab::Inverted, "Inverted"),
             (Tab::Events, "Events"),
         ] {
             if (kind == Tab::Events && self.active().kind == super::Kind::Aggregate)
@@ -82,8 +92,8 @@ impl Explorer {
         let s = &mut self.selection;
         let len = s.rows.len(&s.costs);
         let desc = match tab {
-            Tab::Bottom => buf.format(format_args!("{} functions", s.costs.hot.len())),
-            Tab::Tree => buf.format(format_args!("{len} paths shown")),
+            Tab::Functions => buf.format(format_args!("{} functions", s.costs.functions().len())),
+            Tab::Inverted | Tab::Tree => buf.format(format_args!("{len} paths shown")),
             Tab::Events if s.costs.records.is_empty() => {
                 buf.format(format_args!("{} markers", s.costs.marks.len()))
             }
@@ -93,7 +103,9 @@ impl Explorer {
                 s.costs.marks.len()
             )),
         };
-        canvas.right(cols.right, top + 23., Small, MUTED, desc);
+        if x + canvas.width(Small, desc) < cols.right {
+            canvas.right(cols.right, top + 23., Small, MUTED, desc);
+        }
         let page = self.layout.page();
         s.rows.scroll = s.rows.scroll.min(len.saturating_sub(page) as f32);
         let at = s.rows.scroll;
@@ -101,29 +113,7 @@ impl Explorer {
         if tab == Tab::Events {
             self.event_rows(canvas, first..(first + page).min(len), cols.right);
         } else {
-            let share = if tab == Tab::Bottom {
-                "Self %"
-            } else {
-                "Total %"
-            };
-            for (edge, name) in [
-                (cols.direct, "Self"),
-                (cols.total, "Total"),
-                (cols.percent, share),
-            ] {
-                canvas.right(edge, top + 52., Small, MUTED, name);
-            }
-            canvas.text(
-                PAD,
-                top + 52.,
-                Small,
-                MUTED,
-                if tab == Tab::Bottom {
-                    "Function / callers"
-                } else {
-                    "Function"
-                },
-            );
+            self.headings(canvas, &cols, top);
             for i in first..(first + page).min(len) {
                 let y = top + 63. + ROW * (i - first) as f32;
                 let r = Rect::new(area.x, y, area.w, ROW);
@@ -137,6 +127,91 @@ impl Explorer {
             len,
             page,
         );
+    }
+
+    fn self_share(&self) -> bool {
+        let rows = &self.selection.rows;
+        rows.tab == Tab::Functions && rows.sort != Sort::Total
+    }
+
+    fn headings(&mut self, canvas: &mut Canvas, cols: &Columns, top: f32) {
+        let rows = &self.selection.rows;
+        let y = top + 52.;
+        let inverted = rows.tab == Tab::Inverted;
+        let sortable = rows.tab == Tab::Functions;
+        for (by, name, edge) in [
+            (
+                Sort::Name,
+                if inverted {
+                    "Leaf / caller"
+                } else {
+                    "Function"
+                },
+                PAD,
+            ),
+            (
+                Sort::Direct,
+                if inverted { "Leaf self" } else { "Self" },
+                cols.direct,
+            ),
+            (
+                Sort::Total,
+                if inverted { "Attributed" } else { "Total" },
+                cols.total,
+            ),
+        ] {
+            let active = sortable && by == rows.sort;
+            let w = canvas.width(Small, name);
+            let x = if by == Sort::Name { edge } else { edge - w };
+            let hit = Rect::new(x - 20., top + 35., w + 42., 26.);
+            let hot = sortable && self.over(hit);
+            canvas.text(
+                x,
+                y,
+                Small,
+                if active {
+                    MINT
+                } else if hot {
+                    TEXT
+                } else {
+                    MUTED
+                },
+                name,
+            );
+            if sortable {
+                self.hits.push((hit, Action::Sort(by)));
+            }
+            if active || hot {
+                let left = if by == Sort::Name {
+                    x + w + 6.
+                } else {
+                    x - 14.
+                };
+                let down = (by != Sort::Name) ^ (active && rows.reversed);
+                let h = if down { 3. } else { -3. };
+                let color = if active { MINT } else { MUTED };
+                canvas.line(
+                    (left, y - 4. - h / 2.),
+                    (left + 3., y - 4. + h / 2.),
+                    1.5,
+                    color,
+                );
+                canvas.line(
+                    (left + 3., y - 4. + h / 2.),
+                    (left + 6., y - 4. - h / 2.),
+                    1.5,
+                    color,
+                );
+            }
+        }
+        let share = if self.self_share() {
+            "Self %"
+        } else if inverted {
+            "Share"
+        } else {
+            "Total %"
+        };
+        canvas.right(cols.percent, y, Small, MUTED, share);
     }
 
     fn table_row(&mut self, canvas: &mut Canvas, cols: &Columns, i: usize, rect: Rect) {
@@ -188,10 +263,10 @@ impl Explorer {
                 &profile.symbol(symbol).name,
             );
         }
-        let weight = if selection.rows.tab == Tab::Tree {
-            cost.total
-        } else {
+        let weight = if self.self_share() {
             cost.direct
+        } else {
+            cost.total
         };
         let frac = percent(weight, selection.costs.total());
         let unit = self.active().unit;
@@ -200,25 +275,15 @@ impl Explorer {
             y + 16.,
             Small,
             TEXT,
-            amount(&mut buf, unit, cost.direct),
+            if let Entry::Inverted(idx, ..) = entry
+                && selection.rows.caller(idx).depth > 0
+            {
+                "-"
+            } else {
+                amount(&mut buf, unit, cost.direct)
+            },
         );
-        canvas.fill(
-            Rect::new(cols.direct + 10., y + 10., cols.bar, 5.),
-            LINE,
-            2.,
-        );
-        if weight > 0 {
-            canvas.fill(
-                Rect::new(
-                    cols.direct + 10.,
-                    y + 10.,
-                    (cols.bar * frac as f32 / 100.).max(1.),
-                    5.,
-                ),
-                color,
-                2.,
-            );
-        }
+        cols.meter(canvas, y, frac, color);
         canvas.right(
             cols.total,
             y + 16.,
@@ -235,6 +300,9 @@ impl Explorer {
         );
         let note = match entry {
             Entry::Function(index, _) => buf.format(format_args!("#{}", index + 1)),
+            Entry::Inverted(index, ..) => {
+                buf.format(format_args!("d{}", selection.rows.caller(index).depth))
+            }
             Entry::Site(id) | Entry::Node(id, _) => {
                 buf.format(format_args!("d{}", profile.node(id).unwrap().depth))
             }
@@ -272,6 +340,20 @@ impl Explorer {
                     selected: s.focus_symbol(p) == Some(sym),
                     expand: multiple.then_some(s.rows.open == Some(index)),
                     indent: 0.,
+                }
+            }
+            Entry::Inverted(index, id, _) => {
+                let row = s.rows.caller(index);
+                Row {
+                    action: Action::Caller(id),
+                    symbol: row.symbol,
+                    cost: crate::profile::analysis::Cost {
+                        direct: if row.depth == 0 { row.weight } else { 0 },
+                        total: row.weight,
+                    },
+                    selected: s.focus.is_some_and(|b| b.stack == id),
+                    expand: row.expandable.then_some(row.expanded),
+                    indent: (row.depth as f32 * 15.).min((cols.direct - 250.).max(0.)),
                 }
             }
             Entry::Site(id) | Entry::Node(id, _) => {

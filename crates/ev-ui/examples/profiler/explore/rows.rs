@@ -1,13 +1,14 @@
-//! The bottom-up root is a function. Expanding it reveals the exact
-//! stacks contributing self time. The top-down view instead follows
-//! the active edges of the prefix tree in inclusive-weight order.
-use super::{Analysis, Profile, StackId, SymbolId};
+//! The function list groups identical symbols. The call tree keeps their
+//! exact sites. The inverted tree groups sampled leaves by caller.
+use super::{Analysis, Profile, Sort, StackId, SymbolId};
+use crate::profile::relations::{Caller, Inverted, functions};
 
 #[derive(Debug, Default, Copy, Clone, Eq, PartialEq)]
 pub(super) enum Tab {
     #[default]
-    Bottom,
+    Functions,
     Tree,
+    Inverted,
     Events,
 }
 
@@ -16,6 +17,7 @@ pub(super) enum Entry {
     Function(usize, SymbolId),
     Site(StackId),
     Node(StackId, bool),
+    Inverted(usize, StackId, StackId),
 }
 
 #[derive(Default)]
@@ -24,26 +26,102 @@ pub(super) struct Rows {
     pub scroll: f32,
     pub open: Option<usize>,
     sites: Vec<StackId>,
+    pub sort: Sort,
+    pub reversed: bool,
+    sorted: Vec<SymbolId>,
+    inverted: Inverted,
     // Only visible nodes. A child immediately after its parent indicates
     // expansion; closing a parent removes its full contiguous subtree.
     tree: Vec<StackId>,
 }
 
 impl Rows {
-    pub fn select(&mut self, tab: Tab, costs: &Analysis) {
+    pub fn select(&mut self, tab: Tab, p: &Profile, costs: &Analysis) {
         if self.tab == tab {
             return;
         }
         self.scroll = 0.;
         self.tab = tab;
-        if tab == Tab::Tree && self.tree.is_empty() {
-            self.tree.extend_from_slice(costs.children(StackId::ROOT));
+        match tab {
+            Tab::Tree if self.tree.is_empty() => {
+                self.tree.extend_from_slice(costs.children(StackId::ROOT));
+            }
+            Tab::Inverted if self.inverted.rows().is_empty() => {
+                self.inverted = Inverted::new(p, costs);
+            }
+            _ => {}
         }
+    }
+
+    pub fn order(&mut self, by: Sort, reversed: bool, p: &Profile, costs: &Analysis) {
+        if by != self.sort {
+            self.sorted = if by == Sort::Direct {
+                Vec::new()
+            } else {
+                functions(p, costs, by)
+            };
+        }
+        self.sort = by;
+        self.reversed = reversed;
+        self.scroll = 0.;
+        self.open = None;
+        self.sites.clear();
+    }
+
+    pub fn caller(&self, index: usize) -> Caller {
+        self.inverted.rows()[index]
+    }
+
+    fn symbols<'a>(&'a self, costs: &'a Analysis) -> &'a [SymbolId] {
+        if self.sort == Sort::Direct {
+            costs.functions()
+        } else {
+            &self.sorted
+        }
+    }
+
+    // Keep previously opened branches. The search cursor only visits rows
+    // preceding the selected site, even for a deep stack.
+    pub fn reveal(&mut self, p: &Profile, costs: &Analysis, stack: StackId, page: usize) {
+        let mut id = stack;
+        let mut chain = Vec::new();
+        while let Some(n) = p.node(id) {
+            chain.push(id);
+            id = n.parent;
+        }
+        let mut at = 0;
+        for &id in chain.iter().rev() {
+            let Some(skip) = self.tree[at..].iter().position(|&next| next == id) else {
+                return;
+            };
+            at += skip;
+            if id == stack {
+                self.scroll = at.saturating_sub(page / 2) as f32;
+                return;
+            }
+            if !self.expanded(at, p) {
+                self.expand(at, costs);
+            }
+            at += 1;
+        }
+    }
+
+    fn expanded(&self, at: usize, p: &Profile) -> bool {
+        self.tree
+            .get(at + 1)
+            .is_some_and(|&next| p.node(next).unwrap().parent == self.tree[at])
+    }
+
+    fn expand(&mut self, i: usize, costs: &Analysis) {
+        let children = costs.children(self.tree[i]);
+        let at = i + 1;
+        self.tree.splice(at..at, children.iter().copied());
     }
 
     pub fn len(&self, costs: &Analysis) -> usize {
         match self.tab {
-            Tab::Bottom => costs.hot.len() + self.sites.len(),
+            Tab::Functions => costs.functions().len() + self.sites.len(),
+            Tab::Inverted => self.inverted.rows().len(),
             Tab::Tree => self.tree.len(),
             Tab::Events => costs.records.len() + costs.marks.len(),
         }
@@ -52,7 +130,11 @@ impl Rows {
     pub fn get(&self, i: usize, p: &Profile, costs: &Analysis) -> Entry {
         match self.tab {
             Tab::Events => unreachable!("event pages have their own merge cursor"),
-            Tab::Bottom => {
+            Tab::Inverted => {
+                let row = self.caller(i);
+                Entry::Inverted(i, row.stack, row.leaf)
+            }
+            Tab::Functions => {
                 let mut index = i;
                 if let Some(open) = self.open
                     && i > open
@@ -62,16 +144,15 @@ impl Rows {
                     }
                     index -= self.sites.len();
                 }
-                Entry::Function(index, costs.hot[index])
+                let symbols = self.symbols(costs);
+                let i = if self.reversed {
+                    symbols.len() - index - 1
+                } else {
+                    index
+                };
+                Entry::Function(index, symbols[i])
             }
-            Tab::Tree => {
-                let id = self.tree[i];
-                let expanded = self
-                    .tree
-                    .get(i + 1)
-                    .is_some_and(|&next| p.node(next).unwrap().parent == id);
-                Entry::Node(id, expanded)
-            }
+            Tab::Tree => Entry::Node(self.tree[i], self.expanded(i, p)),
         }
     }
 
@@ -100,10 +181,8 @@ impl Rows {
                     .count();
                 self.tree.drain(i + 1..i + 1 + children);
             }
-            Entry::Node(id, false) => {
-                let at = i + 1;
-                self.tree.splice(at..at, costs.children(id).iter().copied());
-            }
+            Entry::Node(_, false) => self.expand(i, costs),
+            Entry::Inverted(..) => self.inverted.toggle(i, p, costs),
         }
     }
 }
@@ -144,8 +223,26 @@ mod tests {
         assert_eq!(rows.get(2, &p, &costs), Entry::Site(light));
         assert_eq!(rows.get(4, &p, &costs), Entry::Function(1, g));
         rows.toggle(0, first, &p, &costs);
-        assert_eq!(rows.len(&costs), 2);
-        rows.select(Tab::Tree, &costs);
+        assert_eq!(rows.len(&costs), 5);
+        rows.order(Sort::Name, false, &p, &costs);
+        assert_eq!(rows.get(0, &p, &costs), Entry::Function(0, a));
+        rows.order(Sort::Total, true, &p, &costs);
+        assert_eq!(rows.get(0, &p, &costs), Entry::Function(0, c));
+        rows.select(Tab::Inverted, &p, &costs);
+        let root = rows.get(0, &p, &costs);
+        assert_eq!(root, Entry::Inverted(0, heavy, heavy));
+        assert_eq!(rows.caller(0).weight, 20);
+        rows.toggle(0, root, &p, &costs);
+        let via_b = rows.caller(1);
+        assert_eq!((via_b.depth, via_b.symbol, via_b.weight), (1, b1, 16));
+        assert_eq!(rows.caller(2).weight, 4);
+        rows.toggle(1, rows.get(1, &p, &costs), &p, &costs);
+        assert_eq!(
+            rows.caller(3).stack,
+            p.node(p.node(light).unwrap().parent).unwrap().parent
+        );
+        assert_eq!(rows.caller(3).weight, 6);
+        rows.select(Tab::Tree, &p, &costs);
         let a0 = rows.get(0, &p, &costs);
         let c0 = rows.get(1, &p, &costs);
         rows.toggle(0, a0, &p, &costs);

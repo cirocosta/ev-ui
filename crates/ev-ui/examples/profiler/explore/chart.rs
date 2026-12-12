@@ -95,7 +95,7 @@ impl Explorer {
     fn chart_header(&mut self, canvas: &mut Canvas, area: Rect, depth: usize) {
         let mut buf = Label::new();
         let mut x = PAD;
-        for (mode, label) in [(Chart::Flame, "Flame graph"), (Chart::Time, "Timeline")] {
+        for (mode, label) in [(Chart::Flame, "Flame graph"), (Chart::Time, "Stack chart")] {
             if !self.supports_chart(mode) {
                 continue;
             }

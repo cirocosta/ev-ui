@@ -143,7 +143,7 @@ pub fn stacks(
     let track = &after.profile.tracks[after.track];
     let unit = track.unit.label();
     let costs = after.analysis;
-    if let Some(&first) = costs.hot.first() {
+    if let Some(&first) = costs.hot().first() {
         let direct = costs.symbol(first).direct;
         writeln!(
             out,
@@ -153,9 +153,9 @@ pub fn stacks(
             costs.total()
         )
         .unwrap();
-        let top = costs.hot.len().min(5);
+        let top = costs.hot().len().min(5);
         if top > 1 {
-            let sum = costs.hot[..top]
+            let sum = costs.hot()[..top]
                 .iter()
                 .map(|&i| costs.symbol(i).direct)
                 .sum();
@@ -252,12 +252,12 @@ impl Selection<'_> {
         let costs = self.analysis;
         let unit = self.profile.tracks[self.track].unit.label();
         writeln!(out, "\n## {title}\n").unwrap();
-        if costs.hot.is_empty() {
+        if costs.hot().is_empty() {
             out.push_str("No self costs in this selection.\n");
         } else {
             writeln!(out, "| # | Function | Self ({unit}) | Self share | Inclusive ({unit}) | Inclusive share |").unwrap();
             out.push_str("| ---: | --- | ---: | ---: | ---: | ---: |\n");
-            for (i, &id) in costs.hot.iter().take(10).enumerate() {
+            for (i, &id) in costs.hot().iter().take(10).enumerate() {
                 let c = costs.symbol(id);
                 writeln!(
                     out,
@@ -273,7 +273,7 @@ impl Selection<'_> {
             }
             out.push_str("\n### Heaviest paths to the top leaves\n\n");
             let mut paths = Vec::new();
-            for (i, &id) in costs.hot.iter().take(5).enumerate() {
+            for (i, &id) in costs.hot().iter().take(5).enumerate() {
                 costs.contributors(self.profile, id, &mut paths);
                 let path = paths[0];
                 write!(

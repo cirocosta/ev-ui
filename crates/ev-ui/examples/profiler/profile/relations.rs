@@ -11,18 +11,11 @@ pub enum Sort {
     Name,
 }
 
-/// Include callers without self weight. The graph's heaviest site is a
-/// concrete destination for every function in this list.
+/// Populate alternate sort orders only when requested.
 pub fn functions(p: &Profile, costs: &Analysis, by: Sort) -> Vec<SymbolId> {
-    let mut functions: Vec<_> = (0..p.symbols.len())
-        .map(|i| SymbolId(u32::try_from(i).unwrap()))
-        .filter(|&id| costs.symbol(id).total != 0)
-        .collect();
+    let mut functions = costs.functions().to_vec();
     match by {
-        Sort::Direct => functions.sort_unstable_by_key(|&id| {
-            let cost = costs.symbol(id);
-            (Reverse(cost.direct), Reverse(cost.total), id)
-        }),
+        Sort::Direct => {}
         Sort::Total => functions.sort_unstable_by_key(|&id| {
             let cost = costs.symbol(id);
             (Reverse(cost.total), Reverse(cost.direct), id)

@@ -88,7 +88,7 @@ impl Profile {
         if t.kind == Kind::Points && t.unit == Unit::Time {
             writeln!(out, "Time is statistical sample weight.").unwrap();
         }
-        if !report.hot.is_empty() {
+        if !report.hot().is_empty() {
             writeln!(
                 out,
                 "\nTrack {}  |  Bottom-up ({})",
@@ -102,7 +102,7 @@ impl Profile {
                 "Self", "Total", "Self %"
             )
             .unwrap();
-            for &id in report.hot.iter().take(20) {
+            for &id in report.hot().iter().take(20) {
                 let c = report.symbol(id);
                 let s = self.symbol(id);
                 writeln!(

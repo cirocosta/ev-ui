@@ -1,4 +1,4 @@
-use super::{Action, BAND, Brush, Chart, Explorer, Graph, Point, ROW, ratio};
+use super::{Action, BAND, Brush, Chart, Explorer, Point, ROW, ratio};
 use super::{Tab, events::Item};
 use ev_host::{Button, Event, Key, KeyEvent, KeyState, PointerKind, Scroll, ScrollUnit};
 use ev_ui::EventCx;
@@ -224,11 +224,21 @@ impl Explorer {
                 }
             }
             Action::Caller(id) => {
-                if let Some(bar) = Graph::locate(&self.profile, &self.selection.costs, id) {
+                if let Some(bar) =
+                    self.selection
+                        .graph
+                        .locate(&self.profile, &self.selection.costs, id)
+                {
                     self.action(cx, Action::Select(bar), zoom);
                 }
             }
             Action::Tab(tab) => self.show_tab(tab),
+            Action::Sort(sort) => {
+                let s = &mut self.selection;
+                let reversed = s.rows.sort == sort && !s.rows.reversed;
+                s.rows.order(sort, reversed, &self.profile, &s.costs);
+                self.hits.clear();
+            }
             Action::Toggle(i, entry) => {
                 let s = &mut self.selection;
                 s.rows.toggle(i, entry, &self.profile, &s.costs);
@@ -252,7 +262,14 @@ impl Explorer {
 
     fn show_tab(&mut self, tab: Tab) {
         let s = &mut self.selection;
-        s.rows.select(tab, &s.costs);
+        s.rows.select(tab, &self.profile, &s.costs);
+        if let Some(bar) = s.focus
+            && tab == Tab::Tree
+            && s.mark.is_none()
+        {
+            s.rows
+                .reveal(&self.profile, &s.costs, bar.stack, self.layout.page());
+        }
         if tab == Tab::Events {
             let item = s
                 .mark

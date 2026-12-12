@@ -19,8 +19,7 @@ impl Bar {
 
 pub struct Graph {
     rows: Vec<Vec<Bar>>,
-    // First in the graph wins ties. Drilling into a hot leaf goes to its
-    // heaviest call site, not the first sample that mentioned its name.
+    // Use the same tie break as the function list and inverted tree.
     heaviest: Vec<Option<Bar>>,
 }
 
@@ -46,7 +45,7 @@ impl Graph {
                     let best = &mut graph.heaviest[symbol.0 as usize];
                     let rank = |bar: Bar| {
                         let cost = costs.cost(bar.stack);
-                        (cost.direct, cost.total)
+                        (cost.direct, cost.total, std::cmp::Reverse(bar.stack))
                     };
                     if best.is_none_or(|prev| rank(bar) > rank(prev)) {
                         *best = Some(bar);
@@ -80,9 +79,14 @@ impl Graph {
 
     /// Locate a path selected in another view without a per-node reverse
     /// index. Siblings occur in the exact order of the call tree.
-    pub fn locate(profile: &Profile, costs: &Analysis, stack: StackId) -> Option<Bar> {
+    pub fn locate(&self, profile: &Profile, costs: &Analysis, stack: StackId) -> Option<Bar> {
         if stack == StackId::ROOT || costs.cost(stack).total == 0 {
             return None;
+        }
+        if let Some(bar) = self.heaviest(profile.node(stack)?.symbol)
+            && bar.stack == stack
+        {
+            return Some(bar);
         }
         let mut at = 0;
         let mut id = stack;
@@ -133,17 +137,25 @@ mod tests {
         assert_eq!(graph.visible(&costs, 2, &(0..1))[0].stack, nested);
         for row in &graph.rows {
             for &bar in row {
-                assert_eq!(Graph::locate(&profile, &costs, bar.stack), Some(bar));
+                assert_eq!(graph.locate(&profile, &costs, bar.stack), Some(bar));
             }
         }
         let cut = Analysis::new(&profile, t, &(12..15));
-        assert!(Graph::locate(&profile, &cut, root).is_some());
+        assert!(
+            Graph::new(&profile, &cut)
+                .locate(&profile, &cut, root)
+                .is_some()
+        );
         assert_eq!(
             Graph::new(&profile, &cut).heaviest(c).unwrap().stack,
             nested
         );
         let empty = Analysis::new(&profile, t, &(12..12));
         assert!(Graph::new(&profile, &empty).row(0).is_empty());
-        assert!(Graph::locate(&profile, &empty, root).is_none());
+        assert!(
+            Graph::new(&profile, &empty)
+                .locate(&profile, &empty, root)
+                .is_none()
+        );
     }
 }

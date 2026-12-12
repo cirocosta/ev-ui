@@ -104,7 +104,8 @@ pub struct Cost {
 pub struct Analysis {
     pub records: Range<usize>,
     pub marks: Range<usize>,
-    pub hot: Vec<SymbolId>,
+    functions: Vec<SymbolId>,
+    hot: usize,
     pub depth: usize,
     costs: Vec<Cost>,
     symbols: Vec<Cost>,
@@ -161,7 +162,8 @@ impl Analysis {
             paths,
             depth,
             symbols: vec![Cost::default(); p.symbols.len()],
-            hot: Vec::new(),
+            functions: Vec::new(),
+            hot: 0,
         };
         analysis.fold_symbols(p);
         analysis
@@ -200,6 +202,16 @@ impl Analysis {
         });
     }
 
+    /// All active functions in self-cost order, including non-leaf callers.
+    pub fn functions(&self) -> &[SymbolId] {
+        &self.functions
+    }
+
+    /// The prefix with direct cost. The reports and default table share one sort.
+    pub fn hot(&self) -> &[SymbolId] {
+        &self.functions[..self.hot]
+    }
+
     pub fn symbol(&self, id: SymbolId) -> Cost {
         self.symbols[id.0 as usize]
     }
@@ -217,11 +229,14 @@ impl Analysis {
                 let index = symbol.0 as usize;
                 let cost = self.cost(child);
                 let aggregate = &mut self.symbols[index];
+                if aggregate.total == 0 {
+                    self.functions.push(symbol);
+                }
                 if active[index] == 0 {
                     aggregate.total += cost.total;
                 }
                 if cost.direct > 0 && aggregate.direct == 0 {
-                    self.hot.push(symbol);
+                    self.hot += 1;
                 }
                 aggregate.direct += cost.direct;
                 active[index] += 1;
@@ -230,11 +245,10 @@ impl Analysis {
                 active[node.symbol.0 as usize] -= 1;
             }
         }
-        self.hot.sort_unstable_by(|a, b| {
-            self.symbols[b.0 as usize]
-                .direct
-                .cmp(&self.symbols[a.0 as usize].direct)
-                .then(a.cmp(b))
+        self.functions.sort_unstable_by_key(|&id| {
+            use std::cmp::Reverse;
+            let cost = self.symbols[id.0 as usize];
+            (Reverse(cost.direct), Reverse(cost.total), id)
         });
     }
 }

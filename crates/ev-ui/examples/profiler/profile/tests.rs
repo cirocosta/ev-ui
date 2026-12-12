@@ -20,7 +20,7 @@ fn self_and_inclusive_weights_handle_recursion_and_partial_selection() {
     assert_eq!(report.total(), 17);
     assert_eq!(report.depth, 2);
     assert_eq!(report.records, 0..3);
-    assert_eq!(report.hot, [a, z]);
+    assert_eq!(report.hot(), [a, z]);
     assert_eq!(
         report.symbol(a),
         Cost {
@@ -48,7 +48,7 @@ fn self_and_inclusive_weights_handle_recursion_and_partial_selection() {
             let weight = |i| usize::from((start..end).contains(&i) && !(21..31).contains(&i));
             assert_eq!(r.total(), (0..47).map(weight).sum::<usize>() as u64);
             assert_eq!(
-                r.hot.iter().map(|&s| r.symbol(s).direct).sum::<u64>(),
+                r.hot().iter().map(|&s| r.symbol(s).direct).sum::<u64>(),
                 r.total()
             );
         }

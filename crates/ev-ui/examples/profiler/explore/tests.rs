@@ -79,7 +79,7 @@ fn activate(rig: &mut Rig, w: WindowId, action: Action) {
 }
 
 #[test]
-fn bottom_up_and_call_tree_keep_the_exact_site_and_copy_path() {
+fn functions_and_call_tree_keep_the_exact_site_and_copy_path() {
     let mut b = Builder::new("callers");
     let t = b.track("ui", Kind::Points, Unit::Time).unwrap();
     let f = b.symbol("paint", "ui.rs:8").unwrap();
@@ -131,13 +131,53 @@ fn bottom_up_and_call_tree_keep_the_exact_site_and_copy_path() {
     }
     assert_eq!(ev_gauge::alloc::thread_counts(), before);
     activate(&mut rig, w, Action::Tab(Tab::Tree));
-    activate(&mut rig, w, Action::Toggle(1, Entry::Node(parent, false)));
-    activate(&mut rig, w, Action::Toggle(2, Entry::Node(caller, false)));
+    for action in [
+        Action::Toggle(1, Entry::Node(parent, true)),
+        Action::Toggle(2, Entry::Node(caller, true)),
+        Action::Caller(light),
+    ] {
+        assert!(
+            inspect_view(&rig).hits.iter().any(|(_, a)| *a == action),
+            "{action:?}"
+        );
+    }
     activate(&mut rig, w, Action::Caller(parent));
     assert_eq!(focused(&rig), parent);
     activate(&mut rig, w, Action::Caller(light));
     assert_eq!(focused(&rig), light);
     assert_eq!(inspect_view(&rig).selection.costs.cost(light).direct, 3);
+}
+
+#[test]
+fn sortable_functions_and_inverted_rows_link_to_concrete_stacks() {
+    let (mut rig, w) = inspect();
+    let s = &inspect_view(&rig).selection;
+    let heavy = s.focus.unwrap().stack;
+    let app = inspect_view(&rig).profile.node(heavy).unwrap().parent;
+    activate(&mut rig, w, Action::Sort(Sort::Total));
+    let top = |rig: &Rig| {
+        let v = inspect_view(rig);
+        v.selection.rows.get(0, &v.profile, &v.selection.costs)
+    };
+    let symbol = inspect_view(&rig).profile.node(app).unwrap().symbol;
+    assert_eq!(top(&rig), Entry::Function(0, symbol));
+    activate(&mut rig, w, Action::Function(symbol));
+    assert_eq!(inspect_view(&rig).selection.focus.unwrap().stack, app);
+    activate(&mut rig, w, Action::Sort(Sort::Total));
+    assert_ne!(top(&rig), Entry::Function(0, symbol));
+    activate(&mut rig, w, Action::Tab(Tab::Inverted));
+    assert_eq!(top(&rig), Entry::Inverted(0, heavy, heavy));
+    let row = top(&rig);
+    activate(&mut rig, w, Action::Toggle(0, row));
+    let caller = inspect_view(&rig).selection.rows.caller(1);
+    assert_eq!((caller.stack, caller.weight), (app, 5));
+    activate(&mut rig, w, Action::Caller(heavy));
+    activate(&mut rig, w, Action::Caller(caller.stack));
+    activate(&mut rig, w, Action::Copy);
+    assert_eq!(rig.host().clipboard.as_deref(), Some("app"));
+    activate(&mut rig, w, Action::Tab(Tab::Functions));
+    let rows = &inspect_view(&rig).selection.rows;
+    assert!(rows.reversed && rows.sort == Sort::Total);
 }
 
 #[test]
@@ -341,7 +381,7 @@ fn marker_navigation_starts_from_the_flag_outside_the_event_table() {
     rig.send(w, key(Key::char(']')));
     rig.send(w, key(Key::char('g')));
     draw(&mut rig, w);
-    assert_eq!(inspect_view(&rig).selection.rows.tab, Tab::Bottom);
+    assert_eq!(inspect_view(&rig).selection.rows.tab, Tab::Functions);
     for (direction, expected) in [(1, 1), (-1, 0)] {
         activate(&mut rig, w, Action::Mark(0));
         activate(&mut rig, w, Action::Step(direction));
@@ -391,7 +431,7 @@ fn marker_only_tracks_open_the_event_list_and_step_coincident_flags() {
     assert_eq!(inspect_view(&rig).selection.mark, Some(1));
     rig.send(w, key(Key::char(']')));
     draw(&mut rig, w);
-    activate(&mut rig, w, Action::Tab(Tab::Bottom));
+    activate(&mut rig, w, Action::Tab(Tab::Functions));
     activate(&mut rig, w, Action::Chart(Chart::Flame));
     rig.send(w, key(Key::char('[')));
     rig.send(w, key(Key::char('g')));

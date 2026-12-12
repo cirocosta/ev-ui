@@ -30,6 +30,7 @@ use crate::profile::{
     analysis::Analysis,
     axis::{Axis, Overview, fraction, tick},
     graph::{Bar, Graph},
+    relations::Sort,
     timeline::Timeline,
 };
 use brush::Brush;
@@ -77,6 +78,7 @@ enum Action {
     Back,
     Select(Bar),
     Tab(Tab),
+    Sort(Sort),
     Toggle(usize, Entry),
     Function(SymbolId),
     Caller(StackId),
@@ -142,7 +144,7 @@ impl Selection {
     fn new(p: &Profile, t: &Track, range: Range<u64>) -> Self {
         let costs = Analysis::new(p, t, &range);
         let graph = Graph::new(p, &costs);
-        let focus = costs.hot.first().and_then(|&s| graph.heaviest(s));
+        let focus = costs.hot().first().and_then(|&s| graph.heaviest(s));
         let axis = Axis::new(0..costs.total().max(1));
         // Keep a few common callers for context and start near the fork,
         // instead of filling the chart with identical runtime startup bars.
@@ -217,7 +219,7 @@ impl Explorer {
             brush: None,
             tracks: None,
         };
-        explorer.restore_tab(Tab::Bottom);
+        explorer.restore_tab(Tab::Functions);
         explorer
     }
 
@@ -289,8 +291,11 @@ impl Explorer {
         self.history.clear();
         self.hits.clear();
         self.timeline.invalidate();
-        let tab = self.selection.rows.tab;
+        let rows = &self.selection.rows;
+        let (tab, sort, reversed) = (rows.tab, rows.sort, rows.reversed);
         self.selection = Selection::new(&self.profile, self.active(), range);
+        let s = &mut self.selection;
+        s.rows.order(sort, reversed, &self.profile, &s.costs);
         self.restore_tab(tab);
     }
 
@@ -299,9 +304,9 @@ impl Explorer {
         let track = &self.profile.tracks[self.track];
         if track.records.is_empty() {
             self.chart = Chart::Time;
-            s.rows.select(Tab::Events, &s.costs);
+            s.rows.select(Tab::Events, &self.profile, &s.costs);
         } else if tab != Tab::Events || track.kind != Kind::Aggregate {
-            s.rows.select(tab, &s.costs);
+            s.rows.select(tab, &self.profile, &s.costs);
         }
     }
 

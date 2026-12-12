@@ -2,9 +2,9 @@
 //! A point's statistical weight is never drawn as an elapsed interval.
 use super::events::Item;
 use super::{
-    ACCENT, Action, BAND, BLUE, Bold, Canvas, Chart, DIM, Explorer, Graph, Kind, LINE, Label, MINT,
-    MUTED, Normal, PANEL, Point, Rect, Small, StackId, TEXT, amount, chart::chart_label,
-    paint::scrollbar, tint,
+    ACCENT, Action, BAND, BLUE, Bold, Canvas, Chart, DIM, Explorer, Kind, LINE, Label, MINT, MUTED,
+    Normal, PANEL, Point, Rect, Small, StackId, TEXT, amount, chart::chart_label, paint::scrollbar,
+    tint,
 };
 use crate::profile::{
     Record,
@@ -45,7 +45,11 @@ impl Explorer {
         // an ancestor tile can cover many exclusive spans. only the leaf
         // owns the duration at the pointer.
         let stack = if interval { r.stack } else { stack };
-        let Some(bar) = Graph::locate(&self.profile, &self.selection.costs, stack) else {
+        let Some(bar) = self
+            .selection
+            .graph
+            .locate(&self.profile, &self.selection.costs, stack)
+        else {
             return;
         };
         let s = &mut self.selection;
