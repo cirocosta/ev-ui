@@ -638,6 +638,54 @@ fn a_removed_staged_row_requires_a_fresh_reflow() {
 }
 
 #[test]
+fn leaving_an_external_origin_invalidates_a_staged_reflow() {
+    for id in [100, 101] {
+        let mut env = inline_env(0);
+        let view = env.view.clone();
+        let pool = env.pool.clone();
+        env.rig.app().paint = Some(Box::new(move |cx| {
+            let mut view = view.borrow_mut();
+            let rect = view.visible_rect(cx).unwrap();
+            view.surface_mut().set_external_offset(0.0);
+            view.stage_reflow(cx, rect);
+            assert!(view.reflow_ready());
+            view.surface_mut().scroll_to_top();
+            assert!(!view.reflow_ready());
+
+            view.surface_mut().set_external_offset(0.0);
+            view.surface_mut().set_rows(
+                List(Arc::new((1..=100).map(|id| R(id, 0)).collect())),
+                &[Change {
+                    old: 0..0,
+                    new: 0..100,
+                }],
+            );
+            view.stage_reflow(cx, rect);
+            pool.run_pending(usize::MAX);
+            view.stage_reflow(cx, rect);
+            assert!(view.reflow_ready());
+
+            // both an already visible target and a missing one can leave
+            // the anchor unchanged while restoring ordinary tail-follow.
+            view.surface_mut().reveal(id);
+            assert!(!view.reflow_ready());
+            view.commit_reflow();
+            assert_eq!(view.surface().shown_rows().count(), 0);
+            view.stage_reflow(cx, rect);
+            assert!(!view.reflow_ready());
+            pool.run_pending(usize::MAX);
+            view.stage_reflow(cx, rect);
+            assert!(view.reflow_ready());
+            view.commit_reflow();
+            assert_eq!(view.surface().shown_rows().last().unwrap().id, 100);
+            assert!(view.surface().shown_rows().all(|row| row.chunk.is_some()));
+        }));
+        env.rig.send(Event::Visibility(true));
+        assert!(env.rig.frame());
+    }
+}
+
+#[test]
 fn scrolling_invalidates_a_stage_even_when_the_index_is_unchanged() {
     let mut env = inline_env(10);
     let view = env.view.clone();
