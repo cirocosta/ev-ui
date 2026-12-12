@@ -378,19 +378,6 @@ impl Table {
         for (a, b) in self.scrolls.iter_mut().zip(&other.scrolls) {
             a.content = b.content;
         }
-        // a rebuilt cache range did not copy its pre-snap origin. keep
-        // the previous one at the same node, or force a fresh hash when
-        // a future placement has no exact origin to compare with.
-        for (i, range) in self.cached.records.iter_mut().enumerate() {
-            if !range.copied {
-                range.exact = other
-                    .cached
-                    .records
-                    .get(i)
-                    .filter(|old| old.start.node == range.start.node)
-                    .map_or([f32::NAN; 2], |old| old.exact);
-            }
-        }
     }
 
     /// Makes room for `more` nodes in the arrays and in the id map.
@@ -705,10 +692,6 @@ pub(crate) struct CachedRec {
     pub copied: bool,
     /// Where the range started in that frame.
     pub from: u32,
-    /// Exact position of the range's first node after layout, and the
-    /// one it had in the frame it was copied from.
-    pub exact: [f32; 2],
-    pub from_exact: [f32; 2],
 }
 
 /// A copied range during layout: what is known to be the same as in the

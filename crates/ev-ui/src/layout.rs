@@ -633,23 +633,6 @@ fn copied_ranges(t: &mut Table, prev: &Table, spans: &mut Vec<Span>) {
     }
 }
 
-/// A copied range's units keep the paint hash they had when the range
-/// has the same sizes and moved by whole device pixels, if at all: then
-/// every edge inside rounds the same way relative to the range.
-fn keep_hashes(t: &mut Table, spans: &[Span], scale: f32) {
-    let whole = |v: f32| ((v * scale) - (v * scale).round()).abs() < 1e-3;
-    let copied = t.cached.records.iter().filter(|r| r.copied);
-    for (r, s) in copied.zip(spans) {
-        let moved = [r.exact[0] - r.from_exact[0], r.exact[1] - r.from_exact[1]];
-        if s.same && whole(moved[0]) && whole(moved[1]) {
-            continue;
-        }
-        for u in &mut t.units[r.start.unit as usize..r.end.unit as usize] {
-            u.reuse = NONE;
-        }
-    }
-}
-
 /// Where a float of `size` goes for its anchor.
 fn anchor_position(
     anchor: &Anchor,
@@ -740,6 +723,7 @@ pub(crate) fn layout(
     laid.reusable = !run(table, frozen, texts, env, prev);
     laid.env = key;
     place_units(table);
+    crate::paint::keep_cached_hashes(table, prev);
     false
 }
 
@@ -932,6 +916,7 @@ pub(crate) fn place_flow(table: &mut Table, index: usize) {
 pub(crate) fn finish_flows(table: &mut Table, prev: &Table, env: Env) {
     finish(table, prev, env);
     place_units(table);
+    crate::paint::keep_cached_hashes(table, prev);
 }
 
 fn finish(table: &mut Table, prev: &Table, env: Env) -> bool {
@@ -1015,13 +1000,7 @@ fn finish(table: &mut Table, prev: &Table, env: Env) -> bool {
         };
         position_tree(table, at, env.scale);
     }
-    for r in &mut table.cached.records {
-        r.exact = table.pos[r.start.node as usize];
-    }
     snap(table, env.scale);
-    let spans = std::mem::take(&mut table.spans);
-    keep_hashes(table, &spans, env.scale);
-    table.spans = spans;
     used_prev.get()
 }
 

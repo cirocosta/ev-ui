@@ -369,7 +369,7 @@ fn a_later_width_change_must_not_cut_an_earlier_label_twice() {
 }
 
 #[test]
-fn a_changed_cached_label_keeps_its_exact_origin_for_future_motion() {
+fn a_changed_cached_label_rechecks_local_edges_after_fractional_motion() {
     let panel = Style::column()
         .layer()
         .fill(Paint::indexed(1))
@@ -394,6 +394,73 @@ fn a_changed_cached_label_keeps_its_exact_origin_for_future_motion() {
             });
         }
     }
+}
+
+#[test]
+fn mixed_scroll_rechecks_a_cached_row_crossing_zero_with_or_without_a_rebuild() {
+    let panel = Style::column()
+        .layer()
+        .fill(Paint::indexed(1))
+        .size(Sizing::GROW, Sizing::Fixed(20.0));
+    for (scale, key) in [(2.0, 1), (2.0, 0), (1.5, 1), (1.5, 0)] {
+        let mut frames = Frames::new();
+        for (offset, rev, text, measure) in [
+            (0.0, 0, "A", true),
+            (0.0, key, "A", false),
+            (2.0 / scale, key, "B", true),
+            (0.0, key, "A", true),
+        ] {
+            frames.frame(scale, measure, |ui| {
+                ui.set_scroll_offset(LIST, offset);
+                ui.scroll(LIST, &Style::column().grow(), |ui| {
+                    ui.spacer(Sizing::GROW, Sizing::Fixed(0.5 / scale));
+                    ui.cached(Id::new("cache"), rev, |ui| {
+                        ui.container(ROW, &panel, |_| {});
+                    });
+                    ui.spacer(Sizing::GROW, Sizing::Fixed(200.0));
+                });
+                let body = ui.theme().body;
+                ui.label(Id::new("status"), text, &body, false);
+            });
+        }
+        assert_eq!(frames.retained.prev.units[2].reuse, NONE);
+    }
+}
+
+#[test]
+fn mixed_scroll_compares_reordered_cached_units_with_their_sources() {
+    let mut frames = Frames::new();
+    for (offset, order) in [(0.0, [0, 1]), (31.0, [1, 0])] {
+        frames.frame(2.0, true, |ui| {
+            ui.set_scroll_offset(LIST, offset);
+            ui.scroll(LIST, &Style::column().grow(), |ui| {
+                ui.spacer(Sizing::GROW, Sizing::Fixed(0.25));
+                for i in order {
+                    ui.cached(Id::new("cache").with(i), 0, |ui| {
+                        let height = if i == 0 { 20.0 } else { 30.0 };
+                        let panel = Style::column()
+                            .layer()
+                            .size(Sizing::GROW, Sizing::Fixed(height));
+                        ui.container(ROW.with(i), &panel, |ui| {
+                            let fill = Style::column().grow().fill(Paint::indexed(1));
+                            if i == 0 {
+                                ui.container(Id::new("clip"), &fill.clip(), |_| {});
+                            } else {
+                                ui.spacer(Sizing::GROW, Sizing::Fixed(10.0));
+                                ui.container(Id::new("stable"), &fill, |_| {});
+                            }
+                        });
+                    });
+                }
+                ui.spacer(Sizing::GROW, Sizing::Fixed(200.0));
+            });
+        });
+    }
+    let units = &frames.retained.prev.units;
+    assert_eq!(units[2].reuse, 4);
+    // only the parent paints the clipped child's changed decoration
+    assert_eq!(units[3].reuse, NONE);
+    assert_eq!(units[4].reuse, 3);
 }
 
 #[test]
