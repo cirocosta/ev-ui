@@ -1317,7 +1317,7 @@ fn with_held_view<L: RowList, P: Prepare<Row = L::Row>>(
     surface: Surface<L, P>,
     scale: f32,
     mut paint: impl FnMut(&mut ev_ui::SurfaceView<L, P>, &mut ev_ui::PaintCx<'_>) + 'static,
-) {
+) -> crate::common::Rig {
     use ev_ui::{Id, Style, SurfaceView};
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -1332,6 +1332,7 @@ fn with_held_view<L: RowList, P: Prepare<Row = L::Row>>(
     rig.app().paint = Some(Box::new(move |cx| paint(&mut view.borrow_mut(), cx)));
     rig.send(ev_host::Event::Visibility(true));
     assert!(rig.frame());
+    rig
 }
 
 fn check_held_grid(y: f32, scale: u16, width: f32) {
@@ -1411,6 +1412,41 @@ fn a_held_view_does_not_publish_ready_chunks_before_commit() {
         assert_eq!(view.surface().shown_viewport(), stage);
         assert_hit(view.surface(), 0.25, 3);
     });
+}
+
+#[test]
+fn a_revisited_grid_never_uses_a_staged_chunk_to_fill_an_old_sample() {
+    let (pool, mut surface, _) = fixture(768, 0.125, false);
+    drain(&pool, &mut surface, VIEW);
+    assert_hit(&surface, 0.5, 5);
+    let mut first = true;
+    let mut rig = with_held_view(surface, 2.0, move |view, cx| {
+        if first {
+            assert_eq!(cx.scale(), Scale(2.0));
+            let stage = Rect { w: 799.0, ..VIEW };
+            view.stage_reflow(cx, stage);
+            pool.run_pending(usize::MAX);
+            view.stage_reflow(cx, stage);
+            assert!(view.reflow_ready());
+        }
+        let before = cx.frame().mid_instances().len();
+        view.paint_with_layout_width(cx, None, true, |_, _, chunk, _, _| {
+            assert_eq!(chunk.size().w, VIEW.w);
+        });
+        assert_eq!(view.surface().shown_viewport(), VIEW);
+        if !first {
+            assert_eq!(cx.scale(), Scale(1.0));
+            let frame = cx.frame();
+            assert!(frame.mid_instances()[before..].iter().any(|(_, slot)| {
+                let [_, y, _, h] = frame.slots()[slot.0 as usize].clip;
+                y <= 0.5 && y + h > 0.5
+            }));
+            check_unsampled_geometry(view.surface(), 5, 0.5);
+        }
+        first = false;
+    });
+    rig.send(crate::common::events::resized(VIEW.w, VIEW.h, 1.0));
+    assert!(rig.frame());
 }
 
 #[test]

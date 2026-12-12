@@ -33,8 +33,11 @@
 //!   every layout and never stored as an absolute offset, so heights that
 //!   change above the view, rows that come or go, and resizes do not move
 //!   the anchored row.
-//! - **Revisions and resizes** keep drawing the previous chunk until the
-//!   new one arrives; a row is never blank when it had a chunk once.
+//! - **Revisions and resizes** keep drawing the previous chunk for a
+//!   displayed row until its replacement arrives. a held dense layout
+//!   can change samples when the pixel grid moves. if a newly sampled
+//!   row lacks a chunk for the published layout, it gets a placeholder
+//!   without a click target, even when returning to an earlier grid.
 //! - use [`Surface::layout_in`] from a paint callback. the window requests
 //!   an immediate frame only when the UI can advance work. a matching
 //!   worker result wakes the window that last painted the surface.

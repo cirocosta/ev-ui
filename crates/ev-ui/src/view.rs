@@ -592,6 +592,9 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
     /// The node's live rectangle still determines the clip. With `prepared`,
     /// draw the published layout without preparing rows. dense layouts
     /// can sample retained chunks again when the pixel grid changes.
+    /// a row that leaves the sample can lose its published chunk. when
+    /// it returns, a placeholder covers the gap. the staged replacement
+    /// stays hidden until commit.
     #[track_caller]
     pub fn paint_with_layout_width(
         &mut self,
