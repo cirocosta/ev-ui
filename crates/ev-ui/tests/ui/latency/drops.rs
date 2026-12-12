@@ -416,6 +416,15 @@ fn hiding_cancels_the_watch_and_a_queued_retry() {
 
 #[test]
 fn canceling_a_drop_retry_cannot_suppress_an_explicit_input_flush() {
+    flush_before_callback(false);
+}
+
+#[test]
+fn an_owner_request_after_a_hidden_input_flush_still_builds() {
+    flush_before_callback(true);
+}
+
+fn flush_before_callback(request: bool) {
     let mut script = script();
     let window = script.windows()[0];
     assert!(script.frame(window));
@@ -429,6 +438,13 @@ fn canceling_a_drop_retry_cannot_suppress_an_explicit_input_flush() {
     let (driver, host) = script.split_mut();
     driver.flush_pending_input(host);
     assert!(matches!(&driver.app().events[..], [(_, Event::Pointer(_))]));
+    let before = script.handler().app().builds;
+    if request {
+        script.host_mut().window(window).unwrap().request_frame();
+    }
+    assert!(script.frame(window));
+    assert_eq!(script.handler().app().builds, before + u32::from(request));
+    assert!(!script.frame(window));
 }
 
 #[test]

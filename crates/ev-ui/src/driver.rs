@@ -630,9 +630,19 @@ impl<A: App, P: Presenter> Driver<A, P> {
             || self.take_composition_end(host)
         {
             // even events that never requested a frame must reach the owner now.
+            let canceled = self.pending == Some(PendingSubmission::DropRetry)
+                && self.drop_watch.serial.is_none();
             self.supersede_retry();
             let now = host.now();
             self.run_frame(host, &FrameTime::new(now, now, 0));
+            // a synchronous flush does not consume the queued host callback.
+            // keep it cancelable when the window stayed covered and idle.
+            if canceled
+                && self.cause.is_none()
+                && self.last_presentation == Some(Presentation::Covered)
+            {
+                self.pending = Some(PendingSubmission::DropRetry);
+            }
         }
     }
 
