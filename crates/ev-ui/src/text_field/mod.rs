@@ -97,6 +97,7 @@ mod keys;
 mod view;
 
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::Duration;
 
 use ev_draw::color::Paint;
@@ -111,6 +112,7 @@ use crate::id::Id;
 use crate::input::{ImeBinding, KeyPress, Response};
 use crate::node::{Label, NONE, UnitKind, flag};
 use crate::style::{Direction, Edges, Role, Sizing, Style};
+use crate::surface::Pool;
 use crate::theme::{Theme, slot};
 use crate::ui::Ui;
 
@@ -612,6 +614,7 @@ impl TextFieldState {
 /// What the handlers of one frame need.
 struct Cx<'a> {
     shaper: &'a dyn Shaper,
+    pool: Option<&'a Arc<Pool>>,
     style: &'a TextFieldStyle,
     /// The width to wrap to; `None` when not known or not wrapping.
     width: Option<f32>,
@@ -907,9 +910,7 @@ impl Ui<'_> {
     ) -> TextFieldResponse {
         let full = self.core.scoped(id);
         let viewport = Id::within(full, VIEWPORT);
-        state
-            .layout
-            .share_pool(self.draft_pool.map(|(pool, _)| pool));
+        let pool = self.draft_pool.map(|(pool, _)| pool);
         let now = self.core.input.time;
         state.clock = now;
         let previous_view = self.core.prev.find(viewport);
@@ -1055,6 +1056,7 @@ impl Ui<'_> {
             }
             let cx = Cx {
                 shaper: self.shaper,
+                pool,
                 style,
                 width: input_width,
                 now,
@@ -1156,6 +1158,7 @@ impl Ui<'_> {
 
         let mut cx = Cx {
             shaper: self.shaper,
+            pool,
             style,
             width: input_width,
             now,
@@ -1189,11 +1192,6 @@ impl Ui<'_> {
         let min_h = lines_of(min_lines) * lh;
         let max_h = lines_of(max_lines) * lh;
         cx.width = wrap_to;
-        // a wheel jump can anchor the last page for later input. if an
-        // edit still needs its caret revealed, prepare that page for paint.
-        if state.reveal {
-            state.layout.forget_anchor();
-        }
         state.ensure_view(&cx, max_h, state.reveal);
         // a frame already requested before the window hid can still run.
         if state.layout.pending() && self.core.presentation_visible && self.core.window_visible {
@@ -1601,14 +1599,19 @@ impl TextFieldState {
             self.flatten();
         }
         let mask = self.mask();
-        self.work += self.layout.ensure(
+        self.work += self.layout.ensure_current(
+            cx,
             &mut self.buf,
             self.revision,
-            cx.style,
-            cx.width,
-            cx.shaper,
             mask,
+            self.affinity,
+            self.scroll,
         );
+        // a wheel jump can anchor the last page for later input. if an
+        // edit still needs its caret revealed, prepare that page for paint.
+        if reveal {
+            self.layout.forget_anchor();
+        }
         if self.layout.pending() {
             self.work += self.layout.prepare(
                 cx.source(&self.buf),

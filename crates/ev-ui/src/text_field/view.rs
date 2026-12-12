@@ -32,8 +32,8 @@ use ev_draw::text::{
 
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::TextFieldStyle;
 use super::buffer::{Buffer, Unchanged};
+use super::{Cx, TextFieldStyle};
 use crate::surface::Pool;
 use paragraphs::{Entry, Paragraphs, Placed};
 
@@ -364,15 +364,43 @@ fn same_width(a: Option<f32>, b: Option<f32>) -> bool {
 }
 
 impl Layout {
-    pub fn share_pool(&mut self, pool: Option<&Arc<Pool>>) {
-        match (&self.pool, pool) {
-            (None, None) => return,
-            (Some(old), Some(new)) if old.as_ptr() == Arc::as_ptr(new) => return,
-            _ => {}
+    pub(super) fn ensure_current(
+        &mut self,
+        cx: &Cx,
+        buf: &mut Buffer,
+        rev: u64,
+        mask: Mask,
+        side: Affinity,
+        scroll: f32,
+    ) -> Work {
+        let same_pool = match (&self.pool, cx.pool) {
+            (None, None) => true,
+            (Some(old), Some(new)) => old.as_ptr() == Arc::as_ptr(new),
+            _ => false,
+        };
+        if same_pool && self.is_current(rev, &cx.style.text, cx.width, mask) {
+            return Work::default();
         }
-        // font ids and pending completions belong to one window.
-        *self = Self::default();
-        self.pool = pool.map(Arc::downgrade);
+        // a restyle or new window replaces measured heights with estimates.
+        // save the visible byte before losing the old coordinate system.
+        let saved = self
+            .built
+            .as_ref()
+            .filter(|b| b.rev == rev && b.mask == mask && (!same_pool || b.style != cx.style.text))
+            .map(|_| {
+                self.anchor
+                    .unwrap_or_else(|| self.visible_anchor(buf.head, side, scroll, cx.page))
+            });
+        if !same_pool {
+            // font ids and pending completions belong to one window.
+            *self = Self::default();
+            self.pool = cx.pool.map(Arc::downgrade);
+        }
+        let work = self.ensure(buf, rev, cx.style, cx.width, cx.shaper, mask);
+        if self.pending() {
+            self.anchor = self.anchor.or(saved);
+        }
+        work
     }
 
     fn release_large_table(&mut self) {
@@ -405,7 +433,7 @@ impl Layout {
     }
 
     /// Whether the paragraphs are those of `rev` at this width and style.
-    pub fn is_current(&self, rev: u64, style: &TextStyle, width: Option<f32>, mask: Mask) -> bool {
+    fn is_current(&self, rev: u64, style: &TextStyle, width: Option<f32>, mask: Mask) -> bool {
         self.built.as_ref().is_some_and(|b| {
             b.rev == rev && b.style == *style && same_width(b.width, width) && b.mask == mask
         })
@@ -567,7 +595,7 @@ impl Layout {
     }
 
     /// brings the paragraphs up to date with the buffer
-    pub fn ensure(
+    fn ensure(
         &mut self,
         buf: &mut Buffer,
         rev: u64,
@@ -577,9 +605,6 @@ impl Layout {
         mask: Mask,
     ) -> Work {
         let style = &field.text;
-        if self.is_current(rev, style, width, mask) {
-            return Work::default();
-        }
         let built = Built {
             rev,
             style: *style,

@@ -233,6 +233,69 @@ fn replacing_a_large_draft_with_a_trailing_break_retires_the_whole_table() {
 }
 
 #[test]
+fn a_settled_draft_keeps_the_caret_when_its_paint_changes() {
+    check_rebuild(|driver| driver.app_mut().style.text.paint = Paint::indexed(4));
+}
+
+#[test]
+fn a_settled_draft_keeps_the_caret_when_it_leaves_the_pool() {
+    check_rebuild(|driver| driver.draft_pool = None);
+}
+
+fn check_rebuild(change: impl FnOnce(&mut Driver<Draft, NullPresenter>)) {
+    let mut script = restore(None, || {});
+    let id = script.windows()[0];
+    settle(&mut script);
+    let at = MIDDLE + 24;
+    script.handler_mut().app_mut().state.select(at, at);
+    script.send(id, Event::Visibility(true));
+    assert!(script.frame_now(id));
+    let caret = script.handler().app().state.multiline_caret().unwrap();
+    let input = script.window(id).unwrap().text_input().unwrap().clone();
+    assert_eq!(caret.y, 42.0);
+    let layout = &script.handler().app().state.layout;
+    let old = layout.para(layout.para_of(at)).shaped.clone();
+    change(script.handler_mut());
+    script.send(id, Event::Visibility(true));
+    assert!(script.frame_now(id));
+    let state = &script.handler().app().state;
+    assert_eq!(state.multiline_caret(), Some(caret));
+    assert_eq!(script.window(id).unwrap().text_input(), Some(&input));
+    let row = state.layout.para(state.layout.para_of(at));
+    assert!(!Arc::ptr_eq(&row.shaped, &old));
+    assert_eq!(
+        row.shaped.style(0).paint,
+        script.handler().app().style.text.paint
+    );
+    settle(&mut script);
+    assert_eq!(script.handler().app().state.multiline_caret(), Some(caret));
+    assert_eq!(script.window(id).unwrap().text_input(), Some(&input));
+}
+
+#[test]
+fn a_restyle_preserves_the_partial_top_line_when_the_caret_is_offscreen() {
+    let mut script = restore(None, || {});
+    let id = script.windows()[0];
+    settle(&mut script);
+    script.send(id, wheel_step(-59.0));
+    assert!(script.frame_now(id));
+    let first = |script: &Window| {
+        let state = &script.handler().app().state;
+        let (at, side) = state.layout.index_at(Point::new(0.0, state.scroll));
+        (at, state.layout.caret(at, side).y - state.scroll)
+    };
+    let before = first(&script);
+    assert_eq!(before.1, -3.0);
+    assert!(script.handler().app().state.multiline_caret().unwrap().y < 0.0);
+    script.handler_mut().app_mut().style.text.paint = Paint::indexed(4);
+    script.send(id, Event::Visibility(true));
+    assert!(script.frame_now(id));
+    assert_eq!(first(&script), before);
+    settle(&mut script);
+    assert_eq!(first(&script), before);
+}
+
+#[test]
 fn shrinking_a_restored_page_keeps_the_caret_and_ime_inside_it() {
     let (mut script, resume) = hold(None);
     let id = script.windows()[0];
@@ -327,9 +390,9 @@ fn a_blocked_worker_does_not_delay_input_or_revive_a_stale_wrap() {
     settle(&mut script);
 }
 
-fn wheel_step() -> Event {
+fn wheel_step(dy: f32) -> Event {
     Event::Scroll(Scroll {
-        delta: (0.0, -14.0),
+        delta: (0.0, dy),
         unit: ScrollUnit::Pixels,
         phase: ScrollPhase::None,
         position: (20.0, 20.0),
@@ -347,7 +410,7 @@ fn switching_a_pending_draft_to_one_line_prepares_the_wheel_target() {
     let app = script.handler_mut().app_mut();
     assert!(app.state.layout.paras.get(0).is_none());
     app.style = app.style.single_line();
-    script.send(id, wheel_step());
+    script.send(id, wheel_step(-14.0));
     assert!(script.frame_now(id));
     resume.send(()).unwrap();
     assert_eq!(script.handler().stats().texts_shaped, 1);
@@ -403,7 +466,7 @@ fn two_restored_drafts_discard_pending_wraps_and_settle_on_worker_wakes() {
             Time::default(),
         ),
     );
-    script.send(id, wheel_step());
+    script.send(id, wheel_step(-14.0));
     assert!(script.frame_now(id));
     let app = script.handler().app();
     let other = app.other.as_ref().unwrap();
