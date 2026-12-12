@@ -15,7 +15,7 @@ mod grid_support;
 
 use std::time::Duration;
 
-use common::events::{pointer_with, scroll};
+use common::events::{pointer_with, resized, scroll};
 use ev_gauge::alloc::{Counting, thread_counts};
 use ev_host::{Modifiers, PointerKind};
 use ev_ui::grid::CursorShape;
@@ -49,6 +49,27 @@ fn a_steady_frame_allocates_nothing() {
         let n = allocations(|| g.refresh());
         assert_eq!(n, 0, "round {round}: a steady frame allocated");
     }
+}
+
+#[test]
+fn rebuilding_the_ascii_table_does_not_allocate_per_glyph() {
+    fn rebuild(text: &str, distinct: u64) -> u64 {
+        let mut g = Grid::quiet(Lines::texts(&[text]));
+        // returning to scale 1 rebuilds the grid's tables with warm
+        // shape and atlas caches. both lines draw the same glyph count.
+        g.send(resized(300.0, 200.0, 2.0));
+        let misses = g.atlas.stats().misses;
+        let built = g.built();
+        let count = allocations(|| g.send(resized(300.0, 200.0, 1.0)));
+        assert_eq!(g.built(), built + 1);
+        assert_eq!(g.view.borrow().stats().shaped, distinct);
+        assert_eq!(g.atlas.stats().misses, misses);
+        count
+    }
+    assert_eq!(
+        rebuild("abcdefghijklmnopqrstuvwxyz", 26),
+        rebuild("aaaaaaaaaaaaaaaaaaaaaaaaaa", 1)
+    );
 }
 
 #[test]
