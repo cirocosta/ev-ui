@@ -137,6 +137,8 @@ pub trait Window {
     /// [`Event::Resized`] after the current callback returns, which
     /// requests a frame. The system may clamp the size to the screen and to
     /// `WindowOptions::min_size`; `Resized` carries the size it took.
+    /// On macOS the layer can change immediately. For a sweep use a timer
+    /// between frames so layout and submission see the same geometry.
     fn set_size(&mut self, width: f32, height: f32);
     /// Asks for one [`Event::Frame`]. Idempotent until the frame arrives.
     /// While the clock runs the frame comes with the next refresh, or

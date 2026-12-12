@@ -487,6 +487,10 @@ impl WindowShared {
         }
     }
 
+    pub(super) fn live_resize(&self) -> bool {
+        self.clock.live_resize.get()
+    }
+
     /// A live resize starts or ends.
     pub(super) fn set_live_resize(&self, on: bool) {
         #[cfg(not(feature = "perf"))]

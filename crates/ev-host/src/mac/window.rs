@@ -30,6 +30,7 @@ use super::clock::Clock;
 use super::cursor;
 use super::guard::{guard, try_appkit};
 use super::input::{self, Marked};
+use super::resize::Resize;
 use super::view::EvView;
 use crate::{
     Appearance, Cursor, Event, Modifiers, TextInput, Time, Window, WindowId, WindowOptions,
@@ -68,6 +69,8 @@ pub(super) struct WindowShared {
     /// `Window::set_size` is running: the program is resizing its own
     /// window, and no one drags an edge that a frame must follow.
     pub(super) programmatic: Cell<bool>,
+    /// Drawable capacity during a drag or a burst of size requests.
+    pub(super) resize: Resize,
     /// A file drag over the view carries files.
     pub(super) drag_has_files: Cell<bool>,
     /// Where the close button sits, when the program placed the traffic
@@ -99,6 +102,7 @@ impl WindowShared {
             visible: Cell::new(true),
             reported: Cell::new(((0.0, 0.0), 0.0)),
             programmatic: Cell::new(false),
+            resize: Resize::default(),
             drag_has_files: Cell::new(false),
             traffic_lights: Cell::new(None),
             secure: super::secure::Secure::default(),
@@ -132,6 +136,7 @@ impl WindowShared {
 
     fn teardown(&self) {
         self.clock.teardown();
+        self.resize.invalidate();
         cursor::release(&self.cursor_hidden);
         self.secure.release();
     }
@@ -416,7 +421,9 @@ impl MacWindow {
     }
 
     /// The window's Metal layer. The renderer sets its device before it
-    /// asks the layer for a drawable.
+    /// asks the layer for a drawable. During a resize the drawable can
+    /// exceed the visible area. Use [`Window::size`] and [`Window::scale`]
+    /// for the viewport at its top left.
     pub fn metal_layer(&self) -> Retained<CAMetalLayer> {
         self.shared.layer.clone()
     }
@@ -455,6 +462,7 @@ pub(super) fn view_for_window(window: &NSWindow) -> Option<Retained<EvView>> {
 }
 
 /// The Metal layer of a window from the host, if it is a macOS window.
+/// See [`MacWindow::metal_layer`] for the viewport during a resize.
 pub fn metal_layer(window: &mut dyn Window) -> Option<Retained<CAMetalLayer>> {
     window
         .as_any()
@@ -497,8 +505,11 @@ impl Window for MacWindow {
         // running callback returns
         self.shared.programmatic.set(true);
         let size = NSSize::new(f64::from(width), f64::from(height));
-        try_appkit("set content size", || self.window.setContentSize(size));
+        let result = try_appkit("set content size", || self.window.setContentSize(size));
         self.shared.programmatic.set(false);
+        if result.is_some() {
+            self.shared.resize.set_size_returned();
+        }
     }
 
     fn request_frame(&mut self) {
