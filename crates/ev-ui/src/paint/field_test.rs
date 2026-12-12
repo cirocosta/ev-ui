@@ -199,6 +199,7 @@ enum Shifted {
     FarVertical,
     HorizontalOffsets([f32; 3]),
     Backwards,
+    Corner { single: bool, mixed: bool },
     VerticalPair(f32, f32),
     AcrossParagraphs,
     Tall,
@@ -216,12 +217,33 @@ impl Shaper for Shifted {
         FixedShaper.metrics(font)
     }
 
+    #[allow(clippy::cast_precision_loss)] // these fixtures have at most 65,536 clusters
     fn shape(&self, text: &str, runs: &[StyleRun], out: &mut Vec<ShapedGlyph>) {
         FixedShaper.shape(text, runs, out);
         for glyph in out {
             match (self, glyph.cluster) {
                 (Self::FarHorizontal, 128) => glyph.x_offset = 48_384.0,
                 (Self::FarHorizontal, 8192) => glyph.x_offset = -49_152.0,
+                (Self::Corner { single, mixed }, at) => {
+                    let step = if *single { 128 } else { 80 };
+                    let hit = *mixed && at == 200 * step;
+                    if at % step == 0 {
+                        if *single {
+                            glyph.x_offset = -6.0 * at as f32;
+                            glyph.y_offset = if hit { 0.0 } else { 100.0 };
+                        } else {
+                            glyph.y_offset = -10.0 * (at / 10) as f32;
+                            glyph.x_offset = if hit { 0.0 } else { 1000.0 };
+                        }
+                    } else if *mixed && at % step <= 2 {
+                        // these glyphs reach only the opposite axis.
+                        if *single {
+                            glyph.x_offset = 500_000.0;
+                        } else {
+                            glyph.y_offset = 500_000.0;
+                        }
+                    }
+                }
                 (Self::HorizontalOffsets(offsets), at) => {
                     if let Some(&x) = offsets.get(at as usize % 128) {
                         glyph.x_offset = x;
@@ -728,6 +750,58 @@ fn a_long_line_skips_gaps_between_displaced_glyphs() {
         assert_eq!(expected[0].0.len(), visible, "{shaper:?}");
         assert_eq!(expected[0].1.len(), usize::from(underline));
         assert_eq!(paint(false), expected, "{shaper:?}");
+    }
+}
+
+#[test]
+fn the_same_displaced_glyph_must_reach_both_axes() {
+    let text = "a".repeat(65_536);
+    for (single, mixed, visible) in [
+        (true, false, 49),
+        (true, true, 48),
+        (false, false, 39),
+        (false, true, 38),
+    ] {
+        let paint = |full| {
+            let (mut script, _) = painted_field(
+                full,
+                Arc::new(Shifted::Corner { single, mixed }),
+                &text,
+                |style| {
+                    style.fill = None;
+                    style.single_line = single;
+                    style.max_lines = 4;
+                    style.padding = Edges::default();
+                    style.text.size = 10.0;
+                    style.text.line_height = 10.0;
+                    style.text.underline = mixed;
+                },
+                if single { 300.0 } else { 60.0 },
+                if mixed { 1.5 } else { 1.0 },
+                0.0,
+            );
+            let window = script.windows()[0];
+            let mut paint = 0;
+            [0.0, -1.0, -3090.0, 1e6].map(|delta| {
+                // force fresh full paint. ordinary label hashes round
+                // away fractional origin changes below 1/64 px.
+                if full {
+                    paint += 1;
+                    script.handler_mut().app_mut().style.text.paint =
+                        ev_draw::color::Paint::indexed(paint);
+                }
+                script.send(window, events::scroll(12.0, 8.0, 0.0, delta));
+                while script.frame(window) {}
+                if !full {
+                    let sent = script.handler().stats().render.instances;
+                    assert!(sent < 1024, "single {single} mixed {mixed} sent {sent}");
+                }
+                (visible_glyphs(&script), visible_rules(&script))
+            })
+        };
+        let expected = paint(true);
+        assert_eq!(expected[0].0.len(), visible);
+        assert_eq!(paint(false), expected);
     }
 }
 

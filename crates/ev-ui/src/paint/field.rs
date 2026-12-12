@@ -121,14 +121,17 @@ impl Painter {
             };
             let retained = self.paragraphs.entry(t.decl[i].id).or_default();
             retained.seen = self.epoch;
-            retained.fit(shaped, lines, regular, all, baselines);
             // use paint_unit's exact subtraction. converting both positions
             // back to device pixels can change a distant glyph's phase.
             let origin = Point::new(
                 horizontal_origin(shaped, lines, x - unit.origin.x, env.scale),
                 y - unit.origin.y,
             );
-            let clip = left - ink.max().x..left + unit.clip.w - ink.x;
+            let clip = InkClip {
+                x: left - ink.max().x..left + unit.clip.w - ink.x,
+                y: baselines,
+            };
+            retained.fit(shaped, lines, regular, all, &clip, origin.x);
             // an ancestor can scroll across a wrapped field too. a
             // direct prefix suffices when the start is visible and no
             // offset can pull in ink from over a viewport away.
@@ -246,18 +249,24 @@ struct Displaced {
     ink: Ink,
 }
 
-/// a gap between two marks can span the whole viewport. keep their
-/// actual positions, avoiding a separate allocation for a lone pair.
+/// possible pens after expanding the clip for bearings and rounding.
+struct InkClip {
+    x: Range<f32>,
+    y: Range<f32>,
+}
+
+/// a single mark must reach the viewport on both axes. keep its
+/// coordinates together without allocating for a lone pair.
 #[derive(Debug, PartialEq)]
 enum Ink {
-    Pair(f32, f32),
-    Many(Vec<f32>),
+    Pair(Point, Point),
+    Many(Vec<Point>),
 }
 
 impl Displaced {
     fn collect(
         number: usize,
-        mut positions: impl Iterator<Item = f32>,
+        mut positions: impl Iterator<Item = Point>,
         previous: Option<&mut Self>,
     ) -> Option<Self> {
         let a = positions.next()?;
@@ -277,7 +286,7 @@ impl Displaced {
                     points.push(p);
                 }
             }
-            points.sort_unstable_by(f32::total_cmp);
+            points.sort_unstable_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y)));
             points.dedup();
             Ink::Many(points)
         } else {
@@ -286,15 +295,19 @@ impl Displaced {
         Some(Self { number, ink })
     }
 
-    fn touches(&self, clip: &Range<f32>) -> bool {
+    fn touches(&self, clip: &InkClip) -> bool {
+        let inside_y = |p: &Point| p.y >= clip.y.start && p.y <= clip.y.end;
         match &self.ink {
             Ink::Pair(a, b) => {
-                let inside = |&p: &f32| p >= clip.start && p <= clip.end;
+                let inside = |p: &Point| p.x >= clip.x.start && p.x <= clip.x.end && inside_y(p);
                 inside(a) || inside(b)
             }
             Ink::Many(points) => {
-                let first = points.partition_point(|&p| p < clip.start);
-                points.get(first).is_some_and(|&p| p <= clip.end)
+                let first = points.partition_point(|p| p.x < clip.x.start);
+                points[first..]
+                    .iter()
+                    .take_while(|p| p.x <= clip.x.end)
+                    .any(inside_y)
             }
         }
     }
@@ -305,7 +318,7 @@ impl Displaced {
 fn groups<'a>(
     range: Range<usize>,
     displaced: &'a [Displaced],
-    clip: &'a Range<f32>,
+    clip: &'a InkClip,
 ) -> impl Iterator<Item = usize> + 'a {
     let before = displaced.partition_point(|d| d.number < range.start);
     let after = displaced.partition_point(|d| d.number < range.end);
@@ -351,7 +364,7 @@ impl Pens {
         let mut extra = 0;
         let mut run = glyphs[0].run;
         let mut changes = 0;
-        let mut shifted = [0.0; BLOCK_GLYPHS];
+        let mut shifted = [Point::default(); BLOCK_GLYPHS];
         for (i, group) in glyphs.chunks(BLOCK_GLYPHS).enumerate() {
             let x = pen;
             if let Some(old) = self.x.get_mut(i) {
@@ -375,7 +388,7 @@ impl Pens {
                     changes += 1;
                 }
                 if glyph.x_offset != 0.0 {
-                    shifted[count] = pen + glyph.x_offset;
+                    shifted[count] = Point::new(pen + glyph.x_offset, glyph.y_offset);
                     count += 1;
                 }
                 pen += glyph.advance;
@@ -394,7 +407,7 @@ impl Pens {
             let outside = shifted[..count]
                 .iter()
                 .copied()
-                .filter(|&p| p < min || p > max);
+                .filter(|p| p.x < min || p.x > max);
             let old = self.displaced.get_mut(extra).filter(|d| d.number == i);
             let present = old.is_some();
             if let Some(bounds) = Displaced::collect(i, outside, old) {
@@ -453,7 +466,7 @@ impl Fragments {
         shaped: &Shaped,
         line: &Line,
         x: f32,
-        clip: Range<f32>,
+        clip: &InkClip,
         reuse: bool,
         parts: &mut Vec<LineFragment>,
     ) {
@@ -468,20 +481,25 @@ impl Fragments {
         let pens = &self.pens.x;
         let range = if ordered {
             let first = pens
-                .partition_point(|&pen| pen < clip.start)
+                .partition_point(|&pen| pen < clip.x.start)
                 .saturating_sub(2);
-            let end = pens.partition_point(|&pen| pen <= clip.end) + 1;
+            let end = pens.partition_point(|&pen| pen <= clip.x.end) + 1;
             first..end.min(pens.len())
         } else {
             // for backwards advances, keep the contiguous range covering
             // all visible pens so a decoration can double back too.
             let spans = &self.pens.spans;
-            let visible = |&(min, max): &(f32, f32)| max >= clip.start && min <= clip.end;
+            let visible = |&(min, max): &(f32, f32)| max >= clip.x.start && min <= clip.x.end;
             let first = spans.iter().position(visible).unwrap_or(0);
             first..spans.iter().rposition(visible).map_or(0, |last| last + 1)
         };
         let first_part = parts.len();
-        for number in groups(range, &self.pens.displaced, &clip) {
+        // a rewrap can move this line without changing its pens.
+        let relative = InkClip {
+            x: clip.x.clone(),
+            y: clip.y.start - line.baseline..clip.y.end - line.baseline,
+        };
+        for number in groups(range, &self.pens.displaced, &relative) {
             let lo = line.glyphs.start + u32::try_from(number * BLOCK_GLYPHS).unwrap();
             let hi = lo
                 .saturating_add(u32::try_from(BLOCK_GLYPHS).unwrap())
@@ -517,14 +535,15 @@ impl Paragraph {
         lines: &Arc<Lines>,
         regular: Range<usize>,
         all: Range<usize>,
-        clip: Range<f32>,
+        clip: &InkClip,
+        x: f32,
     ) {
         let rows = &lines.lines;
-        if !self
-            .layout
-            .as_ref()
-            .is_some_and(|old| Arc::ptr_eq(shaped, &old.shaped) && Arc::ptr_eq(lines, &old.lines))
-        {
+        if !self.layout.as_ref().is_some_and(|old| {
+            Arc::ptr_eq(shaped, &old.shaped)
+                && Arc::ptr_eq(lines, &old.lines)
+                && old.origin.x.to_bits() == x.to_bits()
+        }) {
             self.vertical.clear();
         }
         let range = if !regular.is_empty() && all.len() <= regular.len() + 2 {
@@ -534,10 +553,13 @@ impl Paragraph {
                 for (number, block) in rows.chunks(BLOCK_LINES).enumerate() {
                     let positions = block.iter().flat_map(|line| {
                         let range = line.glyphs.start as usize..line.glyphs.end as usize;
-                        shaped.glyphs()[range]
-                            .iter()
-                            .filter(|g| g.y_offset != 0.0)
-                            .map(|g| line.baseline + g.y_offset)
+                        let mut pen = x + line.left;
+                        shaped.glyphs()[range].iter().filter_map(move |g| {
+                            let at = pen;
+                            pen += g.advance;
+                            (g.y_offset != 0.0)
+                                .then(|| Point::new(at + g.x_offset, line.baseline + g.y_offset))
+                        })
                     });
                     if let Some(ink) = Displaced::collect(number, positions, None) {
                         self.vertical.push(ink);
@@ -547,7 +569,7 @@ impl Paragraph {
             regular
         };
         let mut kept = 0;
-        for number in groups(range, &self.vertical, &clip) {
+        for number in groups(range, &self.vertical, clip) {
             while self.blocks.get(kept).is_some_and(|b| b.0 < number) {
                 self.blocks.remove(kept);
             }
@@ -563,7 +585,7 @@ impl Paragraph {
 struct Layout {
     cropped: bool,
     parts: Vec<LineFragment>,
-    clip: Range<f32>,
+    clip: InkClip,
     origin: Point,
     scale: f32,
     shaped: Arc<Shaped>,
@@ -589,7 +611,7 @@ impl Layout {
                 &self.shaped,
                 line,
                 self.origin.x,
-                self.clip.clone(),
+                &self.clip,
                 reuse,
                 &mut self.parts,
             );
@@ -615,7 +637,7 @@ impl Layout {
         let start = line.glyphs.start as usize;
         let glyphs = &self.shaped.glyphs()[start..line.glyphs.end as usize];
         for (i, group) in glyphs.chunks(BLOCK_GLYPHS).enumerate() {
-            if pen - self.shaped.left_overhang() > self.clip.end {
+            if pen - self.shaped.left_overhang() > self.clip.x.end {
                 return u32::try_from(start + i * BLOCK_GLYPHS).unwrap();
             }
             for g in group {
@@ -653,7 +675,7 @@ impl Layout {
                 return false;
             }
         }
-        if (self.cropped || self.clip == old.clip)
+        if (self.cropped || self.clip.x == old.clip.x)
             && Arc::ptr_eq(&self.lines, &old.lines)
             && Arc::ptr_eq(&self.shaped, &old.shaped)
         {
