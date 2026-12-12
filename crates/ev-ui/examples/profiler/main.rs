@@ -3,6 +3,7 @@
 
 mod bench;
 mod canvas;
+mod cli;
 #[cfg(target_os = "macos")]
 mod native;
 mod record;
@@ -18,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use canvas::{Canvas, Fonts};
+use cli::{Output, Task};
 use record::{History, Scope};
 use view::{View, timed};
 
@@ -149,83 +151,63 @@ fn window_options() -> WindowOptions {
     }
 }
 
-#[derive(Default)]
-struct Output {
-    save: Option<PathBuf>,
-    screenshot: Option<PathBuf>,
-    compare: Option<PathBuf>,
-}
-
 fn main() -> Result<(), String> {
-    let mut args = std::env::args().skip(1);
-    #[cfg(target_os = "macos")]
-    if args.len() == 0 {
-        return native::run();
-    }
-    let mut output = Output::default();
-    let mut frames = None;
-    let mut open = None;
-    let mut benchmark = false;
-    let mut null = false;
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--benchmark" => benchmark = true,
-            "--null" => null = true,
-            "--save" | "--screenshot" | "--open" | "--compare" => {
-                let slot = match arg.as_str() {
-                    "--save" => &mut output.save,
-                    "--screenshot" => &mut output.screenshot,
-                    "--compare" => &mut output.compare,
-                    _ => &mut open,
-                };
-                let path = args
-                    .next()
-                    .filter(|s| !s.starts_with("--"))
-                    .ok_or_else(|| format!("{arg} needs a file path"))?;
-                if slot.replace(PathBuf::from(path)).is_some() {
-                    return Err(format!("repeated {arg}"));
-                }
-            }
-            "--frames" | "--stress" => {
-                if frames.is_some() {
-                    return Err("choose --frames or --stress once".into());
-                }
-                frames = Some(if arg == "--stress" {
-                    81_920
-                } else {
-                    args.next()
-                        .and_then(|s| s.parse().ok())
-                        .filter(|n| (1..=trace::MAX_FRAMES).contains(n))
-                        .ok_or("--frames needs a count between 1 and 131072")?
-                });
-            }
-            "--help" | "-h" => {
-                println!(
-                    "profiler [--benchmark [--frames N | --stress] [--null | --screenshot FILE.png] [--save FILE] [--compare BASE]]\nprofiler --open FILE [--compare BASE]"
-                );
+    match cli::parse(std::env::args().skip(1))? {
+        Task::Help => {
+            println!("{}", cli::HELP);
+            Ok(())
+        }
+        Task::Benchmark {
+            frames,
+            null,
+            output,
+        } => bench::run(frames, null || !cfg!(target_os = "macos"), &output),
+        Task::Live(save) => live(save),
+        Task::Open {
+            path,
+            baseline,
+            screenshot,
+            summary,
+        } => {
+            let trace = trace::Trace::open(&path)?;
+            let prior = bench::report(trace.backend, &trace.history, baseline.as_deref())?;
+            if summary {
                 return Ok(());
             }
-            _ => return Err(format!("unknown argument {arg}")),
+            inspect(trace.history, prior, screenshot.as_deref())
         }
     }
-    if let Some(path) = open {
-        if benchmark
-            || frames.is_some()
-            || null
-            || output.save.is_some()
-            || output.screenshot.is_some()
-        {
-            return Err("--open accepts only --compare".into());
-        }
-        let trace = trace::Trace::open(&path)?;
-        bench::report(trace.backend, &trace.history, output.compare.as_deref())?;
-        return Ok(());
+}
+
+#[cfg(target_os = "macos")]
+fn live(path: Option<PathBuf>) -> Result<(), String> {
+    let save = path.map(trace::Destination::create).transpose()?;
+    native::run(native::Launch::Live(save))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn live(_: Option<PathBuf>) -> Result<(), String> {
+    Err("the live profiler requires macOS".into())
+}
+
+#[cfg(target_os = "macos")]
+fn inspect(
+    history: History,
+    baseline: Option<stats::Summary>,
+    screenshot: Option<&Path>,
+) -> Result<(), String> {
+    if let Some(path) = screenshot {
+        return bench::screenshot(history, baseline, path.to_owned());
     }
-    bench::run(
-        frames.unwrap_or(1000),
-        null || !cfg!(target_os = "macos"),
-        &output,
-    )
+    native::run(native::Launch::Replay { history, baseline })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn inspect(_: History, _: Option<stats::Summary>, screenshot: Option<&Path>) -> Result<(), String> {
+    if screenshot.is_some() {
+        return Err("--screenshot requires Metal".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
