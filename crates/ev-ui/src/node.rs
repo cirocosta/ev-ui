@@ -382,6 +382,7 @@ impl Table {
     }
 
     /// Stores a node in a range for which `reserve` already made room.
+    #[inline]
     pub fn push_reserved(&mut self, hot: Hot, decl: Decl) -> (usize, Option<usize>) {
         self.push_node::<true>(hot, decl)
     }
