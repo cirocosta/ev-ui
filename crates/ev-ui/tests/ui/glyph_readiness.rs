@@ -15,7 +15,11 @@ use ev_draw::text::{FixedShaper, FontId, FontMetrics, ShapedGlyph, Shaper, Style
 use ev_host::{Event, Script};
 use ev_ui::{Anchor, Id, Sizing, Style, TextFieldState};
 
-use crate::common::{Rig, driver_shaped, events::resized, field};
+use crate::common::{
+    Rig, driver_shaped,
+    events::{resized, scroll},
+    field,
+};
 
 fn text() -> TextStyle {
     TextStyle {
@@ -247,11 +251,11 @@ fn a_long_field_rebuilds_its_missing_line_block_on_publication() {
 }
 
 fn cold_text(atlas: Atlas) -> Rig {
-    cold_with(atlas, Arc::new(FixedShaper))
+    cold_with(atlas, Arc::new(FixedShaper), 0x4e00)
 }
 
-fn cold_with(atlas: Atlas, shaper: Arc<dyn Shaper>) -> Rig {
-    let many: String = (0x4e00..0x4e00 + 321).filter_map(char::from_u32).collect();
+fn cold_with(atlas: Atlas, shaper: Arc<dyn Shaper>, start: u32) -> Rig {
+    let many: String = (start..start + 321).filter_map(char::from_u32).collect();
     let heap = Arc::new(HeapBlocks::new());
     let arena = Arena::new(heap.clone(), 1 << 14);
     let driver = driver_shaped(
@@ -356,6 +360,40 @@ fn an_app_packing_an_image_each_frame_cannot_keep_an_oversized_label_retrying() 
 }
 
 #[test]
+fn unrelated_clips_cannot_restart_an_oversized_label() {
+    let mut rig = cold_text(Atlas::with_page_limit(16, 1));
+    let line: String = (0x4e00..0x4e00 + 321).filter_map(char::from_u32).collect();
+    let mut offset = 0.0;
+    rig.app().build = Box::new(move |ui| {
+        ui.label(Id::new("cold"), &line, &text(), false);
+        let row = Style::row().size(Sizing::Fixed(96.0), Sizing::Fixed(12.0));
+        let id = Id::new("other");
+        offset = 8.0 - offset;
+        ui.set_scroll_offset(id, offset);
+        ui.scroll(id, &row, |ui| {
+            ui.spacer(Sizing::Fixed(192.0), Sizing::Fixed(12.0));
+        });
+    });
+    for _ in 0..6 {
+        rig.frame();
+    }
+    assert!(!rig.wants_frame());
+}
+
+#[test]
+fn competing_image_uploads_cannot_hide_repeated_self_evictions() {
+    let atlas = Atlas::with_page_limit(16, 1);
+    let mut rig = cold_text(atlas.clone());
+    for _ in 0..6 {
+        if !rig.frame() {
+            return;
+        }
+        atlas.image(1, 1, &[0; 4]);
+    }
+    assert!(!rig.wants_frame());
+}
+
+#[test]
 fn a_new_label_replaces_the_previous_recovery_attempt() {
     let atlas = full_atlas();
     let mut rig = cold_text(atlas);
@@ -391,7 +429,10 @@ fn fill_remaining_space(atlas: &Atlas) {
     );
 }
 
-struct Competing(Atlas);
+struct Competing {
+    atlas: Atlas,
+    bursts: u64,
+}
 
 impl Shaper for Competing {
     fn font(&self, name: &str, weight: u16, italic: bool) -> FontId {
@@ -407,9 +448,10 @@ impl Shaper for Competing {
     }
 
     fn rasterize(&self, key: GlyphKey, out: &mut Bitmap) {
-        if key.glyph == 0x4e00 + 128 && self.0.epoch() == 1 {
+        let stats = self.atlas.stats();
+        if (1..=self.bursts).contains(&stats.epoch) && stats.slots == 128 {
             std::thread::scope(|scope| {
-                scope.spawn(|| fill_remaining_space(&self.0));
+                scope.spawn(|| fill_remaining_space(&self.atlas));
             });
         }
         FixedShaper.rasterize(key, out);
@@ -417,25 +459,117 @@ impl Shaper for Competing {
 }
 
 #[test]
-fn other_producers_between_frames_cannot_strand_cold_text() {
+fn scrolling_to_new_cold_text_restarts_recovery() {
+    const WIDTH: f32 = 321.0 * 12.0;
     let atlas = full_atlas();
     let mut rig = cold_text(atlas.clone());
-    for epoch in 1..=2 {
-        assert!(rig.frame());
+    let line: String = (0x4e00..0x4e00 + 642).filter_map(char::from_u32).collect();
+    rig.app().build = Box::new(move |ui| {
+        let row = Style::row().size(Sizing::Fixed(WIDTH), Sizing::Fixed(12.0));
+        ui.scroll(Id::new("row"), &row, |ui| {
+            ui.label(Id::new("cold"), &line, &text(), false);
+        });
+    });
+    assert!(rig.frame());
+    assert_eq!(atlas.epoch(), 1);
+    assert_eq!(atlas.stats().misses, 1 + 128);
+
+    // each half of the line fits on its own page. only the clip moved.
+    rig.send(scroll(4.0, 4.0, -WIDTH, 0.0));
+    let frames = rig.settle();
+    assert_eq!(atlas.epoch(), 2);
+    assert_eq!(drawn(&rig).len(), 321, "{frames} frames after scrolling");
+    let last = GlyphKey {
+        font: text().font,
+        glyph: 0x4e00 + 641,
+        size_q: 40,
+        subpixel: 0,
+    };
+    assert!(atlas.glyph_if_ready(last).is_some());
+    assert!(!rig.script.wake_pending());
+}
+
+fn check_cold_text_after_bursts(bursts: u64) {
+    let atlas = full_atlas();
+    let mut rig = cold_text(atlas.clone());
+    for epoch in 1..=bursts {
+        assert!(rig.frame(), "no frame after {} bursts", epoch - 1);
         assert_eq!(atlas.epoch(), epoch);
         fill_remaining_space(&atlas);
     }
-    assert_eq!(rig.settle(), 3);
-    assert_eq!(drawn(&rig).len(), 321);
+    // all other producers stop. the label fits on the next empty page.
+    let frames = rig.settle();
+    assert_eq!(
+        drawn(&rig).len(),
+        321,
+        "recovery after {bursts} bursts took {frames} frames"
+    );
+    assert_eq!(frames, 3);
+    assert!(!rig.script.wake_pending());
+}
+
+#[test]
+fn other_producers_between_frames_cannot_strand_cold_text() {
+    check_cold_text_after_bursts(2);
+}
+
+#[test]
+fn cold_text_recovers_after_three_bursts() {
+    check_cold_text_after_bursts(3);
+}
+
+#[test]
+fn cold_text_recovers_after_eight_bursts() {
+    check_cold_text_after_bursts(8);
 }
 
 #[test]
 fn other_producers_during_rasterization_cannot_strand_cold_text() {
-    let atlas = full_atlas();
-    let mut rig = cold_with(atlas.clone(), Arc::new(Competing(atlas)));
-    assert!(rig.frame());
-    assert_eq!(rig.settle(), 3);
-    assert_eq!(drawn(&rig).len(), 321);
+    for bursts in [1, 8] {
+        let atlas = full_atlas();
+        let shaper = Competing {
+            atlas: atlas.clone(),
+            bursts,
+        };
+        let mut rig = cold_with(atlas.clone(), Arc::new(shaper), 0x4e00);
+        assert!(rig.frame());
+        assert_eq!(rig.settle(), bursts + 2);
+        assert_eq!(atlas.epoch(), bursts + 1);
+        assert_eq!(drawn(&rig).len(), 321);
+    }
+}
+
+#[test]
+fn alternating_windows_each_complete_a_label_that_fits_alone() {
+    // each window can finish in three budgets. together they repeatedly
+    // fill the 342-slot page before any of their labels can finish.
+    for count in [2, 4] {
+        for reverse in [false, true] {
+            let atlas = Atlas::with_page_limit(256, 1);
+            let mut windows: Vec<_> = (0..count)
+                .map(|i| cold_with(atlas.clone(), Arc::new(FixedShaper), 0x4e00 + i * 321))
+                .collect();
+            for _ in 0..64 {
+                for rig in &mut windows {
+                    rig.script.advance(Duration::from_millis(8));
+                }
+                if reverse {
+                    windows.reverse();
+                }
+                for rig in &mut windows {
+                    rig.script.frame_now(rig.window);
+                }
+                if windows.iter().all(|rig| !rig.wants_frame()) {
+                    break;
+                }
+            }
+            for rig in &mut windows {
+                assert!(!rig.wants_frame(), "still competing for one page");
+                assert_eq!(drawn(rig).len(), 321);
+                assert!(!rig.script.wake_pending());
+            }
+        }
+    }
 }
 
 #[test]

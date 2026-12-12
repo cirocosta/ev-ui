@@ -1317,6 +1317,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             return;
         };
         self.take_composition_end(host);
+        self.painter.begin(&self.atlas);
         let frame_wake = self.frame_wakes.begin(host.waker());
         self.core.window_visible = self.frame_wakes.visible();
         #[cfg(feature = "perf")]
@@ -1410,7 +1411,6 @@ impl<A: App, P: Presenter> Driver<A, P> {
         phases.layout = nanos(t);
 
         let t = Instant::now();
-        self.painter.begin();
         let paint_env = PaintEnv {
             frame_wake: &frame_wake,
             table: &core.table,
@@ -1426,7 +1426,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         phases.hash = nanos(t);
 
         let t = Instant::now();
-        self.painter.build(&paint_env);
+        self.painter.build(&paint_env, &core.prev);
         self.frame
             .begin(self.size, self.scale, core.theme.clear_color());
         self.painter.assign(&core.table);
