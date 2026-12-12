@@ -208,6 +208,14 @@ pub trait Shaper: Send + Sync {
         Rect::new(-radius, -radius, 2.0 * radius, 2.0 * radius)
     }
 
+    /// A tighter bound for one bitmap at a clip edge, in the same
+    /// device coordinates as [`Self::glyph_bounds`]. Include bearings,
+    /// subpixel positioning and antialiasing. An empty rectangle means
+    /// the glyph draws nothing. The default keeps the size-wide bound.
+    fn glyph_ink_bounds(&self, key: GlyphKey) -> Rect {
+        self.glyph_bounds(key.size_q)
+    }
+
     /// Draws one glyph into `out`, which arrives empty. Leaving it empty
     /// (a space) is valid. `key.size_q` is in device pixels times four.
     fn rasterize(&self, key: GlyphKey, out: &mut Bitmap);

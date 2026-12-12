@@ -510,39 +510,62 @@ fn large_sidebar_scrolls_to_the_last_item() {
         .unwrap();
     assert!(last.rect().intersect(last.clip()).is_empty());
     let id = last.id();
+    let all_rows = last.rect().y + HEIGHT;
     let scroll =
         Scroll::new((0.0, -last.rect().y), ScrollUnit::Pixels).with_position((100.0, 100.0));
-    script.send(window, Event::Scroll(scroll));
-    assert!(script.frame(window));
-    let driver = script.handler();
-    assert_eq!(driver.stats().layers_rebuilt, 0);
-    assert!(driver.stats().render.index_list_reused);
+    for warm in [false, true] {
+        if warm {
+            // offscreen digits can have cold subpixel variants. expose
+            // every row before checking the fully retained scroll path.
+            script.send(
+                window,
+                Event::Resized {
+                    size: (WIDTH, all_rows),
+                    scale: 2.0,
+                },
+            );
+            settle(&mut script, window);
+            script.send(window, resize(WIDTH));
+            settle(&mut script, window);
+        }
+        script.send(window, Event::Scroll(scroll));
+        assert!(script.frame(window));
+        let driver = script.handler();
+        if warm {
+            assert_eq!(driver.stats().layers_rebuilt, 0);
+            assert!(driver.stats().render.index_list_reused);
+        } else {
+            assert_eq!(driver.stats().layers_rebuilt, 1);
+            assert!(driver.stats().render.atlas_bytes > 0);
+        }
 
-    // geometry alone would miss a truncated foreground list. check every
-    // non-space glyph from the last title and subtitle in the clipped slot.
-    let row = driver.geometry().get(id).unwrap();
-    assert_eq!(row.rect().intersect(row.clip()), row.rect());
-    let glyphs = driver
-        .presenter()
-        .0
-        .resolved()
-        .filter(|(instance, slot)| {
-            let [x, y, w, h] = slot.clip;
-            let rect = instance.rect().translate(slot.offset[0], slot.offset[1]);
-            instance.glyph_slot().is_some()
-                && !rect
-                    .intersect(row.rect())
-                    .intersect(Rect::new(x, y, w, h))
-                    .is_empty()
-        })
-        .count();
-    let expected = [row.label(), driver.app().subtitles.last().unwrap()]
-        .into_iter()
-        .flat_map(str::chars)
-        .filter(|c| !c.is_whitespace())
-        .count();
-    assert_eq!(glyphs, expected);
+        // geometry alone would miss a truncated foreground list. check every
+        // non-space glyph from the last title and subtitle in the clipped slot.
+        let row = driver.geometry().get(id).unwrap();
+        assert_eq!(row.rect().intersect(row.clip()), row.rect());
+        let glyphs = driver
+            .presenter()
+            .0
+            .resolved()
+            .filter(|(instance, slot)| {
+                let [x, y, w, h] = slot.clip;
+                let rect = instance.rect().translate(slot.offset[0], slot.offset[1]);
+                instance.glyph_slot().is_some()
+                    && !rect
+                        .intersect(row.rect())
+                        .intersect(Rect::new(x, y, w, h))
+                        .is_empty()
+            })
+            .count();
+        let expected = [row.label(), driver.app().subtitles.last().unwrap()]
+            .into_iter()
+            .flat_map(str::chars)
+            .filter(|c| !c.is_whitespace())
+            .count();
+        assert_eq!(glyphs, expected);
+    }
 
+    let row = script.handler().geometry().get(id).unwrap();
     let point = (100.0, row.rect().y + 20.0);
     for kind in [PointerKind::Down, PointerKind::Up] {
         let p = Pointer::new(kind, point)

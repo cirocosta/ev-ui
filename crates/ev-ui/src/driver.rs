@@ -19,7 +19,8 @@
 //!   drag, a click, a scroll offset) or is queued for the application
 //!   (a primary press or release on nothing is queued without asking, so
 //!   an idle window stays idle; the next frame lists it);
-//! - a visible row completed, `App::wake` returned true, or `App::command` ran.
+//! - a visible row or glyph completed, cold glyph work remains,
+//!   `App::wake` returned true, or `App::command` ran.
 //! - the last frame called `Ui::request_frame` or `PaintCx::request_frame`;
 //! - a time asked for with `request_frame_at` arrived: the driver keeps
 //!   the earliest and arms one host timer ([`Driver::frame_timer`]), so tooltips,
@@ -37,6 +38,14 @@
 //! frame with none of these reasons requests no next frame. The cursor
 //! follows the hovered node's `Style::cursor` on every pointer move
 //! without a frame.
+//!
+//! labels and fields rasterize at most 128 absent glyphs per frame on
+//! the UI thread. a label or field block missing a glyph defers its ink.
+//! the driver asks for another frame when the budget runs out. if another
+//! thread owns the glyph, the visible content waits for a completion wake.
+//! the visible working set must fit in the atlas. if a callback keeps
+//! displacing the same glyphs without making progress, the driver stops
+//! requesting retries. a later frame or glyph wake gets a fresh attempt.
 //!
 //! Limits: one window; the first `Resized` event of the window starts the
 //! first frame.
@@ -157,7 +166,7 @@ pub trait App {
     fn event(&mut self, _cx: &mut EventCx, _target: Option<Id>, _event: &Event) {}
 
     /// Another thread woke the UI: check published state and return true
-    /// if application state needs a frame. visible surface results request
+    /// if application state needs a frame. visible rows and glyphs request
     /// their own frame even when this returns false.
     fn wake(&mut self) -> bool {
         false
@@ -745,9 +754,14 @@ impl<A: App, P: Presenter> Driver<A, P> {
         self.core.theme = theme;
     }
 
-    /// Asks the host for a frame; `cause` is kept when it is the first
-    /// since the frame before.
     fn want(&mut self, host: &mut dyn Host, cause: Cause) {
+        // input and wakes can coalesce with an already queued retry.
+        self.painter.renew_glyph_retries();
+        self.queue_frame(host, cause);
+    }
+
+    /// Ask the host for a frame and retain the first cause.
+    fn queue_frame(&mut self, host: &mut dyn Host, cause: Cause) {
         self.cause.get_or_insert(cause);
         if let Some(w) = self.window.and_then(|id| host.window(id)) {
             w.request_frame();
@@ -1312,6 +1326,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             return;
         };
         self.take_composition_end(host);
+        self.painter.begin(&self.atlas);
         let frame_wake = self.frame_wakes.begin(host.waker());
         self.core.window_visible = self.frame_wakes.visible();
         #[cfg(feature = "perf")]
@@ -1406,8 +1421,8 @@ impl<A: App, P: Presenter> Driver<A, P> {
         phases.layout = nanos(t);
 
         let t = Instant::now();
-        self.painter.begin();
         let paint_env = PaintEnv {
+            frame_wake: &frame_wake,
             table: &core.table,
             texts: &core.texts,
             shaper: &*self.shaper,
@@ -1515,6 +1530,9 @@ impl<A: App, P: Presenter> Driver<A, P> {
             phases,
         );
         phases.render = nanos(t);
+        if self.painter.needs_frame(&self.atlas, &self.frame) && self.frame_wakes.visible() {
+            paint_request.get_or_insert(Location::caller());
+        }
         #[cfg(feature = "perf")]
         let placement = crate::selection_measure::observing(window, None).then(Instant::now);
         self.with_cx(
@@ -1912,7 +1930,8 @@ impl<A: App, P: Presenter> Driver<A, P> {
             self.secure = secure;
         }
         if let Some(cause) = again {
-            self.want(host, cause);
+            // the frame's own follow-up cannot renew its retry allowance.
+            self.queue_frame(host, cause);
         }
         if let Some(at) = wake_at {
             self.schedule(host, at);

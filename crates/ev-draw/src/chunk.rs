@@ -23,7 +23,7 @@ use std::any::Any;
 use std::sync::Arc;
 
 use crate::arena::{Arena, Lease, Range};
-use crate::atlas::{Atlas, GlyphKey};
+use crate::atlas::{Atlas, GlyphKey, GlyphMiss, GlyphSlot, ReadyGlyph, SlotEntry};
 use crate::geom::{Point, Rect, Scale, Size};
 use crate::image::{ImageDraw, ImageKey, ImageRegistration};
 use crate::instance::Instance;
@@ -353,9 +353,14 @@ pub struct LineFragment {
     pub run_end: f32,
 }
 
+/// a piece of a text block for [`ChunkBuilder::try_text_block`].
 #[derive(Clone, Copy)]
-enum PaintLines<'a> {
+pub enum PaintLines<'a> {
+    /// an uninterrupted slice of lines.
     Whole(&'a [Line]),
+    /// a line shortened to an exclusive glyph index inside its range.
+    Prefix(&'a Line, u32),
+    /// disjoint ranges with the original pens and decoration edges.
     Fragments(&'a Line, &'a [LineFragment]),
 }
 
@@ -609,7 +614,6 @@ impl ChunkBuilder {
         );
     }
 
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // pixel values, clamped
     fn place_lines(
         &mut self,
         origin: Point,
@@ -620,12 +624,226 @@ impl ChunkBuilder {
         scale: Scale,
     ) {
         self.use_atlas(atlas);
+        let Ok(()) = self.place_ink(origin, shaped, lines, backend, scale, |key, _| {
+            Ok::<_, std::convert::Infallible>(Some(
+                atlas.glyph_entry(key, &mut |bitmap| backend.rasterize(key, bitmap)),
+            ))
+        });
+    }
+
+    /// foreground variant of [`Self::text_lines`]. each absent glyph spends
+    /// one unit of `remaining` on synchronous rasterization. if the budget
+    /// runs out or another producer owns a glyph that may draw ink, the
+    /// builder keeps none of this call's ink or decorations. retry the
+    /// whole slice later.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "same placement inputs as text_lines plus the frame budget"
+    )]
+    pub fn try_text_lines(
+        &mut self,
+        origin: Point,
+        shaped: &Shaped,
+        lines: &[Line],
+        backend: &dyn Shaper,
+        atlas: &Atlas,
+        scale: Scale,
+        remaining: &mut usize,
+    ) -> Result<(), GlyphMiss> {
+        self.try_text_lines_with_clip(
+            origin, shaped, lines, backend, atlas, scale, remaining, None,
+        )
+        .map(drop)
+    }
+
+    /// like [`Self::try_text_lines`], with an optional chunk-local clip.
+    /// retain a warm label in full for scrolling. after the first cold
+    /// omission, skip all ink that cannot reach the clip. returns false
+    /// if the resulting chunk depends on this clip for correctness.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "text placement inputs, budget and clip"
+    )]
+    pub fn try_text_lines_with_clip(
+        &mut self,
+        origin: Point,
+        shaped: &Shaped,
+        lines: &[Line],
+        backend: &dyn Shaper,
+        atlas: &Atlas,
+        scale: Scale,
+        remaining: &mut usize,
+        clip: Option<Rect>,
+    ) -> Result<bool, GlyphMiss> {
+        self.try_text_block(
+            origin,
+            shaped,
+            [PaintLines::Whole(lines)],
+            backend,
+            atlas,
+            scale,
+            remaining,
+            clip,
+        )
+    }
+
+    /// like [`Self::try_text_lines_with_clip`], but mix complete rows,
+    /// prefixes and fragments with the same rollback point. the iterator
+    /// must yield the same placements when cloned for a second pass.
+    #[allow(clippy::too_many_arguments)] // same inputs as try_text_lines_with_clip
+    pub fn try_text_block<'a>(
+        &mut self,
+        origin: Point,
+        shaped: &Shaped,
+        lines: impl IntoIterator<Item = PaintLines<'a>, IntoIter: Clone>,
+        backend: &dyn Shaper,
+        atlas: &Atlas,
+        scale: Scale,
+        remaining: &mut usize,
+        clip: Option<Rect>,
+    ) -> Result<bool, GlyphMiss> {
+        let s = scale.0;
+        self.try_text_block_device_clip(
+            origin,
+            shaped,
+            lines,
+            backend,
+            atlas,
+            scale,
+            remaining,
+            clip.map(|c| Rect::new(c.x * s, c.y * s, c.w * s, c.h * s)),
+        )
+    }
+
+    /// like [`Self::try_text_block`] with the chunk-local clip already in
+    /// device pixels. use this when the viewport and slot snap separately.
+    #[allow(clippy::too_many_arguments)] // same inputs as try_text_block
+    pub fn try_text_block_device_clip<'a>(
+        &mut self,
+        origin: Point,
+        shaped: &Shaped,
+        lines: impl IntoIterator<Item = PaintLines<'a>, IntoIter: Clone>,
+        backend: &dyn Shaper,
+        atlas: &Atlas,
+        scale: Scale,
+        remaining: &mut usize,
+        clip: Option<Rect>,
+    ) -> Result<bool, GlyphMiss> {
+        let (back, fore, epoch) = (self.back.len(), self.fore.len(), self.epoch);
+        let lines = lines.into_iter();
+        self.use_atlas(atlas);
+        let clip = clip.map(|device| {
+            // the shader rounds the slot and the bitmap separately after a
+            // round trip through logical pixels. allow a rounding step per
+            // scale, sum and conversion for the broad test only. padding
+            // the final test can admit hidden glyphs and evict visible ones.
+            let slack = |at: f32, end: f32| (4.0 * f32::EPSILON * at.abs().max(end.abs())).round();
+            let x = slack(device.x, device.max().x);
+            let y = slack(device.y, device.max().y);
+            let broad = Rect::new(
+                device.x - x,
+                device.y - y,
+                device.w + 2.0 * x,
+                device.h + 2.0 * y,
+            );
+            (device, broad, x > 0.0 || y > 0.0)
+        });
+        let mut pass = |builder: &mut Self| {
+            let mut omitted = None;
+            for group in lines.clone() {
+                builder.place_ink(origin, shaped, group, backend, scale, |key, pen| {
+                    if let Some((clip, broad, resnap)) = clip {
+                        let ready = || {
+                            atlas.glyph_if_ready(key).map(|r| match r {
+                                ReadyGlyph::Slot(slot, entry) => Some((slot, entry)),
+                                ReadyGlyph::Unplaceable => None,
+                            })
+                        };
+                        // a warm block needs no ink bounds or clip tests.
+                        if omitted.is_none()
+                            && let Some(slot) = ready()
+                        {
+                            return Ok(slot);
+                        }
+                        let bounds = backend.glyph_bounds(key.size_q).translate(pen.x, pen.y);
+                        let visible = bounds.intersect(broad);
+                        if visible.is_empty() {
+                            omitted.get_or_insert(key);
+                            return Ok(None);
+                        }
+                        if visible != bounds || resnap {
+                            // a narrow glyph at the edge can evict visible
+                            // ink. only query its placement on a miss.
+                            if omitted.is_some()
+                                && let Some(slot) = ready()
+                            {
+                                return Ok(slot);
+                            }
+                            let ink = backend.glyph_ink_bounds(key);
+                            let mut placed = ink.translate(pen.x, pen.y);
+                            if resnap {
+                                // match place_ink and the vertex shader at large offsets.
+                                let snap = |v: f32| (v * scale.0.recip() * scale.0 + 0.5).floor();
+                                placed.x = snap(placed.x);
+                                placed.y = snap(placed.y);
+                            }
+                            // keep empty glyphs on the ordinary lookup path.
+                            if !ink.is_empty() && placed.intersect(clip).is_empty() {
+                                omitted.get_or_insert(key);
+                                return Ok(None);
+                            }
+                        }
+                    }
+                    match atlas.try_glyph_entry(key, remaining, &mut |bitmap| {
+                        backend.rasterize(key, bitmap);
+                    }) {
+                        Ok(slot) => Ok(Some(slot)),
+                        // a worker cannot change the layout or add pixels
+                        // for a glyph the shaper knows is empty.
+                        Err(GlyphMiss::Pending(_)) if backend.glyph_ink_bounds(key).is_empty() => {
+                            Ok(None)
+                        }
+                        Err(miss) => Err(miss),
+                    }
+                })?;
+            }
+            Ok(omitted)
+        };
+        let mut result = pass(self);
+        // visible rows can warm the key omitted in earlier overscan.
+        // restore full scroll reuse in one pass with the same budget.
+        if let Ok(Some(key)) = result
+            && atlas.glyph_if_ready(key).is_some()
+        {
+            self.back.truncate(back);
+            self.fore.truncate(fore);
+            result = pass(self);
+        }
+        if result.is_err() {
+            self.back.truncate(back);
+            self.fore.truncate(fore);
+            self.epoch = epoch;
+        }
+        result.map(|omitted| omitted.is_none())
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // pixel values, clamped
+    fn place_ink<E>(
+        &mut self,
+        origin: Point,
+        shaped: &Shaped,
+        lines: PaintLines<'_>,
+        backend: &dyn Shaper,
+        scale: Scale,
+        mut lookup: impl FnMut(GlyphKey, Point) -> Result<Option<(GlyphSlot, SlotEntry)>, E>,
+    ) -> Result<(), E> {
         let origin = Point::new(origin.x, origin.y + self.dy);
         let s = scale.0;
         let inverse = 1.0 / s;
-        let (lines, fragments) = match lines {
-            PaintLines::Whole(lines) => (lines, None),
-            PaintLines::Fragments(line, parts) => (std::slice::from_ref(line), Some(parts)),
+        let (lines, prefix, fragments) = match lines {
+            PaintLines::Whole(lines) => (lines, None, None),
+            PaintLines::Prefix(line, end) => (std::slice::from_ref(line), Some(end), None),
+            PaintLines::Fragments(line, parts) => (std::slice::from_ref(line), None, Some(parts)),
         };
         for line in lines {
             let mut x = origin.x + line.left;
@@ -640,7 +858,7 @@ impl ChunkBuilder {
             let mut run_start = x;
             let (mut size_q, mut paint) = (0u16, crate::color::Paint::indexed(0));
             let whole = LineFragment {
-                glyphs: line.glyphs.clone(),
+                glyphs: line.glyphs.start..prefix.unwrap_or(line.glyphs.end),
                 pen: x,
                 run_start: x,
                 run_end: place.end,
@@ -675,9 +893,9 @@ impl ChunkBuilder {
                         size_q,
                         subpixel: (((pen_x - whole) * 4.0) as u8).min(3),
                     };
-                    let (slot, entry) = atlas.glyph_entry(key, &mut |bitmap| {
-                        backend.rasterize(key, bitmap);
-                    });
+                    let Some((slot, entry)) = lookup(key, Point::new(whole, pen_y))? else {
+                        continue;
+                    };
                     if entry.w == 0 || entry.h == 0 {
                         continue;
                     }
@@ -700,6 +918,7 @@ impl ChunkBuilder {
             }
             self.decorate(shaped, backend, run, (run_start, x), &place);
         }
+        Ok(())
     }
 
     /// Gives the most recent text placement a position in the row's text.

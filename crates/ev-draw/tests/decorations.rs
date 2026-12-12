@@ -12,8 +12,8 @@
 use std::sync::Arc;
 
 use ev_draw::arena::{Arena, HeapBlocks};
-use ev_draw::atlas::Atlas;
-use ev_draw::chunk::{ChunkBuilder, LineFragment};
+use ev_draw::atlas::{Atlas, GlyphMiss};
+use ev_draw::chunk::{ChunkBuilder, LineFragment, PaintLines};
 use ev_draw::color::Paint;
 use ev_draw::geom::{Point, Rect, Scale, Size};
 use ev_draw::instance::Instance;
@@ -447,4 +447,170 @@ fn sparse_fragments_keep_run_boundaries_and_the_original_hanging_edge() {
     let separate = builder.finish(lines.size, &arena);
     let fore: Vec<_> = separate.fore_ranges().flat_map(|r| heap.read(r)).collect();
     assert_eq!(quads(&fore).len(), 2);
+}
+
+#[test]
+fn a_deferred_slice_rolls_back_its_ink_decorations_and_epoch() {
+    let mut ink = style(LINK);
+    ink.background = Some(CODE);
+    ink.underline = true;
+    let shaped = shape(&FixedShaper, "ab", &[StyleRun { len: 2, style: ink }]);
+    let mut lines = Lines::default();
+    shaped.wrap(Some(12.0), &mut lines);
+    assert_eq!(lines.lines.len(), 2);
+    let heap = Arc::new(HeapBlocks::new());
+    let arena = Arena::new(heap.clone(), 256);
+    let atlas = Atlas::new(256);
+    let mut builder = ChunkBuilder::new();
+    let before = Instance::quad(Rect::new(1.0, 2.0, 3.0, 4.0), BODY);
+    builder.fore(before);
+    let paint = |builder: &mut ChunkBuilder| {
+        builder.try_text_lines(
+            Point::default(),
+            &shaped,
+            &lines.lines,
+            &FixedShaper,
+            &atlas,
+            Scale(1.0),
+            &mut 1,
+        )
+    };
+    assert!(matches!(paint(&mut builder), Err(GlyphMiss::Absent)));
+    let first = builder.finish(lines.size, &arena);
+    assert_eq!(first.atlas_epoch(), None);
+    assert_eq!(first.back_ranges().len(), 0);
+    assert!(first.fore_ranges().flat_map(|r| heap.read(r)).eq([before]));
+
+    paint(&mut builder).unwrap();
+    let complete = builder.finish(lines.size, &arena);
+    assert_eq!(complete.atlas_epoch(), Some(0));
+    assert_eq!(complete.back_ranges().flat_map(|r| heap.read(r)).count(), 2);
+    assert_eq!(complete.fore_ranges().flat_map(|r| heap.read(r)).count(), 4);
+    assert_eq!(atlas.stats().misses, 2);
+}
+
+#[test]
+fn a_deferred_fragment_rolls_back_the_whole_mixed_block() {
+    let mut ink = style(LINK);
+    ink.background = Some(CODE);
+    ink.underline = true;
+    let shaped = shape(&FixedShaper, "abc", &[StyleRun { len: 3, style: ink }]);
+    let mut lines = Lines::default();
+    shaped.wrap(Some(12.0), &mut lines);
+    let parts = [LineFragment {
+        glyphs: 2..3,
+        pen: 0.0,
+        run_start: 0.0,
+        run_end: 12.0,
+    }];
+    let rows = [
+        PaintLines::Whole(&lines.lines[..1]),
+        PaintLines::Prefix(&lines.lines[1], 2),
+        PaintLines::Fragments(&lines.lines[2], &parts),
+    ];
+    let heap = Arc::new(HeapBlocks::new());
+    let arena = Arena::new(heap.clone(), 2);
+    let atlas = Atlas::new(256);
+    let mut builder = ChunkBuilder::new();
+    let paint = |builder: &mut ChunkBuilder, mut budget| {
+        builder.try_text_block(
+            Point::default(),
+            &shaped,
+            rows,
+            &FixedShaper,
+            &atlas,
+            Scale(1.0),
+            &mut budget,
+            Some(Rect::new(0.0, 0.0, 12.0, 75.0)),
+        )
+    };
+    assert!(matches!(paint(&mut builder, 2), Err(GlyphMiss::Absent)));
+    let missing = builder.finish(lines.size, &arena);
+    assert_eq!(missing.instance_count(), 0);
+    assert_eq!(missing.atlas_epoch(), None);
+
+    assert!(paint(&mut builder, 1).unwrap());
+    let ready = builder.finish(lines.size, &arena);
+    assert_eq!(ready.back_ranges().flat_map(|r| heap.read(r)).count(), 3);
+    assert_eq!(ready.fore_ranges().flat_map(|r| heap.read(r)).count(), 6);
+    assert_eq!(atlas.stats().misses, 3);
+}
+
+#[test]
+fn an_empty_bitmap_at_a_clip_edge_preserves_full_reuse() {
+    let shaped = shape(
+        &FixedShaper,
+        " x",
+        &[StyleRun {
+            len: 2,
+            style: style(BODY),
+        }],
+    );
+    let mut lines = Lines::default();
+    shaped.wrap(None, &mut lines);
+    let atlas = Atlas::default();
+    let complete = ChunkBuilder::new()
+        .try_text_lines_with_clip(
+            Point::default(),
+            &shaped,
+            &lines.lines,
+            &FixedShaper,
+            &atlas,
+            Scale(1.0),
+            &mut 2,
+            Some(Rect::new(12.0, 0.0, 12.0, 25.0)),
+        )
+        .unwrap();
+    assert!(complete);
+    assert_eq!(atlas.stats().misses, 2);
+}
+
+#[test]
+fn a_clip_keeps_visible_ink_after_an_omission_and_reuses_warm_ink() {
+    let shaped = shape(
+        &FixedShaper,
+        "ab",
+        &[StyleRun {
+            len: 2,
+            style: style(BODY),
+        }],
+    );
+    let mut lines = Lines::default();
+    shaped.wrap(Some(12.0), &mut lines);
+    let heap = Arc::new(HeapBlocks::new());
+    let arena = Arena::new(heap.clone(), 256);
+    let atlas = Atlas::new(256);
+    let mut builder = ChunkBuilder::new();
+    let clip = Some(Rect::new(0.0, 50.0, 10.0, 10.0));
+    let mut paint = |clip, mut budget| {
+        builder.shift(12.5);
+        let complete = builder
+            .try_text_lines_with_clip(
+                Point::default(),
+                &shaped,
+                &lines.lines,
+                &FixedShaper,
+                &atlas,
+                Scale(1.5),
+                &mut budget,
+                clip,
+            )
+            .unwrap();
+        let chunk = builder.finish(lines.size, &arena);
+        (
+            complete,
+            chunk
+                .fore_ranges()
+                .flat_map(|r| heap.read(r))
+                .collect::<Vec<_>>(),
+        )
+    };
+    let (complete, second_line) = paint(clip, 1);
+    assert!(!complete);
+    assert_eq!(second_line.len(), 1);
+    let (complete, all) = paint(None, 1);
+    assert!(complete);
+    assert_eq!(second_line, all[1..]);
+    assert_eq!(paint(clip, 0), (true, all));
+    assert_eq!(atlas.stats().misses, 2);
 }

@@ -425,6 +425,7 @@ fn an_atlas_hit_allocates_nothing() {
     let (count, ()) = allocations(|| {
         for _ in 0..1000 {
             atlas.glyph(key, &mut rasterize);
+            atlas.try_glyph_entry(key, &mut 0, &mut rasterize).unwrap();
         }
     });
     assert_eq!(count, 0);
