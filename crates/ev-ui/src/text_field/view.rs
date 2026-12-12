@@ -387,7 +387,7 @@ impl Layout {
         rev: u64,
         mask: Mask,
         side: Affinity,
-        scroll: f32,
+        scroll: &mut f32,
     ) -> Work {
         let same_pool = self.same_pool(cx.pool);
         if same_pool && self.is_current(rev, &cx.style.text, cx.width, mask) {
@@ -395,12 +395,13 @@ impl Layout {
         }
         // edits can span the displayed row, even when its own text is
         // untouched. use the byte carried through the splices in that case.
+        let edit = buf.unchanged;
         let saved = self
             .built
             .as_ref()
             .filter(|b| b.mask == mask)
             .and_then(|b| {
-                if buf.unchanged.is_some() {
+                if edit.is_some() {
                     return buf.visible.take().map(|(at, screen_y)| ResizeAnchor {
                         at,
                         side: Affinity::Downstream,
@@ -410,7 +411,7 @@ impl Layout {
                 }
                 (!same_pool || b.style != cx.style.text || b.rev != rev).then(|| {
                     self.anchor
-                        .unwrap_or_else(|| self.visible_anchor(buf.head, side, scroll, cx.page))
+                        .unwrap_or_else(|| self.visible_anchor(buf.head, side, *scroll, cx.page))
                 })
             });
         if !same_pool {
@@ -419,8 +420,18 @@ impl Layout {
             self.pool = cx.pool.map(Arc::downgrade);
         }
         let work = self.ensure(buf, rev, cx.style, cx.width, cx.shaper, mask);
-        if self.just_indexed {
-            self.anchor = self.anchor.or(saved);
+        // even a one-byte edit above the page can replace a height
+        // estimate. track the same row for queued input whether the
+        // paragraph was already measured or its line count really changed.
+        if let Some(saved) = saved
+            && (self.just_indexed || edit.is_some_and(|e| e.prefix <= saved.at))
+        {
+            if self.pending() {
+                self.anchor.get_or_insert(saved);
+            } else {
+                let (top, _) = self.line_metrics(saved.at, saved.side);
+                *scroll = self.clamp_scroll(top - saved.screen_y, cx.page);
+            }
         }
         work
     }

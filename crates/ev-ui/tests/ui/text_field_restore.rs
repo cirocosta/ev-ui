@@ -154,6 +154,69 @@ fn measuring_a_queued_jump_above_the_page_keeps_the_same_hit_row() {
 }
 
 #[test]
+fn editing_after_a_queued_jump_keeps_the_displayed_hit_row() {
+    for n in [32, 4096] {
+        let mut f = restore(&PARAGRAPH.repeat(n), 12 * PARAGRAPH.len());
+        f.rig.send(key_down_with(Key::Up, META));
+        f.rig.send(text_commit("!"));
+        f.rig.send(pointer_down(Field::x_of(1), Field::y_of(0)));
+        assert!(f.rig.frame());
+        // one extra byte in paragraph zero, no change in its wrapped height.
+        let at = 10 * PARAGRAPH.len() + 23 + 1 + 1;
+        assert_eq!(f.selection(), (at, at), "{n} paragraphs");
+        assert_eq!(f.state.borrow().multiline_caret().unwrap().y, 0.0);
+        assert_eq!(f.text_input().unwrap().rect.y, PAD);
+    }
+}
+
+#[test]
+fn edits_before_a_click_preserve_the_painted_row_through_wheel_steps() {
+    let len = PARAGRAPH.len();
+    for n in [32, 4096] {
+        for (cut, added, before) in [(0, "!", false), (0, "x\ny", true), (2, "?", false)] {
+            let mut f = restore(&PARAGRAPH.repeat(n), 12 * len);
+            let wheel = || scroll(50.0, 20.0, 0.0, -LINE);
+            if before {
+                f.rig.send(wheel());
+            }
+            if cut == 0 {
+                f.rig.send(key_down_with(Key::Up, META));
+                f.rig.send(text_commit(added));
+            } else {
+                let mut state = f.state.borrow_mut();
+                state.select(0, cut * len);
+                state.insert(added);
+            }
+            if !before {
+                f.rig.send(wheel());
+            }
+            f.rig.send(pointer_down(Field::x_of(1), Field::y_of(0)));
+            assert!(f.rig.frame());
+            // one wheel step exposes paragraph 11. track its first byte
+            // even if an edit above the page changes the hard line count.
+            let hit = (11 - cut) * len + added.len() + 1;
+            assert_eq!(f.selection(), (hit, hit), "{n} paragraphs, {added:?}");
+            assert_eq!(f.text_input().unwrap().rect.y, PAD);
+        }
+    }
+}
+
+#[test]
+fn an_edit_at_the_first_visible_byte_stays_on_that_row() {
+    let len = PARAGRAPH.len();
+    for n in [32, 4096] {
+        let mut f = restore(&PARAGRAPH.repeat(n), 12 * len);
+        let first = 10 * len + 23;
+        f.state.borrow_mut().select(first, first);
+        f.rig.send(text_commit("x\ny"));
+        f.rig.send(pointer_down(Field::x_of(1), Field::y_of(0)));
+        assert!(f.rig.frame());
+        assert_eq!(f.selection(), (first + 1, first + 1));
+        assert_eq!(f.text_input().unwrap().rect.y, PAD);
+    }
+}
+
+#[test]
 fn queued_wheel_steps_move_the_hit_target_before_the_edit_reveals_its_caret() {
     for n in [8, 4096] {
         let text = "a\n".repeat(n);

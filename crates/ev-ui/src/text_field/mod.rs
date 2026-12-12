@@ -40,6 +40,11 @@
 //! requests another frame if needed. Input always targets the last drawn
 //! lines. The height grows between `min_lines` and `max_lines`.
 //!
+//! in a scrolled plain draft, an edit above the viewport keeps the
+//! first visible byte in place for later hits in that frame. inserting
+//! at that byte starts on the same row. replacing the entire draft
+//! discards the old position.
+//!
 //! on restore, a large plain draft uses its hard lines as the initial
 //! height estimate when those lines already fill the capped field.
 //! the viewport, selection and any input targets are measured before
@@ -1629,7 +1634,7 @@ impl TextFieldState {
             self.revision,
             mask,
             self.affinity,
-            self.scroll,
+            &mut self.scroll,
         );
         if self.layout.pending() {
             self.work += self.layout.prepare(
