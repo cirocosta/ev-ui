@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
-use ev_draw::atlas::{Atlas, AtlasUpdates, Bitmap, GlyphKey};
+use ev_draw::atlas::{Atlas, AtlasUpdates, Bitmap, GlyphKey, GlyphMiss, PendingGlyph};
 use ev_draw::text::FontId;
 
 fn key(glyph: u32) -> GlyphKey {
@@ -198,4 +198,105 @@ fn masks_and_colors_use_separate_pages() {
     }));
     assert_eq!((mask.kind, color.kind), (0, 1));
     assert_ne!(mask.page, color.page);
+}
+
+fn pending(atlas: &Atlas) -> PendingGlyph {
+    let mut budget = 1;
+    let Err(GlyphMiss::Pending(receipt)) =
+        atlas.try_glyph_entry(key(1), &mut budget, &mut |_| panic!("duplicate producer"))
+    else {
+        panic!("the producer is still running");
+    };
+    assert_eq!(budget, 1);
+    receipt
+}
+
+#[test]
+fn foreground_charges_cold_glyphs_once_and_empty_ink_is_ready() {
+    let atlas = Atlas::default();
+    let mut budget = 1;
+    let Ok(first) = atlas.try_glyph_entry(key(1), &mut budget, &mut |_| {}) else {
+        panic!("one cold lookup allowed");
+    };
+    assert_eq!(budget, 0);
+    assert_eq!(first.1.w, 0);
+    let again = atlas.try_glyph_entry(key(1), &mut budget, &mut |_| panic!());
+    assert_eq!(again.ok(), Some(first));
+    assert!(matches!(
+        atlas.try_glyph_entry(key(2), &mut budget, &mut |_| panic!()),
+        Err(GlyphMiss::Absent)
+    ));
+    assert_eq!(atlas.stats().slots, 1);
+}
+
+#[test]
+fn publication_before_or_after_registration_wakes_without_holding_locks() {
+    let atlas = Atlas::default();
+    let count = Arc::new(AtomicUsize::new(0));
+    let wake: Arc<dyn Fn() + Send + Sync> = {
+        let (atlas, count) = (atlas.clone(), count.clone());
+        Arc::new(move || {
+            assert!(atlas.glyph_if_ready(key(1)).is_some());
+            atlas.glyph(key(2), &mut filled(1, 1, 2));
+            count.fetch_add(1, Ordering::Relaxed);
+        })
+    };
+    let mut late = None;
+    atlas.glyph(key(1), &mut |bitmap| {
+        for _ in 0..10 {
+            pending(&atlas).wake_when_ready(&wake);
+        }
+        let canceled: Arc<dyn Fn() + Send + Sync> = Arc::new(|| panic!("canceled"));
+        pending(&atlas).wake_when_ready(&canceled);
+        late = Some(pending(&atlas));
+        filled(1, 1, 1)(bitmap);
+    });
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+    late.unwrap().wake_when_ready(&wake);
+    assert_eq!(count.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn a_failed_producer_releases_waiters_and_leaves_no_pending_key() {
+    let atlas = Atlas::default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || tx.send(()).unwrap());
+    let failed = {
+        let atlas = atlas.clone();
+        std::thread::spawn(move || {
+            atlas.glyph(key(1), &mut |_| {
+                pending(&atlas).wake_when_ready(&wake);
+                panic!("aborted");
+            })
+        })
+    };
+    assert!(failed.join().is_err());
+    assert!(rx.try_recv().is_ok());
+    assert!(
+        atlas
+            .try_glyph_entry(key(1), &mut 1, &mut filled(2, 2, 1))
+            .is_ok()
+    );
+}
+
+#[test]
+fn a_reset_wakes_waiters_and_late_work_cannot_evict_the_new_epoch() {
+    let atlas = Atlas::with_page_limit(8, 1);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || tx.send(()).unwrap());
+    let mut current = None;
+    let late = atlas.glyph(key(1), &mut |bitmap| {
+        pending(&atlas).wake_when_ready(&wake);
+        for _ in 0..2 {
+            atlas.image(8, 8, &[0; 8 * 8 * 4]);
+        }
+        assert_eq!(atlas.epoch(), 1);
+        assert!(rx.try_recv().is_ok());
+        current = Some(atlas.glyph(key(1), &mut filled(8, 8, 2)));
+        filled(8, 8, 1)(bitmap);
+    });
+    assert_eq!(atlas.epoch(), 1);
+    assert_eq!(atlas.entry(late).w, 0);
+    assert_eq!(atlas.entry(current.unwrap()).w, 8);
+    assert!(rx.try_recv().is_err());
 }

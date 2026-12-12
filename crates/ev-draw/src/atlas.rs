@@ -68,30 +68,31 @@
 //!   keeps their buffers for the next batch, so steady frames allocate
 //!   nothing.
 //!
-//! Locking, so that nothing waits behind a rasterization:
+//! locking and publication
 //!
 //! - the key map is split in 16 shards, each a read-mostly lock padded to
 //!   128 bytes so that shards never share a cache line. A hit takes
 //!   one shard's read lock for a lookup and nothing else.
 //! - a miss inserts an empty once-cell under the shard's write lock, drops
-//!   the lock, and rasterizes inside the cell. Threads that ask for the same
-//!   key meanwhile wait on that cell (they need its result, and hold no
-//!   lock); threads that ask for other keys, and `take_updates`, never see
-//!   it, so one rasterization happens per key.
+//!   the lock, and rasterizes once. workers can wait on the cell. foreground
+//!   callers use [`Atlas::try_glyph_entry`] to get a receipt instead.
 //! - packing and copying into the open batch happen under one `core` mutex,
 //!   after the rasterizer has finished. That section stages one bitmap and
 //!   may widen an existing run. A renderer's own section is a handful of
 //!   pointer moves.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
 
 use crate::text::FontId;
+
+mod glyph;
+pub use glyph::{GlyphMiss, PendingGlyph};
 
 /// The default page edge, in pixels.
 pub const DEFAULT_PAGE_SIZE: u16 = 2048;
@@ -332,7 +333,7 @@ pub enum ReadyGlyph {
 /// Apple silicon) so that threads hitting different shards do not
 /// contend on a shared line.
 #[repr(align(128))]
-struct Shard(RwLock<FxHashMap<GlyphKey, Arc<OnceLock<Resolved>>>>);
+struct Shard(RwLock<FxHashMap<GlyphKey, Arc<glyph::Cell>>>);
 
 struct Shelf {
     y: u32,
@@ -369,6 +370,7 @@ struct Inner {
     /// dropped.
     epoch: AtomicU64,
     shards: [Shard; SHARDS],
+    waiting: Mutex<Vec<glyph::Interest>>,
     core: Mutex<Core>,
     pool: Mutex<Vec<Bitmap>>,
     /// Batches a renderer finished with, for the next ones. Never held
@@ -432,6 +434,7 @@ impl Atlas {
                 max_pages,
                 epoch: AtomicU64::new(0),
                 shards: std::array::from_fn(|_| Shard(RwLock::new(FxHashMap::default()))),
+                waiting: Mutex::new(Vec::new()),
                 core: Mutex::new(Core::default()),
                 pool: Mutex::new(Vec::new()),
                 spent: Mutex::new(Vec::new()),
@@ -461,8 +464,7 @@ impl Atlas {
     /// Absent and in-flight slots return None without starting or waiting on
     /// rasterization.
     pub fn glyph_if_ready(&self, key: GlyphKey) -> Option<ReadyGlyph> {
-        let shard = self.inner.shards[shard_of(&key)].0.read();
-        let resolved = shard.get(&key)?.get()?;
+        let resolved = self.resolved(key)?;
         Some(if resolved.unplaceable {
             ReadyGlyph::Unplaceable
         } else {
@@ -471,36 +473,11 @@ impl Atlas {
     }
 
     /// The slot for `key`. On a miss `rasterize` runs once, outside every
-    /// lock, on the thread that got there first.
+    /// lock, on the thread that got there first. a reset that invalidates
+    /// the claim during rasterization yields a stale slot with no pixels.
+    #[inline]
     pub fn glyph(&self, key: GlyphKey, rasterize: &mut dyn FnMut(&mut Bitmap)) -> GlyphSlot {
         self.glyph_entry(key, rasterize).0
-    }
-
-    /// Like [`Atlas::glyph`], and also returns the slot's entry from the
-    /// same lookup, so a chunk builder pays one shard lock per glyph and
-    /// not a second one on the slot table.
-    pub fn glyph_entry(
-        &self,
-        key: GlyphKey,
-        rasterize: &mut dyn FnMut(&mut Bitmap),
-    ) -> (GlyphSlot, SlotEntry) {
-        let shard = &self.inner.shards[shard_of(&key)];
-        let pending = {
-            let map = shard.0.read();
-            match map.get(&key) {
-                Some(cell) => match cell.get() {
-                    Some(r) => return (r.slot, r.entry),
-                    None => Some(Arc::clone(cell)),
-                },
-                None => None,
-            }
-        };
-        let cell = pending.unwrap_or_else(|| {
-            let mut map = shard.0.write();
-            Arc::clone(map.entry(key).or_default())
-        });
-        let r = cell.get_or_init(|| self.inner.produce(rasterize));
-        (r.slot, r.entry)
     }
 
     /// Packs an RGBA8 image (an icon) and returns its slot. A buffer shorter
@@ -510,6 +487,7 @@ impl Atlas {
         let complete = rgba.len() >= usize::from(width) * usize::from(height) * 4;
         debug_assert!(complete, "image buffer is shorter than its size");
         let mut core = self.inner.core.lock();
+        let epoch = core.epoch;
         let entry = if complete {
             let bitmap = Placed {
                 kind: COLOR,
@@ -528,6 +506,10 @@ impl Atlas {
         };
         let slot = core.push_entry(entry);
         self.inner.seal_if_full(&mut core);
+        if epoch != core.epoch {
+            drop(core);
+            self.notify_glyphs();
+        }
         slot
     }
 
@@ -716,7 +698,11 @@ struct Placed<'a> {
 
 impl Inner {
     /// Rasterizes into a pooled buffer, then packs it.
-    fn produce(&self, rasterize: &mut dyn FnMut(&mut Bitmap)) -> Resolved {
+    fn produce(
+        &self,
+        producer: &glyph::Producer,
+        rasterize: &mut dyn FnMut(&mut Bitmap),
+    ) -> Resolved {
         let mut bitmap = self.pool.lock().pop().unwrap_or_default();
         bitmap.reset();
         rasterize(&mut bitmap);
@@ -724,6 +710,16 @@ impl Inner {
         debug_assert!(bitmap.is_complete(), "rasterizer left too few pixels");
         let kind = if bitmap.color { COLOR } else { MASK };
         let mut core = self.core.lock();
+        if !producer.current(core.epoch) {
+            // a late bitmap must not displace a new epoch's pixels.
+            drop(core);
+            self.pool.lock().push(bitmap);
+            return Resolved {
+                slot: EXHAUSTED,
+                entry: SlotEntry::default(),
+                unplaceable: true,
+            };
+        }
         let entry = if bitmap.is_complete() {
             self.place(
                 &mut core,
