@@ -133,3 +133,63 @@ fn card_caps_match_one_rounded_fill_at_every_edge_and_join() {
         }
     }
 }
+
+#[test]
+fn late_card_clips_and_offsets_match_one_rounded_fill() {
+    let Some(mut env) = env(128, 64) else { return };
+    let size = Size::new(330.0, 130.0);
+    let card = Instance::quad(
+        Rect::new(4.25, 3.0, 320.25, 110.5),
+        Rgba::hex(0x45a5_defd).into(),
+    )
+    .radius(6.0);
+    let mut builder = ChunkBuilder::new();
+    builder.back(card);
+    let original = builder.finish(size, &env.arena);
+    for (s, width) in [(1.0, 350.0), (2.0, 330.0)] {
+        builder.back(card);
+        let split = builder.finish_at_scale(size, &env.arena, Scale(s));
+        let mut capture = |chunk: &Chunk, clip: [f32; 4]| {
+            env.begin(size.w, size.h, s, Rgba::hex(0x0000_11ff));
+            let slot = env
+                .frame
+                .slot(Slot::new(Point::default(), Rect::default(), 0.85));
+            env.frame.draw(chunk, slot);
+            env.frame.slot_mut(slot).offset = [0.25, 1.7];
+            if clip[2] > 0.0 {
+                env.frame.slot_mut(slot).clip = clip;
+            }
+            env.render(&Palette::default())
+        };
+        for (clip, count) in [([0.0; 4], 3), ([0.0, 8.104, width, 129.0], 1)] {
+            let (expected, _) = capture(&original, clip);
+            let (actual, stats) = capture(&split, clip);
+            actual.assert_same(&expected, &format!("scale {s} with late clip {clip:?}"));
+            assert_eq!(stats.instances, count);
+        }
+    }
+}
+
+#[test]
+fn scrolled_cards_keep_the_full_extent_at_large_local_coordinates() {
+    let Some(mut env) = env(128, 64) else { return };
+    let size = Size::new(330.0, 130.0);
+    let mut builder = ChunkBuilder::new();
+    for (y, h) in [(1_048_576.0, 110.0625), (16_777_216.0, 111.0)] {
+        let card = Instance::quad(Rect::new(4.0, y, 320.0, h), RED.into()).radius(6.0);
+        builder.back(card);
+        let original = builder.finish(size, &env.arena);
+        builder.back(card);
+        let prepared = builder.finish_at_scale(size, &env.arena, Scale(1.0));
+        let mut capture = |chunk: &Chunk| {
+            env.begin(size.w, size.h, 1.0, WHITE);
+            let slot = env.slot(0.0, -y);
+            env.frame.draw(chunk, slot);
+            env.render(&Palette::default())
+        };
+        let (expected, _) = capture(&original);
+        let (actual, stats) = capture(&prepared);
+        actual.assert_same(&expected, &format!("scrolled from {y} with height {h}"));
+        assert_eq!(stats.instances, 1);
+    }
+}

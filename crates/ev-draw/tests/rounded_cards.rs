@@ -6,7 +6,7 @@ use ev_draw::arena::{Arena, HeapBlocks};
 use ev_draw::atlas::GlyphSlot;
 use ev_draw::chunk::{ChunkBuilder, Mark, MarkKind, set_trace};
 use ev_draw::color::{Paint, Rgba};
-use ev_draw::frame::{Frame, Slot};
+use ev_draw::frame::{Frame, Slot, SlotId};
 use ev_draw::geom::{Point, Rect, Scale, Size};
 use ev_draw::instance::Instance;
 
@@ -78,6 +78,7 @@ fn other_scales_and_off_grid_clips_select_the_original_background() {
     builder.back(card());
     let chunk = builder.finish_at_scale(SIZE, &arena, Scale(2.0));
     let mut frame = Frame::new();
+    let mut original_signature = None;
     for (scale, clip, count) in [
         (2.0, Rect::default(), 3),
         (1.5, Rect::default(), 1),
@@ -92,8 +93,49 @@ fn other_scales_and_off_grid_clips_select_the_original_background() {
         assert_eq!(range.len, count);
         if count == 1 {
             assert_eq!(heap.read(range), [card()]);
+            let signature = frame.spans_signature();
+            assert_eq!(*original_signature.get_or_insert(signature), signature);
         }
     }
+}
+
+#[test]
+fn final_clips_select_all_matching_spans_across_layers_and_update_the_cache_key() {
+    let arena = Arena::new(Arc::new(HeapBlocks::new()), 32);
+    let mut builder = ChunkBuilder::new();
+    builder.back(card());
+    let chunk = builder.finish_at_scale(SIZE, &arena, Scale(2.0));
+    let mut frame = Frame::new();
+    frame.begin(SIZE, Scale(2.0), Rgba::TRANSPARENT);
+    let slot = frame.slot(Slot::new(Point::default(), Rect::default(), 1.0));
+    frame.draw(&chunk, slot);
+    frame.layer();
+    frame.draw(&chunk, SlotId(1));
+    frame.draw_spans(&chunk, slot);
+    let lengths = |frame: &Frame| {
+        let flat: Vec<_> = frame.layers().flat_map(|l| l.back).copied().collect();
+        assert_eq!(flat, frame.back());
+        flat.iter().map(|span| span.range.len).collect::<Vec<_>>()
+    };
+    let off_grid = Rect::new(0.0, 8.104, 330.0, 129.0);
+    assert_eq!(lengths(&frame), [3, 3, 3]);
+    let other = frame.slot(Slot::new(Point::default(), off_grid, 1.0));
+    assert_eq!(lengths(&frame), [3, 1, 3]);
+    let first = frame.spans_signature();
+    frame.slot_mut(slot).offset = [3.25, 1.5];
+    assert_eq!(lengths(&frame), [3, 1, 3]);
+    assert_eq!(frame.spans_signature(), first);
+    frame.slot_mut(slot).clip = frame.slots()[1].clip;
+    assert_eq!(lengths(&frame), [1, 1, 1]);
+    let clipped = frame.spans_signature();
+    assert_ne!(clipped, first);
+    frame.slot_mut(other).clip = [0.0; 4];
+    assert_eq!(lengths(&frame), [1, 3, 1]);
+    assert_ne!(frame.spans_signature(), clipped);
+    frame.slot_mut(slot).clip = [0.0; 4];
+    frame.slot_mut(other).clip = [0.0, 8.104, 330.0, 129.0];
+    assert_eq!(frame.spans_signature(), first);
+    assert_eq!(lengths(&frame), [3, 1, 3]);
 }
 
 #[test]
@@ -137,6 +179,8 @@ fn only_large_unadorned_rounded_backgrounds_split() {
         Instance::quad(Rect::new(0.0, 0.0, 1200.0, 30.0), paint).radius(6.0),
         Instance::quad(Rect::new(0.0, 0.0, 32.0, 56.0), paint).radius(6.0),
         Instance::quad(Rect::new(0.0, 0.0, 1200.0, 110.17), paint).radius(6.0),
+        Instance::quad(Rect::new(4.0, 1_048_576.0, 320.0, 110.0625), paint).radius(6.0),
+        Instance::quad(Rect::new(4.0, 16_777_216.0, 320.0, 111.0), paint).radius(6.0),
     ];
     for instance in no_split {
         builder.back(instance);

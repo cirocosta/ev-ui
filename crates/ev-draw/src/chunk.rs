@@ -132,17 +132,12 @@ impl Chunk {
         range
     }
 
-    pub(crate) fn back_for(&self, scale: Scale, clip: Option<&[f32; 4]>) -> Range {
-        if self.original_len != 0
-            && (scale != self.split_scale
-                || clip.is_some_and(|c| c[2] > 0.0 && c[3] > 0.0 && !on_grid(*c, scale)))
-        {
-            return Range {
-                len: self.original_len,
-                ..self.back.range()
-            };
-        }
-        self.back()
+    pub(crate) fn original_back(&self) -> Option<(Scale, Range)> {
+        (self.original_len != 0).then(|| {
+            let mut range = self.back.range();
+            range.len = self.original_len;
+            (self.split_scale, range)
+        })
     }
 
     pub fn fore(&self) -> Range {
@@ -235,7 +230,7 @@ impl Chunk {
 
 // off-grid outer edges and clips can round differently when the GPU
 // interpolates over shorter quads. keep the original in that case.
-fn on_grid(rect: [f32; 4], scale: Scale) -> bool {
+pub(crate) fn on_grid(rect: [f32; 4], scale: Scale) -> bool {
     rect.into_iter()
         .all(|v| (v * scale.0 * 16.0).fract() == 0.0)
 }
@@ -254,7 +249,13 @@ fn card_parts(card: Instance, scale: Scale) -> Option<[Instance; 3]> {
     // inward to a whole pixel so even translucent pieces never overlap.
     let s = scale.0;
     let low = y * s;
-    let high = low + height * s;
+    let extent = height * s;
+    // the shader adds the scroll offset before the height. outside
+    // this range f32 can lose sixteenths when we add the height first.
+    if low.abs() + extent >= 1_048_576.0 {
+        return None;
+    }
+    let high = low + extent;
     let cap = 2.0 * radius * s;
     let first = (low + cap).ceil();
     let last = (high - cap).floor();

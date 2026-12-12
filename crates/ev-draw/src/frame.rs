@@ -23,8 +23,10 @@
 //! steady frame allocates nothing. Layers share flat vectors with
 //! per-layer start indexes, not a vector each.
 
+use std::sync::{Mutex, OnceLock, PoisonError};
+
 use crate::arena::Range;
-use crate::chunk::Chunk;
+use crate::chunk::{Chunk, on_grid};
 use crate::color::Rgba;
 use crate::geom::{Point, Rect, Scale, Size};
 use crate::image::ImageDraw;
@@ -111,7 +113,7 @@ impl<'a> Iterator for Layers<'a> {
         });
         self.next += 1;
         Some(Layer {
-            back: &frame.back[start.back as usize..end.back as usize],
+            back: &frame.back()[start.back as usize..end.back as usize],
             images: &frame.images[start.image as usize..end.image as usize],
             mid: &frame.mid[start.mid as usize..end.mid as usize],
             fore: &frame.fore[start.fore as usize..end.fore as usize],
@@ -145,6 +147,32 @@ pub struct Span {
 
 const SEED: u64 = 0x243F_6A88_85A3_08D3;
 
+// a slot can be written after its draws. choose the original ranges from
+// the final clips once, so all readers see the same spans and signature.
+#[derive(Default)]
+struct CardBacks {
+    originals: Vec<(usize, Scale, Range)>,
+    resolved: OnceLock<(Vec<Span>, u64)>,
+    // copy only for a different scale or an off-grid clip, and reuse the buffer.
+    spare: Mutex<Vec<Span>>,
+}
+
+impl CardBacks {
+    fn take_spare(&self) -> Vec<Span> {
+        let mut spare = self.spare.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut *spare)
+    }
+
+    #[inline]
+    fn invalidate(&mut self) {
+        if let Some((spans, _)) = self.resolved.take()
+            && !spans.is_empty()
+        {
+            *self.spare.get_mut().unwrap_or_else(PoisonError::into_inner) = spans;
+        }
+    }
+}
+
 /// What one window draws.
 pub struct Frame {
     size: Size,
@@ -153,6 +181,7 @@ pub struct Frame {
     slots: Vec<Slot>,
     /// Every layer's spans and transients, one after another.
     back: Vec<Span>,
+    cards: CardBacks,
     fore: Vec<Span>,
     mid: Vec<(Instance, SlotId)>,
     over: Vec<(Instance, SlotId)>,
@@ -195,6 +224,8 @@ impl Frame {
         self.clear = src.clear;
         self.slots.clone_from(&src.slots);
         self.back.clone_from(&src.back);
+        self.cards.invalidate();
+        self.cards.originals.clone_from(&src.cards.originals);
         self.fore.clone_from(&src.fore);
         self.mid.clone_from(&src.mid);
         self.over.clone_from(&src.over);
@@ -212,6 +243,7 @@ impl Frame {
             clear: Rgba::TRANSPARENT,
             slots: Vec::new(),
             back: Vec::new(),
+            cards: CardBacks::default(),
             fore: Vec::new(),
             mid: Vec::new(),
             over: Vec::new(),
@@ -232,6 +264,8 @@ impl Frame {
         self.clear = clear;
         self.slots.clear();
         self.back.clear();
+        self.cards.invalidate();
+        self.cards.originals.clear();
         self.fore.clear();
         self.mid.clear();
         self.over.clear();
@@ -250,6 +284,7 @@ impl Frame {
     /// current layer: later `draw`, `mid` and `over` calls go to it. A
     /// layer left empty draws nothing.
     pub fn layer(&mut self) -> LayerId {
+        self.cards.invalidate();
         let start = Start {
             back: len32(self.back.len()),
             image: len32(self.images.len()),
@@ -284,7 +319,9 @@ impl Frame {
     }
 
     /// Adds a slot and returns its id.
+    #[inline]
     pub fn slot(&mut self, slot: Slot) -> SlotId {
+        self.cards.invalidate();
         let id = SlotId(u32::try_from(self.slots.len()).unwrap_or(u32::MAX));
         self.slots.push(slot);
         id
@@ -293,7 +330,9 @@ impl Frame {
     /// A slot to rewrite: the latest scroll offset can be latched just
     /// before the frame is committed. Panics on an id this frame never
     /// returned.
+    #[inline]
     pub fn slot_mut(&mut self, id: SlotId) -> &mut Slot {
+        self.cards.invalidate();
         &mut self.slots[id.0 as usize]
     }
 
@@ -305,8 +344,13 @@ impl Frame {
     }
 
     pub fn draw_spans(&mut self, chunk: &Chunk, slot: SlotId) {
-        let clip = self.slots.get(slot.0 as usize).map(|s| &s.clip);
-        let back = chunk.back_for(self.scale, clip);
+        self.cards.invalidate();
+        if let Some((scale, original)) = chunk.original_back() {
+            self.cards
+                .originals
+                .push((self.back.len(), scale, original));
+        }
+        let back = chunk.back();
         let fore = chunk.fore();
         self.slot_limit = self.slot_limit.max(chunk.atlas_slot_limit());
         #[cfg(all(target_os = "linux", feature = "linux-preview"))]
@@ -378,12 +422,13 @@ impl Frame {
     }
 
     /// A hash of the back and fore span lists and of where the layers
-    /// begin in them (not slot values, not transients). Different
+    /// begin in them. Slot values matter only if a clip changes the
+    /// chosen background range. Transients do not enter the hash. Different
     /// signatures mean different span lists or layers. Equal ones almost
     /// always mean equal ones: a renderer that keeps its index list must
     /// also compare the spans and the layers' span counts themselves.
     pub fn spans_signature(&self) -> u64 {
-        self.signature
+        self.resolved_backs().1
     }
 
     pub fn slots(&self) -> &[Slot] {
@@ -392,7 +437,37 @@ impl Frame {
 
     /// The `back` spans of every layer, bottom layer first.
     pub fn back(&self) -> &[Span] {
-        &self.back
+        self.resolved_backs().0
+    }
+
+    fn resolved_backs(&self) -> (&[Span], u64) {
+        if self.cards.originals.is_empty() {
+            return (&self.back, self.signature);
+        }
+        let (spans, signature) = self.cards.resolved.get_or_init(|| {
+            let mut spans = Vec::new();
+            let mut signature = self.signature;
+            for &(at, scale, original) in &self.cards.originals {
+                let slot = self.back[at].slot;
+                let off_grid = self.slots.get(slot.0 as usize).is_some_and(|slot| {
+                    let c = slot.clip;
+                    c[2] > 0.0 && c[3] > 0.0 && !on_grid(c, self.scale)
+                });
+                if scale != self.scale || off_grid {
+                    if spans.is_empty() {
+                        spans = self.cards.take_spare();
+                        spans.clone_from(&self.back);
+                    }
+                    spans[at].range = original;
+                    signature = mix(signature, at as u64, u64::from(original.len));
+                }
+            }
+            (spans, signature)
+        });
+        (
+            if spans.is_empty() { &self.back } else { spans },
+            *signature,
+        )
     }
 
     /// The `fore` spans of every layer, bottom layer first.
