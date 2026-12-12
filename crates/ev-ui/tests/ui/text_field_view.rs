@@ -150,6 +150,43 @@ fn the_first_resize_frame_keeps_a_short_scrolling_draft_at_its_caret() {
 }
 
 #[test]
+fn a_width_change_preserves_a_partly_visible_caret_row() {
+    for len in [1000, 70_000] {
+        let mut f = field(&"x".repeat(len), 192, 192);
+        assert_eq!(f.state.borrow().scroll_offset(), LINE);
+        f.send(scroll(50.0, 20.0, 0.0, 11.0));
+        assert_eq!(f.state.borrow().scroll_offset(), 3.0);
+        // both widths fit 48 glyphs. the last three pixels of the
+        // viewport show the start of the caret row.
+        for width in [301.0, 300.0] {
+            f.send(resized(width, 400.0, 1.0));
+            assert_eq!(f.state.borrow().scroll_offset(), 3.0);
+        }
+    }
+}
+
+#[test]
+fn a_shorter_page_keeps_the_caret_in_view_until_the_resize_reverses() {
+    let state = Rc::new(RefCell::new(TextFieldState::new()));
+    state.borrow_mut().set_text(&"x".repeat(1000));
+    state.borrow_mut().select(192, 192);
+    let draft = state.clone();
+    let mut rig = Rig::new(300.0, 400.0, 1.0, move |ui| {
+        let mut style = style();
+        style.max_lines = if ui.input().size.w > 300.0 { 2 } else { 4 };
+        ui.text_field(FIELD, &mut draft.borrow_mut(), "", &style);
+    });
+    rig.send(scroll(50.0, 20.0, 0.0, 11.0));
+    rig.settle();
+    assert_eq!(state.borrow().scroll_offset(), 3.0);
+    for (width, offset) in [(301.0, 3.0 * LINE), (300.0, 3.0)] {
+        rig.send(resized(width, 400.0, 1.0));
+        rig.settle();
+        assert_eq!(state.borrow().scroll_offset(), offset);
+    }
+}
+
+#[test]
 fn the_first_resize_frame_wraps_newly_visible_rows_when_a_field_grows() {
     let paragraph = "abcdefghijklmnopqrstuvwxyz0123456789\n";
     let mut state = TextFieldState::new();

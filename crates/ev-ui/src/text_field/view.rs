@@ -144,13 +144,18 @@ struct ResizeAnchor {
     at: usize,
     side: Affinity,
     screen_y: f32,
+    original_page: f32,
 }
 
 impl ResizeAnchor {
-    // shrinking the page can hide the old caret row. preserve its
-    // original offset for a reversal, but keep this placement in view.
+    // only a shorter page needs to pull the caret row into view.
+    // preserve a partly visible row at the original height.
     fn y(self, page: f32, line: f32) -> f32 {
-        self.screen_y.min((page - line).max(0.0))
+        if page < self.original_page {
+            self.screen_y.min((page - line).max(0.0))
+        } else {
+            self.screen_y
+        }
     }
 }
 
@@ -599,7 +604,12 @@ impl Layout {
             if reveal {
                 screen_y = screen_y.clamp(0.0, (page - height).max(0.0));
             }
-            ResizeAnchor { at, side, screen_y }
+            ResizeAnchor {
+                at,
+                side,
+                screen_y,
+                original_page: previous_page,
+            }
         });
         self.anchor = Some(anchor);
         // even a short draft can scroll. save the old line's position
