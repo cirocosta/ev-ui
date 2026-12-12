@@ -116,6 +116,56 @@ mod metal {
     use super::*;
 
     #[test]
+    fn captures_keep_the_original_pixels_and_a_stale_replay_never_commits() {
+        use ev_draw::metal::{Present, Target};
+        use support::{GREEN, RED, WHITE};
+
+        for drop_before_screen in [true, false] {
+            let Some(mut env) = support::env(1, 64) else {
+                return;
+            };
+            let palette = Palette::default();
+            let rect = Rect::new(0.0, 0.0, 8.0, 8.0);
+            let mut original = Some(env.quads(&[(rect, RED)]));
+            env.begin(8.0, 8.0, 1.0, WHITE);
+            let slot = env.slot(0.0, 0.0);
+            env.frame.draw(original.as_ref().unwrap(), slot);
+            let range = env.frame.back()[0].range;
+            if drop_before_screen {
+                drop(original.take());
+            }
+            assert_eq!(env.render(&palette).0.at(2, 2), RED);
+            drop(original);
+            for _ in 0..2 {
+                assert_eq!(env.render(&palette).0.at(2, 2), RED);
+            }
+            let pressure = env.quads(&[(rect, GREEN)]);
+            assert_ne!(pressure.back_ranges().next(), Some(range));
+            assert_eq!(env.render(&palette).0.at(2, 2), RED);
+
+            let stale = std::mem::take(&mut env.frame);
+            env.begin(8.0, 8.0, 1.0, WHITE);
+            let mut target = env.target(8, 8);
+            env.render_into(&mut target, &palette);
+            env.wait();
+            let replacement = env.quads(&[(rect, GREEN)]);
+            assert_eq!(replacement.back_ranges().next(), Some(range));
+            env.renderer.render_to(
+                &stale,
+                &palette,
+                Target::Offscreen(&mut target),
+                Present::Now,
+            );
+            assert!(env.renderer.take_error().is_some());
+            assert_eq!(env.renderer.submitted_serial(), env.frames);
+            assert_eq!(env.read(&mut target).at(2, 2), WHITE);
+            let slot = env.slot(0.0, 0.0);
+            env.frame.draw(&replacement, slot);
+            assert_eq!(env.render(&palette).0.at(2, 2), GREEN);
+        }
+    }
+
+    #[test]
     fn a_scene_swap_capture_and_discard_share_one_batch() {
         const COUNT: usize = 100_000;
         let Some(mut env) = support::env(ev_draw::arena::DEFAULT_BLOCK_CAPACITY, 64) else {
