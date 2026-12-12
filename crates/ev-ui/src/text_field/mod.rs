@@ -88,7 +88,7 @@ use ev_host::{
 
 use crate::core::Spec;
 use crate::id::Id;
-use crate::input::{KeyPress, Response};
+use crate::input::{ImeBinding, KeyPress, Response};
 use crate::node::{Label, NONE, flag};
 use crate::style::{Direction, Edges, Role, Sizing, Style};
 use crate::theme::{Theme, slot};
@@ -96,7 +96,7 @@ use crate::ui::Ui;
 
 use buffer::Buffer;
 use edit::History;
-pub(crate) use ime::reject_stale_ranges;
+pub(crate) use ime::{ime_binding, reject_stale_ranges};
 pub(crate) use view::FieldOverlay;
 use view::{Layout, Mask};
 
@@ -855,10 +855,8 @@ impl Ui<'_> {
         // a state swapped out while focused never saw its blur. keep
         // its text as typed, but never publish its mark over a different
         // native composition, even on a frame without input.
-        if !owns_snapshot
-            && state.composition.is_some()
-            && (state.published.is_some() || generation.is_some())
-        {
+        let lost_owner = !owns_snapshot && (state.published.is_some() || generation.is_some());
+        if state.composition.is_some() && (lost_owner || self.core.text_input_end == Some(full)) {
             state.end_composition(now);
             ended_composition = true;
         }
@@ -872,7 +870,7 @@ impl Ui<'_> {
             let keyboard = mine && (focused || e.forwarded);
             // a rewritten or swapped state cannot inherit an old mark.
             // its terminal commit must not fall through to plain typing.
-            if keyboard && e.ime_bound && !owns_snapshot {
+            if keyboard && e.ime.is_some() && !owns_snapshot {
                 ended_composition = true;
                 e.consume();
                 continue;
@@ -882,7 +880,8 @@ impl Ui<'_> {
             if keyboard
                 && let Event::Text(t, _) = &e.event
                 && ime::named_range(t).is_none()
-                && (rejected_mark || (e.ime_bound && state.buf.comp.is_none()))
+                && (rejected_mark
+                    || (e.ime == Some(ImeBinding::Continuation) && state.buf.comp.is_none()))
             {
                 rejected_mark = matches!(t, TextEvent::Compose { text, .. } if !text.is_empty());
                 ended_composition = true;

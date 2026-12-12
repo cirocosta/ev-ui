@@ -27,6 +27,13 @@ pub struct KeyPress {
     pub repeat: bool,
 }
 
+/// a field-owned edit can start at the selection or require a live mark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImeBinding {
+    First,
+    Continuation,
+}
+
 /// One event of the frame, in arrival order. A widget that uses it calls
 /// [`UiEvent::consume`]; what is still unconsumed after the build goes to
 /// `App::event`. Of the pointer events, every button down and up is
@@ -52,8 +59,7 @@ pub struct UiEvent {
     pub(crate) selection_scene: Option<std::num::NonZeroU64>,
     // an earlier key or text commit for a field that can have lost focus by frame time
     pub(crate) forwarded: bool,
-    // a named replacement or continuation of a mark in the published field
-    pub(crate) ime_bound: bool,
+    pub(crate) ime: Option<ImeBinding>,
     consumed: Cell<bool>,
 }
 
@@ -84,7 +90,7 @@ impl UiEvent {
             pointer_epoch: 0,
             selection_scene: None,
             forwarded: false,
-            ime_bound: false,
+            ime: None,
             consumed: Cell::new(consumed),
         }
     }

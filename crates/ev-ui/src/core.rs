@@ -141,6 +141,9 @@ pub(crate) struct Core {
     /// the field description that owns all ranges queued since the last
     /// frame. the driver drains the queue before accepting more input.
     pub text_snapshot: Option<(Id, TextSnapshot)>,
+    /// when the queue lost field input, whether the evicted prefix left
+    /// a mark awaiting its terminal callback.
+    pub evicted_mark: Option<bool>,
     /// A screen reader snapshot the application published this frame, to
     /// replace the host's (`Some(None)` clears it); `None` leaves it.
     #[allow(
@@ -210,6 +213,7 @@ impl Core {
             cursor: None,
             text_input: None,
             text_snapshot: None,
+            evicted_mark: None,
             semantics: None,
             text_input_keep: None,
             text_input_end: None,
@@ -252,12 +256,14 @@ impl Core {
         self.cursor = None;
         self.text_input = None;
         self.text_input_keep = None;
+        let evicted = self.evicted_mark.take();
         self.text_input_end = self.text_snapshot.and_then(|(owner, snapshot)| {
             crate::text_field::reject_stale_ranges(
                 &mut self.events,
                 owner,
                 self.inter.focus,
                 snapshot.mark.is_some(),
+                evicted,
             )
             .then_some(owner)
         });

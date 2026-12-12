@@ -36,7 +36,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use super::edit::{Edit, Kind};
 use super::{Cx, Id, Published, TextFieldState};
 use crate::core::TextSnapshot;
-use crate::input::UiEvent;
+use crate::input::{ImeBinding, UiEvent};
 
 /// Texts up to this size are described whole.
 const WHOLE: usize = 4096;
@@ -93,7 +93,23 @@ pub(super) fn named_range(event: &TextEvent) -> Option<(usize, usize)> {
     }
 }
 
-/// a named mark owns the following implicit updates and commit or cancel.
+/// classify an edit and say whether it leaves a mark open. an implicit
+/// start for a custom input target still belongs to the application.
+pub(crate) fn ime_binding(event: &UiEvent, owner: Id, marked: bool) -> Option<(ImeBinding, bool)> {
+    let Event::Text(text, _) = &event.event else {
+        return None;
+    };
+    let open = matches!(text, TextEvent::Compose { text, .. } if !text.is_empty());
+    if named_range(text).is_some() || (!marked && open && event.target == Some(owner)) {
+        Some((ImeBinding::First, open))
+    } else if marked {
+        Some((ImeBinding::Continuation, open))
+    } else {
+        None
+    }
+}
+
+/// a mark owns the following implicit updates and commit or cancel.
 /// check the entire queue before any field sees it. focus can change
 /// between callbacks, and the new owner may be built before the old one.
 pub(crate) fn reject_stale_ranges(
@@ -101,16 +117,17 @@ pub(crate) fn reject_stale_ranges(
     owner: Id,
     focus: Option<Id>,
     marked: bool,
+    evicted: Option<bool>,
 ) -> bool {
-    let mut start = marked.then_some(0);
-    let mut rejecting = false;
-    let mut rejected = false;
+    let mut start = evicted.unwrap_or(marked).then_some(0);
+    let mut rejecting = evicted == Some(true);
+    let mut rejected = evicted.is_some();
     for i in 0..events.len() {
         let event = &events[i];
-        let Event::Text(text, _) = &event.event else {
+        let Some((binding, open)) = ime_binding(event, owner, start.is_some()) else {
             continue;
         };
-        if named_range(text).is_some() {
+        if binding == ImeBinding::First {
             start = Some(i);
             rejecting = false;
         }
@@ -127,12 +144,12 @@ pub(crate) fn reject_stale_ranges(
             event.consume();
             rejected = true;
         }
-        if !matches!(text, TextEvent::Compose { text, .. } if !text.is_empty()) {
+        if !open {
             start = None;
         }
         // later application routing must distinguish a terminal commit
         // from ordinary typing, even if the owner is no longer built.
-        events[i].ime_bound = true;
+        events[i].ime = Some(binding);
     }
     rejected
 }

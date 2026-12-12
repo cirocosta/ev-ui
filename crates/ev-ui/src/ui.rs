@@ -829,7 +829,7 @@ impl Ui<'_> {
         for event in events.take(count) {
             if event.target == Some(from)
                 && !event.consumed()
-                && !event.ime_bound
+                && event.ime.is_none()
                 && matches!(
                     event.event,
                     Event::Key(_) | Event::Text(ev_host::TextEvent::Commit(_), _)
@@ -844,7 +844,7 @@ impl Ui<'_> {
                 // the mark still belongs to the old owner. its queued
                 // updates cannot follow a focus change made during build.
                 for event in &self.core.events {
-                    if event.ime_bound && event.target == Some(from) {
+                    if event.ime.is_some() && event.target == Some(from) {
                         event.consume();
                     }
                 }

@@ -762,9 +762,18 @@ impl<A: App, P: Presenter> Driver<A, P> {
         let events = &mut self.core.events;
         let order = next_event_order(events);
         if events.len() >= EVENT_LIMIT {
-            let oldest = events.remove(0).order;
+            let oldest = events.remove(0);
+            if let Some((owner, snapshot)) = self.core.text_snapshot {
+                let marked = self.core.evicted_mark.unwrap_or(snapshot.mark.is_some());
+                if let Some((_, open)) = crate::text_field::ime_binding(&oldest, owner, marked) {
+                    self.core.evicted_mark = Some(open);
+                }
+            }
             let pastes = &mut self.core.clipboard.pastes;
-            if pastes.first().is_some_and(|(sample, _)| *sample == oldest) {
+            if pastes
+                .first()
+                .is_some_and(|(sample, _)| *sample == oldest.order)
+            {
                 pastes.remove(0);
             }
         }
