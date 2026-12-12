@@ -43,7 +43,9 @@ pub enum SemanticAction {
 /// One element of a [`Semantics`] snapshot.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SemanticNode {
-    /// Stable for the life of what it names; see the module docs.
+    /// unique within the window and stable for the life of what it names.
+    /// removal, clearing the snapshot or changing role ends that lifetime.
+    /// retained actions cannot be redirected by reusing a removed key.
     pub key: u64,
     pub role: SemanticRole,
     /// The index of the parent in [`Semantics::nodes`]; `None` for an
@@ -60,8 +62,8 @@ pub struct SemanticNode {
     pub actions: Vec<SemanticAction>,
     /// The keyboard is on it.
     pub focused: bool,
-    /// It takes its actions now; a disabled one is shown and read, and
-    /// pressing it does nothing.
+    /// a disabled node remains readable but accepts no actions, including
+    /// focus and named operations.
     pub enabled: bool,
 }
 
