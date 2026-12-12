@@ -1,5 +1,8 @@
 //! open a static window while another animates. measure the caller's
 //! entire open and the first window's real presentation intervals.
+//!
+//! the handler queues the request until it dispatches the animated
+//! window's next clock frame. use `--direct` for a timer-driven open.
 
 #[cfg(any(target_os = "macos", test))]
 mod cadence {
@@ -107,6 +110,12 @@ mod native {
             if self.animate {
                 self.phase = self.phase.wrapping_add(1);
                 ui.request_frame();
+            } else {
+                // an unhandled appearance event would request a second
+                // draw and could mask a dropped first submission.
+                for event in ui.events() {
+                    event.consume();
+                }
             }
             let fill = Rgba::new(40, 80, 95 + self.phase.abs_diff(128), 255);
             ui.container(Id::new("panel"), &Style::column().grow().fill(fill), |_| {});
@@ -119,13 +128,9 @@ mod native {
         let mut probe = Probe::default();
         for arg in std::env::args().skip(1) {
             match arg.as_str() {
-                "--after-frame" => probe.after_frame = true,
+                "--direct" => probe.direct = true,
                 "--serials" => probe.serials = true,
-                _ => {
-                    return Err(format!(
-                        "unknown option {arg}, use --after-frame or --serials"
-                    ));
-                }
+                _ => return Err(format!("unknown option {arg}, use --direct or --serials")),
             }
         }
         let result = Rc::clone(&probe.result);
@@ -198,7 +203,7 @@ mod native {
     struct Probe {
         result: Rc<Cell<Option<Outcome>>>,
         windows: Vec<Tracked>,
-        after_frame: bool,
+        direct: bool,
         serials: bool,
         refresh: Duration,
         requested: Option<Time>,
@@ -294,7 +299,7 @@ mod native {
                 } else if !matches_refresh(interval, self.refresh) {
                     return self.finish(host, Err("primary refresh rate changed".into()));
                 } else {
-                    open = self.windows.len() == 1 && self.after_frame;
+                    open = self.windows.len() == 1 && !self.direct;
                 }
             }
             if let Some(window) = self.windows.iter_mut().find(|w| w.id == id) {
@@ -318,10 +323,11 @@ mod native {
             match command {
                 Command::Timer(OPEN) => {
                     self.requested = Some(host.now());
-                    if self.after_frame {
-                        host.set_timer(host.now() + Duration::from_secs(1), TIMEOUT);
-                    } else {
+                    if self.direct {
                         self.open(host);
+                    } else {
+                        // an occluded window can stop receiving frames.
+                        host.set_timer(host.now() + Duration::from_secs(1), TIMEOUT);
                     }
                 }
                 Command::Timer(TIMEOUT) => {

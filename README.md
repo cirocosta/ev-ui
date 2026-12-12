@@ -136,17 +136,23 @@ on an idle display and run
 cargo run --locked --release -p ev-ui --example window_open
 ```
 
-The timer opens the second window immediately. Repeat with
-`-- --after-frame` to let the animated window finish its next frame
-first. The example reports the wait, both `WindowConfig::open` calls
-and the time from the request to the second window's first confirmed
+The [handler](crates/ev-ui/examples/window_open.rs) waits for the
+animated window's next clock frame, forwards it to its driver, then
+opens the static window. This leaves more time for synchronous work
+before the next refresh. The probe stops if the frame takes over a
+second to arrive. Compare with `-- --direct` to open inside the timer
+callback. Use the direct path in apps with an idle or hidden window.
+
+The example reports the wait, both `WindowConfig::open` calls and the
+time from the request to the second window's first confirmed
 presentation. Use `-- --serials` to see each submitted frame's
 presentation time, explicit drop or missing report.
 
-The example checks the animated window's presentation gaps from the
-request through eight refreshes after the call returns. It fails if the
-second call takes a refresh or more, a gap exceeds 1.5 refreshes, or
-either window lacks presentation evidence.
+Use a fixed refresh rate. The probe requires eight steady presentation
+intervals before the request and checks the animated window's gaps from
+the request through eight refreshes after the call returns. It fails if
+the second call takes a refresh or more, a gap exceeds 1.5 refreshes,
+or either window lacks presentation evidence.
 
 For a local change across repositories, use Cargo's
 [patch configuration](https://doc.rust-lang.org/cargo/reference/overriding-dependencies.html#the-patch-section)
