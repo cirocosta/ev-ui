@@ -74,15 +74,11 @@ impl Results {
         }
     }
 
-    /// stop delivery before cancellation. hand completions already in
-    /// the queue to a worker with the surface's last batch of chunks.
-    pub fn close(&self, spent: &mut Vec<HeldBox>) {
+    /// stop delivery before cancellation and take the unabsorbed results.
+    pub fn close(&self) -> Vec<Done> {
         self.closed.store(true, Ordering::Release);
-        let pending = {
-            let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-            std::mem::take(&mut *q)
-        };
-        spent.extend(pending.into_iter().map(|done| done.held));
+        let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut *q)
     }
 
     /// Moves the results into `into` (which must be empty), without a lock

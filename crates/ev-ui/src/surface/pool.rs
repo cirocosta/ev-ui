@@ -36,8 +36,7 @@ use ev_draw::atlas::Atlas;
 use ev_draw::chunk::ChunkBuilder;
 use ev_draw::text::Shaper;
 
-use super::index::HeightIndex;
-use super::state::{Entry as RowEntry, HeldBox, Shown};
+use super::state::{HeldBox, Retired};
 
 /// What a job runs with: the worker's builder and the shared text and
 /// drawing state.
@@ -141,9 +140,8 @@ struct Queue {
     shutdown: bool,
     /// Chunks the UI thread is done with: workers free them.
     grave: Vec<HeldBox>,
-    // one closed surface can wait for an idle worker. its presented rows
-    // may own the last references to chunks that also live in the index.
-    retired: Option<(HeightIndex<RowEntry>, Vec<Shown>)>,
+    // one closed surface can wait for an idle worker
+    retired: Option<Retired>,
 }
 
 impl Queue {
@@ -379,15 +377,15 @@ impl Shared {
         }
     }
 
-    // move the entire index without walking it. if the slot is busy,
-    // ownership stays with the surface, which drops it outside the lock.
-    pub fn retire_index(&self, index: &mut HeightIndex<RowEntry>, shown: &mut Vec<Shown>) {
+    // if the slot is busy, the caller drops the chunks after unlocking
+    pub fn retire(&self, closed: Retired) {
         let mut q = self.ui_locked();
-        if q.retired.is_none() {
-            q.retired = Some((std::mem::take(index), std::mem::take(shown)));
-            drop(q);
-            self.wake_workers.notify_one();
+        if q.retired.is_some() {
+            return;
         }
+        q.retired = Some(closed);
+        drop(q);
+        self.wake_workers.notify_one();
     }
 
     fn run(&self, target: &dyn Target, token: u32, builder: &mut ChunkBuilder) {
@@ -510,9 +508,9 @@ impl Drop for WorkerSlots {
 /// surface cancels its queued jobs and discards late results without waking
 /// the UI. A wake already in progress can finish.
 ///
-/// A threaded pool can hold one closed surface's retained index for an
-/// idle worker to free. If that slot is occupied, the closing surface
-/// frees its own index. Inline pools always release it on the caller.
+/// A threaded pool can hold one closed surface's retained index and
+/// pending chunks for an idle worker to free. If that slot is occupied,
+/// the caller releases them. Inline pools always release them on the caller.
 ///
 /// Dropping the last owner signals shutdown without joining workers or
 /// queuing the pool for cleanup. Each worker can finish one in-flight job,

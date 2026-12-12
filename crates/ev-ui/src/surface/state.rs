@@ -597,21 +597,29 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     }
 }
 
+// keep the closing surface's chunks together, including rows removed
+// since the last layout and results that never reached the index.
+pub(super) type Retired = (HeightIndex<Entry>, Vec<Shown>, Vec<HeldBox>, Vec<Done>);
+
 impl<L: RowList, P: Prepare<Row = L::Row>> Drop for Surface<L, P> {
     /// Jobs that wait for a surface that is gone are not worth running.
     fn drop(&mut self) {
-        self.exchange.results.close(&mut self.batch.spent);
-        if !self.pool.threaded {
-            // an idle inline pool may never run again
-            self.batch.spent.clear();
-        }
+        let pending = self.exchange.results.close();
+        let spent = std::mem::take(&mut self.batch.spent);
         self.batch
             .cancels
             .extend(self.outstanding.values().map(|out| out.handle));
         self.batch.jobs.clear();
         self.pool.apply(&mut self.batch);
-        if self.pool.threaded && self.stats.chunks_retained != 0 {
-            self.pool.retire_index(&mut self.index, &mut self.shown);
+        if self.pool.threaded
+            && (self.stats.chunks_retained != 0 || !spent.is_empty() || !pending.is_empty())
+        {
+            self.pool.retire((
+                std::mem::take(&mut self.index),
+                std::mem::take(&mut self.shown),
+                spent,
+                pending,
+            ));
         }
     }
 }
