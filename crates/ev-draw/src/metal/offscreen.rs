@@ -152,7 +152,160 @@ impl MetalRenderer {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use objc2_metal::MTLCommandQueue;
+
     use super::*;
+    use crate::arena::{Arena, HeapBlocks};
+    use crate::atlas::Atlas;
+    use crate::chunk::ChunkBuilder;
+    use crate::color::{Palette, Rgba};
+    use crate::frame::{Frame, Slot};
+    use crate::geom::{Point, Rect, Scale, Size};
+    use crate::instance::Instance;
+    use crate::metal::{MetalBlocks, Present, Target};
+    use crate::render::NullRenderer;
+
+    #[test]
+    fn a_metal_timeline_requires_its_own_blocks_and_rejects_headless_readers() {
+        let Some(device) = MetalRenderer::system_device() else {
+            eprintln!("skipped: no Metal device");
+            return;
+        };
+        let blocks = Arc::new(MetalBlocks::new(device.clone()));
+        let arena = Arena::new(blocks.clone(), 1);
+        let foreign = Arc::new(MetalBlocks::new(device.clone()));
+        assert!(
+            MetalRenderer::new(device.clone(), arena.clone(), foreign, Atlas::default()).is_err()
+        );
+        let _renderer =
+            MetalRenderer::new(device, arena.clone(), blocks, Atlas::default()).unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            NullRenderer::new(arena, Arc::new(HeapBlocks::new()), Atlas::default())
+        }));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_metal_timeline_lasts_until_the_last_command_completion() {
+        let Some(device) = MetalRenderer::system_device() else {
+            eprintln!("skipped: no Metal device");
+            return;
+        };
+        let blocks = Arc::new(MetalBlocks::new(device.clone()));
+        let arena = Arena::new(blocks.clone(), 1);
+        let open = |atlas| MetalRenderer::new(device.clone(), arena.clone(), blocks.clone(), atlas);
+        assert!(open(Atlas::with_page_limit(64, 17)).is_err());
+        let mut first = open(Atlas::default()).unwrap();
+        assert!(open(Atlas::default()).is_err());
+
+        let mut target = first.create_offscreen(1, 1).unwrap();
+        let frame = temporary_quad(&arena);
+        // reserve the preceding queue position so the frame cannot finish
+        // before we try to start a new renderer.
+        let gate = first.queue.commandBuffer().unwrap();
+        gate.enqueue();
+        let stats = first.render_to(
+            &frame,
+            &Palette::default(),
+            Target::Offscreen(&mut target),
+            Present::Now,
+        );
+        drop(first);
+        let premature = open(Atlas::default());
+        let pending = arena.stats().pending;
+        gate.commit();
+        assert_eq!(stats.instances, 1);
+        assert!(premature.is_err());
+        assert_eq!(pending, 1);
+        let pixels = target.read().unwrap();
+        assert_eq!(pixels, [0, 0, 255, 255]);
+        let _second = open(Atlas::default()).unwrap();
+        assert_eq!(target.read().unwrap(), pixels);
+    }
+
+    fn temporary_quad(arena: &Arena) -> Frame {
+        let size = Size::new(1.0, 1.0);
+        let mut frame = Frame::new();
+        frame.begin(size, Scale(1.0), Rgba::TRANSPARENT);
+        let slot = frame.slot(Slot::new(Point::default(), Rect::default(), 1.0));
+        let mut builder = ChunkBuilder::new();
+        builder.back(Instance::quad(
+            Rect::new(0.0, 0.0, 1.0, 1.0),
+            Rgba::hex(0xff00_00ff).into(),
+        ));
+        frame.draw(&builder.finish(size, arena), slot);
+        frame
+    }
+
+    fn draw_quad(renderer: &mut MetalRenderer, frame: &Frame) {
+        let mut target = renderer.create_offscreen(1, 1).unwrap();
+        let stats = renderer.render_to(
+            frame,
+            &Palette::default(),
+            Target::Offscreen(&mut target),
+            Present::Now,
+        );
+        assert_eq!(stats.instances, 1);
+        assert_eq!(target.read().unwrap(), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn metal_handoffs_reclaim_the_previous_renderers_ranges() {
+        let Some(device) = MetalRenderer::system_device() else {
+            eprintln!("skipped: no Metal device");
+            return;
+        };
+        let blocks = Arc::new(MetalBlocks::new(device.clone()));
+        let arena = Arena::new(blocks.clone(), 1);
+        for serial in 1..=6 {
+            let mut renderer = MetalRenderer::new(
+                device.clone(),
+                arena.clone(),
+                blocks.clone(),
+                Atlas::default(),
+            )
+            .unwrap();
+            assert_eq!(renderer.submitted_serial(), 0);
+            assert_eq!(renderer.completed_serial(), 0);
+            assert_eq!(renderer.last_gpu_time(), None);
+            draw_quad(&mut renderer, &temporary_quad(&arena));
+            assert_eq!(renderer.submitted_serial(), serial);
+            assert_eq!(renderer.completed_serial(), serial);
+        }
+        // each upload precedes the first collection on the new queue.
+        assert_eq!(arena.stats().blocks, 2);
+        assert_eq!(arena.stats().pending, 1);
+    }
+
+    #[test]
+    fn metal_handoff_reserves_replay_before_collection_and_honors_discard() {
+        let Some(device) = MetalRenderer::system_device() else {
+            eprintln!("skipped: no Metal device");
+            return;
+        };
+        let blocks = Arc::new(MetalBlocks::new(device.clone()));
+        let arena = Arena::new(blocks.clone(), 1);
+        let open = || {
+            MetalRenderer::new(
+                device.clone(),
+                arena.clone(),
+                blocks.clone(),
+                Atlas::default(),
+            )
+            .unwrap()
+        };
+        let mut frame = temporary_quad(&arena);
+        draw_quad(&mut open(), &frame);
+        draw_quad(&mut open(), &frame);
+        assert_eq!(arena.stats().pending, 1);
+        let mut final_renderer = open();
+        final_renderer.discard_frame(&mut frame);
+        assert_eq!(arena.stats().pending, 0);
+        assert_eq!(final_renderer.submitted_serial(), 0);
+        assert_eq!(final_renderer.completed_serial(), 0);
+    }
 
     #[test]
     fn sizes_are_checked() {

@@ -143,6 +143,16 @@ pub trait Presenter {
 pub struct NullPresenter(pub NullRenderer);
 
 impl Presenter for NullPresenter {
+    fn disposition(&self, stats: &RenderStats) -> Presentation {
+        // headless rendering has no drawable to wait for. a skip means
+        // the frame named stale or foreign ranges that a retry cannot fix.
+        if stats.skipped {
+            Presentation::Failed
+        } else {
+            Presentation::Submitted
+        }
+    }
+
     fn images_need_retry(&self) -> bool {
         self.0.images_need_retry()
     }
