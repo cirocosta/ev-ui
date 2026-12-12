@@ -60,7 +60,7 @@ fn a_held_drawable_draws_and_presents_in_both_modes() {
             present,
         );
         assert!(
-            !stats.skipped && stats.draw_calls == 1,
+            !stats.skipped && stats.draw_calls == 2,
             "{present:?}: {stats:?}"
         );
         wait_for(&env, "the drawable frame");
@@ -91,7 +91,7 @@ fn a_layer_target_gets_its_drawable_late_and_skips_when_it_has_none() {
         Present::Now,
     );
     assert!(!stats.skipped);
-    assert_eq!(stats.draw_calls, 1);
+    assert_eq!(stats.draw_calls, 2);
     wait_for(&env, "the layer frame");
     assert!(env.renderer.completed_serial() > before);
     assert!(env.renderer.take_error().is_none());
@@ -133,7 +133,7 @@ fn measured_stages_belong_to_one_render_attempt() {
         env.renderer
             .render_measured(&env.frame, &palette, Target::Layer(&layer), Present::Now);
     assert!(!stats.skipped);
-    assert_eq!(stats.draw_calls, 1);
+    assert_eq!(stats.draw_calls, 2);
     assert!(drawn.resize_wait.is_none());
     let order = [
         drawn.atlas,
@@ -172,7 +172,7 @@ fn measured_stages_belong_to_one_render_attempt() {
         Present::InTransaction,
     );
     assert!(!stats.skipped);
-    assert_eq!(stats.draw_calls, 1);
+    assert_eq!(stats.draw_calls, 2);
     assert!(resize.drawable.is_none());
     let commit = resize.commit.unwrap();
     let wait = resize.resize_wait.unwrap();

@@ -62,7 +62,7 @@ fn a_solid_quad_has_exact_edges_at_scale_1_and_2() {
             &Palette::default(),
         );
         pixels.assert_same(&expected, "solid quad");
-        assert_eq!(stats.draw_calls, 1);
+        assert_eq!(stats.draw_calls, 2);
         assert_eq!(stats.instances, 1);
     }
 }

@@ -1,5 +1,5 @@
-// ev-draw's one shader pair: every instance is a quad in a 4-vertex
-// triangle strip. Colors are sRGB values blended in gamma space (the usual
+// every instance is a quad in a 4-vertex triangle strip.
+// Colors are sRGB values blended in gamma space (the usual
 // UI convention); the target is BGRA8Unorm and nothing converts to linear.
 // Output is premultiplied alpha.
 //
@@ -86,6 +86,68 @@ float4 paint(uint value, bool indexed, constant uint *palette) {
   return float4(c.rgb * c.a, c.a);
 }
 
+// opaque entry i writes depth i + 1. A blended draw tests GreaterEqual
+// at the number of retained entries preceding it. This excludes the
+// opaque fill itself and every earlier fragment under it. Above 2^24 the
+// renderer disables depth testing, but z must still stay in clip space.
+float paint_depth(uint preceding) {
+  return min(float(preceding) * (1.0 / 16777216.0), 1.0);
+}
+
+bool clip_quad(thread float2 &low, thread float2 &high, Slot slot, float scale) {
+  // a clip with zero width or height means no clip, see frame::Slot
+  if (slot.clip[2] > 0.0 && slot.clip[3] > 0.0) {
+    float2 clip_low = float2(slot.clip[0], slot.clip[1]) * scale;
+    float2 clip_high = clip_low + float2(slot.clip[2], slot.clip[3]) * scale;
+    low = max(low, clip_low);
+    high = min(high, clip_high);
+  }
+  return all(high > low);
+}
+
+struct OpaqueOut {
+  float4 position [[position]];
+  float4 fill [[flat]];
+};
+
+vertex OpaqueOut opaque_vertex(uint vertex_id [[vertex_id]],
+                               uint entry_id [[instance_id]],
+                               constant Instance *instances [[buffer(0)]],
+                               constant uint2 *index [[buffer(1)]],
+                               constant Slot *slots [[buffer(2)]],
+                               constant uint *palette [[buffer(3)]],
+                               constant Uniforms &u [[buffer(4)]]) {
+  OpaqueOut out;
+  out.position = float4(2.0, 2.0, 0.0, 1.0);
+  uint2 pair = index[entry_id];
+  Instance in = instances[pair.x];
+  // only plain fills. The low 24 bits encode radius and border width.
+  if (in.glyph != 0 || (in.shape & (SOFT | SEGMENT | 0xFFFFFFu)) != 0) {
+    return out;
+  }
+  Slot slot = slots[pair.y];
+  out.fill = paint(in.fill, (in.shape & FILL_INDEXED) != 0, palette) * slot.opacity;
+  float4 rect = float4(in.rect) * u.scale;
+  if (out.fill.a != 1.0 || any(rect != floor(rect))) {
+    return out;
+  }
+  // no antialiasing outset here. Every covered pixel writes depth.
+  float2 low = rect.xy + floor(float2(slot.offset) * u.scale + 0.5);
+  float2 high = low + rect.zw;
+  if (!clip_quad(low, high, slot, u.scale)) {
+    return out;
+  }
+  float2 corner = float2(vertex_id & 1u, vertex_id >> 1);
+  float2 at = mix(low, high, corner);
+  out.position = float4(at.x / u.viewport.x * 2.0 - 1.0,
+                        1.0 - at.y / u.viewport.y * 2.0, paint_depth(entry_id + 1), 1.0);
+  return out;
+}
+
+fragment float4 opaque_fragment(OpaqueOut in [[stage_in]]) {
+  return in.fill;
+}
+
 vertex VertexOut quad_vertex(uint vertex_id [[vertex_id]],
                              uint entry_id [[instance_id]],
                              constant Instance *instances [[buffer(0)]],
@@ -99,7 +161,11 @@ vertex VertexOut quad_vertex(uint vertex_id [[vertex_id]],
   out.position = float4(2.0, 2.0, 0.0, 1.0);
 
   uint2 pair = index[entry_id];
-  Instance in = instances[pair.x];
+  // transient pairs carry the preceding entry count instead of an
+  // instance index. Their instance buffer is already in draw order.
+  bool transient = (pair.x & 0x80000000u) != 0;
+  float depth = paint_depth(transient ? (pair.x & 0x7FFFFFFFu) : entry_id);
+  Instance in = instances[transient ? entry_id : pair.x];
   Slot slot = slots[pair.y];
 
   float2 size = float2(in.rect.z, in.rect.w) * u.scale;
@@ -121,7 +187,7 @@ vertex VertexOut quad_vertex(uint vertex_id [[vertex_id]],
     out.local = (corner * 2.0 - 1.0) * (half_size + 1.0);
     float2 at = low + shift + size * 0.5 + axis * out.local.x + normal * out.local.y;
     out.position = float4(at.x / u.viewport.x * 2.0 - 1.0,
-                          1.0 - at.y / u.viewport.y * 2.0, 0.0, 1.0);
+                          1.0 - at.y / u.viewport.y * 2.0, depth, 1.0);
     out.fill = paint(in.fill, (in.shape & FILL_INDEXED) != 0, palette) * slot.opacity;
     out.border = float4(slot.clip) * u.scale;
     out.geometry = float4(half_size, radius, 0.0);
@@ -162,21 +228,14 @@ vertex VertexOut quad_vertex(uint vertex_id [[vertex_id]],
   float reach = soft ? blur + 1.0 : 1.0;
   float2 quad_low = is_glyph ? low : low - reach;
   float2 quad_high = is_glyph ? high : high + reach;
-  // a clip with zero width or height means no clip, see frame::Slot
-  if (slot.clip[2] > 0.0 && slot.clip[3] > 0.0) {
-    float2 clip_low = float2(slot.clip[0], slot.clip[1]) * u.scale;
-    float2 clip_high = clip_low + float2(slot.clip[2], slot.clip[3]) * u.scale;
-    quad_low = max(quad_low, clip_low);
-    quad_high = min(quad_high, clip_high);
-    if (!(quad_high.x > quad_low.x && quad_high.y > quad_low.y)) {
-      return out;
-    }
+  if (!clip_quad(quad_low, quad_high, slot, u.scale)) {
+    return out;
   }
 
   float2 corner = float2(vertex_id & 1u, vertex_id >> 1);
   float2 at = mix(quad_low, quad_high, corner);
   out.position = float4(at.x / u.viewport.x * 2.0 - 1.0,
-                        1.0 - at.y / u.viewport.y * 2.0, 0.0, 1.0);
+                        1.0 - at.y / u.viewport.y * 2.0, depth, 1.0);
   float2 half_size = size * 0.5;
   out.local = at - (low + half_size);
 
@@ -317,6 +376,7 @@ struct ImageOut {
 };
 
 vertex ImageOut image_vertex(uint vertex_id [[vertex_id]],
+                             uint preceding [[instance_id]],
                              constant ImageParams &p [[buffer(6)]]) {
   ImageOut out;
   out.position = float4(2.0, 2.0, 0.0, 1.0);  // off screen: draws nothing
@@ -335,7 +395,8 @@ vertex ImageOut image_vertex(uint vertex_id [[vertex_id]],
   }
   float2 corner = float2(vertex_id & 1u, vertex_id >> 1);
   float2 at = mix(quad_low, quad_high, corner);
-  out.position = float4(at.x / p.shape.z * 2.0 - 1.0, 1.0 - at.y / p.shape.w * 2.0, 0.0, 1.0);
+  out.position = float4(at.x / p.shape.z * 2.0 - 1.0, 1.0 - at.y / p.shape.w * 2.0,
+                        paint_depth(preceding), 1.0);
   out.uv = mix(p.uv.xy, p.uv.zw, (at - low) / size);
   float2 half_size = size * 0.5;
   out.local = at - (low + half_size);

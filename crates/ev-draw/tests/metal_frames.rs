@@ -204,7 +204,7 @@ fn chunks_in_several_blocks_draw_correctly() {
         env.frame.draw(c, slot);
     }
     let (pixels, stats) = env.render(&Palette::default());
-    assert_eq!(stats.draw_calls, 4, "one draw per block run");
+    assert_eq!(stats.draw_calls, 8, "opaque and blended draws per back run");
     assert_eq!(stats.instances, 200);
     for i in 0..4u8 {
         for j in 0..50u8 {
@@ -223,7 +223,7 @@ fn chunks_in_several_blocks_draw_correctly() {
         env.frame.draw(&chunks[i], slot);
     }
     let (_, stats) = env.render(&Palette::default());
-    assert_eq!(stats.draw_calls, 4);
+    assert_eq!(stats.draw_calls, 8);
     assert_eq!(stats.instances, 200);
 }
 

@@ -26,12 +26,10 @@ const TRANSIENT: u32 = 1 << 31;
 /// What a render pass did, or would have done on a GPU.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct RenderStats {
-    /// Draws issued: for each layer of the frame, one per non-empty
-    /// segment (`back`, `mid`, `fore`, `over`; at most four), and one more
-    /// for each run of consecutive spans of a segment that switches to
-    /// another arena block. All atlas pages are bound at once, so paint
-    /// order never splits a draw.
+    /// Draws issued, including images and arena block switches. Metal
+    /// issues one extra draw per back run when depth testing is enabled.
     pub draw_calls: u32,
+    /// Logical instances, counted once across rendering passes.
     pub instances: u32,
     /// Index bytes written this frame: everything after a change of
     /// spans, only the transients when the list is reused.

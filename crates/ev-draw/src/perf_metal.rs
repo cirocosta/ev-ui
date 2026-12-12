@@ -310,6 +310,10 @@ fn render_one(
         &world.chunks
     };
     fill(frame, chunks, scene, first, tick);
+    submit(world, frame, palette, run)
+}
+
+fn submit(world: &World, frame: &Frame, palette: &Palette, run: Option<&mut Run>) -> RenderStats {
     let mut renderer = world.renderer.borrow_mut();
     let mut offscreen = world.target.borrow_mut();
     let mut draw = || {
@@ -325,6 +329,48 @@ fn render_one(
     drop(renderer);
     wait(world);
     stats
+}
+
+/// Four full-window back fills. The translucent control has the same
+/// geometry and must blend every layer.
+pub fn stacked<const ALPHA: u8>(run: &mut Run) {
+    let Some(world) = WORLD.with(Clone::clone) else {
+        println!("draw.metal: skipped, no Metal device");
+        run.record(Sample::default());
+        return;
+    };
+    let size = Size::new(1512.0, 982.0);
+    let mut builder = ChunkBuilder::new();
+    for index in 1..=4 {
+        let fill = Paint::Indexed {
+            index: PaletteIndex(index),
+            alpha: ALPHA,
+        };
+        builder.back(Instance::quad(Rect::new(0.0, 0.0, size.w, size.h), fill));
+    }
+    let chunk = builder.finish(size, &world.arena);
+    let palette = palette();
+    let mut frame = Frame::new();
+    frame.begin(size, Scale(2.0), Rgba::TRANSPARENT);
+    let slot = frame.slot(Slot::new(Point::default(), Rect::default(), 1.0));
+    frame.draw(&chunk, slot);
+    for _ in 0..8 {
+        submit(&world, &frame, &palette, None);
+    }
+    let mut gpu = Duration::ZERO;
+    let mut stats = RenderStats::default();
+    for _ in 0..SAMPLES {
+        stats = submit(&world, &frame, &palette, Some(run));
+        assert_eq!(stats.instances, 4);
+        gpu += world
+            .renderer
+            .borrow()
+            .last_gpu_time()
+            .expect("completed frame");
+    }
+    run.note("gpu_us", gpu.as_secs_f64() * 1e6 / SAMPLES as f64);
+    run.note("draw_calls", f64::from(stats.draw_calls));
+    run.note("instances", f64::from(stats.instances));
 }
 
 /// Runs `SAMPLES` frames of `scene`, timing each `render_to`.
