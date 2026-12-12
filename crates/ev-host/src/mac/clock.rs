@@ -30,12 +30,13 @@ use std::time::Duration;
 
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::MainThreadMarker;
-use objc2_app_kit::{NSScreen, NSView, NSWindow};
+use objc2_app_kit::{NSScreen, NSWindow};
 use objc2_quartz_core::CADisplayLink;
 
 use super::app::{Fallback, Queued, post};
 use super::host::{media_time, now};
 use super::link::Link;
+use super::view::EvView;
 use super::window::WindowShared;
 use crate::{Event, FrameKind, FrameTime, Scroll, ScrollPhase, Time};
 
@@ -127,14 +128,13 @@ pub(super) struct Clock {
 impl Clock {
     pub(super) fn new() -> Self {
         Self {
-            // coalesce requests with the first tick or its resize fallback.
-            requested: Cell::new(true),
+            requested: Cell::new(false),
             running: Cell::new(false),
             link: RefCell::new(None),
             live_resize: Cell::new(false),
             #[cfg(feature = "perf")]
             resize_gesture: Cell::new((0, None)),
-            deferred: Cell::new(Some(Deferred::Opening)),
+            deferred: Cell::new(None),
             last_wheel_request: Cell::new(None),
             wheel_dispatch: Cell::new(None),
             next_wheel_fallback: Cell::new(0),
@@ -246,9 +246,14 @@ fn max_rate(mtm: MainThreadMarker, window: Option<&NSWindow>) -> f32 {
 }
 
 impl WindowShared {
-    /// Makes the display link and the timer, paused. Call once, after the
-    /// view joined its window.
-    pub(super) fn install_clock(self: &Rc<Self>, mtm: MainThreadMarker, view: &NSView) {
+    /// reserve one initial frame before `AppKit` can report geometry.
+    pub(super) fn begin_opening(&self) {
+        self.clock.requested.set(true);
+        self.clock.deferred.set(Some(Deferred::Opening));
+    }
+
+    /// attach the display link after the view joins its window.
+    pub(super) fn install_clock(self: &Rc<Self>, mtm: MainThreadMarker, view: &EvView) {
         let window = view.window();
         let clock = &self.clock;
         let rate = max_rate(mtm, window.as_deref());
@@ -256,9 +261,21 @@ impl WindowShared {
             clock.refresh.set((Time::default(), nanos));
         }
         *clock.link.borrow_mut() = Link::new(mtm, view, Rc::downgrade(self), rate);
-        clock.deferred.set(None);
-        if clock.link.borrow().is_none() {
+        let linked = clock.link.borrow().is_some();
+        if !linked {
             eprintln!("ev-host: window {}: no frame clock (no timer)", self.id.0);
+        }
+        self.finish_opening(linked && self.is_visible() && view.display_link_can_tick());
+    }
+
+    fn finish_opening(&self, can_tick: bool) {
+        // transfer the pending request to the resize path. asking for a
+        // second frame here would count one opening as two requests.
+        self.clock.deferred.set(Some(Deferred::Resize));
+        if can_tick {
+            self.resume();
+        } else {
+            self.release_deferred_frame();
         }
     }
 
@@ -586,6 +603,8 @@ mod tests {
         use objc2_quartz_core::CAMetalLayer;
 
         let shared = WindowShared::new(crate::WindowId(1), CAMetalLayer::new());
+        assert!(!shared.clock.requested.get());
+        shared.begin_opening();
         // attachment and ordering can both report geometry before the
         // display link exists. neither should queue a transaction yet.
         assert!(shared.defer_resize_frame(false));
@@ -596,13 +615,16 @@ mod tests {
         let clock = &shared.clock;
         assert!(clock.requested.get());
         assert!(!clock.running.get());
-        clock.deferred.set(None); // installation without a display link
+        shared.finish_opening(false);
+        assert!(clock.deferred.get().is_none());
+        assert!(clock.requested.get());
         assert!(!shared.defer_resize_frame(true));
         assert!(!shared.defer_resize_frame(false));
         let frame = FrameTime::new(Time::default(), Time::default(), DEFAULT_INTERVAL);
         assert!(shared.begin_frame(frame.with_kind(FrameKind::Resize)));
         shared.end_frame();
         assert!(!clock.requested.get());
+        assert!(!shared.begin_frame(frame)); // a late tick has no work left.
     }
 
     #[test]

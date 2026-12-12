@@ -335,6 +335,7 @@ impl MacWindow {
         // old contents stay put during a resize instead of stretching.
         layer.setContentsGravity(&NSString::from_str("topLeft"));
         let shared = WindowShared::new(id, layer);
+        shared.begin_opening();
 
         let (width, height) = (f64::from(options.size.0), f64::from(options.size.1));
         let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, height));
@@ -379,12 +380,7 @@ impl MacWindow {
         window.makeFirstResponder(Some(&view));
         shared.clock.set_lead(options.frame_lead);
         view.sync_layer();
-        // attachment can report a size before the link exists. keep that
-        // event in order, but let the first tick draw the final geometry.
         shared.install_clock(mtm, &view);
-        if !shared.defer_resize_frame(shared.is_visible() && view.display_link_can_tick()) {
-            shared.post_resize_frame();
-        }
         Self {
             shared,
             window,
