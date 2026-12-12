@@ -162,17 +162,19 @@ fn scrolling_a_warm_long_paragraph_reuses_blocks_and_allocates_only_for_input() 
 
 #[test]
 fn fractional_horizontal_scroll_reuses_the_fragment_buffers() {
-    let mut f = Field::with(single_style(), 1.5, false);
-    f.set(&"a".repeat(65_536), 0, 0);
-    f.send(common::events::scroll(30.0, 12.0, -34_500.0, 0.0));
-    for round in 0..32 {
-        let dx = if round % 2 == 0 { -1.0 } else { 1.0 };
-        f.rig.send(common::events::scroll(30.0, 12.0, dx, 0.0));
-        let (count, drawn) = allocations(|| f.rig.frame());
-        assert!(drawn);
-        if round >= 16 {
-            assert_eq!(count, 0, "round {round}");
-            assert!(f.rig.stats().render.instances < 1024);
+    for (len, offset) in [(65_536, 34_500.0), (1_048_576, 6_289_955.0)] {
+        let mut f = Field::with(single_style(), 1.5, false);
+        f.set(&"a".repeat(len), 0, 0);
+        f.send(common::events::scroll(30.0, 12.0, -offset, 0.0));
+        for round in 0..32 {
+            let dx = if round % 2 == 0 { -1.0 } else { 1.0 };
+            f.rig.send(common::events::scroll(30.0, 12.0, dx, 0.0));
+            let (count, drawn) = allocations(|| f.rig.frame());
+            assert!(drawn);
+            if round >= 16 {
+                assert_eq!(count, 0, "round {round}");
+                assert!(f.rig.stats().render.instances < 1024);
+            }
         }
     }
 }

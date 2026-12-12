@@ -195,6 +195,7 @@ struct Block {
 struct Fragments {
     glyphs: Range<u32>,
     pens: Pens,
+    history: Option<Vec<Pens>>,
 }
 
 /// a group whose ink can reach the clip from outside its usual span.
@@ -234,6 +235,12 @@ struct Pens {
 }
 
 impl Pens {
+    fn clear(&mut self) {
+        self.x.clear();
+        self.displaced.clear();
+        self.changes.clear();
+    }
+
     /// a small change in the initial pen often disappears once the
     /// advances round at a larger magnitude. each group's bounds are
     /// local, so an identical checkpoint implies an identical suffix.
@@ -304,6 +311,37 @@ impl Pens {
 }
 
 impl Fragments {
+    /// small changes normally converge within a short prefix. if the
+    /// difference survives more than 128 groups, remember recent exact
+    /// origins so a one-pixel oscillation cannot replay the entire line.
+    /// near a power of two, snapping the label and slot separately can
+    /// produce several distinct origins within the same viewport.
+    fn refresh(&mut self, glyphs: &[ShapedGlyph], start: f32, ordered: bool) -> usize {
+        const ORIGINS: usize = 8;
+        let exact = |p: &Pens| p.x.first().is_some_and(|x| x.to_bits() == start.to_bits());
+        if exact(&self.pens) {
+            return 0;
+        }
+        if let Some(history) = &mut self.history {
+            let next = if let Some(index) = history.iter().position(exact) {
+                history.remove(index)
+            } else if history.len() == ORIGINS - 1 {
+                let mut oldest = history.remove(0);
+                oldest.clear();
+                oldest
+            } else {
+                Pens::default()
+            };
+            history.push(std::mem::replace(&mut self.pens, next));
+        }
+        let moving = !self.pens.x.is_empty();
+        let count = self.pens.refresh(glyphs, start, ordered);
+        if moving && count > 128 {
+            self.history = Some(Vec::new());
+        }
+        count
+    }
+
     /// paint and hit testing have different starting pens. preserve the
     /// exact sum from the chunk's origin so resuming the glyph loop does
     /// not change its rounding or subpixel phase far along a line.
@@ -318,13 +356,12 @@ impl Fragments {
     ) {
         if !reuse || self.glyphs != line.glyphs {
             self.glyphs = line.glyphs.clone();
-            self.pens.x.clear();
-            self.pens.displaced.clear();
-            self.pens.changes.clear();
+            self.pens.clear();
+            self.history = None;
         }
         let ordered = shaped.left_overhang().is_finite();
         let glyphs = &shaped.glyphs()[line.glyphs.start as usize..line.glyphs.end as usize];
-        self.pens.refresh(glyphs, x + line.left, ordered);
+        self.refresh(glyphs, x + line.left, ordered);
         let pens = &self.pens.x;
         let range = if ordered {
             let first = pens
@@ -609,7 +646,42 @@ impl Layout {
 mod tests {
     use ev_draw::text::{FontId, ShapedGlyph};
 
-    use super::Pens;
+    use super::{Fragments, Pens};
+
+    #[test]
+    fn revisiting_a_nonconverging_origin_replays_no_glyph_groups() {
+        let glyph = ShapedGlyph {
+            glyph: 0,
+            font: FontId(0),
+            cluster: 0,
+            advance: 6.0,
+            x_offset: 0.0,
+            y_offset: 0.0,
+            run: 0,
+        };
+        let mut glyphs = vec![glyph; 65_536];
+        glyphs[30_000].run = 1;
+        glyphs[40_000].x_offset = -240_001.0;
+        let mut row = Fragments::default();
+        // at 1.5x, scroll offsets 6_289_955 and 6_289_956 give starting
+        // pens -0.5 and 0.0. the difference survives every advance.
+        let starts = [0.0, -0.5, 0.5, -1.0, 1.0, 1.5, -1.5, -2.0];
+        for round in 0..3 {
+            for start in starts {
+                let groups = row.refresh(&glyphs, start, true);
+                if round == 2 {
+                    assert_eq!(groups, 0, "starting at {start}");
+                }
+                let mut fresh = Pens::default();
+                fresh.refresh(&glyphs, start, true);
+                assert_eq!(row.pens, fresh);
+            }
+        }
+        // a ninth origin evicts the least recently used table.
+        assert!(row.refresh(&glyphs, 2.0, true) > 0);
+        assert_eq!(row.refresh(&glyphs, -2.0, true), 0);
+        assert!(row.refresh(&glyphs, 0.0, true) > 0);
+    }
 
     #[test]
     fn fractional_scroll_preserves_the_exact_suffix_after_convergence() {
