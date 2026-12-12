@@ -186,6 +186,37 @@ fn a_mixed_burst_retains_a_receipt_for_results_beyond_the_pass_limit() {
 }
 
 #[test]
+fn warming_a_burst_keeps_progress_after_one_pool_wake() {
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let recorded = wakes.clone();
+    let pool = Rig::new().thread_pool(
+        0,
+        Arc::new(move || {
+            recorded.fetch_add(1, Ordering::Relaxed);
+        }),
+    );
+    let mut surface = Surface::new(Arc::new(Heights(vec![1.0; 768])), &pool);
+    let rows = crate::surface_support::rows(768);
+    surface.set_rows(rows.clone(), &crate::surface_support::everything(&rows));
+    let size = Size::new(VIEW.w, 768.0);
+    surface.warm(size, Scale(1.0));
+    assert!(!surface.needs_warm_pass(), "only workers can advance");
+    assert_eq!(pool.run_pending(usize::MAX), 512);
+    assert_eq!(wakes.load(Ordering::Relaxed), 1);
+    surface.warm(size, Scale(1.0));
+    assert_eq!(pool.run_pending(usize::MAX), 256);
+    assert_eq!(wakes.load(Ordering::Relaxed), 1);
+    for adopted in [256, 512] {
+        assert_eq!(surface.stats().prepares_pool, adopted);
+        assert!(surface.needs_warm_pass(), "buffered work remains");
+        surface.warm(size, Scale(1.0));
+    }
+    assert_eq!(surface.stats().prepares_pool, 768);
+    assert!(!surface.needs_warm_pass());
+    assert_eq!(pool.queued(), 0);
+}
+
+#[test]
 fn a_full_view_or_skipped_estimates_wait_for_each_worker_batch() {
     use std::cell::RefCell;
     use std::rc::Rc;

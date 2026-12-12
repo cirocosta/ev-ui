@@ -239,7 +239,8 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     /// changed since the last call, and otherwise the walk of a layout
     /// plus the installs of the results that arrived. The size and scale
     /// should be those the surface will be laid out with: a chunk is for
-    /// one width and scale.
+    /// one width and scale. use [`Self::needs_warm_pass`] after each call
+    /// to keep warming a burst across bounded passes.
     pub fn warm(&mut self, size: Size, scale: Scale) {
         let viewport = Rect::new(self.viewport.x, self.viewport.y, size.w, size.h);
         self.sync_layout_inputs(viewport, scale);
@@ -250,6 +251,16 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         self.pick_view(scroll);
         self.schedule(WARM_PRIO);
         self.warm_dirty = self.replan;
+    }
+
+    /// whether another [`Self::warm`] pass can make progress now. schedule
+    /// it on a later turn while true. when false, wait for a pool wake or
+    /// changed inputs. a worker may still own unfinished rows.
+    ///
+    /// the pool wakes on the first result in an empty queue. this stays
+    /// true while results from the same burst remain buffered.
+    pub fn needs_warm_pass(&self) -> bool {
+        self.warm_dirty || self.exchange.results.pending()
     }
 
     fn sync_layout_inputs(&mut self, viewport: Rect, scale: Scale) {
