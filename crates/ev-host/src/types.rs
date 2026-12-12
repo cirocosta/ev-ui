@@ -152,16 +152,14 @@ pub struct WindowOptions {
     /// (the default) delivers it as soon as the display link fires, about
     /// one refresh early. With `Some(lead)` the host waits until `target -
     /// lead`, so input that arrives later still makes the frame, and a
-    /// frame that takes longer than `lead` misses its refresh. With
-    /// continuous wheel input on an Apple M4 Pro at 120 Hz, leads of 3 to
-    /// 6 ms were no better than none: the renderer waits for a drawable
-    /// for most of a refresh either way.
+    /// frame that takes longer than `lead` misses its refresh. Measure
+    /// both presentation gaps and input latency before shortening it.
+    /// Overdue input can use the full refresh to catch up.
     /// `Window::set_frame_lead` changes it while the window lives.
     pub frame_lead: Option<Duration>,
     /// How many drawables the window's layer can hold, 2 (the default) or
-    /// 3; other values are clamped. A third drawable lets frames queue one
-    /// refresh deeper, which raised input-to-present latency by about 4 ms
-    /// on the same machine.
+    /// 3. Other values are clamped. A third drawable lets frames queue
+    /// one refresh deeper, which can increase input-to-present latency.
     pub drawable_count: u8,
 }
 

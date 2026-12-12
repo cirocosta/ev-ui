@@ -32,7 +32,8 @@ use super::guard::{guard, try_appkit};
 use super::input::{self, Marked};
 use super::view::EvView;
 use crate::{
-    Appearance, Cursor, Event, Modifiers, TextInput, Time, Window, WindowId, WindowOptions,
+    Appearance, Cursor, Event, FrameTime, Modifiers, TextInput, Time, Window, WindowId,
+    WindowOptions,
 };
 
 /// State shared by the window's callbacks. See the module contract.
@@ -421,6 +422,12 @@ impl MacWindow {
         self.shared.layer.clone()
     }
 
+    /// tell the clock about a frame committed to this window's layer.
+    /// pass the time spent acquiring its drawable, excluding CPU and GPU work.
+    pub fn frame_submitted(&self, frame: FrameTime, drawable_wait: Duration) {
+        self.shared.frame_submitted(frame, drawable_wait);
+    }
+
     /// `AppKit` live-resize state and the layer's transaction flag.
     #[cfg(feature = "perf")]
     pub fn measured_resize_state(&self) -> (bool, bool) {
@@ -504,15 +511,18 @@ impl Window for MacWindow {
     fn request_frame(&mut self) {
         let wait = self.shared.clock.wheel_demand_waits();
         self.shared.request_frame(|| {
-            wait && self.shared.is_visible()
-                && try_appkit("wheel display availability", || {
-                    self.view.display_link_can_tick()
-                })
-                .unwrap_or(false)
+            self.shared.clock.defer_input(wait, || {
+                self.shared.is_visible()
+                    && try_appkit("input display availability", || {
+                        self.view.display_link_can_tick()
+                    })
+                    .unwrap_or(false)
+            })
         });
     }
 
     fn set_display_sync(&mut self, enabled: bool) {
+        self.shared.clock.reset_pacing();
         self.shared.layer.setDisplaySyncEnabled(enabled);
     }
 

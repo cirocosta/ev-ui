@@ -7,17 +7,18 @@
 //!   not ask for another, so there is no extra tick.
 //! - A request while the link is paused delivers an `Immediate` frame as
 //!   soon as the running callback and the events queued behind it are done,
-//!   and resumes the link if the handler asks again. When a wheel burst
-//!   falls behind, its continuing requests use the display link so an
-//!   immediate frame cannot block the pending input callbacks.
+//!   and resumes the link if the handler asks again. Overdue wheel
+//!   bursts and input that arrives after a submission for that refresh
+//!   wait for the link to avoid blocking pending input callbacks.
 //! - A request while the link runs waits for its tick. With a frame lead
 //!   the tick arms a timer for `target - lead`. Overdue wheel bursts draw
 //!   at the tick to give the input a full refresh to catch up.
 //! - External size changes wait for the display link, including during
 //!   live resize. `AppKit` can update the edge without waiting for Metal.
 //!   A resize without a usable display link presents in a transaction.
-//! - A recent immediate frame suppresses a tick only when both target the
-//!   same refresh and no new request has arrived since.
+//! - A submitted immediate frame owns its refresh, even across a new
+//!   request. A drawable that blocked through the target can own the
+//!   following refresh instead. Leave demand pending for the next tick.
 //!
 //! With a link, nothing here allocates per frame: the frame is a `Copy`
 //! value, the link and the timer are made once. Without one, each requested
@@ -89,9 +90,9 @@ fn wheel_waits_for_clock(
 enum Deferred {
     /// The resize waits for the clock even when an immediate frame was queued earlier.
     Resize,
-    /// Requested by an overdue wheel continuation. A hidden view uses the
-    /// queued fallback identified by its ticket.
-    Wheel { fallback: Option<u64> },
+    /// an overdue wheel burst or new input for a refresh that already
+    /// has a drawable. the ticket identifies a queued hidden-view fallback.
+    Input { fallback: Option<u64> },
 }
 
 /// The state of one window's frame clock. See the module contract.
@@ -108,12 +109,14 @@ pub(super) struct Clock {
     /// Most recent wheel demand and whether its burst has switched to the clock.
     last_wheel_request: Cell<Option<(Time, bool)>>,
     wheel_dispatch: Cell<Option<(Time, ScrollPhase)>>,
-    next_wheel_fallback: Cell<u64>,
+    next_input_fallback: Cell<u64>,
     in_frame: Cell<bool>,
     /// one no-clock follow-up is queued; cleared only when it is delivered.
     fallback_pending: Cell<bool>,
     /// Last immediate frame, until a display tick or a new external request.
     last_immediate: Cell<Option<(Time, Time)>>,
+    /// a layer submission has already filled this refresh.
+    claimed: Cell<Option<Time>>,
     /// The last tick's target and the refresh interval in nanoseconds.
     refresh: Cell<(Time, u64)>,
     lead: Cell<Option<Duration>>,
@@ -133,20 +136,62 @@ impl Clock {
             deferred: Cell::new(None),
             last_wheel_request: Cell::new(None),
             wheel_dispatch: Cell::new(None),
-            next_wheel_fallback: Cell::new(0),
+            next_input_fallback: Cell::new(0),
             in_frame: Cell::new(false),
             fallback_pending: Cell::new(false),
             last_immediate: Cell::new(None),
+            claimed: Cell::new(None),
             refresh: Cell::new((Time::default(), DEFAULT_INTERVAL)),
             lead: Cell::new(None),
             armed: Cell::new(None),
         }
     }
 
+    // a committed drawable can be waiting for scanout even after the GPU
+    // finished. presentation receipts can lag by another refresh, so they
+    // cannot reliably distinguish a healthy pipeline from a backed-up one.
+    fn submitted(
+        &self,
+        frame: FrameTime,
+        wait: Duration,
+        submitted_at: impl FnOnce() -> Option<Time>,
+    ) {
+        if frame.interval == 0 || frame.kind == FrameKind::Resize {
+            return;
+        }
+        if frame.kind == FrameKind::Clock {
+            // a late-latched frame might only have 2 ms to draw on a
+            // 16 ms display. compare the wait to its actual budget.
+            let budget = frame.target.since(frame.now);
+            if budget.is_zero() || wait < budget / 2 {
+                return;
+            }
+        }
+        let Some(at) = submitted_at() else { return };
+        if frame.kind == FrameKind::Immediate || at >= frame.target {
+            self.claimed
+                .set(Some(refresh_after(at, frame.target, frame.interval)));
+        }
+    }
+
+    pub(super) fn reset_pacing(&self) {
+        self.claimed.set(None);
+        self.last_immediate.set(None);
+    }
+
     fn suppress_tick(&self, now: Time, target: Time, interval: u64) -> bool {
-        self.last_immediate
+        let recent = self
+            .last_immediate
             .take()
-            .is_some_and(|immediate| suppress_after_immediate(now, target, immediate, interval))
+            .is_some_and(|immediate| suppress_after_immediate(now, target, immediate, interval));
+        self.claimed
+            .take()
+            .is_some_and(|claimed| claimed.as_nanos().abs_diff(target.as_nanos()) < interval / 2)
+            || recent
+    }
+
+    pub(super) fn defer_input(&self, wheel: bool, can_tick: impl FnOnce() -> bool) -> bool {
+        (wheel || self.claimed.get().is_some_and(|target| now() < target)) && can_tick()
     }
 
     pub(super) fn begin_wheel_dispatch(&self, scroll: &Scroll) {
@@ -242,6 +287,13 @@ fn max_rate(mtm: MainThreadMarker, window: Option<&NSWindow>) -> f32 {
 }
 
 impl WindowShared {
+    pub(super) fn frame_submitted(&self, frame: FrameTime, wait: Duration) {
+        let clock = &self.clock;
+        if clock.in_frame.get() && !clock.live_resize.get() {
+            clock.submitted(frame, wait, || self.layer.displaySyncEnabled().then(now));
+        }
+    }
+
     /// Makes the display link and the timer, paused. Call once, after the
     /// view joined its window.
     pub(super) fn install_clock(self: &Rc<Self>, mtm: MainThreadMarker, view: &NSView) {
@@ -261,6 +313,7 @@ impl WindowShared {
     /// refresh interval and top rate.
     pub(super) fn screen_changed(&self, window: Option<&NSWindow>) {
         let clock = &self.clock;
+        clock.reset_pacing();
         if let Some(nanos) = screen_interval(window) {
             let (target, _) = clock.refresh.get();
             clock.refresh.set((target, nanos));
@@ -272,15 +325,15 @@ impl WindowShared {
     }
 
     /// Asks for one frame. See the module contract.
-    pub(super) fn request_frame(&self, defer_wheel: impl FnOnce() -> bool) {
+    pub(super) fn request_frame(&self, defer_input: impl FnOnce() -> bool) {
         let clock = &self.clock;
         let pending = clock.requested.replace(true);
         if clock.in_frame.get() {
             // asked from inside a frame: `end_frame` resumes the link.
             return;
         }
-        // coalesce the wake, but keep the next tick for new input even
-        // when the previous frame already asked for another one.
+        // new input can replace an unsubmitted immediate, but cannot
+        // reclaim a refresh with a committed drawable.
         clock.last_immediate.set(None);
         if pending || clock.running.get() {
             return;
@@ -290,8 +343,8 @@ impl WindowShared {
             self.resume();
             return;
         }
-        if clock.link.borrow().is_some() && defer_wheel() {
-            clock.deferred.set(Some(Deferred::Wheel { fallback: None }));
+        if clock.link.borrow().is_some() && defer_input() {
+            clock.deferred.set(Some(Deferred::Input { fallback: None }));
             self.resume();
             return;
         }
@@ -392,21 +445,22 @@ impl WindowShared {
     /// Answer pending demand if the view cannot wait for a display link tick.
     pub(super) fn release_deferred_frame(&self) {
         let clock = &self.clock;
+        clock.reset_pacing();
         match clock.deferred.get() {
             Some(Deferred::Resize) => {
                 clock.deferred.set(None);
                 self.post_resize_frame();
             }
-            Some(Deferred::Wheel { fallback: None }) if !clock.live_resize.get() => {
-                let ticket = clock.next_wheel_fallback.get();
-                clock.next_wheel_fallback.set(ticket.wrapping_add(1));
-                clock.deferred.set(Some(Deferred::Wheel {
+            Some(Deferred::Input { fallback: None }) if !clock.live_resize.get() => {
+                let ticket = clock.next_input_fallback.get();
+                clock.next_input_fallback.set(ticket.wrapping_add(1));
+                clock.deferred.set(Some(Deferred::Input {
                     fallback: Some(ticket),
                 }));
                 post(Queued::FallbackFrame(
                     self.id,
                     self.frame_time(FrameKind::Immediate),
-                    Fallback::Wheel(ticket),
+                    Fallback::Input(ticket),
                 ));
             }
             _ => {}
@@ -414,17 +468,17 @@ impl WindowShared {
     }
 
     /// A queued callback cannot consume demand that an earlier frame already answered.
-    pub(super) fn begin_wheel_fallback(&self, ticket: u64) -> bool {
+    pub(super) fn begin_input_fallback(&self, ticket: u64) -> bool {
         let clock = &self.clock;
         if clock.deferred.get()
-            != Some(Deferred::Wheel {
+            != Some(Deferred::Input {
                 fallback: Some(ticket),
             })
         {
             return false;
         }
         if clock.live_resize.get() {
-            clock.deferred.set(Some(Deferred::Wheel { fallback: None }));
+            clock.deferred.set(Some(Deferred::Input { fallback: None }));
             return false;
         }
         true
@@ -449,7 +503,7 @@ impl WindowShared {
             FrameKind::Immediate if clock.deferred.get() == Some(Deferred::Resize) => return false,
             FrameKind::Clock
                 if clock.live_resize.get()
-                    && matches!(clock.deferred.get(), Some(Deferred::Wheel { .. })) =>
+                    && matches!(clock.deferred.get(), Some(Deferred::Input { .. })) =>
             {
                 return false;
             }
@@ -464,6 +518,7 @@ impl WindowShared {
                 }
             }
         }
+        clock.claimed.set(None);
         clock
             .last_immediate
             .set((frame.kind == FrameKind::Immediate).then_some((frame.now, frame.target)));
@@ -489,6 +544,7 @@ impl WindowShared {
 
     /// A live resize starts or ends.
     pub(super) fn set_live_resize(&self, on: bool) {
+        self.clock.reset_pacing();
         #[cfg(not(feature = "perf"))]
         self.clock.live_resize.set(on);
         #[cfg(feature = "perf")]
@@ -524,17 +580,17 @@ impl WindowShared {
             self.pause();
             return;
         }
-        // an immediate frame just went out for this refresh.
+        // keep the link and demand alive if a submission took this refresh.
         if clock.suppress_tick(now, target, interval) {
             return;
         }
         if clock.live_resize.get() {
-            if !matches!(clock.deferred.get(), Some(Deferred::Wheel { .. })) {
+            if !matches!(clock.deferred.get(), Some(Deferred::Input { .. })) {
                 self.deliver_clock(target, interval);
             }
             return;
         }
-        if !matches!(clock.deferred.get(), Some(Deferred::Wheel { .. }))
+        if !matches!(clock.deferred.get(), Some(Deferred::Input { .. }))
             && let Some(lead) = clock.lead.get()
         {
             let at = target.since(now).saturating_sub(lead);
@@ -592,6 +648,115 @@ mod tests {
         assert!(!wheel_waits_for_clock(now, recent, ms(85), interval));
         assert!(!wheel_waits_for_clock(now, waiting, ms(0), interval));
         assert!(!wheel_waits_for_clock(now, waiting, ms(101), interval));
+    }
+
+    #[test]
+    fn a_paused_link_cannot_serve_a_hidden_view() {
+        let clock = Clock::new();
+        assert!(!clock.defer_input(false, || panic!("no display query for ordinary input")));
+        assert!(!clock.defer_input(true, || false));
+        assert!(clock.defer_input(true, || true));
+        let start = now();
+        let immediate = FrameTime::new(start, start + Duration::from_secs(1), DEFAULT_INTERVAL)
+            .with_kind(FrameKind::Immediate);
+        clock.submitted(immediate, Duration::ZERO, || Some(start));
+        assert!(!clock.running.get());
+        assert!(!clock.defer_input(false, || false));
+        assert!(clock.defer_input(false, || true));
+        clock.reset_pacing();
+        assert!(!clock.defer_input(false, || true));
+    }
+
+    #[test]
+    fn pacing_only_claims_synchronized_window_draws() {
+        let clock = Clock::new();
+        let t = Time::from_nanos(DEFAULT_INTERVAL);
+        let target = Time::from_nanos(2 * DEFAULT_INTERVAL);
+        let mut frame = FrameTime::new(t, target, DEFAULT_INTERVAL).with_kind(FrameKind::Immediate);
+        clock.submitted(frame, Duration::ZERO, || None);
+        assert!(!clock.suppress_tick(t, target, DEFAULT_INTERVAL));
+        frame.kind = FrameKind::Resize;
+        clock.submitted(frame, Duration::from_secs(1), || panic!("resize"));
+        frame.kind = FrameKind::Clock;
+        clock.submitted(frame, Duration::ZERO, || panic!("normal acquisition"));
+        frame.interval = 0;
+        clock.submitted(frame, Duration::from_secs(1), || panic!("no interval"));
+        assert!(!clock.suppress_tick(t, target, DEFAULT_INTERVAL));
+    }
+
+    #[test]
+    fn a_committed_immediate_keeps_its_refresh_across_new_input() {
+        use objc2_quartz_core::CAMetalLayer;
+
+        for interval in [8_333_333, 16_666_667] {
+            let shared = WindowShared::new(crate::WindowId(1), CAMetalLayer::new());
+            let clock = &shared.clock;
+            clock.running.set(true);
+            let frame = FrameTime {
+                kind: FrameKind::Immediate,
+                now: Time::from_nanos(interval),
+                target: Time::from_nanos(2 * interval),
+                interval,
+            };
+            shared.request_frame(|| false);
+            assert!(shared.begin_frame(frame));
+            clock.submitted(frame, Duration::ZERO, || Some(frame.now));
+            shared.request_frame(|| false);
+            shared.end_frame();
+            shared.request_frame(|| false);
+            assert!(clock.suppress_tick(frame.now, frame.target, interval));
+            assert!(clock.requested.get() && clock.running.get());
+            assert!(!clock.suppress_tick(frame.now, frame.target, interval));
+        }
+    }
+
+    #[test]
+    fn a_stalled_drawable_recovers_one_tick_without_waiting_for_feedback() {
+        for interval in [8_333_333, 16_666_667] {
+            let clock = Clock::new();
+            let frame = FrameTime {
+                kind: FrameKind::Clock,
+                now: Time::from_nanos(interval),
+                target: Time::from_nanos(2 * interval),
+                interval,
+            };
+            let done = frame.target + Duration::from_micros(800);
+            let next = Time::from_nanos(3 * interval);
+            let slow = Duration::from_nanos(interval);
+            clock.submitted(frame, slow, || Some(done));
+            assert!(clock.suppress_tick(done, next, interval));
+            assert!(!clock.suppress_tick(done, next, interval));
+            // a late tick without a blocked acquire needs no recovery.
+            clock.submitted(frame, Duration::from_micros(320), || Some(done));
+            assert!(!clock.suppress_tick(done, next, interval));
+            // if the tick itself was missed the queue has drained.
+            clock.submitted(frame, slow, || Some(done));
+            assert!(!clock.suppress_tick(next, Time::from_nanos(4 * interval), interval));
+        }
+    }
+
+    #[test]
+    fn a_late_latch_recovers_when_acquisition_consumes_the_lead() {
+        let clock = Clock::new();
+        let interval = 16_666_667;
+        let target = Time::from_nanos(2 * interval);
+        let frame = FrameTime {
+            now: Time::from_nanos(2 * interval - 2_000_000),
+            target,
+            interval,
+            kind: FrameKind::Clock,
+        };
+        let done = target + Duration::from_micros(940);
+        let next = Time::from_nanos(3 * interval);
+        clock.submitted(frame, Duration::from_micros(2_890), || Some(done));
+        assert!(clock.suppress_tick(done, next, interval));
+        // unrelated work using the remaining time is not a drawable stall.
+        clock.submitted(frame, Duration::from_micros(25), || Some(done));
+        assert!(!clock.suppress_tick(done, next, interval));
+        // acquiring just before the deadline does not take the next tick.
+        let early = frame.now + Duration::from_micros(1_880);
+        clock.submitted(frame, Duration::from_micros(1_840), || Some(early));
+        assert!(!clock.suppress_tick(early, next, interval));
     }
 
     #[test]

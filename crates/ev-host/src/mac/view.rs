@@ -498,6 +498,7 @@ impl EvView {
         let size = (to_f32(bounds.size.width), to_f32(bounds.size.height));
         let reported = (size, to_f32(scale));
         if shared.reported.replace(reported) != reported {
+            shared.clock.reset_pacing();
             // Arm the clock before reporting the size: the handler may ask
             // for a frame while processing the event.
             let deferred = !shared.programmatic.get() && shared.defer_resize_frame(displayed);
