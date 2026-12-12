@@ -289,6 +289,47 @@ fn a_repeated_serial_cannot_claim_another_input_or_cross_a_reset() {
 }
 
 #[test]
+fn a_restarted_presenter_cannot_credit_a_frame_before_the_reset() {
+    let mut script = script_with(true, Atlas::default());
+    let window = script.windows()[0];
+    while script.frame(window) {}
+    script.handler_mut().force_present();
+    script.command(Command::Menu(1));
+    assert!(script.frame(window));
+    let first = Some(Time::from_nanos(1_000_000_000));
+    assert_eq!(script.handler().stats().presented[0], first);
+
+    // the replacement reuses serial 1 and draws identical pixels.
+    let driver = script.handler_mut();
+    driver.presenter_mut().serial = 0;
+    driver.reset_latency();
+    let at_reset = driver.stats().presented;
+    script.command(Command::Menu(1));
+    assert!(script.frame(window));
+    assert_eq!(
+        script.handler().last_presentation(),
+        Some(Presentation::Submitted)
+    );
+    assert_eq!(script.handler().presenter().serial(), 1);
+    assert_eq!(script.handler().stats().presented, [None; 8]);
+    assert_eq!(at_reset, [None; 8]);
+
+    script.command(Command::Menu(1));
+    assert!(script.frame(window));
+    assert_eq!(script.handler().last_presentation(), None);
+    let mut expected = [None; 8];
+    expected[0] = first;
+    assert_eq!(script.handler().stats().presented, expected);
+
+    // a measurement reset alone leaves the current pixels reusable.
+    script.handler_mut().reset_latency();
+    script.command(Command::Menu(1));
+    assert!(script.frame(window));
+    assert_eq!(script.handler().last_presentation(), None);
+    assert_eq!(script.handler().stats().presented, [None; 8]);
+}
+
+#[test]
 fn a_skipped_frame_cannot_reuse_the_previous_presentation_time() {
     let mut script = script();
     let window = script.windows()[0];

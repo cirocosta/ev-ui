@@ -426,7 +426,8 @@ pub struct FrameStats {
     /// When the eight frames before this one reached the screen (newest
     /// first), for those whose time is known yet; they lag the draw by a
     /// refresh or two, more with a deeper drawable queue. Only a presenter
-    /// that tracks presentation fills them.
+    /// that tracks presentation fills them. [`Driver::reset_latency`]
+    /// clears this history.
     pub presented: [Option<Time>; 8],
 }
 
@@ -612,10 +613,13 @@ impl<A: App, P: Presenter> Driver<A, P> {
         &self.presenter
     }
 
-    /// The presenter, mutably. Renderer settings may change, so the
-    /// next frame always goes through the presenter. if replacing the
-    /// presenter restarts serials, call [`Self::reset_latency`] before
-    /// collecting reports from the new presenter.
+    /// mutable access forces the next frame through the presenter.
+    /// if a replacement reuses submission serials, call [`Self::reset_latency`]
+    /// before the next frame or [`Self::poll_latency`].
+    ///
+    /// keep the same arena, atlas and output retention contract. when
+    /// [`Presenter::has_pointer_scene`] is enabled, scene serials must stay
+    /// unique across the handoff. resetting latency preserves pointer history.
     pub fn presenter_mut(&mut self) -> &mut P {
         self.force_present();
         &mut self.presenter
@@ -649,10 +653,13 @@ impl<A: App, P: Presenter> Driver<A, P> {
         self.latency_counts()
     }
 
-    /// clear samples, submission counts and pending input for a new span.
+    /// clear samples, submission counts, pending input and [`FrameStats::presented`]
+    /// for a new span. this leaves the current frame eligible for reuse.
     pub fn reset_latency(&mut self) {
         self.core.latency.reset();
         self.oldest_input = None;
+        self.submissions.fill(None);
+        self.stats.presented.fill(None);
     }
 
     /// Uses a window that the host already opened, instead of opening one
