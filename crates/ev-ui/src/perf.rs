@@ -18,7 +18,10 @@ use ev_draw::geom::{Scale, Size};
 use ev_draw::render::NullRenderer;
 use ev_draw::text::{FixedShaper, FontId, TextStyle};
 use ev_gauge::{Case, Run};
-use ev_host::{Event, Modifiers, Pointer, PointerKind, Script, Time, WindowId, WindowOptions};
+use ev_host::{
+    Event, Modifiers, Pointer, PointerKind, Script, Scroll, ScrollUnit, Time, WindowId,
+    WindowOptions,
+};
 
 use crate::core::Core;
 use crate::layout::{self, Env};
@@ -30,6 +33,7 @@ use crate::{Align, Anchor, App, Driver, Id, NullPresenter, Role, Sizing, Style, 
 pub const CASES: &[Case] = &[
     Case::new("ui.frame.steady", 40, frame_steady).zero_alloc(),
     Case::new("ui.frame.hover", 50, frame_hover).zero_alloc(),
+    Case::new("ui.frame.scroll", 50, frame_scroll).zero_alloc(),
     Case::new("ui.frame.cached", 10, frame_cached).zero_alloc(),
     Case::new("ui.frame.text", 80, frame_text),
     Case::new("ui.frame.resize", 150, frame_resize),
@@ -394,6 +398,28 @@ fn frame_hover(run: &mut Run) {
         phases.add(&script);
     }
     phases.note(run);
+}
+
+fn scroll_step(script: &mut Bench, window: WindowId, n: usize) {
+    // reverse before reaching the end so every sample moves the sidebar
+    let dy = if n % 40 < 20 { -6.0 } else { 6.0 };
+    let wheel = Scroll::new((0.0, dy), ScrollUnit::Pixels).with_position((120.0, 350.0));
+    script.send(window, Event::Scroll(wheel));
+    assert!(script.frame(window));
+}
+
+fn frame_scroll(run: &mut Run) {
+    let (mut script, window) = bench(40, Cache::Off);
+    warm(&mut script, window, scroll_step);
+    let mut phases = Phases::default();
+    let mut rebuilt = 0;
+    for n in 0..SAMPLES {
+        run.sample(|| scroll_step(&mut script, window, n));
+        phases.add(&script);
+        rebuilt += script.handler().stats().layers_rebuilt;
+    }
+    phases.note(run);
+    run.note("layers_rebuilt", f64::from(rebuilt));
 }
 
 fn text_step(script: &mut Bench, window: WindowId, n: usize) {

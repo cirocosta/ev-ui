@@ -76,9 +76,14 @@ use std::thread;
 #[cfg(feature = "perf")]
 use std::time::{Duration, Instant};
 
-use parking_lot::{Mutex, MutexGuard, RwLock};
+#[cfg(test)]
+use parking_lot::MutexGuard;
+use parking_lot::{Mutex, RwLock};
 
 use crate::instance::Instance;
+
+#[cfg(target_os = "macos")]
+mod state_lock;
 
 /// The most instances an arena addresses across all its blocks: 2^31.
 pub const MAX_INSTANCES: u64 = 1 << 31;
@@ -398,6 +403,8 @@ struct State {
     reclaimed: u64,
     blocks: u32,
     reclaims: ReclaimStats,
+    #[cfg(target_os = "macos")]
+    batches_since_turn: u8,
     shutdown: bool,
 }
 
@@ -524,6 +531,9 @@ struct Inner {
 
 #[derive(Default)]
 struct Shared {
+    #[cfg(target_os = "macos")]
+    state: state_lock::StateLock,
+    #[cfg(not(target_os = "macos"))]
     state: Mutex<State>,
     #[cfg(test)]
     gate: Mutex<()>,
@@ -554,8 +564,10 @@ fn drain(shared: &Shared, capacity: u32) {
             if st.reclaims.eligible == 0 {
                 break;
             }
-            // hand off to a waiting frame or uploader before taking more.
-            MutexGuard::unlock_fair(st);
+            #[cfg(target_os = "macos")]
+            shared.state.finish_batch(st);
+            #[cfg(not(target_os = "macos"))]
+            parking_lot::MutexGuard::unlock_fair(st);
         }
     }
 }
@@ -806,7 +818,10 @@ impl Inner {
                 if st.reclaimed == end {
                     break;
                 }
-                MutexGuard::unlock_fair(st);
+                #[cfg(target_os = "macos")]
+                self.shared.state.finish_batch(st);
+                #[cfg(not(target_os = "macos"))]
+                parking_lot::MutexGuard::unlock_fair(st);
                 #[cfg(test)]
                 if let Some(handoff) = GROWTH_HANDOFF.take() {
                     handoff();

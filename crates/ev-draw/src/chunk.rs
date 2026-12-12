@@ -20,6 +20,7 @@
 
 use std::any::Any;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arena::{Arena, Lease, Range};
 use crate::atlas::{Atlas, GlyphKey};
@@ -165,6 +166,9 @@ pub struct Chunk {
     // each lease releases its range when the chunk drops
     back: Runs,
     fore: Runs,
+    // the arena can recycle the ranges. only this immutable chunk
+    // can draw them with this identity.
+    pub(crate) instance_id: u64,
     size: Size,
     hits: Box<[Hit]>,
     texts: Box<[PlacedText]>,
@@ -177,6 +181,8 @@ pub struct Chunk {
     slot_limit: u32,
     #[cfg(all(target_os = "linux", feature = "linux-preview"))]
     slot_min: u32,
+    #[cfg(target_os = "macos")]
+    pub(crate) opaque_candidate: bool,
     conditional_copy: bool,
 }
 
@@ -301,10 +307,25 @@ struct LinePlace {
     scale: f32,
 }
 
+/// part of one line for [`ChunkBuilder::text_fragments`]. all pens
+/// are chunk-local logical x coordinates, accumulated from the original
+/// line start in glyph order, including the text's origin.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LineFragment {
+    /// a nonempty subrange of the source line's glyphs.
+    pub glyphs: std::ops::Range<u32>,
+    /// pen at the first included glyph.
+    pub pen: f32,
+    /// pen at the start of the first included style run on this line.
+    pub run_start: f32,
+    /// pen after the last included style run, including hanging spaces.
+    pub run_end: f32,
+}
+
 #[derive(Clone, Copy)]
 enum PaintLines<'a> {
     Whole(&'a [Line]),
-    Fragments(&'a Line, &'a [Line]),
+    Fragments(&'a Line, &'a [LineFragment]),
 }
 
 /// Collects instances, hit regions and texts for one chunk at a time.
@@ -466,7 +487,7 @@ impl ChunkBuilder {
     /// Runs whose style asks for them also get a background, into `back`:
     /// a rectangle as tall as the line, from the run's first glyph to its
     /// last (hanging spaces at a line's end excluded). And an underline
-    /// or strikethrough, into `fore` after the line's glyphs: a rectangle
+    /// or strikethrough, into `fore` after the run's glyphs: a rectangle
     /// over the same span, placed by the font's [`crate::text::LineMetrics`] times the
     /// size, in the run's paint. Its vertical edges snap to whole device
     /// pixels and it is at least one device pixel thick, so it stays
@@ -529,17 +550,16 @@ impl ChunkBuilder {
     /// decorations stop before hanging spaces. a run's strokes follow
     /// all its glyphs, even when some groups were skipped.
     ///
-    /// each fragment supplies only `glyphs`, a subrange of `line.glyphs`
-    /// in ascending order, and `left`, the exact pen in chunk coordinates
-    /// (including `origin.x`). the caller must clip the result so omitted
-    /// glyphs and any omitted run boundaries are outside the visible area.
+    /// supply [`LineFragment`]s in glyph order. their exact run edges
+    /// preserve device rounding when only part of a decoration is in
+    /// view. the caller must clip away omitted glyphs and whole runs.
     #[allow(clippy::too_many_arguments)] // the source line accompanies its fragments
     pub fn text_fragments(
         &mut self,
         origin: Point,
         shaped: &Shaped,
         line: &Line,
-        fragments: &[Line],
+        fragments: &[LineFragment],
         backend: &dyn Shaper,
         atlas: &Atlas,
         scale: Scale,
@@ -584,15 +604,25 @@ impl ChunkBuilder {
             let mut run = u16::MAX;
             let mut run_start = x;
             let (mut size_q, mut paint) = (0u16, crate::color::Paint::indexed(0));
-            for part in fragments.unwrap_or(std::slice::from_ref(line)) {
+            let whole = LineFragment {
+                glyphs: line.glyphs.clone(),
+                pen: x,
+                run_start: x,
+                run_end: place.end,
+            };
+            for part in fragments.unwrap_or(std::slice::from_ref(&whole)) {
                 let range = part.glyphs.start as usize..part.glyphs.end as usize;
-                // keep x at the previous fragment's end until we know
-                // whether the run continues across this gap.
-                let mut pen = if fragments.is_some() { part.left } else { x };
+                // the same style can resume after an omitted run.
+                if run_start.to_bits() != part.run_start.to_bits() {
+                    self.decorate(shaped, backend, run, (run_start, x), &place);
+                    run = u16::MAX;
+                }
+                let mut pen = part.pen;
+                let mut start = part.run_start;
                 for g in &shaped.glyphs()[range] {
                     if g.run != run {
                         self.decorate(shaped, backend, run, (run_start, x), &place);
-                        run_start = pen;
+                        run_start = start;
                         run = g.run;
                         let style = shaped.style(run);
                         size_q = (style.size * s * 4.0).round().clamp(0.0, 65535.0) as u16;
@@ -602,6 +632,7 @@ impl ChunkBuilder {
                     let pen_y = ((origin.y + line.baseline + g.y_offset) * s).round();
                     pen += g.advance;
                     x = pen;
+                    start = pen;
                     let whole = pen_x.floor();
                     let key = GlyphKey {
                         font: g.font,
@@ -627,6 +658,9 @@ impl ChunkBuilder {
                     } else {
                         instance
                     });
+                }
+                if fragments.is_some() {
+                    x = part.run_end;
                 }
             }
             self.decorate(shaped, backend, run, (run_start, x), &place);
@@ -708,7 +742,12 @@ impl ChunkBuilder {
     /// Uploads the instances to `arena`, returns the chunk, and resets the
     /// builder for the next one, keeping its capacity.
     pub fn finish(&mut self, size: Size, arena: &Arena) -> Chunk {
-        let glyphs = self.back.iter().chain(&self.fore).map(|item| item.glyph);
+        let back = self.back.iter();
+        #[cfg(target_os = "macos")]
+        let mut opaque_candidate = false;
+        #[cfg(target_os = "macos")]
+        let back = back.inspect(|item| opaque_candidate |= item.opaque_candidate());
+        let glyphs = back.chain(&self.fore).map(|item| item.glyph);
         #[cfg(not(all(target_os = "linux", feature = "linux-preview")))]
         let slot_limit = glyphs.max().unwrap_or(0);
         #[cfg(all(target_os = "linux", feature = "linux-preview"))]
@@ -720,6 +759,16 @@ impl ChunkBuilder {
         };
         let back = Runs::upload(arena, &self.back);
         let fore = Runs::upload(arena, &self.fore);
+        let instance_id = if self.back.is_empty() && self.fore.is_empty() {
+            0
+        } else {
+            // the low bits say which lists the first pair contributes to.
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let base = NEXT
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(4))
+                .expect("chunk identities exhausted");
+            base | u64::from(!self.back.is_empty()) | (u64::from(!self.fore.is_empty()) << 1)
+        };
         self.back.clear();
         self.fore.clear();
         let hits = Box::from(self.hits.as_slice());
@@ -733,6 +782,7 @@ impl ChunkBuilder {
         Chunk {
             back,
             fore,
+            instance_id,
             size,
             hits,
             texts,
@@ -744,6 +794,8 @@ impl ChunkBuilder {
             slot_limit,
             #[cfg(all(target_os = "linux", feature = "linux-preview"))]
             slot_min,
+            #[cfg(target_os = "macos")]
+            opaque_candidate,
             conditional_copy: std::mem::take(&mut self.conditional_copy),
         }
     }

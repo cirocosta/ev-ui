@@ -115,6 +115,9 @@ pub(crate) const BLOCK_GLYPHS: usize = 128;
 pub(crate) fn nearby_lines(lines: &[Line], view: Range<f32>) -> Range<usize> {
     let first = lines.partition_point(|line| line.top + line.height <= view.start);
     let end = lines.partition_point(|line| line.top < view.end);
+    if first >= end {
+        return 0..0;
+    }
     first.saturating_sub(1)..(end + 1).min(lines.len())
 }
 
@@ -701,38 +704,60 @@ impl Ui<'_> {
         }
     }
 
-    /// The clipboard's image, encoded, when the newest paste
-    /// shortcut found an image and no text. It is taken once and is gone
-    /// after the frame that saw the shortcut: a widget that wants it
-    /// takes it only while it holds focus. Copying its bytes and decoding
-    /// them are for a worker.
+    /// takes the first available image for the focused field. use
+    /// [`Ui::drain_pasted_images_for`] to handle a burst in one build.
     pub fn take_pasted_image(&mut self) -> Option<ev_host::ClipboardImage> {
         let focus = self.core.inter.focus?;
         self.take_pasted_image_for(focus)
     }
 
-    /// Takes the image for its focused field, or for the field whose accepted
-    /// paste is being replayed on an overlay's opening frame.
+    /// takes one image from [`Ui::drain_pasted_images_for`] in input order.
     pub fn take_pasted_image_for(&mut self, field: Id) -> Option<ev_host::ClipboardImage> {
-        let owns_paste = if self.core.input_suppressed {
-            self.core.clipboard.pastes.last().is_some_and(|(order, _)| {
-                self.core.events.iter().any(|event| {
-                    event.order == *order && event.forwarded && event.target == Some(field)
-                })
-            })
-        } else {
-            self.core.inter.focus == Some(field)
-        };
-        // the image is the field's that read it, and only while it still
-        // takes images this frame: it is not passed on to another
+        self.drain_pasted_images_for(field).next()
+    }
+
+    /// yields each encoded image for `field` once, in paste order. draining
+    /// is empty until this build declares the widget and registers its scoped
+    /// id with [`Ui::accept_pasted_image`]. the field must still have focus,
+    /// except for its own edits replayed by
+    /// [`Ui::without_input_replaying_edits`] when an overlay opens.
+    ///
+    /// a custom widget drains before consuming its paste keys. for a text
+    /// field, drain after [`Ui::text_field`] replays its edits. a shortcut
+    /// consumed by the app or a field hook yields no image. the field's
+    /// own image paste remains available even though it consumed the key.
+    ///
+    /// text takes precedence for each shortcut. a window holds up to 16
+    /// images and 128 MiB of encoded bytes. an image that would exceed
+    /// either limit is skipped. stopping early leaves later images available
+    /// until their event is evicted or the frame ends. send the handles to
+    /// a worker to copy and decode the bytes.
+    pub fn drain_pasted_images_for(
+        &mut self,
+        field: Id,
+    ) -> impl Iterator<Item = ev_host::ClipboardImage> + '_ {
         let clipboard = &mut self.core.clipboard;
-        let held = clipboard
-            .image
-            .as_ref()
-            .is_some_and(|(owner, _)| *owner == field && clipboard.accepting.contains(&field));
-        (owns_paste && held)
-            .then(|| clipboard.image.take().map(|(_, image)| image))
-            .flatten()
+        let replay = self.core.input_suppressed;
+        let eligible = !clipboard.images.is_empty()
+            && (replay || self.core.inter.focus == Some(field))
+            && clipboard.accepting.contains(&field)
+            && self.core.table.find(field).is_some();
+        let events = &self.core.events;
+        clipboard
+            .images
+            .extract_if(.., move |paste| {
+                eligible
+                    && paste.owner == field
+                    && events
+                        .binary_search_by_key(&paste.order, |event| event.order)
+                        .is_ok_and(|i| {
+                            let event = &events[i];
+                            event.target == Some(field)
+                                && (!replay || event.forwarded)
+                                && (!event.consumed() || paste.handled_by_field)
+                        })
+            })
+            .map(|paste| paste.image)
     }
 
     /// Puts `text` on the system clipboard. The driver hands it to the
@@ -900,16 +925,6 @@ impl Ui<'_> {
         for (at, e) in events.iter().filter(|e| e.is_public()).enumerate() {
             let mine = e.target == Some(full);
             let keyboard = mine && (focused || e.forwarded);
-            let cx = Cx {
-                shaper: self.shaper,
-                style,
-                width: input_width,
-                now,
-                page,
-                clipboard: earlier_copy
-                    .as_deref()
-                    .or_else(|| self.clipboard_sample_at(e.order)),
-            };
             if keyboard
                 && !e.consumed()
                 && !self.core.input_suppressed
@@ -923,6 +938,16 @@ impl Ui<'_> {
                 }
                 continue;
             }
+            let cx = Cx {
+                shaper: self.shaper,
+                style,
+                width: input_width,
+                now,
+                page,
+                clipboard: earlier_copy
+                    .as_deref()
+                    .or_else(|| self.clipboard_sample_at(e.order)),
+            };
             match &e.event {
                 Event::Key(k) if k.state == KeyState::Down && keyboard => {
                     // Escape in a modal is the toolkit's too: both see it
@@ -933,6 +958,11 @@ impl Ui<'_> {
                         ended_composition |= matches!(cmd, keys::Cmd::Undo | keys::Cmd::Redo)
                             && state.composition.is_some();
                         state.run(cmd, &cx, &mut out);
+                        // replay may supply text from a local copy or cut
+                        // even when the host had an image on arrival.
+                        if cmd == keys::Cmd::Paste && cx.clipboard.is_none() {
+                            self.core.clipboard.field_pasted_image(e.order);
+                        }
                         // the toolkit keeps no copy of a pasted secret
                         if state.secret && cmd == keys::Cmd::Paste {
                             self.core.clipboard.forget_paste(e.order);
@@ -1189,8 +1219,14 @@ impl Ui<'_> {
             let last = state.layout.para(visible.end - 1);
             let after = last.top + last.height;
             self.spacer_of(TOP, top);
+            let mut rows = 0;
             for k in visible {
-                self.paragraph(k, &state.layout.para(k));
+                rows += self.paragraph(k, &state.layout.para(k));
+            }
+            let t = &mut self.core.table;
+            let unit = &mut t.units[t.decl[at].unit as usize];
+            if rows > BLOCK_LINES && unit.kind == UnitKind::Clip {
+                unit.kind = UnitKind::FieldIfClipped;
             }
             self.spacer_of(BOTTOM, state.layout.height() - after);
         }
@@ -1217,8 +1253,8 @@ impl Ui<'_> {
         self.core.close();
     }
 
-    /// A label for paragraph `k`, whose glyphs and lines the field made.
-    fn paragraph(&mut self, k: usize, p: &view::Para) {
+    /// declare paragraph `k` with its existing layout and return its row count.
+    fn paragraph(&mut self, k: usize, p: &view::Para) -> usize {
         let spec = Spec {
             id: PARA.with(k as u64),
             role: Role::None,
@@ -1259,6 +1295,7 @@ impl Ui<'_> {
             h: sizes.height,
         });
         self.core.close();
+        lines.len()
     }
 
     /// Records the selection and the caret for the painter, and asks for

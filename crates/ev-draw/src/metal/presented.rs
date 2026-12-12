@@ -59,19 +59,31 @@ const READ_ATTEMPTS: usize = 4;
 #[derive(Default)]
 pub(super) struct Presented {
     entries: [Entry; RING],
+    last_drop: AtomicU64,
 }
 
 impl Presented {
-    /// Records that frame `serial` reached the screen at `seconds`. A time
-    /// that is not positive (the system dropped the frame, or it is not
-    /// presented yet) records nothing: such a frame reports no time.
+    /// Record a drawable's presented callback. A zero time in this
+    /// callback reports a skipped drawable and supplies no latency sample.
     pub(super) fn publish(&self, serial: u64, seconds: f64) {
         self.publish_with(serial, seconds, |_| {});
     }
 
+    /// Has the last submission been reported dropped? Pending feedback
+    /// and offscreen submissions leave the last draw eligible for reuse.
+    pub(super) fn last_was_dropped(&self, submitted: u64) -> bool {
+        submitted != 0 && self.last_drop.load(Ordering::Acquire) == submitted
+    }
+
     /// [`Presented::publish`], calling `pause` between its stores.
     pub(super) fn publish_with(&self, serial: u64, seconds: f64, mut pause: impl FnMut(Step)) {
-        if seconds <= 0.0 || serial == 0 {
+        if seconds < 0.0 || serial == 0 {
+            return;
+        }
+        if seconds == 0.0 {
+            // an older callback may arrive late. keep the latest drop
+            // without evicting a latency sample from the same entry.
+            self.last_drop.fetch_max(serial, Ordering::Release);
             return;
         }
         let entry = &self.entries[index(serial)];
@@ -191,6 +203,67 @@ mod tests {
             done.store(true, Ordering::Relaxed);
         });
         assert!(found.load(Ordering::Relaxed) > 0, "no reader ever hit");
+    }
+
+    #[test]
+    fn a_dropped_drawable_is_distinct_from_missing_feedback() {
+        let ring = Presented::default();
+        assert!(!ring.last_was_dropped(0));
+        ring.publish(1, 2.5);
+        assert!(!ring.last_was_dropped(17));
+        ring.publish(17, 0.0);
+        assert!(ring.last_was_dropped(17));
+        assert_eq!(ring.get(17), None);
+        assert_eq!(ring.get(1), Some(2.5));
+        ring.publish(2, 0.0);
+        assert!(ring.last_was_dropped(17));
+        assert!(!ring.last_was_dropped(18));
+        ring.publish(18, 3.0);
+        ring.publish(3, 0.0);
+        assert!(!ring.last_was_dropped(18));
+    }
+
+    #[test]
+    fn a_reported_drop_keeps_the_frame_intact_for_resubmission() {
+        use crate::arena::Arena;
+        use crate::atlas::Atlas;
+        use crate::color::{Palette, Rgba};
+        use crate::frame::{Frame, Slot};
+        use crate::geom::{Scale, Size};
+        use crate::metal::{MetalBlocks, MetalRenderer, Present, Target};
+        use std::sync::Arc;
+
+        let Some(device) = MetalRenderer::system_device() else {
+            eprintln!("skipped: no Metal device");
+            return;
+        };
+        let blocks = Arc::new(MetalBlocks::new(device.clone()));
+        let arena = Arena::new(blocks.clone(), 256);
+        let mut renderer = MetalRenderer::new(device, arena, blocks, Atlas::default()).unwrap();
+        renderer.track_presentation(true);
+        let mut target = renderer.create_offscreen(1, 1).unwrap();
+        let mut submit = |renderer: &mut MetalRenderer, frame: &Frame| {
+            let stats = renderer.render_to(
+                frame,
+                &Palette::default(),
+                Target::Offscreen(&mut target),
+                Present::Now,
+            );
+            assert!(!stats.skipped);
+            target.read().unwrap();
+            renderer.submitted_serial()
+        };
+        let mut frame = Frame::new();
+        frame.begin(Size::new(1.0, 1.0), Scale(1.0), Rgba::TRANSPARENT);
+        frame.slot(Slot::default());
+        let first = submit(&mut renderer, &frame);
+        // inject the drawable callback that an offscreen draw never gets.
+        renderer.completion.ring.publish(first, 0.0);
+        assert!(!renderer.reuse_frame(&mut frame));
+        assert_eq!(frame.slots().len(), 1);
+        assert!(submit(&mut renderer, &frame) > first);
+        assert!(renderer.reuse_frame(&mut frame));
+        assert_eq!(frame.slots(), []);
     }
 
     #[test]

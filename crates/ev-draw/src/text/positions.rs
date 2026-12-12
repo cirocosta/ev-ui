@@ -72,9 +72,11 @@ pub(super) struct Positions {
 
 impl Shaped {
     /// prepare a shared lookup table for repeated hit testing and caret
-    /// placement. returns whether the table is available. short texts
-    /// and multiple paragraphs use the direct path. subsequent calls
-    /// reuse the same table.
+    /// placement. returns whether a table was built or reused. short
+    /// texts and multiple paragraphs skip it. queries use it only for
+    /// a line starting at zero that contains every glyph, with ordered
+    /// clusters and finite nonnegative advances. other lines retain
+    /// the direct search.
     pub fn index_positions(&self) -> bool {
         if self.position_bytes() == 0 {
             return false;

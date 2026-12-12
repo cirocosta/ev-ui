@@ -79,7 +79,7 @@ pub(super) struct WindowShared {
 }
 
 impl WindowShared {
-    fn new(id: WindowId, layer: Retained<CAMetalLayer>) -> Rc<Self> {
+    pub(super) fn new(id: WindowId, layer: Retained<CAMetalLayer>) -> Rc<Self> {
         Rc::new(Self {
             id,
             layer,
