@@ -111,7 +111,7 @@ impl Explorer {
         let selected_view = &self.selection;
         let top = self.layout.table.y;
         let track = &self.profile.tracks[self.track];
-        let intervals = track.kind == Kind::Intervals;
+        let intervals = track.kind == Kind::Intervals && !track.records.is_empty();
         let mut stream = Page::seek(
             track,
             selected_view.costs.records.clone(),
@@ -134,7 +134,9 @@ impl Explorer {
         for (x, label) in [(PAD, start), (when, "Type"), (name, "Name")] {
             canvas.text(x, top + 52., Small, MUTED, label);
         }
-        canvas.right(weight, top + 52., Small, MUTED, value);
+        if !track.records.is_empty() {
+            canvas.right(weight, top + 52., Small, MUTED, value);
+        }
         let mut buf = Label::new();
         for (index, _) in rows.enumerate() {
             let y = top + 63. + ROW * index as f32;
@@ -142,13 +144,13 @@ impl Explorer {
             let item = stream.take(track);
             let (at, label, id, cost, selected, color, rank) = match item {
                 Item::Record(i) => {
-                    let obs = track.records[i];
+                    let obs = self.record_in_range(i);
                     let id = self.profile.node(obs.stack).unwrap().symbol;
                     (
-                        obs.at.max(selected_view.range.start),
+                        obs.at,
                         if intervals { "Span" } else { "Sample" },
                         id,
-                        Some(track.weight(obs, &selected_view.range)),
+                        Some(obs.weight),
                         selected_view.record == Some(i),
                         tint(&self.profile.symbol(id).name),
                         i,
@@ -171,7 +173,7 @@ impl Explorer {
                 canvas.fill(rect, if selected { FOCUS } else { RAISED }, 0.);
             }
             self.hits.push((rect, Action::Event(item)));
-            canvas.text(PAD, y + 16., Small, BLUE, timestamp(&mut buf, at, 1));
+            canvas.text(PAD, y + 16., Small, BLUE, timestamp(&mut buf, at));
             canvas.fill(Rect::new(when, y + 9., 8., 8.), color, 2.);
             canvas.text(when + 14., y + 16., Small, MUTED, label);
             canvas.fit(

@@ -201,7 +201,7 @@ impl Explorer {
         let active = &profile.tracks[track];
         let overview = Overview::new(&profile, active, 660);
         let selection = Selection::new(&profile, active, range);
-        Self {
+        let mut explorer = Self {
             profile: Arc::new(profile),
             file,
             track,
@@ -215,7 +215,9 @@ impl Explorer {
             pointer: None,
             brush: None,
             tracks: None,
-        }
+        };
+        explorer.restore_tab(Tab::Bottom);
+        explorer
     }
 
     pub fn show_time(&mut self) -> Result<(), String> {
@@ -226,8 +228,15 @@ impl Explorer {
         Ok(())
     }
 
+    fn supports_chart(&self, chart: Chart) -> bool {
+        match chart {
+            Chart::Time => self.active().kind != Kind::Aggregate,
+            Chart::Flame => !self.active().records.is_empty(),
+        }
+    }
+
     fn set_chart(&mut self, chart: Chart) {
-        if chart == Chart::Time && self.active().kind == Kind::Aggregate {
+        if !self.supports_chart(chart) {
             return;
         }
         self.chart = chart;
@@ -281,8 +290,16 @@ impl Explorer {
         self.timeline = Timeline::default();
         let tab = self.selection.rows.tab;
         self.selection = Selection::new(&self.profile, self.active(), range);
+        self.restore_tab(tab);
+    }
+
+    fn restore_tab(&mut self, tab: Tab) {
         let s = &mut self.selection;
-        if tab != Tab::Events || self.profile.tracks[self.track].kind != Kind::Aggregate {
+        let track = &self.profile.tracks[self.track];
+        if track.records.is_empty() {
+            self.chart = Chart::Time;
+            s.rows.select(Tab::Events, &s.costs);
+        } else if tab != Tab::Events || track.kind != Kind::Aggregate {
             s.rows.select(tab, &s.costs);
         }
     }

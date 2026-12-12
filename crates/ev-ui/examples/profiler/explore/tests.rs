@@ -297,6 +297,116 @@ fn interval_focus_skips_gaps_and_marker_flags_copy_event_names() {
 }
 
 #[test]
+fn marker_navigation_starts_from_the_flag_outside_the_event_table() {
+    let (mut rig, w) = inspect();
+    rig.send(w, key(Key::char(']')));
+    rig.send(w, key(Key::char('g')));
+    draw(&mut rig, w);
+    assert_eq!(inspect_view(&rig).selection.rows.tab, Tab::Bottom);
+    for (direction, expected) in [(1, 1), (-1, 0)] {
+        activate(&mut rig, w, Action::Mark(0));
+        activate(&mut rig, w, Action::Step(direction));
+        let s = &inspect_view(&rig).selection;
+        assert_eq!(s.record, Some(expected));
+        assert_eq!(s.mark, None);
+    }
+    let view = rig.handler_mut().0.app_mut().explorer.as_mut().unwrap();
+    view.select_range(20..60);
+    rig.send(w, key(Key::Right));
+    draw(&mut rig, w);
+    assert_eq!(inspect_view(&rig).selection.mark, Some(0));
+}
+
+#[test]
+fn marker_only_tracks_open_the_event_list_and_step_coincident_flags() {
+    let mut b = Builder::new("markers");
+    let t = b.track("flags", Kind::Intervals, Unit::Time).unwrap();
+    let f = b.symbol("a", "").unwrap();
+    let g = b.symbol("b", "").unwrap();
+    b.mark(t, 0, f).unwrap();
+    b.mark(t, 0, g).unwrap();
+    b.mark(t, 80, f).unwrap();
+    let worker = b.track("tasks", Kind::Intervals, Unit::Time).unwrap();
+    let stack = b.stack(&[f]).unwrap();
+    b.span(worker, 0..80, stack).unwrap();
+    let mut rig = bench::headless(2);
+    let w = rig.windows()[0];
+    rig.handler_mut().0.app_mut().explorer = Some(Box::new(Explorer::new(
+        b.finish().unwrap(),
+        "flags".into(),
+        0,
+        0..81,
+    )));
+    draw(&mut rig, w);
+    assert_eq!(inspect_view(&rig).chart, Chart::Time);
+    assert_eq!(inspect_view(&rig).selection.rows.tab, Tab::Events);
+    let bins = &inspect_view(&rig).overview.bins;
+    assert_eq!((bins[0], bins[80 * bins.len() / 81]), (2, 1));
+    activate(&mut rig, w, Action::Mark(0));
+    activate(&mut rig, w, Action::Step(1));
+    assert_eq!(inspect_view(&rig).selection.mark, Some(1));
+    rig.send(w, key(Key::Right));
+    draw(&mut rig, w);
+    assert_eq!(inspect_view(&rig).selection.mark, Some(2));
+    activate(&mut rig, w, Action::Step(-1));
+    assert_eq!(inspect_view(&rig).selection.mark, Some(1));
+    rig.send(w, key(Key::char(']')));
+    draw(&mut rig, w);
+    activate(&mut rig, w, Action::Tab(Tab::Bottom));
+    activate(&mut rig, w, Action::Chart(Chart::Flame));
+    rig.send(w, key(Key::char('[')));
+    rig.send(w, key(Key::char('g')));
+    draw(&mut rig, w);
+    assert_eq!(inspect_view(&rig).chart, Chart::Time);
+    assert_eq!(inspect_view(&rig).selection.rows.tab, Tab::Events);
+}
+
+#[test]
+fn clicking_an_interval_caller_inspects_the_clipped_exclusive_leaf() {
+    let (mut rig, w) = inspect();
+    let view = rig.handler_mut().0.app_mut().explorer.as_mut().unwrap();
+    view.select_range(0..1);
+    assert_eq!(view.record_in_range(0).weight, 3);
+    view.select_range(8..85);
+    rig.send(w, key(Key::char(']')));
+    rig.send(w, key(Key::char('g')));
+    draw(&mut rig, w);
+    let chart = inspect_view(&rig).layout.chart;
+    click(&mut rig, w, chart.x + 1., chart.y + BAND + 5., 2);
+    let view = inspect_view(&rig);
+    assert_eq!(view.selection.record, Some(0));
+    assert_eq!(
+        view.selection.focus.unwrap().stack,
+        view.active().records[0].stack
+    );
+    let first = view.record_in_range(0);
+    let last = view.record_in_range(1);
+    assert_eq!((first.at, first.weight), (8, 2));
+    assert_eq!((last.at, last.weight), (80, 5));
+    assert_eq!(view.selection.time.shown, 8..10);
+    assert_eq!(view.selection.costs.total(), 7);
+}
+
+#[test]
+fn clock_labels_keep_nanoseconds_on_long_recordings() {
+    let mut label = Label::new();
+    assert_eq!(
+        time::timestamp(&mut label, 30_071_999_960),
+        "30071.999960 ms"
+    );
+    assert_eq!(
+        time::timestamp(&mut label, 30_071_999_961),
+        "30071.999961 ms"
+    );
+    assert_eq!(time::timestamp(&mut label, 30_071_999_000), "30071.999 ms");
+    assert_eq!(time::timestamp(&mut label, 30_071_000_000), "30071 ms");
+    assert_eq!(
+        time::timestamp(&mut label, u64::MAX),
+        "18446744073709.551615 ms"
+    );
+}
+
+#[test]
 fn event_log_aligns_clipped_intervals_and_includes_the_marker_in_the_gap() {
     use super::events::Item;
     let (mut rig, w) = inspect();
@@ -338,6 +448,34 @@ fn event_log_aligns_clipped_intervals_and_includes_the_marker_in_the_gap() {
     click(&mut rig, w, area.x + 100., area.y + 70. + 2. * ROW, 2);
     assert_eq!(inspect_view(&rig).selection.time.shown, 80..85);
     assert_eq!(inspect_view(&rig).selection.costs.total(), 7);
+}
+
+#[test]
+fn hovering_the_import_notice_reveals_the_notes_without_steady_allocations() {
+    let (mut rig, w) = inspect();
+    let view = rig.handler_mut().0.app_mut().explorer.as_mut().unwrap();
+    let notes = &mut Arc::get_mut(&mut view.profile).unwrap().notes;
+    notes.push("Skipped events with unsupported phases (9702)".into());
+    notes.push("Skipped unpaired B/E events (8)".into());
+    let footer = view.layout.detail.max();
+    let mut hover = |right: f32| {
+        let p = (footer.x - right, footer.y + 14.);
+        rig.send(w, Event::Pointer(Pointer::new(PointerKind::Moved, p)));
+        draw(&mut rig, w);
+        rig.handler().0.stats().render.instances
+    };
+    let closed = hover(40.);
+    let open = hover(195.);
+    // fixed shaper emits one glyph per non-space character.
+    assert!(open >= closed + 60);
+    assert_eq!(hover(40.), closed);
+    assert_eq!(hover(195.), open);
+    let before = ev_gauge::alloc::thread_counts();
+    for _ in 0..10 {
+        assert_eq!(hover(40.), closed);
+        assert_eq!(hover(195.), open);
+    }
+    assert_eq!(ev_gauge::alloc::thread_counts(), before);
 }
 
 #[test]

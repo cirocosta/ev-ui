@@ -52,7 +52,9 @@ impl Explorer {
             (Tab::Tree, "Call tree"),
             (Tab::Events, "Events"),
         ] {
-            if kind == Tab::Events && self.active().kind == super::Kind::Aggregate {
+            if (kind == Tab::Events && self.active().kind == super::Kind::Aggregate)
+                || (kind != Tab::Events && self.active().records.is_empty())
+            {
                 continue;
             }
             let w = canvas.width(Bold, label);
@@ -82,6 +84,9 @@ impl Explorer {
         let desc = match tab {
             Tab::Bottom => buf.format(format_args!("{} functions", s.costs.hot.len())),
             Tab::Tree => buf.format(format_args!("{len} paths shown")),
+            Tab::Events if s.costs.records.is_empty() => {
+                buf.format(format_args!("{} markers", s.costs.marks.len()))
+            }
             Tab::Events => buf.format(format_args!(
                 "{} readings    {} markers",
                 s.costs.records.len(),
@@ -331,7 +336,7 @@ impl Explorer {
                 area.y + 57.,
                 Small,
                 super::BLUE,
-                super::time::timestamp(&mut buf, m.at, 1),
+                super::time::timestamp(&mut buf, m.at),
             );
             canvas.fit(left, area.y + 85., width, Bold, TEXT, &event.name);
             canvas.fit(left, area.y + 107., width, Normal, MUTED, &event.detail);
@@ -343,7 +348,12 @@ impl Explorer {
                 area.y + 57.,
                 Normal,
                 MUTED,
-                "Select a function to inspect its callers.",
+                if self.selection.costs.records.is_empty() && !self.selection.costs.marks.is_empty()
+                {
+                    "Select a marker to see its details."
+                } else {
+                    "Select a function to inspect its callers."
+                },
             );
             return;
         };
@@ -354,14 +364,14 @@ impl Explorer {
             Action::Copy,
         );
         if let Some(i) = self.selection.record {
-            let r = self.active().records[i];
+            let r = self.record_in_range(i);
             canvas.fit(
                 left + 62.,
                 area.y + 23.,
                 width - 125.,
                 Small,
                 super::BLUE,
-                super::time::timestamp(&mut buf, r.at, 1),
+                super::time::timestamp(&mut buf, r.at),
             );
         }
         self.stack_details(canvas, focus.stack);

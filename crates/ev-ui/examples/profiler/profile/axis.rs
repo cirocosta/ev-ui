@@ -84,6 +84,12 @@ impl Overview {
         let range = profile.domain(track);
         let duration = u128::from(range.end - range.start);
         let scaled = |at| u128::from(at - range.start) * columns as u128;
+        if track.records.is_empty() {
+            // marker-only lanes have no stack weights to plot.
+            for mark in &track.marks {
+                bins[(scaled(mark.at) / duration) as usize] += 1;
+            }
+        }
         for r in &track.records {
             let left = (scaled(r.at) / duration) as usize;
             if track.kind == super::Kind::Points {

@@ -1,6 +1,6 @@
 use super::{
-    Action, BAND, BLUE, Bold, Canvas, Chart, DIM, Explorer, Kind, Label, MINT, MUTED, Normal, PAD,
-    PANEL, Rect, Small, TEXT, Unit, amount, fraction, paint::scrollbar, percent, tick, tint,
+    Action, BAND, BLUE, Bold, Canvas, Chart, DIM, Explorer, Label, MINT, MUTED, Normal, PAD, PANEL,
+    Rect, Small, TEXT, Unit, amount, fraction, paint::scrollbar, percent, tick, tint,
 };
 
 impl Explorer {
@@ -96,7 +96,7 @@ impl Explorer {
         let mut buf = Label::new();
         let mut x = PAD;
         for (mode, label) in [(Chart::Flame, "Flame graph"), (Chart::Time, "Timeline")] {
-            if mode == Chart::Time && self.active().kind == Kind::Aggregate {
+            if !self.supports_chart(mode) {
                 continue;
             }
             let width = canvas.width(Bold, label);
@@ -135,7 +135,9 @@ impl Explorer {
             if w == 0.
                 || (action == Action::Back && self.history.is_empty())
                 || (action == Action::UseRange && self.selection.time.shown == self.selection.range)
-                || (matches!(action, Action::Step(_)) && self.selection.costs.records.is_empty())
+                || (matches!(action, Action::Step(_))
+                    && self.selection.costs.records.is_empty()
+                    && self.selection.costs.marks.is_empty())
             {
                 continue;
             }
@@ -155,7 +157,11 @@ impl Explorer {
             163.,
             Small,
             DIM,
-            buf.format(format_args!("{depth} levels")),
+            if self.active().records.is_empty() {
+                "Markers"
+            } else {
+                buf.format(format_args!("{depth} levels"))
+            },
         );
         let x = canvas.text(
             x + 18.,

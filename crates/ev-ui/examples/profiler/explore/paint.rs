@@ -82,15 +82,18 @@ impl Explorer {
         self.histogram(canvas, area, range);
         let mut buf = Label::new();
         let active = self.active();
-        let unit = if active.kind == Kind::Aggregate {
-            active.unit
-        } else {
-            Unit::Time
-        };
-        let start = amount(&mut buf, unit, range.start);
-        let x = canvas.text(PAD, 134., Small, BLUE, start);
-        let x = canvas.text(x + 6., 134., Small, DIM, "-");
-        let x = canvas.text(x + 6., 134., Small, BLUE, amount(&mut buf, unit, range.end));
+        let mut x = PAD;
+        for at in [range.start, range.end] {
+            if at == range.end {
+                x = canvas.text(x + 6., 134., Small, DIM, "-") + 6.;
+            }
+            let label = if active.kind == Kind::Aggregate {
+                amount(&mut buf, active.unit, at)
+            } else {
+                super::time::timestamp(&mut buf, at)
+            };
+            x = canvas.text(x, 134., Small, BLUE, label);
+        }
         if self.brush.is_some() {
             canvas.text(
                 x + 16.,
@@ -101,31 +104,42 @@ impl Explorer {
             );
             return;
         }
-        let x = canvas.text(
-            x + 16.,
-            134.,
-            Small,
-            MUTED,
-            buf.format(format_args!(
-                "{} {}",
-                self.selection.costs.records.len(),
-                active.kind.label()
-            )),
-        );
-        let desc = match (active.kind, active.unit) {
-            (Kind::Points, Unit::Time) => "sample weight",
-            (Kind::Aggregate, Unit::Time) => "recorded time",
-            (Kind::Intervals, _) => "active time",
-            (_, unit) => unit.label(),
+        let costs = &self.selection.costs;
+        let x = if active.records.is_empty() || !costs.marks.is_empty() {
+            canvas.text(
+                x + 16.,
+                134.,
+                Small,
+                ACCENT,
+                buf.format(format_args!("{} markers", costs.marks.len())),
+            )
+        } else {
+            x
         };
-        let x = canvas.text(
-            x + 16.,
-            134.,
-            Small,
-            TEXT,
-            amount(&mut buf, active.unit, self.selection.costs.total()),
-        );
-        canvas.text(x + 7., 134., Small, MUTED, desc);
+        let x = if active.records.is_empty() {
+            x
+        } else {
+            let label = buf.format(format_args!(
+                "{} {}",
+                costs.records.len(),
+                active.kind.label()
+            ));
+            let x = canvas.text(x + 16., 134., Small, MUTED, label);
+            let desc = match (active.kind, active.unit) {
+                (Kind::Points, Unit::Time) => "sample weight",
+                (Kind::Aggregate, Unit::Time) => "recorded time",
+                (Kind::Intervals, _) => "active time",
+                (_, unit) => unit.label(),
+            };
+            let x = canvas.text(
+                x + 16.,
+                134.,
+                Small,
+                TEXT,
+                amount(&mut buf, active.unit, costs.total()),
+            );
+            canvas.text(x + 7., 134., Small, MUTED, desc)
+        };
         let w = canvas.area.w;
         self.button(
             canvas,
@@ -133,17 +147,14 @@ impl Explorer {
             "All data",
             Action::All,
         );
-        canvas.right(
-            w - PAD - 87.,
-            134.,
-            Small,
-            DIM,
-            if self.selection.range == full {
-                "Drag to select a range"
-            } else {
-                "Drag center or edges"
-            },
-        );
+        let hint = if self.selection.range == full {
+            "Drag to select a range"
+        } else {
+            "Drag center or edges"
+        };
+        if x + 12. + canvas.width(Small, hint) < w - PAD - 87. {
+            canvas.right(w - PAD - 87., 134., Small, DIM, hint);
+        }
     }
 
     fn histogram(&self, canvas: &mut Canvas, area: Rect, range: &std::ops::Range<u64>) {
@@ -241,19 +252,29 @@ impl Explorer {
                 buf.format(format_args!("{}", i + 1)),
             );
             canvas.fit(r.x + 48., r.y + 19., r.w - 191., Normal, TEXT, &t.name);
+            let markers = t.records.is_empty();
+            let count = if markers {
+                t.marks.len()
+            } else {
+                t.records.len()
+            };
             canvas.right(
                 r.max().x - 95.,
                 r.y + 18.,
                 Small,
                 MUTED,
-                buf.format(format_args!("{}", t.records.len())),
+                buf.format(format_args!("{count}")),
             );
             canvas.right(
                 r.max().x - 10.,
                 r.y + 18.,
                 Small,
-                BLUE,
-                amount(&mut buf, t.unit, t.total),
+                if markers { ACCENT } else { BLUE },
+                if markers {
+                    "markers"
+                } else {
+                    amount(&mut buf, t.unit, t.total)
+                },
             );
             self.hits.push((r, Action::Track(i)));
         }
@@ -270,25 +291,67 @@ impl Explorer {
         let y = canvas.area.max().y - 28.;
         canvas.fill(Rect::new(0., y, canvas.area.w, 28.), PANEL, 0.);
         canvas.fill(Rect::new(0., y, canvas.area.w, 1.), LINE, 0.);
-        canvas.text(
+        let label = match self.active().kind {
+            _ if self.active().records.is_empty() => "Markers",
+            Kind::Points => "Sampled stacks",
+            Kind::Aggregate => "Unclocked stacks",
+            Kind::Intervals => "Exclusive spans",
+        };
+        let right = canvas.area.w - PAD;
+        canvas.right(right, y + 18., Small, MINT, label);
+        let mut edge = right - canvas.width(Small, label);
+        if !self.profile.notes.is_empty() {
+            edge = self.import_notes(canvas, edge - 16., y);
+        }
+        canvas.fit(
             PAD,
             y + 18.,
+            edge - PAD - 12.,
             Small,
             MUTED,
-            if self.chart == super::Chart::Time {
-                "Scroll depth     Pinch to zoom     Left / right sample     Enter use range     G flame graph"
+            if self.active().records.is_empty() {
+                "Pinch to zoom     Left / right marker     Enter use range     [ ] track"
+            } else if self.chart == super::Chart::Time {
+                "Scroll depth     Pinch to zoom     Left / right step     Enter use range     G flame graph"
             } else if self.active().kind == Kind::Aggregate {
                 "Scroll depth     Pinch to zoom     Double-click to focus     Esc back     [ ] track"
             } else {
                 "Scroll depth     Pinch to zoom     Double-click to focus     Esc back     G timeline     [ ] track"
             },
         );
-        let label = match self.active().kind {
-            Kind::Points => "Sampled stacks",
-            Kind::Aggregate => "Unclocked stacks",
-            Kind::Intervals => "Exclusive spans",
-        };
-        canvas.right(canvas.area.w - PAD, y + 18., Small, MINT, label);
+    }
+
+    fn import_notes(&self, canvas: &mut Canvas, right: f32, y: f32) -> f32 {
+        let notes = &self.profile.notes;
+        let mut buf = Label::new();
+        let label = buf.format(format_args!("Import notes ({})", notes.len()));
+        let width = canvas.width(Small, label) + 16.;
+        let badge = Rect::new(right - width, y + 3., width, 22.);
+        let hot = self.tracks.is_none() && self.brush.is_none() && self.over(badge);
+        canvas.fill(badge, if hot { FOCUS } else { RAISED }, 5.);
+        canvas.text(badge.x + 8., y + 18., Small, ACCENT, label);
+        if hot {
+            let text = notes
+                .iter()
+                .map(|s| canvas.width(Small, s))
+                .fold(0., f32::max);
+            let width = (text + 28.).min(canvas.area.w - 2. * PAD);
+            let height = 16. + 19. * notes.len() as f32;
+            let panel = Rect::new(canvas.area.w - PAD - width, y - height - 4., width, height);
+            canvas.fill(panel, PANEL, 6.);
+            canvas.outline(panel, 0x485463, 1., 6.);
+            for (i, note) in notes.iter().enumerate() {
+                canvas.fit(
+                    panel.x + 13.,
+                    panel.y + 21. + 19. * i as f32,
+                    width - 26.,
+                    Small,
+                    TEXT,
+                    note,
+                );
+            }
+        }
+        badge.x
     }
 }
 

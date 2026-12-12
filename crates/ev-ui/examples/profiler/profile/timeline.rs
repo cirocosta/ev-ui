@@ -1,5 +1,5 @@
 //! Reduce a timed track to one honest stack per logical column.
-//! Points occupy one column only. Intervals are sampled at pixel centers.
+//! Points occupy one column only. Intervals cover every column they touch.
 //! A bucket represents a range of record indices, so coincident observations
 //! can be stepped through individually. Aggregates never enter this view.
 use super::{Kind, Profile, StackId, Track};
@@ -151,28 +151,54 @@ impl Timeline {
 
     fn intervals(&mut self, track: &Track, view: &Viewport) {
         let range = track.inside(&view.range);
-        let mut pos = range.start;
         let records = &track.records[..range.end];
+        // scale the clock by the column count. fractional pixel boundaries
+        // then stay exact even when a nanosecond spans several columns.
+        let scaled = |at: u64| u128::from(at) * view.width as u128;
         let span = u128::from(view.range.end - view.range.start);
-        for (x, column) in self.columns.iter_mut().enumerate() {
-            if pos == range.end {
+        let mut right = scaled(view.range.start);
+        let mut first = range.start;
+        let mut previous = None;
+        self.grouped = range.len();
+        for column in &mut self.columns {
+            if first == range.end {
                 break;
             }
-            let mid = span * (2 * x as u128 + 1) / (2 * view.width as u128);
-            let at = view.range.start + u64::try_from(mid).unwrap();
-            if records[pos].at + records[pos].weight <= at {
-                pos += 1;
-                if pos < records.len() && records[pos].at + records[pos].weight <= at {
-                    pos += records[pos..].partition_point(|r| r.at + r.weight <= at);
+            right += span;
+            if scaled(records[first].at) >= right {
+                continue;
+            }
+            let mut end = first + 1;
+            if end < range.end && scaled(records[end].at) < right {
+                end += records[end..].partition_point(|r| scaled(r.at) < right);
+            }
+            let peers = first..end;
+            let record = if let Some(i) = view.selected.filter(|i| peers.contains(i)) {
+                i
+            } else if peers.len() > 1 {
+                // prefer the center. if it falls in a gap, keep a real
+                // overlap instead of losing all the subpixel spans.
+                let mid = right - span.div_ceil(2);
+                let i = first + records[peers].partition_point(|r| scaled(r.at + r.weight) <= mid);
+                if i < end && scaled(records[i].at) <= mid {
+                    i
+                } else {
+                    first
                 }
-            }
-            if pos < records.len() && records[pos].at <= at {
-                *column = Column {
-                    first: pos,
-                    count: 1,
-                    record: pos,
-                };
-            }
+            } else {
+                first
+            };
+            *column = Column {
+                first,
+                count: end - first,
+                record,
+            };
+            // exclusive intervals are ordered. only the final overlap can
+            // continue into the next pixel, and it counts just once.
+            self.grouped -= usize::from(previous != Some(record));
+            previous = Some(record);
+            let last = records[end - 1];
+            first = end - usize::from(scaled(last.at + last.weight) > right);
         }
     }
 
@@ -192,7 +218,7 @@ impl Timeline {
     }
 }
 
-fn project(delta: u64, extent: u64, width: usize) -> usize {
+pub(crate) fn project(delta: u64, extent: u64, width: usize) -> usize {
     let x = u128::from(delta) * width as u128 / u128::from(extent);
     usize::try_from(x).unwrap()
 }
@@ -282,6 +308,81 @@ mod tests {
                 .position(|r| (r.at..r.at + r.weight).contains(&tick));
             assert_eq!(timeline.observation(x).map(|c| c.0), index);
             assert_eq!(timeline.at(x, 1), matches!(tick, 4..7 | 11).then_some(next));
+        }
+    }
+
+    #[test]
+    fn isolated_short_spans_survive_a_shared_clock_and_keep_empty_columns() {
+        let mut b = Builder::new("sparse");
+        let t = b.track("worker", Kind::Intervals, Unit::Time).unwrap();
+        let f = b.symbol("task", "").unwrap();
+        let stack = b.stack(&[f]).unwrap();
+        b.span(t, 0..100, stack).unwrap();
+        b.span(t, 999_999_990..1_000_000_000, stack).unwrap();
+        let p = b.finish().unwrap();
+        let t = &p.tracks[0];
+        let mut timeline = Timeline::default();
+        timeline.update(&p, t, view(t.extent(), 1272, None));
+        assert_eq!(timeline.observation(0), Some((0, 0..1)));
+        assert_eq!(timeline.observation(1271), Some((1, 1..2)));
+        assert_eq!(timeline.grouped, 0);
+        assert!((1..1271).all(|x| timeline.observation(x).is_none()));
+    }
+
+    #[test]
+    fn interval_buckets_keep_all_overlaps_and_count_each_hidden_span_once() {
+        let mut b = Builder::new("dense");
+        let t = b.track("tasks", Kind::Intervals, Unit::Time).unwrap();
+        let f = b.symbol("task", "").unwrap();
+        let stack = b.stack(&[f]).unwrap();
+        b.mark(t, 0, f).unwrap();
+        let base = u64::MAX - 100;
+        for span in [
+            0..1,
+            1..3,
+            3..13,
+            13..14,
+            14..40,
+            47..55,
+            60..80,
+            82..83,
+            95..100,
+        ] {
+            b.span(t, base + span.start..base + span.end, stack)
+                .unwrap();
+        }
+        let p = b.finish().unwrap();
+        let t = &p.tracks[0];
+        let mut timeline = Timeline::default();
+        for range in [base..u64::MAX, base + 7..base + 95, 0..u64::MAX] {
+            for width in [1, 2, 5, 9, 101, 255] {
+                for selected in [None, Some(3), Some(4), Some(8)] {
+                    timeline.update(&p, t, view(range.clone(), width, selected));
+                    let mut shown = std::collections::BTreeSet::new();
+                    let scale = |t: u64| u128::from(t) * width as u128;
+                    let span = u128::from(range.end - range.start);
+                    for x in 0..width {
+                        let left = scale(range.start) + x as u128 * span;
+                        let right = left + span;
+                        let first = t
+                            .records
+                            .partition_point(|r| scale(r.at + r.weight) <= left);
+                        let end = t.records.partition_point(|r| scale(r.at) < right);
+                        if first == end {
+                            assert!(timeline.observation(x).is_none());
+                            continue;
+                        }
+                        let (record, peers) = timeline.observation(x).unwrap();
+                        assert_eq!(peers, first..end);
+                        assert!(peers.contains(&record));
+                        if let Some(i) = selected.filter(|i| peers.contains(i)) {
+                            assert_eq!(record, i);
+                        }
+                        shown.insert(record);
+                    }
+                    assert_eq!(timeline.grouped, t.inside(&range).len() - shown.len());
+                }
+            }
         }
     }
 
