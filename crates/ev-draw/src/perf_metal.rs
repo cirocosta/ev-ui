@@ -191,6 +191,12 @@ fn wait_renderer(renderer: &MetalRenderer, before: u64) {
     }
 }
 
+fn sample_gpu_time(time: Option<Duration>) -> Duration {
+    // a completion serial can advance even when Metal reports no interval.
+    time.filter(|duration| !duration.is_zero())
+        .expect("Metal sample has no positive GPU time")
+}
+
 /// The same 64 cold CJK glyphs at 2x, changing only how many accumulate
 /// before the next required atlas drain. Each frame has zero extra quota.
 pub fn atlas_staging<const COHORT: usize>(run: &mut Run) {
@@ -374,7 +380,7 @@ pub fn stacked<const ALPHA: u8, const ROUNDED: bool>(run: &mut Run) {
         assert_eq!(stats.instances, 4);
         let interval = timing.encode.expect("encoded frame");
         encode[tick] = interval.end.saturating_sub(interval.begin);
-        gpu[tick] = renderer.last_gpu_time().expect("completed frame");
+        gpu[tick] = sample_gpu_time(renderer.last_gpu_time());
     }
     let p95 = |samples: &mut [Duration; SAMPLES]| {
         samples.sort_unstable();
@@ -409,13 +415,7 @@ fn render_case(run: &mut Run, scene: &Scene) {
         let stats = render_one(&world, (&mut frame, &palette), scene, at, Some(run));
         draws = f64::from(stats.draw_calls);
         bytes += f64::from(stats.slot_bytes + stats.index_bytes + stats.atlas_bytes);
-        gpu += world
-            .renderer
-            .borrow()
-            .last_gpu_time()
-            .expect("completed frame")
-            .as_secs_f64()
-            * 1e6;
+        gpu += sample_gpu_time(world.renderer.borrow().last_gpu_time()).as_secs_f64() * 1e6;
     }
     run.note("gpu_us", gpu / SAMPLES as f64);
     run.note("draw_calls", draws);
@@ -449,30 +449,60 @@ pub fn cards(run: &mut Run) {
         builder.back(Instance::quad(rect, Paint::indexed(2)).radius(6.0));
     }
     let chunk = builder.finish(size, &world.arena);
-    let palette = palette();
     let mut frame = Frame::new();
     frame.begin(size, scale, Rgba::TRANSPARENT);
     let slot = frame.slot(Slot::new(Point::default(), Rect::default(), 1.0));
     frame.draw(&chunk, slot);
+    render_static(run, &world, &frame, 9);
+}
+
+/// 60,000 retained instances with a chart's 20 mid and 706 over entries.
+pub fn transients(run: &mut Run) {
+    let Some(world) = WORLD.with(Clone::clone) else {
+        println!("draw.metal: skipped, no Metal device");
+        run.record(Sample::default());
+        return;
+    };
+    let mut frame = Frame::new();
+    frame.begin(Size::new(1512.0, 982.0), Scale(2.0), Rgba::TRANSPARENT);
+    let slots: [SlotId; 25] = std::array::from_fn(|row| {
+        let offset = Point::new(0.0, row as f32 * 38.0);
+        frame.slot(Slot::new(offset, Rect::default(), 1.0))
+    });
+    for (i, chunk) in world.chunks[..FULL_IN_VIEW].iter().enumerate() {
+        frame.draw(chunk, slots[i % slots.len()]);
+    }
+    for &slot in &slots[..20] {
+        let marker = Rect::new(400.0, 0.0, 1100.0, 18.0);
+        frame.mid(Instance::quad(marker, Paint::indexed(2)), slot);
+    }
+    for i in 0..706 {
+        let x = 410.0 + (i / slots.len()) as f32 * 38.0;
+        let label = Rect::new(x, 4.0, 6.0, 10.0);
+        let glyph = world.glyphs[i % world.glyphs.len()];
+        frame.over(
+            Instance::glyph(label, glyph, Paint::indexed(4)),
+            slots[i % slots.len()],
+        );
+    }
+    render_static(run, &world, &frame, FULL_IN_VIEW as u32 * 80 + 726);
+}
+
+fn render_static(run: &mut Run, world: &World, frame: &Frame, instances: u32) {
+    let palette = palette();
     for _ in 0..8 {
-        submit(&world, None, |renderer, target| {
-            renderer.render_to(&frame, &palette, target, Present::Now)
+        submit(world, None, |renderer, target| {
+            renderer.render_to(frame, &palette, target, Present::Now)
         });
     }
     let mut gpu = [0.0; SAMPLES];
     let mut stats = RenderStats::default();
     for time in &mut gpu {
-        stats = submit(&world, Some(run), |renderer, target| {
-            renderer.render_to(&frame, &palette, target, Present::Now)
+        stats = submit(world, Some(run), |renderer, target| {
+            renderer.render_to(frame, &palette, target, Present::Now)
         });
-        assert_eq!(stats.instances, 9);
-        *time = world
-            .renderer
-            .borrow()
-            .last_gpu_time()
-            .expect("completed frame")
-            .as_secs_f64()
-            * 1e6;
+        assert_eq!(stats.instances, instances);
+        *time = sample_gpu_time(world.renderer.borrow().last_gpu_time()).as_secs_f64() * 1e6;
     }
     run.note("gpu_us", gpu.iter().sum::<f64>() / SAMPLES as f64);
     run.note("gpu_p50_us", spread(&mut gpu).0);
@@ -694,4 +724,21 @@ fn spread(values: &mut [f64]) -> (f64, f64, f64) {
     values.sort_by(f64::total_cmp);
     let last = values.len() - 1;
     (values[last / 2], values[last * 99 / 100], values[last])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "positive GPU time")]
+    fn a_completed_frame_without_a_gpu_interval_is_rejected() {
+        sample_gpu_time(Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn the_shortest_positive_gpu_interval_is_preserved() {
+        let time = Duration::from_nanos(1);
+        assert_eq!(sample_gpu_time(Some(time)), time);
+    }
 }

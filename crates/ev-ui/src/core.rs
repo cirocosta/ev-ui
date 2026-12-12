@@ -496,8 +496,7 @@ impl Core {
         if flags & flag::SCROLL != 0 {
             self.table.scrolls.push(ScrollNode {
                 node: index,
-                offset: 0.0,
-                content: 0.0,
+                ..ScrollNode::default()
             });
         }
         self.open.push(Open {
@@ -671,11 +670,10 @@ impl Core {
         }
         for s in &prev.scrolls[rec.start.scroll as usize..rec.end.scroll as usize] {
             let id = prev.decl[s.node as usize].id;
-            let offset = self.states.get::<ScrollState>(&[], id).offset;
             self.table.scrolls.push(ScrollNode {
                 node: shift(s.node),
-                offset,
-                content: s.content,
+                logical: self.states.get::<ScrollState>(&[], id).offset,
+                ..*s
             });
         }
         // all marks and the caret follow their viewport declaration. in
@@ -943,7 +941,7 @@ impl Core {
     }
 
     /// The retained scroll offset of a scroll container.
-    pub fn scroll_offset(&mut self, id: Id) -> f32 {
+    pub fn scroll_offset(&mut self, id: Id) -> f64 {
         self.states
             .get::<ScrollState>(&self.chain[self.chain_start..], id)
             .offset
@@ -953,16 +951,16 @@ impl Core {
     pub fn set_scroll_offset(&mut self, id: Id, offset: f32) {
         self.states
             .get::<ScrollState>(&self.chain[self.chain_start..], id)
-            .offset = offset.max(0.0);
+            .offset = f64::from(offset.max(0.0));
     }
 
     /// Ends the frame's bookkeeping after layout and paint: writes back
-    /// applied scroll offsets, drops what nothing used, and swaps the
+    /// logical scroll offsets, drops what nothing used, and swaps the
     /// tables, so the frame just built is the one input resolves against.
     pub fn commit(&mut self) {
         for s in &self.table.scrolls {
             let id = self.table.decl[s.node as usize].id;
-            self.states.get::<ScrollState>(&[], id).offset = s.offset;
+            self.states.get::<ScrollState>(&[], id).offset = s.logical;
         }
         self.texts.sweep();
         self.states.sweep();
