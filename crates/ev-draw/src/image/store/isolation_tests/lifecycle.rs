@@ -223,9 +223,7 @@ fn class_mismatch_blocks_capture_metadata_and_success_install() {
         })
         .unwrap(),
     );
-    store
-        .shared()
-        .install(&mut store.shared().table.write(), wrong, &made, None, false);
+    store.shared().install(wrong, &made, None, false);
     assert!(matches!(store.peek(key(1)), ImageState::Pending { .. }));
     assert_eq!(
         (store.stats().texture_bytes, store.stats().decoded_bytes),
