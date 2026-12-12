@@ -1192,6 +1192,11 @@ impl Ui<'_> {
         let min_h = lines_of(min_lines) * lh;
         let max_h = lines_of(max_lines) * lh;
         cx.width = wrap_to;
+        // a wheel jump can anchor the last page for later input. if an
+        // edit still needs its caret revealed, prepare that page for paint.
+        if state.reveal {
+            state.layout.forget_anchor();
+        }
         state.ensure_view(&cx, max_h);
         // a frame already requested before the window hid can still run.
         if state.layout.pending() && self.core.presentation_visible && self.core.window_visible {

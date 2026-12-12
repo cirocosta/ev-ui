@@ -74,6 +74,32 @@ fn a_wheel_step_and_click_use_the_actual_lines_on_both_sides_of_the_page() {
 }
 
 #[test]
+fn an_edit_then_a_jump_prepares_the_final_caret_page() {
+    for paragraphs in [8, 4096] {
+        let text = PARAGRAPH.repeat(paragraphs);
+        let at = paragraphs / 2 * PARAGRAPH.len() + 25;
+        for click in [false, true] {
+            let mut f = restore(&text, at);
+            f.rig.send(text_commit("!"));
+            f.rig.send(scroll(50.0, 20.0, 0.0, -1_000_000.0));
+            // a later click targets the scrolled page. otherwise the
+            // pending edit reveals its caret just as in a short field.
+            let (head, y) = if click {
+                f.rig.send(pointer_down(Field::x_of(1), Field::y_of(3)));
+                (text.len() + 1, 3.0 * LINE)
+            } else {
+                (at + 1, 0.0)
+            };
+            assert!(f.rig.frame());
+            assert_eq!(f.selection(), (head, head));
+            assert_eq!(f.state.borrow().multiline_caret().unwrap().y, y);
+            assert_eq!(f.text_input().unwrap().rect.y, PAD + y);
+            assert!(f.rig.stats().texts_shaped < 150);
+        }
+    }
+}
+
+#[test]
 fn jumps_and_paging_into_unprepared_rows_resolve_the_selection_first() {
     let text = PARAGRAPH.repeat(4096);
     let mut f = restore(&text, 0);
