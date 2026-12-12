@@ -200,7 +200,7 @@ fn main() -> Result<(), String> {
                     if baseline.is_some() {
                         return Err("--compare needs two ev-ui frame recordings".into());
                     }
-                    let current = track.unwrap_or_else(|| profile.primary());
+                    let current = track.unwrap_or_else(|| profile.primary(time || range.is_some()));
                     if current >= profile.tracks.len() {
                         return Err(format!("--track must be in 1..={}", profile.tracks.len()));
                     }

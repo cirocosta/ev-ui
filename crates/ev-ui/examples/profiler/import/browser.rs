@@ -29,3 +29,18 @@ fn nanos(raw: &RawValue) -> Result<u64, String> {
         .and_then(|value| u64::try_from(value).ok())
         .ok_or_else(|| "invalid or overflowing Chrome timestamp or duration".into())
 }
+
+// a complete event encodes its end as ts + dur. keep fractional nanoseconds
+// through the addition so adjacent events share the same rounded boundary.
+fn interval(start: &RawValue, duration: &RawValue) -> Result<(u64, u64), String> {
+    const FRACTION: u32 = 18;
+    const SCALE: u128 = 10_u128.pow(FRACTION);
+    const INVALID: &str = "invalid or overflowing Chrome timestamp or duration";
+    let ticks = |raw: &RawValue| Number::Fixed(3 + FRACTION).parse(raw.get()).ok_or(INVALID);
+    let rounded = |raw: u128| {
+        u64::try_from(raw.checked_add(SCALE / 2).ok_or(INVALID)? / SCALE).map_err(|_| INVALID)
+    };
+    let at = ticks(start)?;
+    let end = at.checked_add(ticks(duration)?).ok_or(INVALID)?;
+    Ok((rounded(at)?, rounded(end)?))
+}

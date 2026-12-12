@@ -25,12 +25,13 @@ impl Kind {
 }
 
 impl Profile {
-    pub fn primary(&self) -> usize {
+    pub fn primary(&self, timed: bool) -> usize {
         // Prefer a track with actual stacks. Keep the first of equally
         // populated tracks, typically the main thread of a sample report.
         self.tracks
             .iter()
             .enumerate()
+            .filter(|(_, t)| !timed || t.kind != Kind::Aggregate)
             .max_by_key(|(i, t)| (t.records.len(), t.marks.len(), std::cmp::Reverse(*i)))
             .map_or(0, |(i, _)| i)
     }

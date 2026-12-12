@@ -99,6 +99,25 @@ fn ordered_events_preserve_shared_offsets_recursion_and_gaps() {
 }
 
 #[test]
+fn timed_modes_choose_a_clocked_lane_over_a_busier_aggregate() {
+    let p = load(
+        r#"{
+        "shared":{"frames":[{"name":"paint"}]},
+        "profiles":[
+            {"type":"sampled","name":"CPU","unit":"none","startValue":0,"endValue":2,
+             "samples":[[0],[0]],"weights":[1,1]},
+            {"type":"evented","name":"events","unit":"milliseconds","startValue":0,"endValue":1,
+             "events":[{"type":"O","frame":0,"at":0},{"type":"C","frame":0,"at":1}]}
+        ]
+    }"#,
+    )
+    .unwrap();
+    assert_eq!(p.primary(false), 0);
+    assert!(p.window(&p.tracks[0], Some(0..1)).is_err());
+    assert_eq!(p.primary(true), 1);
+}
+
+#[test]
 fn non_time_events_use_only_exclusive_weight() {
     for (unit, expected) in [("bytes", Unit::Bytes), ("none", Unit::Count)] {
         let p = load(

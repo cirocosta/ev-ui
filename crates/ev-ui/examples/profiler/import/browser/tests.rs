@@ -137,6 +137,22 @@ fn merge_nested_durations_per_thread_without_billing_children_twice() {
 }
 
 #[test]
+fn round_absolute_endpoints_of_adjacent_chrome_events() {
+    let p = parse(
+        br#"[
+        {"ph":"X","name":"first","ts":1.2346,"dur":1.5006},
+        {"ph":"X","name":"second","ts":2.7352,"dur":1}
+    ]"#,
+    )
+    .unwrap();
+    assert_eq!(p.tracks.len(), 1);
+    assert_eq!(p.origin, 1235);
+    assert_eq!(p.tracks[0].records[0].weight, 1500);
+    assert_eq!(p.tracks[0].records[1].at, 1500);
+    assert_eq!(p.tracks[0].total, 2500);
+}
+
+#[test]
 fn equal_boundaries_open_in_file_order_and_crossings_use_separate_tracks() {
     let p = parse(
         br#"[

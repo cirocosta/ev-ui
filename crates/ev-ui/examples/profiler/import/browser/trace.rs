@@ -136,20 +136,25 @@ impl<'a> Trace<'a> {
                     event.args.ok_or("missing CpuProfile args")?,
                 ));
             }
-            ('B' | 'E' | 'X' | 'i' | 'I' | 'R', _) => {
+            ('X', _) => {
+                let (at, end) = super::interval(
+                    event.ts.ok_or("missing Chrome event ts")?,
+                    event.dur.ok_or("missing Chrome X event dur")?,
+                )?;
+                self.threads.entry(key).or_default().interval(
+                    at,
+                    end,
+                    self.events,
+                    event.symbol(builder)?,
+                );
+            }
+            ('B' | 'E' | 'i' | 'I' | 'R', _) => {
                 let thread = self.threads.entry(key).or_default();
                 let at = event.timestamp()?;
                 let order = self.events;
                 match event.ph {
                     'E' => thread.boundary(at, order, None),
                     'B' => thread.boundary(at, order, Some(event.symbol(builder)?)),
-                    'X' => {
-                        let duration = nanos(event.dur.ok_or("missing Chrome X event dur")?)?;
-                        let end = at
-                            .checked_add(duration)
-                            .ok_or("Chrome event end overflow")?;
-                        thread.interval(at, end, order, event.symbol(builder)?);
-                    }
                     _ => thread.interval(at, at, order, event.symbol(builder)?),
                 }
             }
