@@ -646,8 +646,7 @@ impl Core {
             end: self.table.cache_position(),
             copied: true,
             from: rec.start.node,
-            from_exact: rec.exact,
-            ..rec
+            key: rec.key,
         });
     }
 
@@ -701,8 +700,6 @@ impl Core {
             end,
             copied: false,
             from: NONE,
-            exact: [0.0; 2],
-            from_exact: [0.0; 2],
         });
     }
 
