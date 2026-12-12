@@ -176,20 +176,17 @@ fn fill(frame: &mut Frame, chunks: &[Chunk], scene: &Scene, first: usize, tick: 
     frame.over(marker, ids[1]);
 }
 
-/// Waits for the newest frame, so the next sample starts on an idle GPU.
-fn wait(world: &World) {
-    wait_renderer(&world.renderer.borrow());
-}
-
-fn wait_renderer(renderer: &MetalRenderer) {
+/// a skipped or unfinished frame would report the previous GPU interval.
+fn wait_renderer(renderer: &MetalRenderer, before: u64) {
+    let serial = renderer.submitted_serial();
+    // the upload case can advance the shared arena between render cases.
+    assert!(serial > before, "Metal sample did not submit a frame");
     let start = Instant::now();
-    loop {
-        if renderer.completed_serial() >= renderer.submitted_serial() {
-            return;
-        }
-        if start.elapsed() > Duration::from_secs(10) {
-            return;
-        }
+    while renderer.completed_serial() < serial {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the GPU did not finish frame {serial}"
+        );
         std::hint::spin_loop();
     }
 }
@@ -254,6 +251,7 @@ pub fn atlas_staging<const COHORT: usize>(run: &mut Run) {
         frame.begin(size, scale, Rgba::hex(0x1010_10ff));
         let slot = frame.slot(Slot::new(Point::default(), Rect::default(), 1.0));
         frame.draw(&chunk, slot);
+        let before = renderer.submitted_serial();
         run.sample(|| {
             renderer.render_to(
                 &frame,
@@ -267,8 +265,9 @@ pub fn atlas_staging<const COHORT: usize>(run: &mut Run) {
         uploaded += cost.uploaded_bytes;
         regions += cost.uploaded_regions;
         waits.push(cost.lock_wait.as_secs_f64() * 1e6);
-        wait_renderer(&renderer);
+        wait_renderer(&renderer, before);
 
+        let before = renderer.submitted_serial();
         renderer.render_to(
             &frame,
             &palette,
@@ -284,7 +283,7 @@ pub fn atlas_staging<const COHORT: usize>(run: &mut Run) {
             ),
             (0, 0, 0)
         );
-        wait_renderer(&renderer);
+        wait_renderer(&renderer, before);
     }
     assert_eq!(atlas.stats().misses, 64);
     assert!(uploaded > 0);
@@ -322,15 +321,14 @@ fn submit<T>(
 ) -> T {
     let mut renderer = world.renderer.borrow_mut();
     let mut offscreen = world.target.borrow_mut();
+    let before = renderer.submitted_serial();
     let draw = || draw(&mut renderer, Target::Offscreen(&mut offscreen));
     let stats = if let Some(run) = run {
         run.sample(draw)
     } else {
         draw()
     };
-    drop(offscreen);
-    drop(renderer);
-    wait(world);
+    wait_renderer(&renderer, before);
     stats
 }
 
@@ -368,13 +366,11 @@ pub fn stacked<const ALPHA: u8, const ROUNDED: bool>(run: &mut Run) {
     let mut stats = RenderStats::default();
     for tick in 0..SAMPLES {
         frame.slot_mut(slot).offset[0] = ((tick + 1) % 8) as f32;
-        let serial = world.renderer.borrow().submitted_serial() + 1;
         let timing;
         (stats, timing) = submit(&world, Some(run), |renderer, target| {
             renderer.render_measured(&frame, &palette, target, Present::Now)
         });
         let renderer = world.renderer.borrow();
-        assert_eq!(renderer.completed_serial(), serial);
         assert_eq!(stats.instances, 4);
         let interval = timing.encode.expect("encoded frame");
         encode[tick] = interval.end.saturating_sub(interval.begin);
@@ -417,7 +413,9 @@ fn render_case(run: &mut Run, scene: &Scene) {
             .renderer
             .borrow()
             .last_gpu_time()
-            .map_or(0.0, |t| t.as_secs_f64() * 1e6);
+            .expect("completed frame")
+            .as_secs_f64()
+            * 1e6;
     }
     run.note("gpu_us", gpu / SAMPLES as f64);
     run.note("draw_calls", draws);
@@ -680,15 +678,12 @@ pub fn atlas_contention(run: &mut Run) {
 /// One timed `render_to` of the already filled `frame`, in microseconds,
 /// then a wait.
 fn render_timed(world: &World, frame: &Frame, palette: &Palette, times: &mut Vec<f64>) {
-    let mut renderer = world.renderer.borrow_mut();
-    let mut offscreen = world.target.borrow_mut();
-    let target = Target::Offscreen(&mut offscreen);
-    let begun = Instant::now();
-    renderer.render_to(frame, palette, target, Present::Now);
-    times.push(begun.elapsed().as_secs_f64() * 1e6);
-    drop(offscreen);
-    drop(renderer);
-    wait(world);
+    let elapsed = submit(world, None, |renderer, target| {
+        let begun = Instant::now();
+        renderer.render_to(frame, palette, target, Present::Now);
+        begun.elapsed()
+    });
+    times.push(elapsed.as_secs_f64() * 1e6);
 }
 
 /// The median, 99th percentile and maximum of `values`.
