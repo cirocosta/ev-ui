@@ -1194,7 +1194,7 @@ impl Ui<'_> {
         if state.reveal {
             state.layout.forget_anchor();
         }
-        state.ensure_view(&cx, max_h);
+        state.ensure_view(&cx, max_h, state.reveal);
         // a frame already requested before the window hid can still run.
         if state.layout.pending() && self.core.presentation_visible && self.core.window_visible {
             let source = cx.source(&state.buf);
@@ -1586,14 +1586,15 @@ fn unpress(keys: &mut Vec<KeyPress>, k: &KeyEvent) {
 }
 
 impl TextFieldState {
-    /// Brings the layout up to date and counts what it did.
+    // queued events target the current scroll position. revealing an
+    // edit or key motion before a later click would move its target.
     fn ensure_layout(&mut self, cx: &Cx) {
-        self.ensure_view(cx, cx.page);
+        self.ensure_view(cx, cx.page, false);
     }
 
     // input needs the existing page. a new declaration can grow until
     // it runs out of paragraphs or reaches the current line limit.
-    fn ensure_view(&mut self, cx: &Cx, height: f32) {
+    fn ensure_view(&mut self, cx: &Cx, height: f32, reveal: bool) {
         // queued input can be the first request for geometry after a
         // switch to one line. its entire extent must be in paragraph zero.
         if cx.style.single_line {
@@ -1615,7 +1616,7 @@ impl TextFieldState {
                 &mut self.scroll,
                 cx.page,
                 height,
-                self.reveal,
+                reveal,
             );
         }
     }

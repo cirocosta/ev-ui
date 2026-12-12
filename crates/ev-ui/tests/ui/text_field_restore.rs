@@ -1,7 +1,8 @@
 //! large draft interaction before the offscreen paragraphs are ready.
 
 use crate::common::events::{
-    compose, key_down, pointer_down, pointer_move, pointer_up, resized, scroll, text_commit,
+    compose, key_down, key_down_with, pointer_down, pointer_move, pointer_up, resized, scroll,
+    text_commit,
 };
 use crate::common::field::*;
 use ev_host::{Event, Key};
@@ -72,6 +73,59 @@ fn a_wheel_step_and_click_use_the_actual_lines_on_both_sides_of_the_page() {
         assert!(f.rig.frame());
         assert_eq!(f.selection(), (target + 1, target + 1), "{lines} lines");
         assert!(f.rig.stats().texts_shaped < 150);
+    }
+}
+
+#[test]
+fn a_click_after_a_queued_document_jump_hits_the_displayed_page() {
+    for n in [8, 4096] {
+        let mut f = restore(&"a\n".repeat(n), 0);
+        f.rig.send(key_down_with(Key::Down, META));
+        f.rig.send(pointer_down(Field::x_of(1), Field::y_of(0)));
+        assert!(f.rig.frame());
+        assert_eq!(f.selection(), (1, 1));
+        assert_eq!(f.state.borrow().scroll_offset(), 0.0);
+        assert!(f.rig.stats().texts_shaped < 150);
+    }
+}
+
+#[test]
+fn measuring_a_queued_jump_above_the_page_keeps_the_same_hit_row() {
+    for n in [32, 4096] {
+        let mut f = restore(&PARAGRAPH.repeat(n), 12 * PARAGRAPH.len());
+        f.rig.send(key_down_with(Key::Up, META));
+        f.rig.send(pointer_down(Field::x_of(1), Field::y_of(0)));
+        assert!(f.rig.frame());
+        // the first visible line starts at the soft wrap in paragraph 10.
+        let at = 10 * PARAGRAPH.len() + 23 + 1;
+        assert_eq!(f.selection(), (at, at));
+        assert_eq!(f.state.borrow().multiline_caret().unwrap().y, 0.0);
+    }
+}
+
+#[test]
+fn queued_wheel_steps_move_the_hit_target_before_the_edit_reveals_its_caret() {
+    for n in [8, 4096] {
+        let text = "a\n".repeat(n);
+        for (at, steps, hit) in [
+            (0, &[-LINE][..], 4),
+            (0, &[-LINE, -LINE], 6),
+            (0, &[-2.0 * LINE, LINE], 4),
+            (10, &[LINE], 3),
+            (10, &[LINE, -LINE], 5),
+        ] {
+            let mut f = restore(&text, at);
+            f.rig.send(text_commit("!"));
+            for &step in steps {
+                f.rig.send(scroll(50.0, 20.0, 0.0, step));
+            }
+            f.rig.send(pointer_down(Field::x_of(1), Field::y_of(0)));
+            assert!(f.rig.frame());
+            assert_eq!(f.selection(), (hit, hit), "{n} lines, {steps:?} at {at}");
+            assert_eq!(f.state.borrow().multiline_caret().unwrap().y, 0.0);
+            assert_eq!(f.text_input().unwrap().rect.y, PAD);
+            assert!(f.rig.stats().texts_shaped < 150);
+        }
     }
 }
 

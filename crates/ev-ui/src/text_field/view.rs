@@ -717,6 +717,24 @@ impl Layout {
         self.anchor = None;
     }
 
+    // prefer the caret when visible. a queued jump can put the head in
+    // an unmeasured paragraph, so save the visible row before shaping it.
+    fn visible_anchor(&self, head: usize, side: Affinity, scroll: f32, page: f32) -> ResizeAnchor {
+        let (at, side, top) = match self.measured_line(head, side) {
+            Some((y, h)) if y + h > scroll && y < scroll + page => (head, side, y),
+            _ => {
+                let (at, side) = self.index_at(Point::new(0.0, scroll));
+                (at, side, self.line_metrics(at, side).0)
+            }
+        };
+        ResizeAnchor {
+            at,
+            side,
+            screen_y: top - scroll,
+            original_page: page,
+        }
+    }
+
     /// keep a visible caret fixed, otherwise anchor the first visible
     /// line. only visit neighbors until the viewport is covered.
     pub fn prepare(
@@ -733,44 +751,41 @@ impl Layout {
             return work;
         }
         let buf = source.buf;
-        let head = self.para_of(buf.head);
-        // capture known line positions before replacing their wraps.
-        // a cold jump has no previous layout to hit or anchor against.
-        if self.paras.get(head).is_none() {
-            work += self.rewrap(source, head..head + 1);
-        }
-        if self.anchor.is_none() && !reveal {
+        let anchor = if let Some(anchor) = self.anchor {
+            anchor
+        } else if reveal {
+            let head = self.para_of(buf.head);
+            if self.paras.get(head).is_none() {
+                work += self.rewrap(source, head..head + 1);
+            }
+            let (top, height) = self.line_metrics(buf.head, side);
+            let last = (page - height).max(0.0);
+            let screen_y = if self.just_indexed && *scroll == 0.0 {
+                // measure back to the start before deciding whether a
+                // restored head fits on the first page.
+                last
+            } else {
+                (top - *scroll).clamp(0.0, last)
+            };
+            ResizeAnchor {
+                at: buf.head,
+                side,
+                screen_y,
+                original_page: page,
+            }
+        } else {
             let first = self.visible(*scroll, 0.0).start;
             if self.paras.get(first).is_none() {
                 work += self.rewrap(source, first..first + 1);
             }
-        }
-        let anchor = self.anchor.unwrap_or_else(|| {
-            let (y, height) = self.line_metrics(buf.head, side);
-            let (at, side, top) = if reveal || (y + height > *scroll && y < *scroll + previous_page)
-            {
-                (buf.head, side, y)
-            } else {
-                let (at, side) = self.index_at(Point::new(0.0, *scroll));
-                (at, side, self.line_metrics(at, side).0)
-            };
-            let mut screen_y = top - *scroll;
-            if reveal && self.just_indexed && *scroll == 0.0 {
-                // measure back to the start before deciding whether a
-                // restored head fits on the first page.
-                screen_y = (page - height).max(0.0);
-            } else if reveal {
-                screen_y = screen_y.clamp(0.0, (page - height).max(0.0));
+            // a cold caret inside the page can anchor a later resize.
+            // measuring a row above the page must wait for the anchor.
+            let head = self.para_of(buf.head);
+            if head > first && self.paras.get(head).is_none() {
+                work += self.rewrap(source, head..head + 1);
             }
-            ResizeAnchor {
-                at,
-                side,
-                screen_y,
-                // a reveal chose its offset in the new page, even when
-                // the previous frame had no viewport for this field.
-                original_page: if reveal { page } else { previous_page },
-            }
-        });
+            self.visible_anchor(buf.head, side, *scroll, previous_page)
+        };
         self.anchor = Some(anchor);
         // even a short draft can scroll. save the old line's position
         // before the eager rewrap replaces its geometry.
@@ -784,6 +799,7 @@ impl Layout {
             return work;
         }
         let first = self.para_of(anchor.at);
+        work += self.rewrap(source, first..first + 1);
         // the scan will retry the displaced paragraph. let its replacement
         // finish so alternating the caret cannot keep restarting both jobs.
         if let Some(job) = &self.long
@@ -799,7 +815,6 @@ impl Layout {
                 });
             }
         }
-        work += self.rewrap(source, first..first + 1);
         for at in [buf.head, buf.anchor] {
             let k = self.para_of(at);
             if k != first {
@@ -1141,10 +1156,14 @@ impl Layout {
     /// top and height in text coordinates. vertical scrolling needs no
     /// horizontal pen position, which may be far into a long line.
     pub(super) fn line_metrics(&self, at: usize, affinity: Affinity) -> (f32, f32) {
-        let (k, j) = self.locate(at, affinity).expect("caret in layout");
+        self.measured_line(at, affinity).expect("caret in layout")
+    }
+
+    fn measured_line(&self, at: usize, affinity: Affinity) -> Option<(f32, f32)> {
+        let (k, j) = self.locate(at, affinity)?;
         let p = self.para(k);
         let line = &p.lines.lines[j];
-        (p.top + line.top, line.height)
+        Some((p.top + line.top, line.height))
     }
 
     /// The start or the end of the visual line holding `at`, and the
