@@ -335,6 +335,7 @@ impl MacWindow {
         // old contents stay put during a resize instead of stretching.
         layer.setContentsGravity(&NSString::from_str("topLeft"));
         let shared = WindowShared::new(id, layer);
+        shared.begin_opening();
 
         let (width, height) = (f64::from(options.size.0), f64::from(options.size.1));
         let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, height));
@@ -378,8 +379,8 @@ impl MacWindow {
         window.makeKeyAndOrderFront(None);
         window.makeFirstResponder(Some(&view));
         shared.clock.set_lead(options.frame_lead);
-        shared.install_clock(mtm, &view);
         view.sync_layer();
+        shared.install_clock(mtm, &view);
         Self {
             shared,
             window,
