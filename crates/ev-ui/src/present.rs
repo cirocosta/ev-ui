@@ -96,7 +96,8 @@ pub trait Presenter {
     }
 
     /// whether a visible image turned away by the queue can now retry.
-    /// the driver checks this on a host wake, without polling the store.
+    /// the driver checks this on a host wake or before a queued retry,
+    /// without polling the store.
     fn images_need_retry(&self) -> bool {
         false
     }

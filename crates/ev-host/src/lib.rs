@@ -154,6 +154,13 @@ pub trait Window {
     fn request_clock_frame(&mut self) {
         self.request_frame();
     }
+    /// During [`Event::Frame`], whether the host combined multiple requests
+    /// for this frame, including [`Self::request_clock_frame`]. Requests
+    /// made inside the callback count toward the next frame. Returns
+    /// `None` outside the callback or if the host cannot tell.
+    fn frame_requests_coalesced(&self) -> Option<bool> {
+        None
+    }
     /// Sets the display's vertical sync: on (the default) a frame waits for
     /// the next refresh, off (`displaySyncEnabled = false` on macOS) it
     /// goes to the screen as soon as it is ready. Off trades tearing for

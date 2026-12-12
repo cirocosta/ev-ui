@@ -523,6 +523,10 @@ impl Window for MacWindow {
         });
     }
 
+    fn frame_requests_coalesced(&self) -> Option<bool> {
+        self.shared.clock.current_coalesced.get()
+    }
+
     fn set_display_sync(&mut self, enabled: bool) {
         self.shared.layer.setDisplaySyncEnabled(enabled);
     }

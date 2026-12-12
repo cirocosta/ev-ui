@@ -82,6 +82,15 @@ fn a_coalesced_app_change_keeps_its_missing_drawable_retry() {
 
 #[test]
 fn a_coalesced_row_completion_arms_the_new_submission() {
+    row_completion(false);
+}
+
+#[test]
+fn a_completed_row_consumed_before_its_wake_arms_the_new_submission() {
+    row_completion(true);
+}
+
+fn row_completion(wake_first: bool) {
     use crate::surface_support::{Rig, VIEW, everything, rows};
 
     let mut script = script();
@@ -95,11 +104,20 @@ fn a_coalesced_row_completion_arms_the_new_submission() {
         surface.layout_in(cx, VIEW, Duration::ZERO);
     }));
     assert!(script.frame(window));
-    assert_eq!(pool.run_pending(1), 1);
+    if !wake_first {
+        assert_eq!(pool.run_pending(1), 1);
+    }
     script.handler().presenter().report_drop(1);
     assert!(script.wake_pending());
-    assert!(!script.wake_pending());
+    if wake_first {
+        assert_eq!(pool.run_pending(1), 1);
+    } else {
+        assert!(!script.wake_pending());
+    }
     assert!(script.frame(window));
+    // the frame may consume the completed row before its wake runs.
+    assert_eq!(script.wake_pending(), wake_first);
+    assert!(!script.frame(window));
     script.handler().presenter().report_drop(2);
     assert!(
         script.wake_pending(),
@@ -114,35 +132,57 @@ fn a_coalesced_row_completion_arms_the_new_submission() {
 
 #[test]
 fn a_coalesced_image_retry_arms_the_new_submission() {
+    image_retry(false);
+}
+
+#[test]
+fn an_image_consumed_before_its_wake_arms_the_new_submission() {
+    image_retry(true);
+}
+
+fn image_retry(wake_first: bool) {
     let mut script = script();
     let window = script.windows()[0];
     assert!(script.frame(window));
     script.handler().presenter().report_drop(1);
+    if wake_first {
+        assert!(script.wake_pending());
+    }
     script.handler().presenter().image_ready.set(true);
     script.host().waker().wake();
-    assert!(script.wake_pending());
+    if !wake_first {
+        assert!(script.wake_pending());
+    }
     assert!(script.frame(window));
+    assert_eq!(script.wake_pending(), wake_first);
+    assert!(!script.frame(window));
     script.handler().presenter().report_drop(2);
     assert!(script.wake_pending(), "the image lost its drop watch");
     assert!(script.frame(window));
     assert_eq!(script.handler().presenter().serial(), 3);
+    script.handler().presenter().report_drop(3);
+    assert!(!script.wake_pending());
     assert!(!script.frame(window));
 }
 
 #[test]
 fn a_missing_drawable_retry_only_arms_for_new_demand() {
-    for new_demand in [false, true] {
+    for (new_demand, owner) in [(false, false), (true, false), (true, true)] {
         let mut script = script();
         let window = script.windows()[0];
         script.handler_mut().presenter_mut().next = Presentation::Unavailable;
         assert!(script.frame(window));
-        if new_demand {
+        if owner {
+            script.host_mut().window(window).unwrap().request_frame();
+        } else if new_demand {
             script.send(window, at(pointer_move(50.0, 20.0), 500_000_000));
         }
         assert!(script.frame(window));
         script.handler().presenter().report_drop(1);
         assert_eq!(script.wake_pending(), new_demand);
         assert_eq!(script.frame(window), new_demand);
+        script.handler().presenter().report_drop(2);
+        assert!(!script.wake_pending());
         assert!(!script.frame(window));
     }
 }
@@ -220,6 +260,15 @@ fn a_newer_draw_supersedes_both_in_flight_and_late_feedback() {
 
 #[test]
 fn independent_demand_absorbs_the_drop_and_can_arm_a_new_watch() {
+    independent_request(false);
+}
+
+#[test]
+fn a_direct_window_request_arms_the_new_submission() {
+    independent_request(true);
+}
+
+fn independent_request(owner: bool) {
     for wake_first in [false, true] {
         let mut script = script_with(true, Atlas::default());
         let window = script.windows()[0];
@@ -228,17 +277,27 @@ fn independent_demand_absorbs_the_drop_and_can_arm_a_new_watch() {
         if wake_first {
             assert!(script.wake_pending());
         }
-        script.command(Command::Menu(1));
+        if owner {
+            script.handler_mut().app_mut().build = scene(Some("fresh"));
+            script.host_mut().window(window).unwrap().request_frame();
+        } else {
+            script.command(Command::Menu(1));
+        }
         if !wake_first {
             assert!(script.wake_pending());
         }
         assert!(script.frame(window));
         assert_eq!(script.handler().presenter().serial(), 2);
+        if owner {
+            assert_eq!(script.window(window).unwrap().announcements(), ["fresh"]);
+        }
         assert!(!script.frame(window));
         script.handler().presenter().report_drop(2);
         assert!(script.wake_pending());
         assert!(script.frame(window));
         assert_eq!(script.handler().presenter().serial(), 3);
+        script.handler().presenter().report_drop(3);
+        assert!(!script.wake_pending());
         assert!(!script.frame(window));
     }
 }
@@ -285,6 +344,16 @@ fn canceling_a_drop_retry_cannot_suppress_an_explicit_input_flush() {
 
 #[test]
 fn a_native_composition_end_supersedes_a_queued_drop_retry() {
+    native_composition_end(false, true);
+}
+
+#[test]
+fn a_queued_composition_end_supersedes_a_drop_in_either_order() {
+    native_composition_end(true, true);
+    native_composition_end(true, false);
+}
+
+fn native_composition_end(queued: bool, wake_first: bool) {
     use common::events::compose;
     use common::field::{FIELD, single_style};
     use ev_ui::TextFieldState;
@@ -306,10 +375,19 @@ fn a_native_composition_end_supersedes_a_queued_drop_retry() {
         assert_eq!(field.borrow().composition(), Some((0, 1)));
         let presenter = script.handler().presenter();
         presenter.report_drop(presenter.serial());
-        assert!(script.wake_pending());
-        assert!(script.window(window).unwrap().frame_requested());
-
+        if wake_first {
+            assert!(script.wake_pending());
+            assert!(script.window(window).unwrap().frame_requested());
+        }
         script.retire_composition(window);
+        if queued {
+            // a release on empty space moves the claim into the input
+            // queue without requesting a frame through the driver.
+            script.send(window, common::events::pointer_up(300.0, 250.0));
+        }
+        if !wake_first {
+            assert!(script.wake_pending());
+        }
         if hide {
             script.send(window, Event::Visibility(false));
         }
@@ -350,6 +428,15 @@ fn the_app_can_hide_the_window_during_the_drop_wake() {
 
 #[test]
 fn a_presenter_handoff_retires_queued_recovery_even_if_serials_restart() {
+    handoff(false);
+}
+
+#[test]
+fn a_presenter_handoff_preserves_a_direct_window_request() {
+    handoff(true);
+}
+
+fn handoff(owner: bool) {
     let mut script = script();
     let window = script.windows()[0];
     assert!(script.frame(window));
@@ -359,11 +446,18 @@ fn a_presenter_handoff_retires_queued_recovery_even_if_serials_restart() {
     presenter.serial = 0;
     presenter.dropped.set([0; 2]);
     script.handler_mut().reset_latency();
+    if owner {
+        script.handler_mut().app_mut().build = scene(Some("fresh"));
+        script.host_mut().window(window).unwrap().request_frame();
+    } else {
+        assert!(script.frame(window));
+        assert_eq!(script.handler().app().builds, 1);
+        assert!(!script.frame(window));
+        script.command(Command::Menu(1));
+    }
     assert!(script.frame(window));
-    assert_eq!(script.handler().app().builds, 1);
+    assert_eq!(script.handler().app().builds, 2);
     assert!(!script.frame(window));
-    script.command(Command::Menu(1));
-    assert!(script.frame(window));
     script.handler().presenter().report_drop(1);
     assert!(script.wake_pending());
     assert!(script.frame(window));

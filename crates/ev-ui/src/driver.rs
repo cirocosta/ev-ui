@@ -1380,21 +1380,34 @@ impl<A: App, P: Presenter> Driver<A, P> {
         let Some(window) = self.window else {
             return;
         };
-        // the host can retire a composition without going through want.
-        // its frame still has to run if the drop retry was canceled.
         self.take_composition_end(host);
         let marked = self.marked(self.text_owner);
-        if marked && self.core.claimed_mark.is_some() {
-            self.supersede_retry();
-        }
-        if self.pending == Some(PendingSubmission::DropRetry)
-            && (self.drop_watch.serial.is_none() || !host.window(window).is_some_and(scene_visible))
-        {
-            // a host request already in flight cannot be withdrawn.
-            self.pending = None;
-            self.cause = None;
-            self.drop_watch.cancel(&mut self.presenter);
-            return;
+        if matches!(
+            self.pending,
+            Some(PendingSubmission::Retry | PendingSubmission::DropRetry)
+        ) {
+            // a retry asks exactly once. the window owner or input method
+            // can request the same frame without going through want.
+            let (coalesced, visible) = host.window(window).map_or((Some(false), false), |w| {
+                (w.frame_requests_coalesced(), scene_visible(w))
+            });
+            // this frame may consume newly ready work before its host
+            // wake runs. begin retires the previous frame's worker ticket.
+            if coalesced == Some(true)
+                || (marked && self.core.claimed_mark.is_some())
+                || (visible && (self.frame_wakes.take() || self.presenter.images_need_retry()))
+            {
+                self.supersede_retry();
+            } else if coalesced == Some(false)
+                && self.pending == Some(PendingSubmission::DropRetry)
+                && (self.drop_watch.serial.is_none() || !visible)
+            {
+                // only skip a canceled retry when no other request joined it.
+                self.pending = None;
+                self.cause = None;
+                self.drop_watch.cancel(&mut self.presenter);
+                return;
+            }
         }
         let frame_wake = self.frame_wakes.begin(host.waker());
         self.core.window_visible = self.frame_wakes.visible();
