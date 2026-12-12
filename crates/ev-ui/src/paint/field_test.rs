@@ -7,7 +7,7 @@ use ev_draw::arena::{Arena, HeapBlocks};
 use ev_draw::atlas::{Atlas, Bitmap, GlyphKey};
 use ev_draw::geom::Rect;
 use ev_draw::render::NullRenderer;
-use ev_draw::text::{FixedShaper, FontId, FontMetrics, ShapedGlyph, Shaper, StyleRun};
+use ev_draw::text::{FixedShaper, FontId, FontMetrics, LineMetrics, ShapedGlyph, Shaper, StyleRun};
 use ev_host::{Script, WindowOptions};
 
 use crate::node::UnitKind;
@@ -237,6 +237,46 @@ impl Shaper for ExtraTall {
     }
 }
 
+/// sparse masks expose the stroke between glyphs. the underline can be
+/// far below every bitmap or the bitmap far to the right of its pen.
+struct DistantStroke {
+    left: i16,
+}
+
+impl Shaper for DistantStroke {
+    fn font(&self, name: &str, weight: u16, italic: bool) -> FontId {
+        FixedShaper.font(name, weight, italic)
+    }
+
+    fn metrics(&self, font: FontId) -> FontMetrics {
+        FixedShaper.metrics(font)
+    }
+
+    fn line_metrics(&self, font: FontId) -> LineMetrics {
+        let mut metrics = FixedShaper.line_metrics(font);
+        if self.left == 0 {
+            metrics.underline_position = 1.5;
+        }
+        metrics
+    }
+
+    fn shape(&self, text: &str, runs: &[StyleRun], out: &mut Vec<ShapedGlyph>) {
+        FixedShaper.shape(text, runs, out);
+    }
+
+    fn glyph_bounds(&self, _: u16) -> Rect {
+        Rect::new(f32::from(self.left), -8.0, 3.0, 10.0)
+    }
+
+    fn rasterize(&self, _: GlyphKey, out: &mut Bitmap) {
+        out.left = self.left;
+        out.top = 8;
+        out.width = 3;
+        out.height = 10;
+        out.data.resize(30, 255);
+    }
+}
+
 fn painted_field(
     full: bool,
     shaper: Arc<dyn Shaper>,
@@ -368,6 +408,77 @@ fn offset_glyphs_match_full_paint() {
         assert_eq!(actual.len(), expected.len(), "{shifted:?}");
         assert_eq!(actual, expected);
     }
+}
+
+fn visible_strokes(full: bool, single: bool, marked: bool) -> Vec<Rect> {
+    let (mut script, _) = painted_field(
+        full,
+        Arc::new(DistantStroke {
+            left: if single { 2000 } else { 0 },
+        }),
+        &"a".repeat(1024),
+        |style| {
+            style.text.size = 10.0;
+            style.text.line_height = 10.0;
+            style.text.underline = !marked;
+            style.padding = Edges::default();
+            style.max_lines = 4;
+            style.single_line = single;
+        },
+        60.0,
+        1.0,
+        if single { -2400.0 } else { -90.0 },
+    );
+    if marked {
+        let window = script.windows()[0];
+        for event in [
+            events::pointer_down(2.0, 5.0),
+            events::pointer_up(2.0, 5.0),
+            events::compose("aaaaaaaaaa", (0, 0), Some((70, 80))),
+            events::scroll(12.0, 8.0, 0.0, 1e6),
+            events::scroll(12.0, 8.0, 0.0, -90.0),
+        ] {
+            script.send(window, event);
+            while script.frame(window) {}
+        }
+        assert_eq!(script.handler().app().state.composition(), Some((70, 80)));
+    }
+    script
+        .handler()
+        .presenter()
+        .0
+        .resolved()
+        .filter_map(|(instance, slot)| {
+            let [x, y, w, h] = slot.clip;
+            let rect = instance
+                .rect()
+                .translate(slot.offset[0], slot.offset[1])
+                .intersect(Rect::new(x, y, w, h));
+            (instance.glyph_slot().is_none() && (rect.h - 1.0).abs() < f32::EPSILON && rect.w > 1.0)
+                .then_some(rect)
+        })
+        .collect()
+}
+
+#[test]
+fn a_distant_underline_crossing_the_clip_matches_full_paint() {
+    let expected = visible_strokes(true, false, false);
+    assert_eq!(expected[0], Rect::new(0.0, 3.0, 60.0, 1.0));
+    assert_eq!(visible_strokes(false, false, false), expected);
+}
+
+#[test]
+fn a_distant_marked_underline_matches_full_paint() {
+    let expected = visible_strokes(true, false, true);
+    assert_eq!(expected, [Rect::new(0.0, 3.0, 60.0, 1.0)]);
+    assert_eq!(visible_strokes(false, false, true), expected);
+}
+
+#[test]
+fn horizontal_clipping_includes_the_stroke_under_distant_glyphs() {
+    let expected = visible_strokes(true, true, false);
+    assert_eq!(expected, [Rect::new(0.0, 9.0, 60.0, 1.0)]);
+    assert_eq!(visible_strokes(false, true, false), expected);
 }
 
 #[test]

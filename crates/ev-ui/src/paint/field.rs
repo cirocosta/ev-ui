@@ -20,22 +20,38 @@ fn labels<'a>(table: &'a Table, unit: &Unit) -> impl Iterator<Item = usize> + 'a
     (root + 1..table.end(root)).filter(|&i| table.decl[i].label != NONE)
 }
 
-/// one font size per field, including marked runs. allow for the pen
-/// snapping down in x and to the nearest pixel in y in `text_lines`.
+/// one font and size per field, including marked runs. a rule follows the
+/// pen span and the font's line metrics, independently of bitmap bearings.
+/// allow for snapping down in x and to the nearest pixel in y.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // same clamped key as text_lines
 fn ink_bounds(env: &PaintEnv, shaped: &Shaped) -> Rect {
     let Some(glyph) = shaped.glyphs().first() else {
         return Rect::default();
     };
     let scale = env.scale;
-    let size = shaped.style(glyph.run).size;
+    let style = shaped.style(glyph.run);
+    let size = style.size;
     let size_q = (size * scale * 4.0).round().clamp(0.0, 65535.0) as u16;
     let rect = env.shaper.glyph_bounds(size_q);
+    let metrics = env.shaper.line_metrics(style.font);
+    let thickness = |value: f32| (value * size * scale).round().max(1.0);
+    let underline = metrics.underline_position * size * scale;
+    let center = -metrics.strike_position * size * scale;
+    let half = thickness(metrics.strike_thickness) * 0.5;
+    let top = rect.y.min(underline).min(center - half) - 0.5;
+    let bottom = rect
+        .max()
+        .y
+        .max(underline + thickness(metrics.underline_thickness))
+        .max(center + half)
+        + 0.5;
+    let left = (rect.x - 1.0).min(0.0);
+    let right = rect.max().x.max(0.0);
     Rect::new(
-        (rect.x - 1.0) / scale,
-        (rect.y - 0.5) / scale,
-        (rect.w + 1.0) / scale,
-        (rect.h + 1.0) / scale,
+        left / scale,
+        top / scale,
+        (right - left) / scale,
+        (bottom - top) / scale,
     )
 }
 
@@ -60,8 +76,8 @@ impl Painter {
             let top = unit.clip.y - y;
             let bottom = top + unit.clip.h;
             let ink = ink_bounds(env, shaped);
-            // line boxes cover decorations. a shifted or tall glyph can
-            // reach the viewport from several lines outside those boxes.
+            // line boxes cover backgrounds. glyphs and strokes can reach
+            // the viewport from several lines outside those boxes.
             let (up, down) = shaped.y_offsets();
             let rows = &lines.lines;
             let visible = nearby_lines(rows, top..bottom);
