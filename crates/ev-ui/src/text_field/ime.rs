@@ -390,6 +390,10 @@ impl TextFieldState {
     /// Final text: replaces the marked text, or the selection.
     /// Rejection asks the host to discard its mark.
     pub(super) fn commit(&mut self, text: &str, cx: &Cx) -> bool {
+        if text.is_empty() && self.buf.comp.is_some() {
+            self.cancel(cx.now);
+            return false;
+        }
         let replaced = self.buf.comp.clone().unwrap_or_else(|| self.buf.range());
         if !self.fits(replaced.len(), text.len()) {
             return self.reject_composition(cx.now);

@@ -448,9 +448,11 @@ impl KeyEvent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TextEvent {
     /// Final text to insert at the caret, ending any composition.
+    /// An empty commit during composition cancels the mark.
     Commit(String),
     /// Final text that replaces the given range of `TextInput::text`, as
-    /// the press-and-hold accent menu does.
+    /// the press-and-hold accent menu does. Empty text deletes the given
+    /// range. If that range is exactly the mark, it cancels the composition.
     CommitReplacing {
         /// The text.
         text: String,

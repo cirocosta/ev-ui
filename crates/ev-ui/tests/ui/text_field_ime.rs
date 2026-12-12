@@ -93,6 +93,43 @@ fn cancel_removes_the_marked_text() {
 }
 
 #[test]
+fn empty_commit_on_the_mark_preserves_undo_and_redo() {
+    for terminal in [
+        commit_replacing("", (1, 2)),
+        common::events::text_commit(""),
+    ] {
+        let mut f = field("", 0, 0);
+        f.type_text("a");
+        f.send(commit_replacing("x", (1, 1)));
+        f.shortcut('z', META);
+        assert_eq!(f.text(), "a");
+        f.send(compose("k", (1, 1), None));
+        f.send(terminal);
+        assert_eq!(f.text(), "a");
+        assert_eq!(f.selection(), (1, 1));
+        assert_eq!(f.state.borrow().composition(), None);
+        assert_eq!(f.state.borrow().undo_steps(), 1);
+        f.shortcut('z', META | SHIFT);
+        assert_eq!(f.text(), "ax");
+        f.shortcut('z', META);
+        f.shortcut('z', META);
+        assert_eq!(f.text(), "");
+    }
+}
+
+#[test]
+fn empty_commit_beside_the_mark_deletes_the_named_text() {
+    let mut f = field("abcd", 1, 2);
+    f.send(compose("k", (1, 1), None));
+    f.send(commit_replacing("", (3, 4)));
+    assert_eq!(f.text(), "akc");
+    f.shortcut('z', META);
+    assert_eq!(f.text(), "akcd");
+    f.shortcut('z', META);
+    assert_eq!(f.text(), "abcd");
+}
+
+#[test]
 fn composing_over_a_selection_replaces_it() {
     let mut f = field("abcdef", 4, 1);
     f.send(compose("\u{3084}", (1, 1), None));
@@ -177,13 +214,24 @@ fn oversized_ime_input_preserves_the_text_it_would_replace() {
 
 #[test]
 fn cancel_after_a_selection_keeps_it_deleted() {
-    let mut f = field("abcdef", 1, 4);
-    f.send(compose("x", (1, 1), None));
-    f.send(cancel_compose());
-    assert_eq!(f.text(), "aef");
-    assert_eq!(f.selection(), (1, 1));
-    f.shortcut('z', META);
-    assert_eq!(f.text(), "abcdef", "the loss is one step of the history");
+    for terminal in [
+        cancel_compose(),
+        commit_replacing("", (1, 2)),
+        common::events::text_commit(""),
+    ] {
+        let mut f = field("abcdef", 4, 1);
+        f.send(compose("鍵", (1, 1), None));
+        f.send(terminal);
+        assert_eq!(f.text(), "aef");
+        assert_eq!(f.selection(), (1, 1));
+        assert_eq!(f.state.borrow().undo_steps(), 1);
+        f.shortcut('z', META);
+        assert_eq!(f.text(), "abcdef");
+        assert_eq!(f.selection(), (4, 1));
+        f.shortcut('z', META | SHIFT);
+        assert_eq!(f.text(), "aef");
+        assert_eq!(f.selection(), (1, 1));
+    }
 }
 
 #[test]

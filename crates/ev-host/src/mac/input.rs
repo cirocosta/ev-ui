@@ -465,15 +465,7 @@ pub(super) fn text_edit(
 ) {
     let shared = view.ivars();
     shared.touched.set(true);
-    // an empty callback cancels composition. an explicit insert beside
-    // a live mark can instead name a deletion elsewhere in the field.
-    if text.is_empty()
-        && (selected.is_some() || !range_is_set(replacement) || shared.marked.borrow().is_none())
-    {
-        let previous = shared.marked.borrow_mut().take();
-        if previous.is_some() {
-            post_text(shared, TextEvent::CancelCompose, previous);
-        }
+    if text.is_empty() && shared.marked.borrow().is_none() {
         return;
     }
     let edit = text_event(
@@ -509,6 +501,14 @@ fn text_event(
             replacement.location.saturating_add(replacement.length),
         )
     });
+    // an empty insert on the mark cancels it, even before publication.
+    // an explicit insert beside it can instead name a deletion.
+    if text.is_empty()
+        && let Some(mark) = previous
+        && (selected.is_some() || replaced.is_none_or(|range| range == mark.range))
+    {
+        return Some((TextEvent::CancelCompose, None));
+    }
     if let (Some(range), Some(mark)) = (replaced, previous)
         && mark.provisional
     {
@@ -756,6 +756,34 @@ mod tests {
             assert!(
                 matches!(event, TextEvent::CommitReplacing { range, .. } if range == (start, start + 1))
             );
+        }
+        let (deletion, _) = text_event(
+            String::new(),
+            None,
+            NSRange::new(3, 1),
+            Some(&mark),
+            Some(&input),
+        )
+        .unwrap();
+        assert!(matches!(
+            deletion,
+            TextEvent::CommitReplacing { range: (3, 4), .. }
+        ));
+    }
+
+    #[test]
+    fn empty_insert_on_the_live_mark_cancels() {
+        for provisional in [false, true] {
+            let mark = Marked {
+                text: "k".into(),
+                range: (1, 2),
+                selection: (2, 2),
+                provisional,
+            };
+            let (event, after) =
+                text_event(String::new(), None, NSRange::new(1, 1), Some(&mark), None).unwrap();
+            assert!(matches!(event, TextEvent::CancelCompose), "{event:?}");
+            assert!(after.is_none());
         }
     }
 
