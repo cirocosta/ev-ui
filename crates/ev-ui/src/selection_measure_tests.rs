@@ -38,6 +38,7 @@ struct Tracking {
     measured_calls: usize,
     skip: bool,
     available: Vec<(u64, Time)>,
+    dropped: u64,
 }
 
 impl Presenter for Tracking {
@@ -87,6 +88,10 @@ impl Presenter for Tracking {
 
     fn presented_at(&self, serial: u64) -> Option<Time> {
         self.available.iter().find(|p| p.0 == serial).map(|p| p.1)
+    }
+
+    fn was_dropped(&self, serial: u64) -> bool {
+        self.dropped == serial
     }
 }
 
@@ -509,6 +514,37 @@ fn a_stationary_edge_drag_attributes_new_extents_without_pointer_packets() {
 }
 
 #[test]
+fn explicit_drops_leave_room_for_delayed_presentations() {
+    let mut script = tracking_script();
+    let window = script.windows()[0];
+    start_draws(window);
+    for n in 0..=PENDING + 1 {
+        script.host_mut().window(window).unwrap().request_frame();
+        assert!(script.frame(window));
+        let p = script.handler_mut().presenter_mut();
+        if n > 0 {
+            p.dropped = p.serial;
+        }
+        script.command(ev_host::Command::Timer(DRAIN_TIMER));
+    }
+    let shown = Time::from_nanos(10);
+    let p = script.handler_mut().presenter_mut();
+    p.available
+        .push((p.serial - u64::try_from(PENDING + 1).unwrap(), shown));
+    script.command(ev_host::Command::Timer(DRAIN_TIMER));
+    let report = stop().unwrap();
+    assert_eq!(report.evicted, 0);
+    assert_eq!(report.draws.len(), PENDING + 2);
+    assert_eq!(report.draws[0].presented, Some(shown));
+    assert!(!report.draws[0].dropped);
+    assert!(
+        report.draws[1..]
+            .iter()
+            .all(|draw| draw.dropped && draw.presented.is_none())
+    );
+}
+
+#[test]
 fn record_limits_preserve_coverage_counts() {
     let window = WindowId(1);
     start(window, SURFACE);
@@ -523,6 +559,7 @@ fn record_limits_preserve_coverage_counts() {
         render_timing: None,
         highlight: None,
         presented: None,
+        dropped: false,
         browser_placement_ns: None,
         driver_ns: None,
     };

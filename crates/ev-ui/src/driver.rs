@@ -1662,6 +1662,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
                     render_timing,
                     highlight: None,
                     presented: None,
+                    dropped: false,
                     browser_placement_ns: None,
                     driver_ns: None,
                 },
