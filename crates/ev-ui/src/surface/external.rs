@@ -54,6 +54,7 @@ impl External {
 /// A second work pass, indexed mutation or ordinary layout invalidates it.
 pub struct SurfaceWork {
     stamp: Stamp,
+    had_budget: bool,
 }
 
 /// Work no longer matches this surface, atlas or final shaping geometry.
@@ -130,11 +131,15 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         self.warm_dirty = false;
         SurfaceWork {
             stamp: self.external_stamp(),
+            had_budget: !budget.is_zero(),
         }
     }
 
     /// Publishes final geometry only: no absorb, prepare or scheduling.
     /// Stale work empties presentation; request a new frame on error.
+    /// on success call [`Self::request_progress`] while painting the
+    /// visible placement. [`crate::SurfaceView::paint_in_flow`] handles
+    /// this automatically.
     #[allow(clippy::needless_pass_by_value)] // consuming work prevents placement replay
     pub fn place_external(
         &mut self,
@@ -159,16 +164,17 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             self.present_external();
             self.shown_view = span.clip;
         }
-        let (visible, _, unready) = self.survey();
-        let placeholders = self.shown.iter().filter(|row| row.held.is_none()).count();
+        let (visible, _, immediate) = self.frame_demand(work.had_budget);
+        let awaiting_worker = !self.waiting.is_empty();
         #[allow(clippy::cast_possible_truncation)] // SurfaceLayout's floats are diagnostic
         let layout = SurfaceLayout {
-            needs_frame: unready > 0,
+            needs_frame: immediate || awaiting_worker,
+            awaiting_worker,
             content_height: self.content_extent() as f32,
             scroll: scroll as f32,
             rows_in_view: self.view.cursor.map_or(0..0, |c| c.index()..self.view.end),
             visible_rows: visible,
-            placeholders: u32::try_from(placeholders).expect("visible row count"),
+            placeholders: self.shown_placeholders(),
         };
         self.dirty = true; // normal layout must not reuse external geometry
         self.last = layout.clone();

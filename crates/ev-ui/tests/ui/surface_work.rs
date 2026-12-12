@@ -205,7 +205,7 @@ fn placement_exposure_is_placeholder_only_then_next_work_converges() {
     let (_, mut span) = area(320.0, 1.0, 0.0);
     span.content_offset = 0.0;
     let result = f.surface.place_external(work, span, Scale(1.0)).unwrap();
-    assert!(result.placeholders > 0 && result.needs_frame);
+    assert!(result.placeholders > 0 && result.needs_frame && !result.awaiting_worker);
     assert_eq!(
         f.rig.prepare.log.lock().unwrap().len(),
         0,
@@ -491,7 +491,7 @@ fn work_at_a_new_width_presents_placeholders_instead_of_old_width_chunks() {
     let work = f.surface.work_external(&area, Duration::ZERO);
     let before = f.rig.prepare.log.lock().unwrap().len();
     let result = f.surface.place_external(work, span, Scale(1.0)).unwrap();
-    assert!(result.placeholders > 0 && result.needs_frame);
+    assert!(result.placeholders > 0 && result.needs_frame && result.awaiting_worker);
     assert!(f.surface.shown_rows().all(|row| row.chunk.is_none()));
     assert_eq!(f.rig.prepare.log.lock().unwrap().len(), before);
     let work = f.surface.work_external(&area, BIG);
