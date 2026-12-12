@@ -2011,12 +2011,17 @@ fn trailing_estimates_survive_different_chunk_and_row_sums() {
     check_trailing_estimate(heights);
 }
 
-fn measured_heights(heights: Vec<f32>, view: Rect, scale: Scale) -> Surface<TestList, Heights> {
+fn height_fixture(heights: Vec<f32>) -> (ev_ui::surface::Pool, Surface<TestList, Heights>) {
     let pool = Rig::new().inline_pool();
     let rows = crate::surface_support::rows(heights.len());
     let mut surface = Surface::new(Arc::new(Heights(heights)), &pool);
     let changes = crate::surface_support::everything(&rows);
     surface.set_rows(rows, &changes);
+    (pool, surface)
+}
+
+fn measured_heights(heights: Vec<f32>, view: Rect, scale: Scale) -> Surface<TestList, Heights> {
+    let (pool, mut surface) = height_fixture(heights);
     surface.scroll_to_top();
     for _ in 0..16 {
         if !surface.layout(view, scale, BUDGET).needs_frame {
@@ -2126,6 +2131,66 @@ fn a_center_after_a_large_scroll_keeps_the_earlier_covering_row() {
             );
             assert!(surface.shown_rows().any(|row| row.id == id + 1));
         }
+    }
+}
+
+#[test]
+fn the_first_pixel_can_belong_to_a_later_row_at_local_zero() {
+    let point = Point::new(4.0, 0.5);
+    // align the tie with a subtree after 2^30 units. only its second
+    // row covers the first center, even with thousands of tied starts.
+    for (prefix, row_height, count) in [(64, 16_777_216.0, 0), (65_536, 16_384.0, 50_000)] {
+        let mut heights = vec![0.125; prefix + count + 960];
+        heights[..prefix].fill(row_height);
+        let tail = &mut heights[prefix..];
+        tail[0] = 2.0_f32.powi(-27);
+        tail[1] = 2.0_f32.powi(-24);
+        tail[2..2 + count].fill(2.0_f32.powi(-50));
+        tail[2 + count..6 + count].fill(2.0_f32.powi(-26));
+        let (pool, mut surface) = height_fixture(heights);
+        let id = prefix as u64 + 2;
+        surface.scroll_to(Anchor::Row {
+            id: id - 1,
+            offset: 0.0,
+        });
+        for h in [4.0, 68.0, 4.0] {
+            let view = Rect { y: 0.5, h, ..VIEW };
+            surface.reset_index_steps();
+            surface.layout(view, Scale(1.0), Duration::ZERO);
+            let steps = surface.index_steps();
+            eprintln!("count={count}, height={h}, steps={steps}");
+            assert!(steps < 8192, "count={count}, height={h}, steps={steps}");
+            assert!(surface.row_rect(id).unwrap().contains(point));
+            assert_eq!(surface.hit(point).map(|hit| hit.id), Some(id), "height={h}");
+            assert!(surface.shown_rows().any(|row| row.id == id));
+            pool.run_pending(usize::MAX);
+            surface.layout(view, Scale(1.0), Duration::ZERO);
+            assert_eq!(surface.hit(point).and_then(|hit| hit.hit), Some(id));
+        }
+    }
+}
+
+#[test]
+fn a_clipped_predecessor_cannot_claim_a_rounded_first_pixel() {
+    let step = 2.0_f32.powi(-22);
+    let mut heights = vec![0.125; 1024];
+    heights[..64].fill(16_777_216.0);
+    heights[64] = 0.625 * step;
+    heights[65] = 0.25 * step;
+    heights[66..78].fill(step / 16.0);
+    let (_pool, mut surface) = height_fixture(heights);
+    surface.scroll_to(Anchor::Row {
+        id: 65,
+        offset: -step,
+    });
+    let point = Point::new(4.0, 0.5);
+    for h in [4.0, 68.0, 4.0] {
+        let view = Rect { y: 0.5, h, ..VIEW };
+        let layout = surface.layout(view, Scale(1.0), Duration::ZERO);
+        assert!(layout.rows_in_view.start > 65);
+        assert!(surface.row_rect(66).unwrap().contains(point));
+        assert!(surface.hit(point).is_none(), "height={h}");
+        assert_eq!(surface.presented_rect(66), None, "height={h}");
     }
 }
 

@@ -632,8 +632,8 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
                 break;
             }
             if center >= viewport.y
-                && let Some(pick) = self.sample_pick(viewport.y, scroll, center)
-                && pick.cursor.index() > last.cursor.index()
+                && let Some(pick) =
+                    self.sample_pick(viewport.y, scroll, center, last.cursor.index())
             {
                 emit(pick);
                 last = pick;
@@ -651,11 +651,13 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     /// projected tops are monotone even when thousands of positive rows
     /// collapse to one point. the bottom rounds separately when adding
     /// the height to a projected top, so check the actual half-open span.
-    fn sample_pick(&self, origin: f32, scroll: f64, y: f32) -> Option<Pick> {
+    fn sample_pick(&self, origin: f32, scroll: f64, y: f32, after: usize) -> Option<Pick> {
         let (mut cursor, mut top) = self
             .index
             .last_start(|top| window_y(origin, top, scroll) <= y)?;
-        loop {
+        // several rows after the leading row can round to local zero.
+        // stop at the last emitted index to exclude clipped predecessors.
+        while cursor.index() > after {
             let start = window_y(origin, top, scroll);
             if y < start + self.index.row(&cursor).height {
                 return Some(Pick { cursor, top });
@@ -668,8 +670,8 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             let indexed = f64::from(depth + 2) * (top.next_up() - top);
             let spacing = |v: f32| f64::from(v.next_up() - v);
             let local = window_y(0.0, top, scroll);
-            let margin = indexed + spacing(local) + spacing(start.abs().max(origin.abs()));
-            if local <= 0.0 || f64::from(y) - f64::from(start) > margin {
+            let margin = indexed + spacing(local.abs()) + spacing(start.abs().max(origin.abs()));
+            if f64::from(y) - f64::from(start) > margin {
                 return None;
             }
             // the next candidate must cover y at this start. another
@@ -680,6 +682,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             }
             top = self.index.top_of(&cursor);
         }
+        None
     }
 
     /// Prepares rows in view on the UI thread while the budget lasts: first
@@ -1018,7 +1021,8 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     /// after a model change a gap cannot borrow a neighboring row's hit.
     fn sampled_row(&self, pick: Pick) -> Option<Shown> {
         let sample = self.sampled.as_ref()?;
-        if sample.revision != self.external.index_revision() {
+        let first = self.shown.first()?;
+        if sample.revision != self.external.index_revision() || pick.cursor.index() < first.index {
             return None;
         }
         let row = self.index.row(&pick.cursor);
@@ -1027,7 +1031,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         }
         // even an unprepared estimate has geometry. the displayed rows
         // give its full width, which can extend beyond the viewport clip.
-        let first = self.shown.first()?.rect;
+        let first = first.rect;
         let local_y = window_y(0.0, pick.top, sample.scroll);
         let rect = Rect::new(first.x, self.shown_view.y + local_y, first.w, row.height);
         // a prepared chunk that covered no sample cannot authorize an
@@ -1069,7 +1073,12 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             row
         } else {
             let sample = sample?;
-            let pick = self.sample_pick(self.shown_view.y, sample.scroll, point.y)?;
+            let pick = self.sample_pick(
+                self.shown_view.y,
+                sample.scroll,
+                point.y,
+                self.shown.first()?.index,
+            )?;
             sampled = self.sampled_row(pick)?;
             sampled.rect.contains(point).then_some(&sampled)?
         };
