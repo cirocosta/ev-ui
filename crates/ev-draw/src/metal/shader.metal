@@ -62,15 +62,15 @@ constant uint MODE_ROUND = 1;  // signed distance: rounded corners and/or border
 constant uint MODE_MASK = 2;   // glyph coverage from an R8 page, tinted by fill
 constant uint MODE_COLOR = 3;  // premultiplied RGBA8 page, paint ignored
 constant uint MODE_SEGMENT = MODE_ROUND | (2u << 2);
-constant uint MODE_CARD = MODE_ROUND | (4u << 2);
+constant uint MODE_ROUND_FILL = MODE_ROUND | (4u << 2);
 constant uint MODE_IMAGE_GLYPH = 1u << 31;
 
 struct VertexOut {
   float4 position [[position]];
   float2 local;           // device pixels from the rectangle's center
   float4 fill [[flat]];   // premultiplied, opacity applied
-  float4 border [[flat]]; // border paint, segment clip, or card interior half-size
-  float4 geometry [[flat]];  // half width, half height, radius, border width
+  float4 border [[flat]]; // border paint, or the segment's device-space clip
+  float4 geometry [[flat]];  // half-size (inner for MODE_ROUND_FILL), radius, border width
   uint4 texels [[flat]];     // glyph x, y, w, h in its page
   uint mode [[flat]];        // mode, page layer, and image-glyph bit
 };
@@ -216,12 +216,11 @@ vertex VertexOut quad_vertex(uint vertex_id [[vertex_id]],
     out.mode = MODE_ROUND | (1u << 2);
   } else if (radius > 0.0 || border_width > 0.0) {
     out.mode = MODE_ROUND | (in.shape & (SQUARE_TOP | SQUARE_BOTTOM));
-    // on M6 the interior shortcut paid off from 80x80 device pixels.
-    // keep a single quad so clipping and edge interpolation never change.
-    if (out.mode == MODE_ROUND && border_width == 0.0 &&
-        all(size > 4.0 * radius) && size.x * size.y >= 6400.0) {
-      out.mode = MODE_CARD;
-      out.border.xy = half_size - max(radius, 1.0);
+    // use the scaled, clamped radius. below half a pixel the inner
+    // rectangle still contains partially covered pixels.
+    if (out.mode == MODE_ROUND && border_width == 0.0 && radius >= 0.5) {
+      out.mode = MODE_ROUND_FILL;
+      out.geometry.xy = half_size - radius;
     } else {
       out.border = paint(in.border, (in.shape & BORDER_INDEXED) != 0, palette) * slot.opacity;
     }
@@ -246,12 +245,16 @@ fragment float4 quad_fragment(VertexOut in [[stage_in]],
     float2 reach = saturate(in.geometry.xy - abs(in.local) + 0.5);
     return in.fill * (reach.x * reach.y);
   }
-  // beyond both corner arcs and a full pixel inside the straight edges,
-  // the signed distance is at most -1. shade the edges as usual below.
-  if (in.mode == MODE_CARD && all(abs(in.local) < in.border.xy)) {
-    return in.fill;
-  }
   if (mode == MODE_ROUND) {
+    if (in.mode == MODE_ROUND_FILL) {
+      // the min term in round_distance is nonzero only inside the
+      // inner rectangle, where coverage already saturates to one.
+      float2 q = abs(in.local) - in.geometry.xy;
+      float d = length(max(q, 0.0)) - in.geometry.z;
+      // folding this test into saturate changes edge bytes at half opacity on M6.
+      if (d <= -0.5) return in.fill;
+      return in.fill * saturate(0.5 - d);
+    }
     float2 half_size = in.geometry.xy;
     uint square_end = in.local.y < 0.0 ? SQUARE_TOP : SQUARE_BOTTOM;
     float radius = (in.mode & square_end) != 0 ? 0.0 : in.geometry.z;
