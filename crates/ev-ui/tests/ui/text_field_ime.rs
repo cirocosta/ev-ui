@@ -544,3 +544,33 @@ fn a_long_preedit_can_use_both_halves_of_the_window() {
         assert_eq!(input.selection, (from + caret, from + caret));
     }
 }
+
+#[test]
+fn an_accepted_mark_does_not_survive_an_unpublished_rewrite() {
+    let mut f = field("abc", 1, 2);
+    f.send(compose("k", (1, 1), Some((1, 2))));
+    let before = composition_ends(&f);
+    f.rig.send(common::events::text_commit("か"));
+    f.state.borrow_mut().set_text("new");
+    f.rig.settle();
+    assert_eq!(f.text(), "new");
+    assert_eq!(composition_ends(&f), before + 1);
+    f.type_text("!");
+    assert_eq!(f.text(), "new!");
+}
+
+#[test]
+fn an_accepted_mark_cannot_update_another_state_under_the_same_id() {
+    let mut f = field("abc", 1, 2);
+    let other = field("xyz", 1, 1);
+    f.send(compose("k", (1, 1), Some((1, 2))));
+    let before = composition_ends(&f);
+    f.rig.send(compose("ka", (2, 2), None));
+    f.rig.send(common::events::text_commit("か"));
+    f.rig.send(common::events::text_commit("!"));
+    f.state.swap(&other.state);
+    f.rig.settle();
+    assert_eq!(f.text(), "x!yz");
+    assert_eq!(composition_ends(&f), before + 1);
+    assert_eq!(host_mark(&f), None);
+}

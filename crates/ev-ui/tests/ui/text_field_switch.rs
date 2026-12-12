@@ -259,3 +259,42 @@ fn an_accepted_mark_cannot_commit_into_the_next_owner() {
     assert_eq!(Two::text(&t.b), "!");
     assert_eq!(t.ends(), 1);
 }
+
+#[test]
+fn routing_plain_typing_to_a_field_does_not_redirect_a_mark_commit() {
+    for bounded in [false, true] {
+        let mut t = two();
+        t.a.borrow_mut().set_text("abc");
+        t.click_a();
+        t.send(compose("k", (1, 1), Some((0, 1))));
+        let build = &mut t.rig.app().build;
+        let mut fields = std::mem::replace(build, Box::new(|_| {}));
+        *build = Box::new(move |ui| {
+            let trigger = ui
+                .events()
+                .position(|e| matches!(&e.event, Event::Key(k) if k.key == Key::char('f')));
+            if let Some(trigger) = trigger {
+                ui.events().nth(trigger).unwrap().consume();
+                ui.route_field_input(B, trigger, bounded.then_some(trigger + 2));
+            }
+            fields(ui);
+        });
+        t.rig.send(common::events::key_down_with(
+            Key::char('f'),
+            ev_host::Modifiers::META,
+        ));
+        t.rig.send(text_commit("か"));
+        t.rig.send(text_commit("!"));
+        t.rig.settle();
+        assert_eq!(Two::text(&t.a), if bounded { "かbc" } else { "kbc" });
+        assert_eq!(Two::text(&t.b), "!");
+        assert_eq!(t.ends(), u32::from(!bounded));
+        assert!(
+            !t.rig
+                .app()
+                .events
+                .iter()
+                .any(|(_, event)| matches!(event, Event::Text(..)))
+        );
+    }
+}

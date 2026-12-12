@@ -52,6 +52,8 @@ pub struct UiEvent {
     pub(crate) selection_scene: Option<std::num::NonZeroU64>,
     // an earlier key or text commit for a field that can have lost focus by frame time
     pub(crate) forwarded: bool,
+    // a named replacement or continuation of a mark in the published field
+    pub(crate) ime_bound: bool,
     consumed: Cell<bool>,
 }
 
@@ -82,6 +84,7 @@ impl UiEvent {
             pointer_epoch: 0,
             selection_scene: None,
             forwarded: false,
+            ime_bound: false,
             consumed: Cell::new(consumed),
         }
     }

@@ -254,7 +254,7 @@ impl Core {
         self.text_input_keep = None;
         self.text_input_end = self.text_snapshot.and_then(|(owner, snapshot)| {
             crate::text_field::reject_stale_ranges(
-                &self.events,
+                &mut self.events,
                 owner,
                 self.inter.focus,
                 snapshot.mark.is_some(),

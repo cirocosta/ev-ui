@@ -97,7 +97,7 @@ pub(super) fn named_range(event: &TextEvent) -> Option<(usize, usize)> {
 /// check the entire queue before any field sees it. focus can change
 /// between callbacks, and the new owner may be built before the old one.
 pub(crate) fn reject_stale_ranges(
-    events: &[UiEvent],
+    events: &mut [UiEvent],
     owner: Id,
     focus: Option<Id>,
     marked: bool,
@@ -105,7 +105,8 @@ pub(crate) fn reject_stale_ranges(
     let mut start = marked.then_some(0);
     let mut rejecting = false;
     let mut rejected = false;
-    for (i, event) in events.iter().enumerate() {
+    for i in 0..events.len() {
+        let event = &events[i];
         let Event::Text(text, _) = &event.event else {
             continue;
         };
@@ -129,6 +130,9 @@ pub(crate) fn reject_stale_ranges(
         if !matches!(text, TextEvent::Compose { text, .. } if !text.is_empty()) {
             start = None;
         }
+        // later application routing must distinguish a terminal commit
+        // from ordinary typing, even if the owner is no longer built.
+        events[i].ime_bound = true;
     }
     rejected
 }
@@ -152,7 +156,8 @@ fn boundaries(text: &str, base: usize, secret: bool) -> Vec<Option<usize>> {
 }
 
 impl TextFieldState {
-    /// resolve only the named replacements in this bounded event queue.
+    /// whether the state still owns the published description. resolve
+    /// the named replacements while the original bytes are available.
     /// the event order keeps a rejected or consumed range from lending its
     /// offsets to the next event.
     pub(super) fn bind_replacements(
@@ -161,14 +166,14 @@ impl TextFieldState {
         owner: Id,
         focused: bool,
         generation: Option<u64>,
-    ) {
+    ) -> bool {
         self.buf.replacements.clear();
         let Some(p) = self
             .published
             .as_ref()
             .filter(|p| Some(p.generation) == generation && p.revision == self.revision)
         else {
-            return;
+            return false;
         };
         let mut offsets = None;
         for e in events.iter().rev() {
@@ -195,6 +200,7 @@ impl TextFieldState {
                 self.buf.replacements.push((e.order, a.min(b)..a.max(b)));
             }
         }
+        true
     }
 
     fn replacement(&mut self, order: usize) -> Option<Range<usize>> {

@@ -802,7 +802,9 @@ impl Ui<'_> {
     /// Forwards keys and plain text commits to a field after a consumed
     /// key's index in [`Ui::events`]. When `through` names the last event to
     /// forward, focus stays with the current owner. Otherwise the field
-    /// also takes focus. The caller checks for unrelated focus changes.
+    /// also takes focus. A commit for an existing mark stays with its
+    /// owner or is discarded on focus loss. The caller checks for
+    /// unrelated focus changes.
     pub fn route_field_input(&mut self, id: Id, trigger: usize, through: Option<usize>) {
         if self.core.focus_requests_suppressed || self.core.input_suppressed {
             return;
@@ -827,6 +829,7 @@ impl Ui<'_> {
         for event in events.take(count) {
             if event.target == Some(from)
                 && !event.consumed()
+                && !event.ime_bound
                 && matches!(
                     event.event,
                     Event::Key(_) | Event::Text(ev_host::TextEvent::Commit(_), _)
@@ -837,6 +840,15 @@ impl Ui<'_> {
             }
         }
         if through.is_none() {
+            if to != from {
+                // the mark still belongs to the old owner. its queued
+                // updates cannot follow a focus change made during build.
+                for event in &self.core.events {
+                    if event.ime_bound && event.target == Some(from) {
+                        event.consume();
+                    }
+                }
+            }
             self.core.inter.focus = Some(to);
             self.core.inter.pending_focus = Some((to, 1));
         }

@@ -851,7 +851,7 @@ impl Ui<'_> {
             .text_snapshot
             .filter(|(owner, _)| *owner == full)
             .map(|(_, snapshot)| snapshot.generation);
-        state.bind_replacements(&events, full, focused, generation);
+        let owns_snapshot = state.bind_replacements(&events, full, focused, generation);
         let rules = keys::Rules {
             submit: style.submit,
             single_line: single,
@@ -860,14 +860,22 @@ impl Ui<'_> {
         for (at, e) in events.iter().filter(|e| e.is_public()).enumerate() {
             let mine = e.target == Some(full);
             let keyboard = mine && (focused || e.forwarded);
+            // a rewritten or swapped state cannot inherit an old mark.
+            // its terminal commit must not fall through to plain typing.
+            if keyboard && e.ime_bound && !owns_snapshot {
+                ended_composition = true;
+                e.consume();
+                continue;
+            }
             // the host cannot discard a rejected mark until after this
             // batch. its pending updates and commit still belong to it.
-            if rejected_mark
-                && keyboard
+            if keyboard
                 && let Event::Text(t, _) = &e.event
                 && ime::named_range(t).is_none()
+                && (rejected_mark || (e.ime_bound && state.buf.comp.is_none()))
             {
                 rejected_mark = matches!(t, TextEvent::Compose { text, .. } if !text.is_empty());
+                ended_composition = true;
                 e.consume();
                 continue;
             }
