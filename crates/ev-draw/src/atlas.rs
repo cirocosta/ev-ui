@@ -352,6 +352,8 @@ struct Shelf {
 
 struct Page {
     kind: u16,
+    // a page shared by several writers cannot prove self-eviction.
+    owner: Option<std::thread::ThreadId>,
     shelves: Vec<Shelf>,
     next_y: u32,
 }
@@ -421,7 +423,7 @@ impl GlyphRollover<'_> {
         {
             return false;
         }
-        self.atlas.inner.new_epoch(&mut core, None);
+        self.atlas.inner.new_epoch(&mut core, None, None);
         drop(core);
         self.atlas.notify_reset();
         true
@@ -502,8 +504,9 @@ impl Atlas {
         )
     }
 
-    /// Observe an overflow caused by the calling thread. A worker that
-    /// displaced a late frame must not count against this thread's retries.
+    /// Observe an overflow only if the calling thread filled every page
+    /// of the overflowing kind by itself. A worker can fill the remaining
+    /// space while the application paints, without rolling a page.
     pub fn local_rollover(&self, epoch: u64) -> Option<GlyphRollover<'_>> {
         let core = self.inner.core.lock();
         let (owner, kind) = core.rollover?;
@@ -866,7 +869,7 @@ impl Inner {
         if let Some(entry) = core.place(self.page_size, self.max_pages, bitmap) {
             return entry;
         }
-        self.new_epoch(core, producer.map(|key| (key, bitmap.kind)));
+        self.new_epoch(core, producer, Some(bitmap.kind));
         // an empty page takes any bitmap that fits one
         core.place(self.page_size, self.max_pages, bitmap)
             .unwrap_or_default()
@@ -893,8 +896,12 @@ impl Inner {
     /// the core lock: the key map goes first and the epoch last, so a
     /// reader that sees the new epoch finds no key of the old one, and a
     /// reader that still sees the old one is stale by the time it is done.
-    fn new_epoch(&self, core: &mut Core, first: Option<(GlyphKey, u16)>) {
-        let producer = first.map(|(key, _)| key);
+    fn new_epoch(&self, core: &mut Core, producer: Option<GlyphKey>, kind: Option<u16>) {
+        let owner = std::thread::current().id();
+        let shared = core
+            .pages
+            .iter()
+            .any(|p| Some(p.kind) == kind && p.owner != Some(owner));
         for (i, shard) in self.shards.iter().enumerate() {
             let mut cells = shard.cells.write();
             if let Some(first) = producer.filter(|k| shard_of(k) == i) {
@@ -915,7 +922,7 @@ impl Inner {
         let mut open = std::mem::take(&mut core.open);
         open.clear();
         core.epoch += 1;
-        core.rollover = Some((std::thread::current().id(), first.map(|(_, kind)| kind)));
+        core.rollover = (!shared).then_some((owner, producer.and(kind)));
         open.reset = true;
         open.epoch = core.epoch;
         open.slot_base = core.base;
@@ -962,6 +969,8 @@ impl Core {
             u32::from(w),
             u32::from(h),
         )?;
+        let owner = &mut self.pages[usize::from(page)].owner;
+        *owner = owner.filter(|id| *id == std::thread::current().id());
         self.stage(page_size, (page, x, y, shelf_h), bitmap);
         entry.page = page;
         entry.x = x;
@@ -1090,6 +1099,7 @@ impl Core {
         }
         let mut page = Page {
             kind,
+            owner: Some(std::thread::current().id()),
             shelves: Vec::new(),
             next_y: 0,
         };

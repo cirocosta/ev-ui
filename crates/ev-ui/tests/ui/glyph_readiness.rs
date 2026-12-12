@@ -725,3 +725,55 @@ fn an_empty_clip_cannot_spend_the_next_visible_layers_budget() {
     assert_eq!(atlas.stats().misses, 1);
     assert_eq!(drawn(&rig).len(), 1);
 }
+
+fn late_worker_fill(color: bool) {
+    let (atlas, mut rig) = if color {
+        let atlas = Atlas::with_page_limit(256, 1);
+        atlas.image(256, 256, &vec![0; 256 * 256 * 4]);
+        let shaper = Competing {
+            atlas: atlas.clone(),
+            bursts: 0,
+            color,
+        };
+        (atlas.clone(), cold_with(atlas, Arc::new(shaper), 0x4e00))
+    } else {
+        let atlas = full_atlas();
+        (atlas.clone(), cold_text(atlas))
+    };
+    let mut bursts = 2;
+    rig.app().paint = Some(Box::new(move |_| {
+        if bursts > 0 {
+            bursts -= 1;
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    if color {
+                        let epoch = atlas.epoch();
+                        for _ in 128..19 * 18 {
+                            atlas.image(12, 10, &[255; 12 * 10 * 4]);
+                        }
+                        assert_eq!(atlas.epoch(), epoch);
+                    } else {
+                        fill_remaining_space(&atlas);
+                    }
+                });
+            });
+        }
+    }));
+    let frames = rig.settle();
+    assert_eq!(
+        drawn(&rig).len(),
+        321,
+        "color = {color}, stopped after {frames} callbacks"
+    );
+    assert!(!rig.script.wake_pending());
+}
+
+#[test]
+fn late_mask_uploads_cannot_strand_cold_text() {
+    late_worker_fill(false);
+}
+
+#[test]
+fn late_image_uploads_cannot_strand_color_glyphs() {
+    late_worker_fill(true);
+}

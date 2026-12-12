@@ -414,3 +414,24 @@ fn stale_publication_cannot_take_the_new_producers_interests() {
         .expect("the new producer must wake its subscriber");
     assert!(rx.try_recv().is_err());
 }
+
+#[test]
+fn only_workers_on_the_overflowing_kind_affect_glyph_retries() {
+    for image in [false, true] {
+        let atlas = Atlas::with_page_limit(16, 1);
+        atlas.glyph(key(1), &mut filled(4, 4, 1));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                if image {
+                    atlas.image(4, 4, &[255; 4 * 4 * 4]);
+                } else {
+                    atlas.glyph(key(2), &mut filled(4, 4, 2));
+                }
+            });
+        });
+        assert_eq!(atlas.epoch(), 0);
+        atlas.glyph(key(3), &mut filled(16, 16, 3));
+        assert_eq!(atlas.epoch(), 1);
+        assert_eq!(atlas.local_rollover(1).is_some(), image);
+    }
+}
