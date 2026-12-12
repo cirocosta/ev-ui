@@ -22,16 +22,13 @@ pub(super) struct Recovery {
     submitted: (u64, u64),
     epoch: u64,
     order: Order,
-    // any image can disrupt a color trial. only uploads between
-    // callbacks provide evidence of independent demand.
     other_images: bool,
-    incoming_images: bool,
     app_resets: u8,
     progress: Progress,
     yield_left: u8,
     displaced_at: Option<u64>,
     quiet: u8,
-    burst: u8,
+    max_gap: u8,
 }
 
 impl Recovery {
@@ -63,21 +60,25 @@ impl Recovery {
         let changed = epoch != self.epoch;
         let previous = self.submitted.0;
         let incoming = submitted.0.wrapping_sub(previous);
-        if submitted.1 != self.submitted.1 {
-            self.other_images = true;
-            self.incoming_images = true;
-        }
+        let images = submitted.1.wrapping_sub(self.submitted.1);
+        self.other_images |= images != 0;
+        self.progress.incoming(incoming, images);
         self.submitted = submitted;
+        // an upload can invalidate our fit test. it cannot renew
+        // the window's allowance for retrying the same work.
         if incoming != 0 || changed {
             self.order = Order::Unknown;
-            self.renew();
+        }
+        if changed {
+            self.progress
+                .lost_epoch(atlas.color_overflow_since(self.epoch));
             self.epoch = epoch;
         }
         // unfinished windows spend a full budget. smaller submissions
         // can spoil a fit test but needn't delay a foreground attempt.
         let peers = incoming / COLD_GLYPHS as u64;
         if peers != 0 {
-            self.burst = self.burst.max(self.quiet).max(1);
+            self.max_gap = self.max_gap.max(self.quiet).max(1);
             self.quiet = 0;
         } else {
             self.quiet = self.quiet.saturating_add(1);
@@ -87,7 +88,7 @@ impl Recovery {
         // window than we saw between previous bursts of peer work.
         if self.yield_left != 0 {
             self.yield_left -= 1;
-            if self.quiet > self.burst {
+            if self.quiet > self.max_gap {
                 self.yield_left = 0;
             }
         } else if changed
@@ -156,16 +157,14 @@ impl Recovery {
         let before = std::mem::replace(&mut self.epoch, epoch);
         let rolled = epoch != before;
         let color = rolled && atlas.color_overflow_since(before);
+        self.progress.spent += glyphs.spent;
         if rolled {
-            if color && self.incoming_images {
-                self.progress = Progress::default();
-            }
-            self.incoming_images = false;
+            self.progress.lost_epoch(color);
         }
         let other_glyphs = now.0.wrapping_sub(self.submitted.0) != glyphs.spent;
         let other_images = now.1 != self.submitted.1;
         let busy = late || other_glyphs || other_images;
-        if !self.progress.advance(glyphs.spent, rolled, busy) {
+        if !self.progress.retry(busy) {
             return false;
         }
         if !late && !glyphs.repair {
@@ -205,24 +204,40 @@ impl Recovery {
 struct Progress {
     spent: u64,
     best: u64,
-    stalls: u8,
+    burst: u64,
+    images: u64,
+    stalls: u64,
 }
 
 impl Progress {
-    fn advance(&mut self, spent: u64, rolled: bool, busy: bool) -> bool {
-        const MAX_STALLS: u8 = 16;
-        self.spent += spent;
-        if rolled {
-            let work = std::mem::take(&mut self.spent);
-            if work > self.best {
-                self.best = work;
-                self.stalls = 0;
-            } else {
-                self.stalls += 1;
-            }
+    // only work between callbacks is independent of this window's
+    // retries. remember the largest burst, never sum repeated uploads.
+    fn incoming(&mut self, glyphs: u64, images: u64) {
+        self.burst = self.burst.max(glyphs);
+        self.images = self.images.max(images);
+    }
+
+    fn lost_epoch(&mut self, color: bool) {
+        // images can only have competed with a color page.
+        if color {
+            self.burst = self.burst.max(self.images);
         }
+        self.images = 0;
+        let work = std::mem::take(&mut self.spent);
+        if work > self.best {
+            self.best = work;
+            self.stalls = 0;
+        } else {
+            self.stalls += 1;
+        }
+    }
+
+    fn retry(&self, busy: bool) -> bool {
+        // scale the stall allowance up to one cold budget for a
+        // large independent burst. keep it through the final repair.
+        let limit = self.burst.clamp(16, COLD_GLYPHS as u64);
         // if the burst just ended, let the quiet attempt finish.
-        self.stalls <= MAX_STALLS || (!busy && self.stalls == MAX_STALLS + 1)
+        self.stalls <= limit || (!busy && self.stalls == limit + 1)
     }
 }
 

@@ -506,7 +506,16 @@ fn a_new_label_replaces_the_previous_recovery_attempt() {
 fn fill_remaining_space(atlas: &Atlas) {
     // 19 columns by 18 shelves of 12 x 10 masks on a 256 x 256 page.
     let epoch = atlas.epoch();
-    for glyph in 128..19 * 18 {
+    add_masks(atlas, 128..19 * 18);
+    assert_eq!(
+        atlas.epoch(),
+        epoch,
+        "the next foreground key will roll the page"
+    );
+}
+
+fn add_masks(atlas: &Atlas, glyphs: std::ops::Range<u32>) {
+    for glyph in glyphs {
         let key = GlyphKey {
             font: FontId(9),
             glyph,
@@ -519,11 +528,6 @@ fn fill_remaining_space(atlas: &Atlas) {
             bitmap.data.resize(120, 255);
         });
     }
-    assert_eq!(
-        atlas.epoch(),
-        epoch,
-        "the next foreground key will roll the page"
-    );
 }
 
 struct Competing {
@@ -1089,6 +1093,64 @@ fn repeated_late_worker_key_cannot_restart_an_oversized_label() {
             "delay = {delay}, images = {images}, still retrying at epoch {}",
             atlas.epoch()
         );
+    }
+}
+
+#[test]
+fn a_small_upload_between_frames_cannot_restart_an_oversized_label() {
+    for color in [false, true] {
+        let atlas = Atlas::with_page_limit(240, 1);
+        let mut rig = if color {
+            cold_color_text(atlas.clone())
+        } else {
+            cold_text(atlas.clone())
+        };
+        for _ in 0..64 {
+            if !rig.frame() {
+                break;
+            }
+            if color {
+                atlas.image(1, 1, &[0; 4]);
+            } else {
+                // a rollover evicts the same key each time.
+                extra_mask(&atlas, 12, 10);
+            }
+        }
+        assert!(
+            !rig.wants_frame(),
+            "color = {color}, epoch = {}",
+            atlas.epoch()
+        );
+    }
+}
+
+#[test]
+fn displacements_between_frames_spend_the_retry_allowance() {
+    // the other producer can roll the atlas while we give it a turn.
+    // handle a long burst, stop under sustained pressure, and let a
+    // new request try again once the other producer has finished.
+    for (masks, frames, stop) in [(128, 32, false), (128, 256, true), (0, 64, true)] {
+        let atlas = Atlas::with_page_limit(256, 1);
+        let mut rig = cold_text(atlas.clone());
+        let pixels = vec![0; 256 * 256 * 4];
+        for _ in 0..frames {
+            if !rig.frame() {
+                break;
+            }
+            atlas.image(256, 256, &pixels);
+            add_masks(&atlas, 0..masks);
+        }
+        if stop {
+            assert!(
+                !rig.wants_frame(),
+                "masks = {masks}, epoch = {}",
+                atlas.epoch()
+            );
+            rig.send(Event::Visibility(true));
+        }
+        rig.settle();
+        assert_eq!(drawn(&rig).len(), 321);
+        assert!(!rig.script.wake_pending());
     }
 }
 
