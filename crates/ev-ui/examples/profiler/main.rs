@@ -74,7 +74,7 @@ impl App for Profiler {
         if self.screenshot.is_some() {
             ui.capture(1);
         }
-        if self.view.live {
+        if self.view.live() {
             ui.request_frame();
         }
     }
@@ -117,11 +117,11 @@ impl<P: Presenter> Handler for Session<P> {
         self.0.start(host);
     }
     fn event(&mut self, host: &mut dyn Host, window: WindowId, event: Event) {
-        if !self.0.app().view.live || self.0.app().screenshot.is_some() {
+        if !self.0.app().view.live() || self.0.app().screenshot.is_some() {
             self.0.event(host, window, event);
         } else if let Some(mut sample) = record::record(&mut self.0, host, window, event) {
             let app = self.0.app_mut();
-            if app.view.live {
+            if app.view.live() {
                 let first = Scope::Analyze as usize;
                 sample.ns[first..].copy_from_slice(&app.ns[first..]);
                 if app.history.full() {
@@ -255,6 +255,26 @@ mod tests {
             );
         }
         assert_eq!(script.handler().0.app().history.samples.len(), 16);
+    }
+
+    #[test]
+    fn inspecting_a_recording_never_appends_local_samples() {
+        use ev_host::{Key, KeyEvent, KeyState};
+        let mut script = bench::headless(8);
+        let window = script.windows()[0];
+        for _ in 0..12 {
+            assert!(script.frame(window));
+        }
+        let app = script.handler_mut().0.app_mut();
+        let original = app.history.samples.clone();
+        app.view = View::replay(&app.history, None);
+        assert!(script.frame(window));
+        for key in [Key::Space, Key::Left, Key::Escape, Key::Space, Key::Right] {
+            script.send(window, Event::Key(KeyEvent::new(KeyState::Down, key)));
+            assert!(script.frame(window), "{key:?}");
+            assert_eq!(script.handler().0.app().history.samples, original);
+            assert!(!script.frame(window), "{key:?}");
+        }
     }
 
     #[test]

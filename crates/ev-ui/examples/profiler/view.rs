@@ -66,8 +66,15 @@ impl Scope {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Live,
+    Paused,
+    Replay,
+}
+
 pub struct View {
-    pub live: bool,
+    mode: Mode,
     window: Range<usize>,
     selection: Option<Range<usize>>,
     drag: Option<usize>,
@@ -105,7 +112,7 @@ enum Action {
 impl View {
     pub fn new(capacity: usize) -> Self {
         Self {
-            live: true,
+            mode: Mode::Live,
             window: 0..0,
             selection: None,
             drag: None,
@@ -122,10 +129,24 @@ impl View {
             targets: Vec::with_capacity(48),
         }
     }
-    pub fn freeze(&mut self, history: &History, baseline: Option<Summary>) {
-        self.live = false;
-        self.baseline = baseline;
-        self.action(history, Action::Reset);
+    pub fn replay(history: &History, baseline: Option<Summary>) -> Self {
+        let len = history.samples.len();
+        Self {
+            mode: Mode::Replay,
+            window: 0..len,
+            baseline,
+            ..Self::new(len)
+        }
+    }
+
+    pub fn live(&self) -> bool {
+        self.mode == Mode::Live
+    }
+
+    fn pause(&mut self) {
+        if self.live() {
+            self.mode = Mode::Paused;
+        }
     }
 
     fn selected(&self) -> Range<usize> {
@@ -136,11 +157,11 @@ impl View {
 
     pub fn update(&mut self, history: &History) {
         let len = history.samples.len();
-        if self.live {
+        if self.live() {
             self.window = len.saturating_sub(VISIBLE)..len;
         }
         let last = history.samples.back().map(|s| s.number);
-        if self.live || self.last != last {
+        if self.live() || self.last != last {
             self.peaks.indices.clear();
             self.summarized = None;
             self.last = last;
@@ -157,9 +178,11 @@ impl View {
         self.gesture = None;
         match action {
             Action::Pause => {
-                self.live = !self.live;
-                if self.live {
+                if self.mode == Mode::Paused {
+                    self.mode = Mode::Live;
                     self.selection = None;
+                } else {
+                    self.pause();
                 }
             }
             Action::Pin => {
@@ -183,7 +206,7 @@ impl View {
                     .clone()
                     .max_by_key(|&idx| history.samples[idx].elapsed())
                 {
-                    self.live = false;
+                    self.pause();
                     self.selection = Some(idx..idx + 1);
                 }
             }
@@ -222,7 +245,7 @@ impl View {
     // A live view has at most VISIBLE samples and typically one per bar.
     fn prepare_plot(&mut self, history: &History) -> u64 {
         let count = self.columns();
-        if !self.live && count < self.window.len() {
+        if !self.live() && count < self.window.len() {
             if self.peaks.window != self.window || self.peaks.indices.len() != count {
                 self.peaks.window = self.window.clone();
                 self.peaks.indices.clear();
@@ -295,7 +318,7 @@ impl View {
         self.window = start..start + len;
         self.selection = None;
         self.drag = None;
-        self.live = false;
+        self.pause();
     }
 
     fn step(&mut self, len: usize, right: bool) {
@@ -314,7 +337,7 @@ impl View {
         let start = self.window.start.clamp((i + 1).saturating_sub(width), i);
         self.window = start..(start + width).min(len);
         self.selection = Some(i..i + 1);
-        self.live = false;
+        self.pause();
     }
 
     pub fn input(&mut self, history: &History, event: &Event) -> bool {
@@ -337,7 +360,7 @@ impl View {
                     if let Some(action) = self.hit(point) {
                         self.action(history, action);
                     } else if self.plot.contains(point) && !self.window.is_empty() {
-                        self.live = false;
+                        self.pause();
                         self.gesture = None;
                         self.drag = Some(self.index(history, point.x));
                     }
@@ -434,10 +457,10 @@ impl View {
         }
         let pen = canvas.text(x + 36., y + 35., Title, TEXT, "Profiler");
         let pen = canvas.text(pen + 17., y + 34., Normal, MUTED, "ev-ui  /  self");
-        let (name, color) = if self.live {
-            ("LIVE", GREEN)
-        } else {
-            ("PAUSED", ORANGE)
+        let (name, color) = match self.mode {
+            Mode::Live => ("LIVE", GREEN),
+            Mode::Paused => ("PAUSED", ORANGE),
+            Mode::Replay => ("REPLAY", ORANGE),
         };
         canvas.fill(Rect::new(pen + 20., y + 26., 7., 7.), color, 4.);
         canvas.text(pen + 33., y + 34., Small, color, name);
@@ -446,7 +469,7 @@ impl View {
         for (action, label, width) in [
             (
                 Action::Pause,
-                if self.live {
+                if self.live() {
                     "Pause   Space"
                 } else {
                     "Resume   Space"
@@ -465,6 +488,9 @@ impl View {
             (Action::Worst, "Worst  W", 94.),
             (Action::Reset, "Reset  Esc", 103.),
         ] {
+            if action == Action::Pause && self.mode == Mode::Replay {
+                continue;
+            }
             let rect = Rect::new(end - width, y + 13., width, 33.);
             let hover = self.pointer.is_some_and(|plot| rect.contains(plot));
             let (bg, fg) = if action == Action::Pause {
@@ -492,7 +518,11 @@ impl View {
         let area = canvas.area;
         let (x, y) = (area.x + 22., area.y);
         let summary = &self.stats;
-        let gpu = history.samples.back().and_then(|summary| summary.gpu_ns);
+        let gpu = history
+            .samples
+            .range(self.selected())
+            .next_back()
+            .and_then(|s| s.gpu_ns);
         let values = [
             ("P50  FRAME", Some(us(summary.p50)), "us"),
             ("P95", Some(us(summary.p95)), "us"),
@@ -500,11 +530,19 @@ impl View {
             ("PEAK", Some(us(summary.peak)), "us"),
             ("ALLOCATIONS", Some(summary.mean(summary.allocs)), "/ frame"),
             ("GPU  LATEST", gpu.map(us), "us"),
-            (
-                "INPUT TO SCREEN",
-                (latency.samples > 0).then_some(latency.p95.as_secs_f64() * 1e3),
-                "ms p95",
-            ),
+            if self.live() {
+                (
+                    "INPUT TO SCREEN",
+                    (latency.samples > 0).then_some(latency.p95.as_secs_f64() * 1e3),
+                    "ms p95",
+                )
+            } else {
+                (
+                    "INPUT ROUTING",
+                    Some(summary.mean(summary.input_ns) / 1e3),
+                    "us avg",
+                )
+            },
         ];
         let width = (area.w - 42.) / values.len() as f32;
         for (i, (label, value, unit)) in values.into_iter().enumerate() {
@@ -892,7 +930,7 @@ mod tests {
             history.push(sample);
         }
         let mut view = View::new(81_920);
-        view.live = false;
+        view.pause();
         view.window = 0..history.samples.len();
         view.plot = Rect::new(20., 0., 1200., 10.);
         for selection in [None, Some(20_000..60_000)] {
@@ -943,7 +981,7 @@ mod tests {
     #[test]
     fn zoom_resize_and_ring_wrap_refresh_the_reduced_peaks() {
         let (mut view, mut history) = fixture();
-        view.live = false;
+        view.pause();
         view.selection = Some(1..2);
         view.update(&history);
         assert_eq!(view.stats.peak, 5);
@@ -976,7 +1014,7 @@ mod tests {
         assert_eq!(view.index(&history, 10.), 1);
         assert_eq!(view.index(&history, 12.), 4);
         assert!(view.input(&history, &pointer(PointerKind::Down, 11.5)));
-        assert!(!view.live);
+        assert!(!view.live());
         assert_eq!(view.selected(), 4..5);
         assert!(view.input(&history, &pointer(PointerKind::Up, 9.)));
         assert_eq!(view.selected(), 1..5);
@@ -1006,7 +1044,7 @@ mod tests {
         view.step(8, false);
         assert_eq!(view.selected(), 6..7);
         view.action(&history, Action::Pause);
-        assert!(view.live);
+        assert!(view.live());
         view.update(&history);
         assert_eq!(view.selected(), 0..8);
     }
@@ -1015,7 +1053,7 @@ mod tests {
     fn stepping_during_a_drag_releases_the_old_anchor() {
         let (mut view, history) = fixture();
         view.window = 2..4;
-        view.live = false;
+        view.pause();
         let pointer =
             |kind| Event::Pointer(Pointer::new(kind, (10., 5.)).with_button(Button::Left));
         assert!(view.input(&history, &pointer(PointerKind::Down)));

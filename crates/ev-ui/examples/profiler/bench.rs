@@ -149,7 +149,7 @@ fn measure<P: Presenter>(
     }
     let baseline = report(backend, &app.history, output.compare.as_deref())?;
     if let Some(path) = &output.screenshot {
-        app.view.freeze(&app.history, baseline);
+        app.view = crate::View::replay(&app.history, baseline);
         app.screenshot = Some(path.clone());
         if !script.frame(window) {
             return Err("missing capture frame".into());
