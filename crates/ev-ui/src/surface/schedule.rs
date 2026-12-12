@@ -72,6 +72,7 @@ pub(super) struct Results {
 #[derive(Default)]
 struct ResultQueue {
     done: VecDeque<Done>,
+    // keys still outstanding for this watch, even between empty queues.
     watched: FxHashSet<JobKey>,
     wake: Option<FrameWake>,
     // only the first matching result wakes the window. any matching
@@ -89,7 +90,7 @@ impl Results {
             if self.closed.load(Ordering::Relaxed) {
                 return;
             }
-            done.watched = (q.wake.is_some() || q.wait.is_some()) && q.watched.contains(&done.key);
+            done.watched = q.watched.remove(&done.key);
             let frame = if done.watched { q.wake.take() } else { None };
             if let Some(frame) = &frame {
                 q.wait = Some(frame.wait());
@@ -117,7 +118,7 @@ impl Results {
         let ResultQueue { done, watched, .. } = &mut *q;
         let mut ready = false;
         for result in done {
-            result.watched = watched.contains(&result.key);
+            result.watched = watched.remove(&result.key);
             ready |= result.watched;
         }
         if ready {
@@ -155,7 +156,9 @@ impl Results {
         let count = q.done.len().min(ADOPT_RESULTS);
         into.extend(q.done.drain(..count));
         self.ready.store(!q.done.is_empty(), Ordering::Release);
-        if q.done.is_empty() {
+        // an intermediate layout can drain a stale row before a second
+        // watched worker finishes during the same frame.
+        if q.done.is_empty() && q.watched.is_empty() {
             q.wait.take()
         } else {
             q.wait.clone()

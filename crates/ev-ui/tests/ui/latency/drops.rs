@@ -137,25 +137,37 @@ enum Arrival {
 
 #[test]
 fn a_coalesced_row_completion_arms_the_new_submission() {
-    row_completion(Arrival::BeforeWake, false);
+    row_completion(Arrival::BeforeWake, RowBatch::Single);
 }
 
 #[test]
 fn a_completed_row_consumed_before_its_wake_arms_the_new_submission() {
-    row_completion(Arrival::BeforeFrame, false);
+    row_completion(Arrival::BeforeFrame, RowBatch::Single);
 }
 
 #[test]
 fn a_row_completed_during_paint_arms_the_new_submission() {
-    row_completion(Arrival::DuringFrame, false);
+    row_completion(Arrival::DuringFrame, RowBatch::Single);
 }
 
 #[test]
 fn a_stale_first_result_cannot_hide_the_next_watched_row() {
-    row_completion(Arrival::DuringFrame, true);
+    row_completion(Arrival::DuringFrame, RowBatch::StaleFirst);
 }
 
-fn row_completion(arrival: Arrival, stale_first: bool) {
+#[test]
+fn draining_a_stale_row_between_layouts_preserves_the_next_watched_row() {
+    row_completion(Arrival::DuringFrame, RowBatch::Split);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowBatch {
+    Single,
+    StaleFirst,
+    Split,
+}
+
+fn row_completion(arrival: Arrival, batch: RowBatch) {
     use crate::surface_support::{Rig, VIEW, everything, remove, rows};
 
     let mut script = script();
@@ -163,6 +175,7 @@ fn row_completion(arrival: Arrival, stale_first: bool) {
     let rig = Rig::new();
     let pool = std::rc::Rc::new(rig.inline_pool());
     let mut surface = rig.surface(&pool);
+    let stale_first = batch != RowBatch::Single;
     let count = 1 + usize::from(stale_first);
     let list = rows(count);
     surface.set_rows(list.clone(), &everything(&list));
@@ -171,11 +184,18 @@ fn row_completion(arrival: Arrival, stale_first: bool) {
     script.handler_mut().app_mut().paint = Some(Box::new(move |cx| {
         paints += 1;
         if paints == 2 && arrival == Arrival::DuringFrame {
-            assert_eq!(worker.run_pending(count), count);
+            let initial = if batch == RowBatch::Split { 1 } else { count };
+            assert_eq!(worker.run_pending(initial), initial);
             if stale_first {
                 let first = usize::try_from(rig.prepare.prepared()[0] - 1).unwrap();
                 let (shorter, changes) = remove(&list, first..first + 1);
                 surface.set_rows(shorter, &changes);
+                if batch == RowBatch::Split {
+                    let interim = surface.layout(VIEW, cx.scale(), Duration::ZERO);
+                    assert!(interim.awaiting_worker);
+                    assert_eq!(surface.stats().stale_results, 1);
+                    assert_eq!(worker.run_pending(1), 1);
+                }
             }
         }
         let layout = surface.layout_in(cx, VIEW, Duration::ZERO);
