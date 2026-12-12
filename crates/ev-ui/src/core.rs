@@ -663,13 +663,14 @@ impl Core {
         });
     }
 
+    // only logical flows retain field overlays across cached builds.
     fn copy_text_claim(&mut self, range: std::ops::Range<usize>) {
         let prev = &self.prev;
         if let Some(claim) = prev.text_claim
             && Some(claim.owner) == self.inter.focus
             && prev
                 .find(claim.viewport)
-                .is_some_and(|at| range.contains(&at))
+                .is_some_and(|at| range.contains(&at) && prev.flows.containing(prev, at).is_some())
             && self.table.text_claim.is_none()
         {
             self.table.text_claim = Some(claim);

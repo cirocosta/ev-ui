@@ -132,10 +132,6 @@ pub(crate) fn starts_line(x: f32) -> bool {
     x < 0.5
 }
 
-/// The left of the caret drawn for an insertion point at `x`.
-pub(crate) fn caret_left(x: f32) -> f32 {
-    if starts_line(x) { x - CARET } else { x }
-}
 /// The room after the text of a single-line field, for the caret.
 const CARET_ROOM: f32 = 2.0;
 
@@ -1083,36 +1079,22 @@ impl Ui<'_> {
             if wants_tabs {
                 self.core.inter.tabs_in = Some(full);
             }
-            let frames = self.core.stats.frames;
-            let local = self.core.in_flow();
-            if local || rect.is_some() {
-                let caret = state.caret_rect();
-                // where the caret is drawn
-                let at = if local {
-                    self.core.table.text_claim = Some(crate::logical_flow::TextClaim {
-                        owner: full,
-                        viewport,
-                        caret,
-                        secret: state.secret,
-                        collapsed: state.buf.anchor == state.buf.head,
-                        epoch: state.epoch,
-                        wants_tabs,
-                        presentation_visible: self.core.presentation_visible,
-                    });
-                    caret
-                } else {
-                    let vp = rect.expect("previous viewport");
-                    Rect::new(
-                        vp.x + caret_left(caret.x) - if single { state.scroll } else { 0.0 },
-                        vp.y + caret.y - if single { 0.0 } else { state.scroll },
-                        CARET,
-                        caret.h,
-                    )
-                };
-                match state.publish(at, frames) {
-                    ime::Publish::Keep => self.core.text_input_keep = Some(full),
-                    ime::Publish::New(input) => self.core.text_input = Some((full, input)),
-                }
+            // placement can move the field even when the local caret
+            // stays put. project through the same slot as the painter.
+            let caret = state.caret_rect();
+            self.core.table.text_claim = Some(crate::logical_flow::TextClaim {
+                owner: full,
+                viewport,
+                caret,
+                secret: state.secret,
+                collapsed: state.buf.anchor == state.buf.head,
+                epoch: state.epoch,
+                wants_tabs,
+                presentation_visible: self.core.presentation_visible,
+            });
+            match state.publish(caret, self.core.stats.frames) {
+                ime::Publish::Keep => self.core.text_input_keep = Some(full),
+                ime::Publish::New(input) => self.core.text_input = Some((full, input)),
             }
         } else {
             state.published = None;

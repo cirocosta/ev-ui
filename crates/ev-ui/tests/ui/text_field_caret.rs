@@ -72,6 +72,47 @@ fn the_input_method_is_told_the_rectangle_that_is_drawn() {
 }
 
 #[test]
+fn the_input_method_tracks_the_painted_caret_as_a_field_moves_and_wraps() {
+    use common::events::{compose, resized};
+    use ev_ui::{Sizing, TextFieldState};
+
+    let mut state = TextFieldState::new();
+    state.set_text(&"x".repeat(34));
+    let mut rig = common::Rig::new(300.0, 400.0, 1.5, move |ui| {
+        let width = ui.input().size.w;
+        ui.spacer(Sizing::GROW, Sizing::Fixed(width / 3.0));
+        ui.focus(FIELD);
+        let mut field = style();
+        field.padding.left = width / 24.0;
+        ui.text_field(FIELD, &mut state, "", &field);
+    });
+    rig.send(compose("y", (1, 1), None));
+    rig.settle();
+    // the middle resize moves the field without changing the local
+    // caret or text, so the host keeps the same composition.
+    for width in [150.0, 152.0, 300.0] {
+        rig.send(resized(width, 400.0, 1.5));
+        assert!(rig.frame());
+        let input = rig.script.window(rig.window).unwrap().text_input().unwrap();
+        assert_eq!(input.selection, (35, 35));
+        let (caret, slot) = rig
+            .driver()
+            .presenter()
+            .0
+            .resolved()
+            .filter(|(i, _)| i.fill_paint() == style().caret)
+            .last()
+            .unwrap();
+        let rect = input.rect;
+        assert_eq!(rect.x, caret.rect[0] + slot.offset[0]);
+        assert_eq!(rect.y, caret.rect[1] + slot.offset[1]);
+        assert_eq!(rect.width, caret.rect[2]);
+        assert_eq!(rect.height, caret.rect[3]);
+        assert!(inside([rect.x, rect.y, rect.width, rect.height], slot.clip));
+    }
+}
+
+#[test]
 fn after_text_the_caret_starts_at_its_insertion_point() {
     let mut f = Field::new();
     f.focus();
