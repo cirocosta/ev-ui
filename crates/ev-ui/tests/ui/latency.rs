@@ -785,6 +785,43 @@ fn a_submission_after_atlas_progress_can_recover_from_a_drop() {
 }
 
 #[test]
+fn atlas_restarts_are_bounded_but_a_steady_upload_can_finish() {
+    let atlas = Atlas::with_page_limit(1, 1);
+    let mut script = script_with(false, atlas.clone());
+    let window = script.windows()[0];
+    let retry = |script: &mut Script<Driver<TestApp, Tracking>>| {
+        script.handler_mut().presenter_mut().next = Presentation::Deferred;
+        assert!(script.frame(window));
+    };
+    // alternating a lost epoch with a quiet tick must still converge.
+    for _ in 0..9 {
+        atlas.image(1, 1, &[255; 4]);
+        retry(&mut script);
+        retry(&mut script);
+    }
+    atlas.image(1, 1, &[255; 4]);
+    retry(&mut script);
+    assert!(!script.frame(window));
+
+    let timer = script.handler().frame_timer();
+    script.command(Command::Timer(timer));
+    for _ in 0..9 {
+        atlas.image(1, 1, &[255; 4]);
+        retry(&mut script);
+    }
+    // an independent owner request can join the last scheduled retry.
+    script.host_mut().window(window).unwrap().request_frame();
+    atlas.image(1, 1, &[255; 4]);
+    retry(&mut script);
+    for _ in 0..64 {
+        retry(&mut script);
+    }
+    assert!(script.frame(window));
+    assert_eq!(script.handler().presenter().serial(), 1);
+    assert!(!script.frame(window));
+}
+
+#[test]
 fn atlas_progress_preserves_the_drawable_retry_and_input_receipt() {
     let mut script = script();
     let window = script.windows()[0];

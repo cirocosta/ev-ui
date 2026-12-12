@@ -34,7 +34,7 @@
 //! - the display explicitly dropped the latest visible submission. its
 //!   callback wakes one retry on a fresh display tick, even if later
 //!   frames reused the same pixels. only consecutive drops of the first
-//!   build and its retry request a second tick. fresh work keeps its normal
+//!   draw and its retry request a second tick. fresh work keeps its normal
 //!   timing.
 //! - a layout change moved a different node under a stationary pointer
 //!   (that frame already shows the new hover; a focus or press change
@@ -52,6 +52,9 @@
 //! the visible working set must fit in the atlas. if a callback keeps
 //! displacing the same glyphs without making progress, the driver stops
 //! requesting retries. a later frame or glyph wake gets a fresh attempt.
+//! uploads can span arbitrarily many frames for a fixed set of slots.
+//! if rebuilding keeps replacing those slots or adding new ones, retries
+//! pause after eight restarts and wait for independent demand.
 //!
 //! Limits: one window; the first `Resized` event of the window starts the
 //! first frame.
@@ -459,6 +462,33 @@ enum PendingSubmission {
     Parked,
 }
 
+// a paint callback can replace the very upload that requested it.
+// remember the highest slot so alternating subsets do not spend retries.
+#[derive(Default)]
+pub(crate) struct AtlasRetry {
+    highest: Option<(u64, u32)>,
+    restarts: u8,
+    #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+    pub(crate) stale_retry_spent: bool,
+}
+
+impl AtlasRetry {
+    pub(crate) fn advance(&mut self, epoch: u64, limit: u32) -> bool {
+        if let Some((previous, high)) = self.highest {
+            if epoch == previous && limit <= high {
+                return true;
+            }
+            self.restarts = self.restarts.saturating_add(1);
+        }
+        self.highest = Some((epoch, limit));
+        self.restarts <= 8
+    }
+
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 // paint generations and measurement spans can change while the same
 // on-screen submission is still awaiting display feedback.
 #[derive(Default)]
@@ -537,6 +567,7 @@ pub struct Driver<A: App, P: Presenter> {
     last: Option<Box<LastSubmission>>,
     frame_wakes: FrameWakes,
     drop_watch: DropWatch,
+    pub(crate) atlas_retry: AtlasRetry,
     pub(crate) draft_pool: Option<Arc<crate::surface::Pool>>,
     size: Size,
     scale: Scale,
@@ -610,6 +641,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             last,
             frame_wakes: FrameWakes::default(),
             drop_watch: DropWatch::default(),
+            atlas_retry: AtlasRetry::default(),
             draft_pool: None,
             size: Size::default(),
             scale: Scale::default(),
@@ -823,6 +855,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
     fn want(&mut self, host: &mut dyn Host, cause: Cause) {
         // input and wakes can coalesce with an already queued retry.
         self.painter.renew_glyph_retries();
+        self.atlas_retry.reset();
         self.supersede_retry();
         self.request_frame(host, cause);
     }
@@ -1413,7 +1446,11 @@ impl<A: App, P: Presenter> Driver<A, P> {
         let marked = self.marked(self.text_owner);
         if matches!(
             self.pending,
-            Some(PendingSubmission::Retry | PendingSubmission::DropRetry)
+            Some(
+                PendingSubmission::Retry
+                    | PendingSubmission::DropRetry
+                    | PendingSubmission::Uploading
+            )
         ) {
             // a retry asks exactly once. the window owner or input method
             // can request the same frame without going through want.
@@ -1426,6 +1463,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
                 || (marked && self.core.claimed_mark.is_some())
                 || (visible && (self.frame_wakes.take() || self.presenter.images_need_retry()))
             {
+                self.atlas_retry.reset();
                 self.supersede_retry();
             } else if coalesced == Some(false)
                 && self.pending == Some(PendingSubmission::DropRetry)
@@ -1653,6 +1691,14 @@ impl<A: App, P: Presenter> Driver<A, P> {
             phases,
         );
         phases.render = nanos(t);
+        let uploading = self.pending == Some(PendingSubmission::Uploading)
+            && self
+                .atlas_retry
+                .advance(self.atlas.epoch(), self.frame.atlas_slot_limit());
+        // keep explicit requests independent of the painter's own recovery.
+        if self.core.request || paint_request.is_some() || moved {
+            self.atlas_retry.reset();
+        }
         if self.painter.needs_frame(&self.atlas, &self.frame) && self.frame_wakes.visible() {
             paint_request.get_or_insert(Location::caller());
         }
@@ -1681,7 +1727,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         } else if moved {
             Some(Cause::of("hover"))
         } else {
-            (self.pending == Some(PendingSubmission::Uploading)).then_some(Cause::of("atlas"))
+            uploading.then_some(Cause::of("atlas"))
         };
         if let Some(disposition) = self.last_presentation {
             self.capture_requested(disposition);
@@ -1837,6 +1883,9 @@ impl<A: App, P: Presenter> Driver<A, P> {
         // or a reused frame still counts as a display opportunity.
         if disposition != Some(Presentation::Deferred) {
             self.drop_watch.opportunities = self.drop_watch.opportunities.saturating_add(1);
+            if self.pending == Some(PendingSubmission::Uploading) {
+                self.atlas_retry.reset();
+            }
         }
         self.stats.oldest_input = self.oldest_input;
         self.pending = match disposition {

@@ -3,16 +3,117 @@
 use std::sync::Arc;
 
 use ev_draw::arena::Arena;
-use ev_draw::atlas::{Atlas, GlyphKey};
+use ev_draw::atlas::{Atlas, GlyphKey, GlyphSlot};
+use ev_draw::color::Paint;
+use ev_draw::frame::Slot;
+use ev_draw::geom::{Point, Rect};
+use ev_draw::instance::Instance;
 use ev_draw::metal::{MetalBlocks, MetalRenderer};
-use ev_draw::text::{CoreTextShaper, Shaper, StyleRun, TextStyle, shape};
-use ev_host::{Script, WindowOptions};
-use ev_ui::{App, Capture, Driver, Id, MetalPresenter, Sizing, Style, Theme, Ui};
+use ev_draw::text::{CoreTextShaper, FixedShaper, Shaper, StyleRun, TextStyle, shape};
+use ev_host::{Command, Script, WindowOptions};
+use ev_ui::{
+    App, Capture, Driver, Id, MetalPresenter, PaintCx, Presentation, Sizing, Style, Theme, Ui,
+};
 
 use super::{hold_key, resized};
 
 const LABEL: &str = "Worker glyph is ready";
 const CLIPPED: &str = "jÅfî yJ gpy xyz 0123456789Z";
+
+enum Pressure {
+    Label,
+    Repack(Atlas, Vec<u8>),
+    Ready(GlyphSlot),
+}
+
+impl App for Pressure {
+    fn build(&mut self, ui: &mut Ui) {
+        if matches!(self, Self::Label) {
+            let style = TextStyle {
+                size: 700.0,
+                line_height: 700.0,
+                ..super::text()
+            };
+            ui.label(Id::new("label"), "xy", &style, false);
+        }
+    }
+
+    fn paint(&mut self, cx: &mut PaintCx) {
+        let glyph = match self {
+            Self::Label => return,
+            Self::Repack(atlas, pixels) => atlas.image(512, 512, pixels),
+            Self::Ready(glyph) => *glyph,
+        };
+        let frame = cx.frame();
+        let slot = frame.slot(Slot::new(Point::default(), Rect::default(), 1.0));
+        let icon = Instance::image_glyph(Rect::new(0., 0., 16., 16.), glyph, Paint::indexed(1));
+        frame.over(icon.color_bitmap(), slot);
+    }
+}
+
+fn check_pressure(atlas: &Atlas, app: Pressure) {
+    let Some(device) = MetalRenderer::system_device() else {
+        eprintln!("no Metal device");
+        return;
+    };
+    let blocks = Arc::new(MetalBlocks::new(device.clone()));
+    let arena = Arena::new(blocks.clone(), 256);
+    let renderer =
+        MetalRenderer::new(device.clone(), arena.clone(), blocks, atlas.clone()).unwrap();
+    let presenter = MetalPresenter::offscreen(device, renderer, 960, 800).unwrap();
+    let mut script = Script::new(Driver::new(
+        app,
+        presenter,
+        Arc::new(FixedShaper),
+        atlas.clone(),
+        arena,
+        WindowOptions::default(),
+        Theme::dark(&FixedShaper),
+    ));
+    let window = script.windows()[0];
+    script.send(window, resized(960., 800., 1.));
+    let mut attempts = 0;
+    while attempts < 16 && script.frame(window) {
+        assert_eq!(
+            script.handler().last_presentation(),
+            Some(Presentation::Deferred)
+        );
+        attempts += 1;
+    }
+    assert!(
+        (1..16).contains(&attempts),
+        "still uploading after {attempts} attempts"
+    );
+    assert!(!script.frame(window));
+    assert!(script.next_timer_delay().is_none());
+
+    // a new request can still finish a multi-step upload.
+    let latest = atlas.image(512, 512, &vec![255; 512 * 512 * 4]);
+    *script.handler_mut().app_mut() = Pressure::Ready(latest);
+    script.command(Command::Menu(1));
+    for _ in 0..4 {
+        assert!(script.frame(window));
+    }
+    assert_eq!(
+        script.handler().last_presentation(),
+        Some(Presentation::Submitted)
+    );
+    assert!(!script.frame(window));
+}
+
+#[test]
+fn an_unfit_label_cannot_restart_an_upload_forever() {
+    check_pressure(&Atlas::with_page_limit(700, 1), Pressure::Label);
+}
+
+#[test]
+fn appending_a_large_icon_each_paint_cannot_restart_an_upload_forever() {
+    for pages in [1, 16] {
+        let atlas = Atlas::with_page_limit(512, pages);
+        let app = Pressure::Repack(atlas.clone(), vec![255; 512 * 512 * 4]);
+        check_pressure(&atlas, app);
+    }
+}
 
 struct Labels {
     style: TextStyle,
