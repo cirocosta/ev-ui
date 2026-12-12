@@ -51,7 +51,7 @@ fn a_row_moved_up_is_found_and_its_next_revision_is_installed() {
     loop {
         let layout = rig.frame(&mut surface, VIEW, Duration::ZERO);
         pool.run_pending(usize::MAX);
-        if !layout.needs_frame {
+        if !layout.needs_frame && !layout.awaiting_worker {
             break;
         }
         frames += 1;

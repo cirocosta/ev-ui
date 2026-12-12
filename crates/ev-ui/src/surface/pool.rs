@@ -25,8 +25,8 @@
 //! [`Pool::run_pending`], in priority order, which makes scheduling tests
 //! exact.
 //!
-//! Limits: a job that panics takes its worker down, and the pool runs on
-//! with fewer workers.
+//! a row prepare that unwinds reports a failure to its surface. the worker
+//! starts its next job with a fresh builder.
 
 use std::collections::BinaryHeap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};

@@ -306,7 +306,7 @@ pub fn settle(rig: &mut Rig, surface: &mut TestSurface, pool: &Pool, view: Rect)
     for _ in 0..50 {
         let layout = rig.frame(surface, view, Duration::ZERO);
         pool.run_pending(usize::MAX);
-        if !layout.needs_frame && pool.queued() == 0 {
+        if !layout.needs_frame && !layout.awaiting_worker && pool.queued() == 0 {
             return rig.frame(surface, view, Duration::ZERO);
         }
     }

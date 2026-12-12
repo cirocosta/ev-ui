@@ -22,12 +22,17 @@
 //! every new job to queue, the chunks to free), which takes the pool's
 //! queue lock once for each 256 operations, so a resize that makes
 //! hundreds of jobs stale does not take it hundreds of times; absorbing
-//! takes the result lock once. Both are held for pushes and pops only.
+//! takes the result lock once. a visible wait checks the same queue under
+//! that lock before parking. callbacks run after unlocking.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ev_draw::geom::Scale;
+use rustc_hash::FxHashSet;
+
+use crate::frame_wake::FrameWake;
 
 use super::index::{Cursor, HeightIndex};
 use super::pool::{Batch, NO_HANDLE, Submission, Target, Worker};
@@ -45,28 +50,60 @@ pub(super) const WARM_PRIO: u32 = 1 << 24;
 /// worker boxes the chunk, so installing it allocates nothing.
 pub(super) struct Done {
     pub key: JobKey,
-    pub height: f32,
-    pub held: HeldBox,
+    /// absent if the prepare unwound
+    pub prepared: Option<(f32, HeldBox)>,
 }
 
 /// The queue of finished prepares of one surface.
 #[derive(Default)]
 pub(super) struct Results {
-    queue: Mutex<Vec<Done>>,
+    queue: Mutex<ResultQueue>,
     ready: AtomicBool,
 }
 
+#[derive(Default)]
+struct ResultQueue {
+    done: Vec<Done>,
+    watched: FxHashSet<JobKey>,
+    wake: Option<FrameWake>,
+}
+
 impl Results {
-    /// Queues a result; calls `wake` only when the queue was empty.
+    /// a stale or offscreen job can arrive first. the pool callback still
+    /// sees each empty-to-nonempty transition, but the view's wake belongs
+    /// to the first *matching* job, even if that queue is already nonempty.
     pub fn push(&self, done: Done, wake: &(dyn Fn() + Send + Sync)) {
-        let first = {
+        let (first, frame) = {
             let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-            q.push(done);
-            q.len() == 1
+            let frame = if q.wake.is_some() && q.watched.contains(&done.key) {
+                q.wake.take()
+            } else {
+                None
+            };
+            q.done.push(done);
+            self.ready.store(true, Ordering::Release);
+            (q.done.len() == 1, frame)
         };
-        self.ready.store(true, Ordering::Release);
+        if let Some(frame) = frame {
+            frame.wake();
+        }
         if first {
             wake();
+        }
+    }
+
+    /// a result can arrive between layout's absorb and the decision to
+    /// park. check for it while excluding concurrent pushes.
+    pub fn watch(&self, keys: &[JobKey], frame: &FrameWake) {
+        let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        q.watched.clear();
+        q.watched.extend(keys);
+        if q.done.iter().any(|done| q.watched.contains(&done.key)) {
+            q.wake = None;
+            drop(q);
+            frame.wake();
+        } else {
+            q.wake = Some(frame.clone());
         }
     }
 
@@ -79,7 +116,7 @@ impl Results {
         }
         let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         self.ready.store(false, Ordering::Relaxed);
-        std::mem::swap(&mut *q, into);
+        std::mem::swap(&mut q.done, into);
     }
 }
 
@@ -122,6 +159,17 @@ impl<R, P> Exchange<R, P> {
     }
 }
 
+impl<R: Row, P: Prepare<Row = R>> Exchange<R, P> {
+    /// a worker takes its parked row before it starts the prepare. consult
+    /// application code only after releasing the exchange lock.
+    pub fn can_inline(&self, token: u32) -> bool {
+        let parked = self.parked.lock().unwrap_or_else(PoisonError::into_inner);
+        let row = parked[token as usize].as_ref().map(|(row, _)| row.clone());
+        drop(parked);
+        row.is_some_and(|row| self.prepare.allow_inline(&row))
+    }
+}
+
 impl<R: Row, P: Prepare<Row = R>> Target for Exchange<R, P> {
     fn run(&self, token: u32, w: &mut Worker<'_>) {
         let parked = {
@@ -139,14 +187,19 @@ impl<R: Row, P: Prepare<Row = R>> Target for Exchange<R, P> {
             scale: Scale(f32::from_bits(key.scale)),
             width: f32::from_bits(key.width),
         };
-        let prepared = self.prepare.prepare(&row, &mut cx);
-        let held = Held::wrap(prepared.chunk, key.rev, key.width, key.scale);
-        let done = Done {
-            key,
-            height: prepared.height,
-            held,
+        // a failed job must release its token and wake the UI just like a
+        // success. never let a partial chunk escape into the next job.
+        let result = catch_unwind(AssertUnwindSafe(|| self.prepare.prepare(&row, &mut cx)));
+        let prepared = if let Ok(row) = result {
+            Some((
+                row.height,
+                Held::wrap(row.chunk, key.rev, key.width, key.scale),
+            ))
+        } else {
+            *w.builder = ev_draw::chunk::ChunkBuilder::new();
+            None
         };
-        self.results.push(done, w.wake);
+        self.results.push(Done { key, prepared }, w.wake);
     }
 }
 
@@ -187,6 +240,7 @@ struct Planner<'a, L: RowList, P: Prepare<Row = L::Row>> {
     index: &'a HeightIndex<Entry>,
     exchange: &'a Arc<Exchange<L::Row, P>>,
     outstanding: &'a mut rustc_hash::FxHashMap<JobKey, Out>,
+    failed: &'a mut rustc_hash::FxHashMap<JobKey, u32>,
     tokens: &'a mut Vec<u32>,
     batch: &'a mut Batch,
     planned: &'a mut Vec<Planned>,
@@ -209,6 +263,10 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
             width: self.width,
             scale: self.scale,
         };
+        if let Some(seen) = self.failed.get_mut(&key) {
+            *seen = self.pass;
+            return;
+        }
         let mut moving = None;
         if let Some(out) = self.outstanding.get_mut(&key) {
             out.seen = self.pass;
@@ -280,6 +338,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
                 index: &self.index,
                 exchange: &self.exchange,
                 outstanding: &mut self.outstanding,
+                failed: &mut self.failed,
                 tokens: &mut self.tokens,
                 batch: &mut self.batch,
                 planned: &mut self.planned,
@@ -331,6 +390,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             }
         }
         // jobs the walk did not meet are stale
+        self.failed.retain(|_, seen| *seen == self.pass);
         for (key, out) in &self.outstanding {
             if out.seen != self.pass {
                 self.batch.cancels.push(out.handle);
@@ -463,13 +523,15 @@ mod tests {
                 width: 0,
                 scale: 0,
             },
-            height: 1.0,
-            held: Held::wrap(
-                ChunkBuilder::new().finish(Size::new(1.0, 1.0), &arena),
-                0,
-                0,
-                0,
-            ),
+            prepared: Some((
+                1.0,
+                Held::wrap(
+                    ChunkBuilder::new().finish(Size::new(1.0, 1.0), &arena),
+                    0,
+                    0,
+                    0,
+                ),
+            )),
         };
         for id in 0..5 {
             results.push(done(id), &wake);

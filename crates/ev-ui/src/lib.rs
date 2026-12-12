@@ -32,6 +32,7 @@ mod context;
 mod core;
 mod driver;
 mod dump;
+mod frame_wake;
 mod geometry;
 pub mod grid;
 mod guides;
