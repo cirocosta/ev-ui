@@ -290,6 +290,7 @@ fn what_the_frame_draws_is_never_evicted() {
     for _ in 0..3 {
         rig.draw(&[(&empty, Point::default())]);
     }
+    assert!(rig.store.wait_idle(WAIT));
     assert!(rig.store.stats().texture_bytes <= 4096);
 }
 

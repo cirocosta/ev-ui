@@ -41,6 +41,45 @@ fn step(store: &ImageStore) {
     store.shared().run(job);
 }
 
+#[test]
+fn expiration_leaves_eviction_to_the_worker_and_rechecks_a_fresh_draw() {
+    let store = stepped();
+    store.advance_frame();
+    let first = ImageKey(1);
+    let second = ImageKey(2);
+    for k in [first, second] {
+        store.request(k, replacement);
+        step(&store);
+    }
+    store.set_budgets(Budgets {
+        textures: BYTES,
+        decoded: BYTES,
+    });
+    store.advance_frame();
+    assert!(store.wait_idle(Duration::ZERO));
+    store.advance_frame();
+    assert_eq!(store.stats().evictions, 0, "the frame evicted a resident");
+    assert!(
+        !store.wait_idle(Duration::ZERO),
+        "maintenance must be pending"
+    );
+
+    // the oldest key wins the tie, but it came back into view before
+    // the worker could run. no more frames arrive after this draw.
+    let in_flight = store.resolve(first).unwrap();
+    let shared = Arc::clone(store.shared());
+    let worker = std::thread::spawn(move || shared.work_loop(Class::Normal));
+    assert!(store.wait_idle(WAIT));
+    let stats = store.stats();
+    assert_eq!((stats.ready, stats.evictions), (1, 2));
+    assert_eq!((stats.texture_bytes, stats.decoded_bytes), (BYTES, BYTES));
+    assert!(store.resolve(first).is_some());
+    assert!(store.resolve(second).is_none());
+    assert_eq!(in_flight.size(), SIZE);
+    drop(store);
+    worker.join().unwrap();
+}
+
 struct Pause {
     entered: Sender<()>,
     resume: Mutex<Receiver<()>>,
@@ -80,6 +119,74 @@ impl Pause {
         self.entered.send(()).unwrap();
         self.resume.lock().recv_timeout(WAIT).unwrap();
     }
+}
+
+#[test]
+fn a_blocked_texture_drop_releases_both_locks_before_the_next_victim() {
+    struct Factory(Mutex<Option<Arc<Pause>>>);
+    struct Texture(Option<Arc<Pause>>);
+
+    impl TextureFactory for Factory {
+        fn create(&self, _: &Pixels) -> Result<Box<dyn Any + Send + Sync>, String> {
+            Ok(Box::new(Texture(self.0.lock().take())))
+        }
+    }
+
+    impl Drop for Texture {
+        fn drop(&mut self) {
+            if let Some(pause) = &self.0 {
+                pause.wait();
+            }
+        }
+    }
+
+    let store = ImageStore::with_threads(Budgets::default(), 1);
+    let (pause, mut release, entered) = Pause::new();
+    store.attach_textures(Arc::new(Factory(Mutex::new(Some(pause)))));
+    store.advance_frame();
+    store.request(ImageKey(1), replacement);
+    assert!(store.wait_idle(WAIT));
+    let register = || {
+        store
+            .register_scoped(ImageKey(2), Some(SIZE), replacement)
+            .unwrap()
+    };
+    let old = register();
+    store.demand(old.key());
+    for k in 3..=8 {
+        store.request(ImageKey(k), replacement);
+    }
+    assert!(store.wait_idle(WAIT));
+    store.set_budgets(Budgets {
+        textures: 2 * BYTES,
+        decoded: 2 * BYTES,
+    });
+    store.advance_frame();
+    store.advance_frame();
+    entered.recv_timeout(WAIT).unwrap();
+    assert!(store.shared().table.try_write().is_some());
+    assert!(store.shared().queue.try_lock().is_some());
+    assert!(!store.wait_idle(Duration::ZERO));
+    assert_eq!(store.stats().evictions, 2, "only one victim was detached");
+    assert!(store.resolve(ImageKey(1)).is_none());
+
+    // two other candidates change before retirement can resume
+    drop(old);
+    let new = register();
+    store.demand(new.key());
+    let drawn = store.resolve(ImageKey(3)).unwrap();
+    release.open();
+    assert!(store.wait_idle(WAIT));
+    let stats = store.stats();
+    assert_eq!((stats.ready, stats.evictions), (2, 12));
+    assert_eq!(
+        (stats.texture_bytes, stats.decoded_bytes),
+        (2 * BYTES, 2 * BYTES)
+    );
+    assert!(store.resolve(new.key()).is_some());
+    assert!(store.resolve(ImageKey(3)).unwrap().same(&drawn));
+    drop(new);
+    assert!(!store.contains(ImageKey(2)));
 }
 
 #[derive(Clone, Copy)]
