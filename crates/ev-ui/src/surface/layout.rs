@@ -92,7 +92,6 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         {
             self.schedule_time = started.elapsed();
         }
-        self.warm_dirty = self.replan;
         let (visible, placeholders, immediate) = self.frame_demand(claimed);
         let awaiting_worker = !self.waiting.is_empty();
         #[allow(clippy::cast_possible_truncation)] // the lossy f32 values are documented
@@ -264,7 +263,8 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         let scroll = self.settle();
         self.pick_view(scroll);
         self.schedule(WARM_PRIO, self.retained_rows());
-        self.warm_dirty = self.replan;
+        // the next visible layout must restore foreground priorities.
+        self.dirty = true;
     }
 
     /// whether another [`Self::warm`] pass can make progress now. schedule

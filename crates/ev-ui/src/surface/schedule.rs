@@ -534,6 +534,9 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             self.waiting.clear();
             self.waiting.extend(self.outstanding.keys().copied());
         }
+        // a newly hidden tab must demote its queued jobs even when
+        // its geometry, rows and worker receipts are unchanged.
+        self.warm_dirty = self.replan || (base != WARM_PRIO && !self.outstanding.is_empty());
     }
 
     /// Hands the pool the cancels, the planned jobs and the spent chunks
