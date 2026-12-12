@@ -213,6 +213,8 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     #[allow(clippy::cast_possible_truncation)] // the lossy f32 values are documented
     pub(crate) fn collapse(&mut self) -> SurfaceLayout {
         self.view.clear();
+        self.measurement_window = 0..0;
+        self.failed.clear();
         self.sampled = None;
         self.waiting.clear();
         let old = std::mem::take(&mut self.shown);
@@ -615,8 +617,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
 
     fn record_failure(&mut self, cursor: &Cursor, key: JobKey) {
         // keep the old geometry but let the measurement cursor advance.
-        self.index
-            .edit_measured(cursor, None, None, (key.width, key.scale));
+        self.index.mark_failed(cursor, (key.width, key.scale));
         self.stats.failed_prepares += 1;
         self.failed.insert(key, self.pass);
     }

@@ -359,9 +359,13 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
     /// the index is the cursor. each adopted height advances the first
     /// missing measurement. a parked pool revisits the same bounded batch
     /// without rotating its jobs or admitting the entire run.
-    fn measure(&mut self, view: &View, base: u32, waiting: &mut Vec<JobKey>) -> bool {
+    fn measure(
+        &mut self,
+        span: &std::ops::Range<usize>,
+        base: u32,
+        waiting: &mut Vec<JobKey>,
+    ) -> bool {
         let key = (self.width, self.scale);
-        let span = &view.measure;
         if span.is_empty() || self.wanted >= JOBS {
             return false;
         }
@@ -388,10 +392,11 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
                     width: self.width,
                     scale: self.scale,
                 };
-                if row.data.ready(self.width, self.scale, self.epoch)
-                    || self.failed.contains_key(&current)
-                {
+                if row.data.ready(self.width, self.scale, self.epoch) {
                     self.index.edit_measured(&at, None, None, key);
+                    repaired = true;
+                } else if self.failed.contains_key(&current) {
+                    self.index.mark_failed(&at, key);
                     repaired = true;
                 }
             }
@@ -457,6 +462,15 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         self.waiting.clear();
         self.replan = false;
         if let Some(rows) = self.rows.as_ref() {
+            if self.measurement_key != (width, scale) {
+                self.measurement_key = (width, scale);
+                self.measurement_window = 0..0;
+            }
+            self.replan = self.index.enter_measurements(
+                &mut self.measurement_window,
+                &self.view.measure,
+                MEASURE_ROWS,
+            );
             let mut planner = Planner {
                 rows,
                 index: &mut self.index,
@@ -484,7 +498,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
                 }
                 planner.consider(&pick.cursor, base);
             }
-            self.replan = planner.measure(&self.view, base, &mut self.waiting);
+            self.replan |= planner.measure(&self.measurement_window, base, &mut self.waiting);
             planner.overscan(
                 &self.view,
                 base,

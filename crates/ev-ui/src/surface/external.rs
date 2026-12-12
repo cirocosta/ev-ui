@@ -194,10 +194,13 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             let immediate = immediate
                 || (self.waiting.is_empty()
                     && !measure.is_empty()
-                    && self
-                        .index
-                        .unmeasured(measure.start, self.keys())
-                        .is_some_and(|at| at.index() < measure.end));
+                    // zero budget only checks the new edges for expired
+                    // attempts. retry work belongs to the next work pass.
+                    && (self.index.enter_measurements(&mut self.measurement_window, measure, 0)
+                        || self
+                            .index
+                            .unmeasured(measure.start, self.keys())
+                            .is_some_and(|at| at.index() < measure.end)));
             self.present_external();
             self.shown_view = span.clip;
             immediate

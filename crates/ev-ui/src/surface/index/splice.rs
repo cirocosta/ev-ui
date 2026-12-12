@@ -93,6 +93,8 @@ impl<T> HeightIndex<T> {
             tag: 0,
             sum0: 0.0,
             tallest: 0.0,
+            failed: false,
+            retry: false,
             vis0: 0,
             mind: u8::MAX,
             held: 0,

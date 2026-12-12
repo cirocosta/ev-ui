@@ -553,6 +553,77 @@ fn a_failed_estimate_leaves_the_next_measurement_batch_free() {
 }
 
 #[test]
+fn failed_zero_estimates_retry_only_after_leaving_the_window() {
+    struct FailedChildren;
+    impl Prepare for FailedChildren {
+        type Row = R;
+        fn estimate(&self, row: &R, _: f32) -> f32 {
+            if row.depth == 0 { 32.0 } else { 0.0 }
+        }
+        fn allow_inline(&self, _: &R) -> bool {
+            false
+        }
+        fn prepare(&self, row: &R, cx: &mut PrepareCx<'_>) -> Prepared {
+            assert_eq!(row.depth, 0, "failed child");
+            let height = 32.0;
+            let chunk = cx.builder.finish(Size::new(cx.width, height), cx.arena);
+            Prepared { height, chunk }
+        }
+    }
+
+    for count in [1, 257] {
+        let (pool, _, list) = fixture(count, 0.0, true);
+        let mut surface = Surface::new(Arc::new(FailedChildren), &pool);
+        surface.set_rows(list.0.clone(), &crate::surface_support::everything(&list.0));
+        surface.scroll_to_top();
+        for cycle in 1..=4 {
+            for _ in 0..8 {
+                let layout = surface.layout(VIEW, Scale(1.0), BUDGET);
+                if !layout.needs_frame {
+                    break;
+                }
+                assert!(pool.run_pending(usize::MAX) <= 130);
+            }
+            for h in [80.0, 96.0] {
+                let layout = surface.layout(Rect { h, ..VIEW }, Scale(1.0), BUDGET);
+                assert!(!layout.needs_frame);
+            }
+            assert_eq!(pool.queued(), 0);
+            assert_eq!(surface.stats().failed_prepares, (count * cycle) as u64);
+            if cycle == 1 {
+                surface.set_folded(1, true);
+                assert!(!surface.layout(VIEW, Scale(1.0), BUDGET).needs_frame);
+                surface.set_folded(1, false);
+            } else if cycle == 2 {
+                let small = Rect { h: 16.0, ..VIEW };
+                assert!(!surface.layout(small, Scale(1.0), BUDGET).needs_frame);
+            } else if cycle == 3 {
+                // return before the first resized prepare even runs.
+                let wide = Rect {
+                    w: VIEW.w + 1.0,
+                    ..VIEW
+                };
+                assert!(surface.layout(wide, Scale(1.0), BUDGET).needs_frame);
+            }
+        }
+    }
+
+    let (pool, _, list) = fixture(1, 0.0, true);
+    let mut surface = Surface::new(Arc::new(FailedChildren), &pool);
+    surface.set_rows(list.0.clone(), &crate::surface_support::everything(&list.0));
+    surface.layout(VIEW, Scale(1.0), BUDGET);
+    assert_eq!(pool.run_pending(usize::MAX), 3);
+    // a late failure absorbed while the row is folded has already expired.
+    surface.set_folded(1, true);
+    assert!(!surface.layout(VIEW, Scale(1.0), BUDGET).needs_frame);
+    surface.set_folded(1, false);
+    assert!(surface.layout(VIEW, Scale(1.0), BUDGET).needs_frame);
+    assert_eq!(pool.run_pending(usize::MAX), 1);
+    assert!(!surface.layout(VIEW, Scale(1.0), BUDGET).needs_frame);
+    assert_eq!(surface.stats().failed_prepares, 2);
+}
+
+#[test]
 fn restoring_a_failed_batch_does_not_hide_a_later_zero_estimate() {
     use crate::surface_support::{TestRow, everything, insert, rows};
     struct Resize;

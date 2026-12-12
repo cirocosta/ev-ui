@@ -15,6 +15,7 @@ use std::cell::Cell;
 pub(super) struct Node {
     pub sum: f64,
     pub tallest: f32,
+    pub failed: bool,
     pub vis: u32,
     pub cnt: u32,
     pub mind: u8,
@@ -26,6 +27,7 @@ pub(super) struct Node {
 pub(super) const EMPTY: Node = Node {
     sum: 0.0,
     tallest: 0.0,
+    failed: false,
     vis: 0,
     cnt: 0,
     mind: u8::MAX,
@@ -36,6 +38,7 @@ fn combine(a: Node, b: Node) -> Node {
     Node {
         sum: a.sum + b.sum,
         tallest: a.tallest.max(b.tallest),
+        failed: a.failed || b.failed,
         vis: a.vis + b.vis,
         cnt: a.cnt + b.cnt,
         mind: a.mind.min(b.mind),
@@ -266,6 +269,7 @@ mod tests {
         Node {
             sum,
             tallest: f32::from(sum > 0.0),
+            failed: false,
             vis: cnt,
             cnt,
             mind,

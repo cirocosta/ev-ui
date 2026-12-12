@@ -239,6 +239,8 @@ pub struct Surface<L: RowList, P: Prepare<Row = L::Row>> {
     pub(super) outstanding: FxHashMap<JobKey, Out>,
     /// failed keys and the last scheduling pass that still wanted each one
     pub(super) failed: FxHashMap<JobKey, u32>,
+    pub(super) measurement_window: Range<usize>,
+    pub(super) measurement_key: (u32, u32),
     pub(super) view: View,
     /// The rows the last layout presented, top to bottom, and the
     /// viewport they were laid out in.
@@ -311,6 +313,8 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             clock: Arc::new(move || origin.elapsed()),
             outstanding: FxHashMap::default(),
             failed: FxHashMap::default(),
+            measurement_window: 0..0,
+            measurement_key: (0, 0),
             view: View::default(),
             shown: Vec::new(),
             shown_view: Rect::default(),
@@ -597,6 +601,13 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         let mut none = Vec::new();
         self.index.splice(at..at, fresh, &mut none);
         let inserted = change.new.end.saturating_sub(at);
+        // keep a failed row in the overlap when earlier rows move it.
+        let window = &mut self.measurement_window;
+        for edge in [&mut window.start, &mut window.end] {
+            if *edge > at {
+                *edge = at + inserted + edge.saturating_sub(at + cut);
+            }
+        }
         if carried {
             self.mark_held(at, inserted);
         }
