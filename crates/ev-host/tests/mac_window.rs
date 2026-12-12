@@ -676,17 +676,33 @@ mod window_test {
                     probes::accessibility_group(env);
                 }),
                 11 => {
-                    // the screen reader's elements, then the bare group again
+                    let mark = log_len();
                     if let Some(w) = self.window_of(host) {
+                        probes::retained_semantic_actions(w);
                         w.set_semantics(Some(std::sync::Arc::new(probes::semantic_snapshot())));
                     }
-                    Self::probe(host, |env| {
+                    Self::probe(host, move |env| {
+                        // actions posted inside the callback have now drained.
+                        check(
+                            !since(mark)
+                                .iter()
+                                .any(|e| matches!(e, Event::Semantic { .. })),
+                            || {
+                                format!(
+                                    "stale accessibility actions reached the handler {:?}",
+                                    since(mark)
+                                )
+                            },
+                        );
                         probes::semantic_elements(env);
                         probes::command_key_up(env);
                     });
                 }
                 // the input method on.
                 12 => {
+                    if let Some(w) = self.window_of(host) {
+                        w.set_semantics(None);
+                    }
                     self.text_input(host, "hello", (4, 1));
                     Self::probe(host, |env| probes::selection_range(env, (1, 3)));
                 }

@@ -14,7 +14,7 @@ use ev_draw::color::{Paint, Palette, Rgba};
 use ev_draw::frame::Frame;
 use ev_draw::render::{NullRenderer, RenderStats, Renderer};
 use ev_draw::text::FixedShaper;
-use ev_host::{Command, Event, FrameKind, FrameTime, Script, Time, Window, WindowOptions};
+use ev_host::{Command, Event, FrameKind, FrameTime, Host, Script, Time, Window, WindowOptions};
 use ev_ui::{Driver, Id, Presentation, Presenter, Role, Sizing, Style, Theme, Ui};
 
 /// Frame `n` is presented at `n` seconds, so a latency is easy to read.
@@ -355,4 +355,223 @@ fn terminal_failure_abandons_the_receipt() {
     assert!(script.frame(window));
     assert_eq!(script.handler().latency().samples, 0);
     assert_eq!(script.handler().stats().oldest_input, None);
+}
+
+fn semantic_button(label: &str, announcement: &str) -> Arc<ev_host::Semantics> {
+    Arc::new(ev_host::Semantics {
+        nodes: vec![ev_host::SemanticNode {
+            key: 7,
+            role: ev_host::SemanticRole::Button,
+            parent: None,
+            label: label.into(),
+            value: String::new(),
+            rect: ev_host::Rect::default(),
+            actions: vec![],
+            focused: false,
+            enabled: true,
+        }],
+        announcement: announcement.into(),
+    })
+}
+
+// applications publish changes once. a retry need not restate the snapshot.
+fn scene(label: Option<&'static str>) -> common::Build {
+    let mut update = Some(label.map(|name| semantic_button(name, name)));
+    Box::new(move |ui| {
+        if let Some(label) = label {
+            ui.button(Id::new("b"), label);
+        }
+        if let Some(snapshot) = update.take() {
+            ui.set_semantics(snapshot);
+        }
+    })
+}
+
+#[test]
+fn semantics_supersede_a_missed_scene_without_announcing_it() {
+    let mut script = script();
+    let window = script.windows()[0];
+    script.handler_mut().app_mut().build = scene(Some("A"));
+    while script.frame(window) {}
+    let serial = script.handler().presenter().serial();
+    script.handler_mut().presenter_mut().reports_through = serial;
+    script.handler_mut().app_mut().build = scene(Some("B"));
+    script.handler_mut().presenter_mut().next = Presentation::Unavailable;
+    script.send(window, Event::Visibility(true));
+    assert!(script.frame(window));
+    assert_eq!(script.handler().presenter().serial(), serial);
+    assert!(script.handler().stats().render.skipped);
+    let host = script.window(window).unwrap();
+    assert_eq!(host.semantics().unwrap().nodes[0].label, "A");
+    assert_eq!(host.announcements(), ["A"]);
+
+    script.handler_mut().app_mut().build = scene(Some("C"));
+    assert!(script.frame(window));
+    assert_eq!(script.handler().presenter().serial(), serial + 1);
+    let host = script.window(window).unwrap();
+    assert_eq!(host.semantics().unwrap().nodes[0].label, "C");
+    assert_eq!(host.announcements(), ["A", "C"]);
+    assert_eq!(host.semantics_updates(), 2);
+    assert!(!script.frame(window));
+}
+
+#[test]
+fn semantics_park_an_explicit_clear_until_a_visible_retry() {
+    let mut script = script();
+    let window = script.windows()[0];
+    script.handler_mut().app_mut().build = scene(Some("A"));
+    while script.frame(window) {}
+    script.handler_mut().app_mut().build = scene(None);
+    script.handler_mut().presenter_mut().next = Presentation::Unavailable;
+    script.send(window, Event::Visibility(true));
+    assert!(script.frame(window));
+    assert!(script.window(window).unwrap().semantics().is_some());
+    script.send(window, Event::Visibility(false));
+    assert!(script.frame(window));
+    assert!(!script.frame(window));
+    assert!(script.window(window).unwrap().semantics().is_some());
+
+    script.send(window, Event::Visibility(true));
+    assert!(script.frame(window));
+    let host = script.window(window).unwrap();
+    assert!(host.semantics().is_none());
+    assert_eq!(host.announcements(), ["A"]);
+    assert_eq!(host.semantics_updates(), 2);
+}
+
+#[test]
+fn semantics_survive_a_retry_without_republication() {
+    let mut script = script();
+    let window = script.windows()[0];
+    script.handler_mut().app_mut().build = scene(Some("A"));
+    script.handler_mut().presenter_mut().next = Presentation::Unavailable;
+    assert!(script.frame(window));
+    assert!(script.window(window).unwrap().semantics().is_none());
+    assert!(script.frame(window));
+    assert!(!script.frame(window));
+    let host = script.window(window).unwrap();
+    assert_eq!(host.semantics().unwrap().nodes[0].label, "A");
+    assert_eq!(host.announcements(), ["A"]);
+}
+
+#[test]
+fn semantics_wait_for_reveal_after_a_covered_resize_submission() {
+    let mut script = script();
+    let window = script.windows()[0];
+    script.handler_mut().app_mut().build = scene(Some("A"));
+    while script.frame(window) {}
+    let serial = script.handler().presenter().serial();
+    script.send(window, Event::Visibility(false));
+    script.handler_mut().app_mut().build = scene(Some("B"));
+    assert!(script.resize(window, (500.0, 400.0), 2.0));
+    assert_eq!(script.handler().presenter().serial(), serial + 1);
+    let host = script.window(window).unwrap();
+    assert_eq!(host.semantics().unwrap().nodes[0].label, "A");
+    assert_eq!(host.announcements(), ["A"]);
+    assert!(!script.frame(window));
+
+    script.send(window, Event::Visibility(true));
+    assert!(script.frame(window));
+    let host = script.window(window).unwrap();
+    assert_eq!(host.semantics().unwrap().nodes[0].label, "B");
+    assert_eq!(host.announcements(), ["A", "B"]);
+    assert_eq!(host.semantics_updates(), 2);
+}
+
+#[test]
+fn semantics_publish_on_untracked_success() {
+    let mut rig = common::Rig::new(100.0, 50.0, 1.0, scene(Some("A")));
+    assert_eq!(rig.script.handler().presenter().serial(), 0);
+    rig.send(Event::Visibility(false));
+    rig.script.handler_mut().app_mut().build = scene(Some("B"));
+    rig.script.command(Command::Menu(1));
+    assert!(rig.frame());
+    assert!(!rig.frame());
+    let host = rig.script.window(rig.window).unwrap();
+    assert_eq!(host.semantics().unwrap().nodes[0].label, "A");
+    assert_eq!(host.announcements(), ["A"]);
+
+    rig.send(Event::Visibility(true));
+    rig.settle();
+    let host = rig.script.window(rig.window).unwrap();
+    assert_eq!(host.semantics().unwrap().nodes[0].label, "B");
+    assert_eq!(host.announcements(), ["A", "B"]);
+}
+
+#[test]
+fn semantics_wait_when_after_build_hides_the_window() {
+    let mut rig = common::Rig::new(100.0, 50.0, 1.0, scene(Some("A")));
+    rig.app().build = scene(Some("B"));
+    rig.app().after_build = Some(Box::new(|cx| cx.native_window().unwrap().hide()));
+    assert_parked_until_reveal(rig);
+}
+
+#[test]
+fn semantics_wait_when_a_driver_adopts_a_hidden_window() {
+    let mut rig = common::Rig::new(100.0, 50.0, 1.0, scene(Some("A")));
+    rig.send(Event::Visibility(false));
+    let mut replacement = common::driver(scene(Some("B")), 100.0, 50.0);
+    replacement.adopt_window(rig.window);
+    *rig.script.handler_mut() = replacement;
+    assert_parked_until_reveal(rig);
+}
+
+fn assert_parked_until_reveal(mut rig: common::Rig) {
+    rig.script.command(Command::Menu(1));
+    assert!(rig.frame());
+    let host = rig.script.window(rig.window).unwrap();
+    assert!(!host.is_visible());
+    assert_eq!(host.semantics().unwrap().nodes[0].label, "A");
+    assert_eq!(host.announcements(), ["A"]);
+
+    rig.app().after_build = None;
+    rig.send(Event::Visibility(true));
+    rig.settle();
+    let host = rig.script.window(rig.window).unwrap();
+    assert_eq!(host.semantics().unwrap().nodes[0].label, "B");
+    assert_eq!(host.announcements(), ["A", "B"]);
+}
+
+#[test]
+fn semantics_keep_the_visual_change_after_terminal_failure() {
+    let mut script = script();
+    let window = script.windows()[0];
+    script.handler_mut().app_mut().build = scene(Some("A"));
+    while script.frame(window) {}
+    for (prior, next) in [("A", Some("B")), ("B", None)] {
+        script.handler_mut().app_mut().build = scene(next);
+        script.handler_mut().presenter_mut().next = Presentation::Failed;
+        script.command(Command::Menu(1));
+        assert!(script.frame(window));
+        assert!(!script.frame(window));
+        let host = script.window(window).unwrap();
+        assert_eq!(host.semantics().unwrap().nodes[0].label, prior);
+        assert_eq!(host.announcements(), ["A"]);
+
+        // a later frame succeeds without the app repeating the change.
+        script.command(Command::Menu(2));
+        assert!(script.frame(window));
+        let host = script.window(window).unwrap();
+        assert_eq!(host.semantics().map(|s| s.nodes[0].label.as_str()), next);
+        assert_eq!(host.announcements(), ["A"]);
+    }
+}
+
+#[test]
+fn semantics_disclose_current_content_without_a_frame() {
+    let mut script = script();
+    let window = script.windows()[0];
+    script.handler_mut().app_mut().build = scene(Some("A"));
+    while script.frame(window) {}
+    let serial = script.handler().presenter().serial();
+    script
+        .host_mut()
+        .window(window)
+        .unwrap()
+        .set_semantics(Some(semantic_button("A", "Details available")));
+    assert!(!script.frame(window));
+    assert_eq!(script.handler().presenter().serial(), serial);
+    let host = script.window(window).unwrap();
+    assert_eq!(host.semantics().unwrap().nodes[0].label, "A");
+    assert_eq!(host.announcements(), ["A", "Details available"]);
 }
