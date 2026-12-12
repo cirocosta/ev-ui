@@ -312,7 +312,9 @@ impl Table {
             .all(|(a, b)| a.offset.to_bits() == b.offset.to_bits())
     }
 
-    pub fn same_measure_inputs(&self, other: &Table) -> bool {
+    /// the tree, styles and anchors must match before comparing individual
+    /// labels and scroll offsets
+    pub fn same_tree(&self, other: &Table) -> bool {
         let (left, right) = (self.flows.active(), other.flows.active());
         self.hot == other.hot
             && left.len() == right.len()
@@ -327,7 +329,7 @@ impl Table {
             // follows from the structure or does not reach layout or paint
             && self.decl.iter().zip(&other.decl).all(|(a, b)| a.id == b.id)
             && self.styles == other.styles
-            && self.labels == other.labels
+            && self.labels.len() == other.labels.len()
             && self.floats == other.floats
             && self.scrolls.len() == other.scrolls.len()
             && self
@@ -363,6 +365,18 @@ impl Table {
         std::mem::swap(&mut self.clip, &mut other.clip);
         for (a, b) in self.scrolls.iter_mut().zip(&other.scrolls) {
             a.content = b.content;
+        }
+        // a rebuilt cache range did not copy its pre-snap origin. keep
+        // the previous one at the same node, or force a fresh hash when
+        // a future placement has no exact origin to compare with.
+        for (i, range) in self.cached.iter_mut().enumerate() {
+            if !range.copied {
+                range.exact = other
+                    .cached
+                    .get(i)
+                    .filter(|old| old.start == range.start)
+                    .map_or([f32::NAN; 2], |old| old.exact);
+            }
         }
     }
 

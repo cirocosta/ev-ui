@@ -88,6 +88,14 @@ impl Frames {
         assert_eq!(a.size, b.size);
         assert_eq!(a.pos, b.pos);
         assert_eq!(a.clip, b.clip);
+        assert!(a.labels == b.labels);
+        assert_eq!(self.retained.texts.wrapped, self.full.texts.wrapped);
+        for label in &a.labels {
+            let (glyphs, lines) = self.retained.texts.parts(label.slot);
+            let (expected, broken) = self.full.texts.parts(label.slot);
+            assert_eq!(glyphs.glyphs(), expected.glyphs());
+            assert_eq!(lines.lines, broken.lines);
+        }
         assert_eq!(a.units.len(), b.units.len());
         if !measure {
             assert_eq!(kept, old == self.painter.hashes);
@@ -162,7 +170,7 @@ fn half_pixel_crossing_zero_changes_the_clip_decoration_in_its_parent_unit() {
     assert_eq!(units[2].reuse, 2);
 }
 
-fn scrollers(ui: &mut Ui, mut seed: u32, offset: f32) {
+fn scrollers(ui: &mut Ui, mut seed: u32, offset: f32, changed: bool) {
     let mut next = || {
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         seed.to_be_bytes()[0]
@@ -190,7 +198,12 @@ fn scrollers(ui: &mut Ui, mut seed: u32, offset: f32) {
                 _ => row,
             };
             ui.container(ROW.with(i), &row, |ui| {
-                ui.label_truncated(Id::new("text"), "a line wider than the viewport", &body);
+                let text = if changed && i.is_multiple_of(2) {
+                    "A line wider than the viewport"
+                } else {
+                    "a line wider than the viewport"
+                };
+                ui.label_truncated(Id::new("text"), text, &body);
             });
         }
         ui.cached(Id::new("footer"), 0, |ui| {
@@ -215,13 +228,19 @@ fn scrollers(ui: &mut Ui, mut seed: u32, offset: f32) {
 }
 
 #[test]
-fn randomized_scrolls_match_full_measurement_position_and_hashing() {
+fn randomized_scrolls_and_labels_match_full_layout_and_hashing() {
     for seed in 1..=40 {
         let scale = [1.0, 1.5, 2.0, 2.5][seed % 4];
         let mut frames = Frames::new();
-        for (step, offset) in [0.0, 3.75, 98.5, 540.0, 0.0].into_iter().enumerate() {
+        let offsets = [0.0, 3.75, 40.0, 40.0, 540.0, 0.0, 0.0];
+        for (step, offset) in offsets.into_iter().enumerate() {
             frames.frame(scale, step == 0, |ui| {
-                scrollers(ui, u32::try_from(seed).unwrap(), offset);
+                scrollers(
+                    ui,
+                    u32::try_from(seed).unwrap(),
+                    offset,
+                    (3..6).contains(&step),
+                );
             });
         }
     }
@@ -232,7 +251,7 @@ fn a_float_anchored_to_a_later_float_still_reads_the_previous_frame() {
     let mut frames = Frames::new();
     for offset in [0.0, 10.0, 24.0] {
         frames.frame(1.5, true, |ui| {
-            scrollers(ui, 1, offset);
+            scrollers(ui, 1, offset, false);
             let late = Id::new("late");
             let style = Style::row().size(Sizing::Fixed(8.0), Sizing::Fixed(8.0));
             ui.floating(Id::new("early"), Anchor::below(late), &style, |_| {});
@@ -276,5 +295,125 @@ fn logical_pages_only_reuse_when_declared_offsets_match() {
         assert_eq!(!frozen.is_empty(), measure);
         layout::finish_flows(&mut core.table, &core.prev, env);
         core.commit();
+    }
+}
+
+#[test]
+fn equal_width_glyph_changes_recut_at_the_exact_width_and_keep_hit_targets() {
+    let mut frames = Frames::new();
+    let title = Id::new("title");
+    for (step, (text, visible)) in [("abcdefghij", 4), ("日本語日本", 2), ("ABCDEFGHIJ", 4)]
+        .into_iter()
+        .enumerate()
+    {
+        frames.frame(1.5, step == 0, |ui| {
+            let mut style = ui.theme().body;
+            style.size = 10.0;
+            // 35.8 snaps to 36, which would fit one more narrow glyph
+            let row = Style::row()
+                .clip()
+                .size(Sizing::Fixed(35.8), Sizing::Fixed(24.0));
+            ui.clickable(ROW, Role::Button, text, &row, |ui, _| {
+                ui.label_truncated(title, text, &style);
+            });
+            ui.label(Id::new("other"), "fixed", &style, false);
+        });
+        let t = &frames.retained.prev;
+        if step > 0 {
+            assert_eq!(t.position_calls, [] as [u32; 0]);
+        }
+        assert_eq!(t.hit(Point::new(30.0, 8.0)), Some(t.find(ROW).unwrap()));
+        let at = t.find(Id::within(ROW, title)).unwrap();
+        assert_eq!(t.label(at), text);
+        let (shaped, lines) = frames.retained.texts.parts(t.labels[0].slot);
+        assert_eq!(lines.lines[0].glyphs, 0..visible);
+        let ellipsis = lines.lines[1].glyphs.start as usize;
+        assert_eq!(shaped.glyphs()[ellipsis].glyph, u32::from('…'));
+    }
+}
+
+#[test]
+fn wrapping_checks_the_minimum_and_final_height_as_well_as_natural_width() {
+    let mut frames = Frames::new();
+    for (text, measure, count) in [
+        ("aa aa bbbb", true, 2),
+        ("aa aa cccc", false, 2),
+        ("aa cccc aa", true, 3),
+        ("aa aaaaa a", true, 3),
+        ("aa aaaaa aa", true, 3),
+    ] {
+        frames.frame(2.0, measure, |ui| {
+            let mut style = ui.theme().body;
+            style.size = 10.0;
+            ui.container(ROW, &Style::column().width(Sizing::Fixed(30.0)), |ui| {
+                ui.label(Id::new("text"), text, &style, true);
+            });
+        });
+        let slot = frames.retained.prev.labels[0].slot;
+        assert_eq!(frames.retained.texts.parts(slot).1.lines.len(), count);
+    }
+}
+
+#[test]
+fn a_later_width_change_must_not_cut_an_earlier_label_twice() {
+    let mut frames = Frames::new();
+    for (text, suffix) in [("abcdefghij", "a"), ("ABCDEFGHIJ", "bbb")] {
+        frames.frame(1.5, true, |ui| {
+            let style = ui.theme().body;
+            ui.container(ROW, &Style::row().width(Sizing::Fixed(54.0)), |ui| {
+                ui.label_truncated(Id::new("head"), text, &style);
+                ui.label(Id::new("tail"), suffix, &style, false);
+            });
+        });
+    }
+}
+
+#[test]
+fn a_changed_cached_label_keeps_its_exact_origin_for_future_motion() {
+    let panel = Style::column()
+        .layer()
+        .fill(Paint::indexed(1))
+        .size(Sizing::GROW, Sizing::Fixed(20.25));
+    for cached_first in [true, false] {
+        let mut frames = Frames::new();
+        for (pad, key, measure) in [(0.25, 0, true), (0.25, 1, false), (0.0, 1, true)] {
+            frames.frame(2.0, measure, |ui| {
+                ui.spacer(Sizing::GROW, Sizing::Fixed(pad));
+                let style = ui.theme().body;
+                let text = if key == 0 { "A" } else { "B" };
+                let build = |ui: &mut Ui| {
+                    ui.container(ROW, &panel, |ui| {
+                        ui.label(Id::new("name"), text, &style, false);
+                    });
+                };
+                if cached_first || key != 0 {
+                    ui.cached(Id::new("cache"), key, build);
+                } else {
+                    build(ui);
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn paint_only_labels_reuse_layout_but_mixed_changes_remeasure() {
+    let mut frames = Frames::new();
+    for (scale, offset, color, measure) in [
+        (2.0, 0.0, 1, true),
+        (2.0, 0.0, 2, false),
+        (2.0, 0.0, 2, false),
+        (2.0, 3.0, 3, true),
+        (1.5, 3.0, 4, true),
+    ] {
+        frames.frame(scale, measure, |ui| {
+            let mut style = ui.theme().body;
+            style.paint = Paint::indexed(color);
+            ui.set_scroll_offset(LIST, offset);
+            ui.scroll(LIST, &Style::column().grow(), |ui| {
+                ui.label(ROW, "unchanged", &style, false);
+                ui.spacer(Sizing::GROW, Sizing::Fixed(120.0));
+            });
+        });
     }
 }

@@ -60,7 +60,7 @@
 use ev_draw::geom::{Point, Rect, Size};
 
 use crate::id::Id;
-use crate::node::{NONE, Span, Table, flag};
+use crate::node::{Label, NONE, Span, Table, flag};
 use crate::style::{Align, Anchor, Side, Sizing};
 use crate::text_cache::TextCache;
 
@@ -429,10 +429,51 @@ fn wrap(t: &mut Table, spans: &[Span], texts: &mut TextCache) {
         if k < spans.len() && spans[k].start <= l.node && spans[k].w_same {
             continue;
         }
-        l.h = texts.wrap_to(l.slot, t.size[l.node as usize][0]);
-        // the next declaration sees the revision after wrapping or cutting
-        l.rev = texts.rev(l.slot);
+        wrap_label(l, t.size[l.node as usize][0], texts);
     }
+}
+
+fn wrap_label(label: &mut Label, width: f32, texts: &mut TextCache) {
+    label.h = texts.wrap_to(label.slot, width);
+    // the next declaration sees the revision after wrapping or cutting
+    label.rev = texts.rev(label.slot);
+}
+
+/// check every width before breaking any lines. a later sibling can change
+/// an earlier label's available width. once widths match, only the changed
+/// labels need wrapping, at the exact widths from the previous frame.
+fn reuse_labels(table: &mut Table, prev: &Table, first: usize, texts: &mut TextCache) -> bool {
+    let labels = &mut table.labels[first..];
+    let old = &prev.labels[first..];
+    if !labels.iter().zip(old).all(|(a, b)| {
+        a.node == b.node
+            && a.slot == b.slot
+            && a.w.to_bits() == b.w.to_bits()
+            && a.min.to_bits() == b.min.to_bits()
+    }) {
+        return false;
+    }
+    for (label, previous) in labels.iter_mut().zip(old) {
+        if label != previous {
+            wrap_label(label, prev.xsize[label.node as usize][0], texts);
+            if label.h.to_bits() != previous.h.to_bits() {
+                return false;
+            }
+        }
+    }
+
+    // the geometry is unchanged. only the owners of new glyphs or lines
+    // need a fresh paint hash.
+    for (index, unit) in table.units.iter_mut().enumerate() {
+        unit.reuse = u32::try_from(index).unwrap_or(NONE);
+    }
+    for (label, previous) in labels.iter().zip(old) {
+        if label.rev != previous.rev {
+            let owner = table.decl[label.node as usize].unit;
+            table.units[owner as usize].reuse = NONE;
+        }
+    }
+    true
 }
 
 /// Where along an edge of `extent` a box of `size` sits.
@@ -668,8 +709,8 @@ pub(crate) struct Laid {
     reusable: bool,
 }
 
-/// reuse measurements across declared scrolls. return true when the painter
-/// can keep every hash, even if some slot origins or clips moved.
+/// reuse measurements across declared scrolls and layout across same-size
+/// label changes. return true when the painter can keep every hash.
 pub(crate) fn layout(
     table: &mut Table,
     prev: &mut Table,
@@ -679,16 +720,24 @@ pub(crate) fn layout(
     laid: &mut Laid,
 ) -> bool {
     let key = Some(([env.window.w, env.window.h], env.scale));
-    if laid.reusable && laid.env == key && table.same_measure_inputs(prev) {
+    if laid.reusable && laid.env == key && table.same_tree(prev) {
+        let changed = table
+            .labels
+            .iter()
+            .zip(&prev.labels)
+            .position(|(a, b)| a != b);
         if table.same_offsets(prev) {
-            table.take_layout(prev);
+            if changed.is_none_or(|first| reuse_labels(table, prev, first, texts)) {
+                table.take_layout(prev);
+                place_units(table);
+                return changed.is_none();
+            }
+        } else if changed.is_none() {
+            table.take_measurements(prev);
+            laid.reusable = !position(table, prev, env);
             place_units(table);
-            return true;
+            return crate::paint::keep_scroll_hashes(table, prev);
         }
-        table.take_measurements(prev);
-        laid.reusable = !position(table, prev, env);
-        place_units(table);
-        return crate::paint::keep_scroll_hashes(table, prev);
     }
     laid.reusable = !run(table, frozen, texts, env, prev);
     laid.env = key;
@@ -754,7 +803,8 @@ pub(crate) fn measure_flow(
     let key = Some(([env.window.w, env.window.h], env.scale));
     if laid.env == key
         && !prev.flows.active().is_empty()
-        && table.same_measure_inputs(prev)
+        && table.same_tree(prev)
+        && table.labels == prev.labels
         && table.same_offsets(prev)
     {
         table.intrinsic.clone_from(&prev.intrinsic);
