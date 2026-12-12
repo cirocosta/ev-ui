@@ -743,6 +743,29 @@ mod window_test {
                 18 => {
                     self.log_mark = log_len();
                     self.resizing = true;
+                    // Two requests in one callback exercise the pool even
+                    // when the display clock is slow during the sweep.
+                    if let Some(w) = self.window_of(host)
+                        && let Some(layer) = metal_layer(w)
+                    {
+                        w.set_size(440., 300.);
+                        let before = layer.drawableSize();
+                        w.set_size(400., 260.);
+                        let after = layer.drawableSize();
+                        let (width, height) = w.size();
+                        check(
+                            before == after
+                                && after.width > f64::from(width * w.scale())
+                                && after.height > f64::from(height * w.scale()),
+                            || {
+                                format!(
+                                    "no spare pixels in the resized pool {before:?} -> {after:?}"
+                                )
+                            },
+                        );
+                    } else {
+                        fail("missing layer for the programmatic resize burst".into());
+                    }
                     self.sweep = 40;
                     self.request(host);
                     self.wait(host);

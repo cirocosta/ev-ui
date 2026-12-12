@@ -322,6 +322,8 @@ pub struct MacWindow {
 impl Drop for MacWindow {
     fn drop(&mut self) {
         // a retained view can outlive the window or even the host loop.
+        // quitting the loop can drop a window without an explicit close.
+        self.shared.resize.invalidate();
         self.shared.elements.take();
     }
 }
@@ -421,9 +423,11 @@ impl MacWindow {
     }
 
     /// The window's Metal layer. The renderer sets its device before it
-    /// asks the layer for a drawable. During a resize the drawable can
-    /// exceed the visible area. Use [`Window::size`] and [`Window::scale`]
-    /// for the viewport at its top left.
+    /// asks the layer for a drawable. During a drag or a burst of
+    /// [`Window::set_size`] calls the drawable can exceed the visible
+    /// area. Spare capacity lasts until release or a quiet period after
+    /// the last request. Use [`Window::size`] and [`Window::scale`] for
+    /// the viewport at its top left.
     pub fn metal_layer(&self) -> Retained<CAMetalLayer> {
         self.shared.layer.clone()
     }

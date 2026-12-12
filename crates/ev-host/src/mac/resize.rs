@@ -114,7 +114,9 @@ impl Resize {
     }
 
     pub(super) fn invalidate(&self) {
-        if let Some(Some(timer)) = self.timer.get() {
+        if let Some(Some(timer)) = self.timer.get()
+            && timer.is_valid()
+        {
             timer.invalidate();
         }
     }
