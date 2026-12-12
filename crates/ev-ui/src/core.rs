@@ -5,6 +5,8 @@
 //! All buffers are reused from frame to frame: starting a frame clears
 //! them and keeps their capacity, so a steady frame allocates nothing.
 
+use std::collections::VecDeque;
+
 use ev_draw::geom::{Point, Rect, Scale, Size};
 use ev_host::{Cursor, Event, FrameTime, KeyState, TextInput, Time, WindowId};
 
@@ -59,7 +61,7 @@ pub(crate) struct Clipboard {
     /// The last host text retained after a frame.
     pub text: Option<String>,
     /// This frame's paste samples are ordered by the input that read them.
-    pub pastes: Vec<(usize, Option<String>)>,
+    pub pastes: VecDeque<(usize, Option<String>)>,
     /// Text staged for a host write after the frame.
     pub pending: Option<String>,
     /// The clipboard's image, read for a paste shortcut that found no text,
@@ -78,9 +80,8 @@ pub(crate) struct Clipboard {
 impl Clipboard {
     pub(crate) fn sample_at(&self, order: usize) -> Option<&str> {
         let end = self.pastes.partition_point(|(sample, _)| *sample <= order);
-        self.pastes[..end]
-            .last()
-            .map_or(self.text.as_deref(), |(_, text)| text.as_deref())
+        end.checked_sub(1)
+            .map_or(self.text.as_deref(), |i| self.pastes[i].1.as_deref())
     }
 
     pub(crate) fn forget_paste(&mut self, order: usize) {
@@ -119,7 +120,7 @@ pub(crate) struct Core {
     /// Scratch: style indices of the frame on screen to this frame's.
     style_map: Vec<u16>,
     /// The events since the last frame, in arrival order.
-    pub events: Vec<UiEvent>,
+    pub events: VecDeque<UiEvent>,
     /// An animation or a state change needs another frame.
     pub request: bool,
     /// The first call that set `request`, when it said.
@@ -194,7 +195,7 @@ impl Core {
             chain: Vec::new(),
             chain_start: 0,
             style_map: Vec::new(),
-            events: Vec::new(),
+            events: VecDeque::new(),
             request: false,
             request_from: None,
             wake_at: None,
