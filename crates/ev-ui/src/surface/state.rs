@@ -600,6 +600,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
 impl<L: RowList, P: Prepare<Row = L::Row>> Drop for Surface<L, P> {
     /// Jobs that wait for a surface that is gone are not worth running.
     fn drop(&mut self) {
+        self.exchange.results.close(&mut self.batch.spent);
         self.batch
             .cancels
             .extend(self.outstanding.values().map(|out| out.handle));

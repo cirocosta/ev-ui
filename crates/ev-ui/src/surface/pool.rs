@@ -1,6 +1,5 @@
-//! The prepare pool: worker threads shared by every surface of the
-//! process, fed from one priority queue (lowest priority number first, then
-//! first submitted).
+//! A window's surfaces share preparation workers and one priority queue
+//! (lowest priority number first, then first submitted).
 //!
 //! Contract:
 //!
@@ -16,10 +15,9 @@
 //!   job's [`Target`] resolves, and the heap holds plain entries. Chunks
 //!   the UI thread no longer needs are queued for the workers to free, so
 //!   the UI thread does not free what a worker built.
-//! - Dropping the pool and every surface built on it stops and joins every
-//!   worker. Queued jobs are dropped; a running job finishes first. A
-//!   surface keeps the workers alive, so dropping the pool handle early
-//!   does not strand its jobs.
+//! - Dropping the last pool or surface handle signals workers to exit.
+//!   Each worker finishes its current job and releases its own resources.
+//!   Shutdown never waits for a running job or starts a cleanup thread.
 //!
 //! [`Pool::inline`] has no threads: the caller runs queued jobs with
 //! [`Pool::run_pending`], in priority order, which makes scheduling tests
@@ -30,7 +28,6 @@
 
 use std::collections::BinaryHeap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::thread::JoinHandle;
 
 use ev_draw::arena::Arena;
 use ev_draw::atlas::Atlas;
@@ -377,6 +374,11 @@ impl Shared {
                 let mut q = locked(&self.queue);
                 loop {
                     if q.shutdown {
+                        // take the last batch even if shutdown won the race
+                        // with a wake. free the chunks outside the lock.
+                        let grave = std::mem::take(&mut q.grave);
+                        drop(q);
+                        drop(grave);
                         return;
                     }
                     spent.append(&mut q.grave);
@@ -400,27 +402,30 @@ impl Shared {
     }
 }
 
-/// Keeps the workers alive: the last clone to drop stops and joins them.
-/// A surface holds one, so a pool whose handle was dropped (an
-/// application's context that went out of scope) still serves the
-/// surfaces built on it, instead of leaving their jobs to never run.
+/// only the pool and its surfaces can submit work. workers own the shared
+/// state directly so they cannot keep their own lifeline alive.
 pub(super) struct Lifeline {
     shared: Arc<Shared>,
-    threads: Vec<JoinHandle<()>>,
 }
 
 impl Drop for Lifeline {
     fn drop(&mut self) {
         locked(&self.shared.queue).shutdown = true;
         self.shared.wake_workers.notify_all();
-        for thread in self.threads.drain(..) {
-            // a worker that panicked in a job has nothing more to say
-            let _ = thread.join();
-        }
     }
 }
 
 /// Worker threads shared by surfaces. Each native window starts its own pool.
+///
+/// Surfaces keep the pool running after its handle is dropped. Dropping a
+/// surface cancels its queued jobs and discards late results without waking
+/// the UI. A wake already in progress can finish.
+///
+/// Dropping the last owner signals shutdown without joining workers or
+/// queuing the pool for cleanup. Each worker can finish one in-flight job,
+/// then exits on its own. This bound is per pool. A blocked prepare keeps
+/// its worker and the pool's drawing resources alive until it returns,
+/// even if other windows have opened since.
 pub struct Pool {
     shared: Arc<Shared>,
     life: Arc<Lifeline>,
@@ -448,16 +453,14 @@ impl Pool {
             #[cfg(feature = "perf")]
             ui_lock: LockCount::default(),
         });
-        let threads = (0..threads)
-            .map(|_| {
-                let shared = Arc::clone(&shared);
-                std::thread::spawn(move || shared.work())
-            })
-            .collect();
+        // a failed spawn must signal any workers that already started
         let life = Arc::new(Lifeline {
             shared: Arc::clone(&shared),
-            threads,
         });
+        for _ in 0..threads {
+            let shared = Arc::clone(&shared);
+            drop(std::thread::spawn(move || shared.work()));
+        }
         Self { shared, life }
     }
 
@@ -683,6 +686,26 @@ mod tests {
         assert!(locked(&pool.shared().queue).slots.len() < 200);
     }
 
+    #[test]
+    fn a_worker_observing_shutdown_first_retires_the_last_batch() {
+        use crate::surface::state::Held;
+        use ev_draw::geom::Size;
+
+        let (s, a, r) = parts();
+        let chunk = ChunkBuilder::new().finish(Size::new(1.0, 1.0), &r);
+        let held = Held::wrap(chunk, 0, 0, 0);
+        let retired = Arc::downgrade(&held);
+        // start the worker after shutdown to force the last-batch race
+        let pool = Pool::inline(s, a, r);
+        let shared = Arc::clone(pool.shared());
+        locked(&shared.queue).grave.push(held);
+        drop(pool);
+        let worker = Arc::clone(&shared);
+        std::thread::spawn(move || worker.work()).join().unwrap();
+        assert!(retired.upgrade().is_none());
+        assert!(locked(&shared.queue).grave.is_empty());
+    }
+
     /// Counts runs and wakes.
     struct Count(Arc<AtomicUsize>);
 
@@ -694,7 +717,7 @@ mod tests {
     }
 
     #[test]
-    fn workers_run_jobs_and_join_on_drop() {
+    fn workers_run_jobs_and_wake_the_ui() {
         let (s, a, r) = parts();
         let woken = Arc::new(AtomicUsize::new(0));
         let wake = {
