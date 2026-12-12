@@ -204,6 +204,8 @@ pub(super) struct Shown {
     pub index: usize,
     /// The row's rectangle in window coordinates, not clipped.
     pub rect: Rect,
+    /// before adding the window origin, for moves of a held layout.
+    pub local_y: f32,
     pub held: Option<HeldBox>,
 }
 

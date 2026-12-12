@@ -332,6 +332,11 @@ impl<T> HeightIndex<T> {
     /// The top of the row at `cursor`: the height of the visible rows
     /// before it.
     pub fn top_of(&self, cursor: &Cursor) -> f64 {
+        let (prefix, within) = self.top_parts(cursor);
+        prefix + within
+    }
+
+    pub(super) fn top_parts(&self, cursor: &Cursor) -> (f64, f64) {
         let chunk = &self.chunks[cursor.chunk];
         let before: f64 = if chunk.tag > 0 {
             0.0
@@ -342,7 +347,7 @@ impl<T> HeightIndex<T> {
                 .map(|r| f64::from(r.h))
                 .sum()
         };
-        self.tree.prefix(cursor.chunk).0 + before
+        (self.tree.prefix(cursor.chunk).0, before)
     }
 
     /// The top of row `index`; `len` gives the total.
@@ -521,6 +526,21 @@ impl<T> HeightIndex<T> {
         self.next(cursor, Walk::Positive)
     }
 
+    /// match `top_of` even when adding tiny heights to a large prefix
+    /// would round them away. a chunk skip already computed the new prefix.
+    pub(super) fn next_positive_top(
+        &self,
+        cursor: &mut Cursor,
+        prefix: &mut f64,
+        within: &mut f64,
+    ) -> bool {
+        *within += f64::from(self.row(cursor).height);
+        self.next_with_prefix(cursor, Walk::Positive, |base| {
+            *prefix = base;
+            *within = 0.0;
+        })
+    }
+
     /// seek the first unmeasured, unfolded row at or after `from`.
     /// a settled run costs one leaf search even if none of it has height.
     pub(super) fn unmeasured(&self, from: usize, key: (u32, u32)) -> Option<Cursor> {
@@ -603,6 +623,10 @@ impl<T> HeightIndex<T> {
     }
 
     fn next(&self, cursor: &mut Cursor, walk: Walk) -> bool {
+        self.next_with_prefix(cursor, walk, |_| {})
+    }
+
+    fn next_with_prefix(&self, cursor: &mut Cursor, walk: Walk, enter: impl FnOnce(f64)) -> bool {
         let chunk = &self.chunks[cursor.chunk];
         if chunk.tag == 0
             && let Some(k) = (cursor.at + 1..chunk.core.len())
@@ -615,7 +639,8 @@ impl<T> HeightIndex<T> {
         let Some(next) = self.tree.first_leaf(cursor.chunk + 1, |n| walk.contains(n)) else {
             return false;
         };
-        let start = self.tree.prefix(next).1;
+        let (prefix, start) = self.tree.prefix(next);
+        enter(prefix);
         let target = &self.chunks[next];
         let k = target
             .core

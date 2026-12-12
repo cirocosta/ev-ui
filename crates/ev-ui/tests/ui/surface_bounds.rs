@@ -1284,21 +1284,23 @@ fn a_held_view_covers_a_fractional_move_at_the_published_width() {
 
 #[test]
 fn a_moved_held_view_projects_hit_and_drawn_tops_identically() {
-    let mut heights = vec![0.14, 0.860_000_1];
-    heights.resize(768, 0.125);
-    let surface = measured_heights(heights, Rect { y: 32.0, ..VIEW }, Scale(1.0));
-    with_held_view(surface, 1.0, |view, cx| {
-        view.paint_with_layout_width(cx, None, true, |_, _, _, _, _| {});
-        let point = Point::new(4.0, 1.0);
-        let hit = view.surface().hit(point).unwrap();
-        assert_eq!(hit.id, 2);
-        assert!(
-            view.surface()
-                .presented_rect(hit.id)
-                .unwrap()
-                .contains(point)
-        );
-    });
+    for count in [12, 768] {
+        let mut heights = vec![0.14, 0.860_000_1];
+        heights.resize(count, 0.125);
+        let surface = measured_heights(heights, Rect { y: 32.0, ..VIEW }, Scale(1.0));
+        with_held_view(surface, 1.0, |view, cx| {
+            view.paint_with_layout_width(cx, None, true, |_, _, _, _, _| {});
+            let point = Point::new(4.0, 1.0);
+            let hit = view.surface().hit(point).unwrap();
+            assert_eq!(hit.id, 2);
+            assert!(
+                view.surface()
+                    .presented_rect(hit.id)
+                    .unwrap()
+                    .contains(point)
+            );
+        });
+    }
 }
 
 #[test]
@@ -1734,7 +1736,7 @@ fn measured_heights(heights: Vec<f32>, view: Rect, scale: Scale) -> Surface<Test
 }
 
 #[test]
-fn a_sampled_center_and_its_row_top_sum_index_chunks_in_the_same_order() {
+fn ordinary_and_sampled_views_sum_index_chunks_in_the_same_order() {
     let d = 2.0_f32.powi(-26);
     let e = 2.0_f32.powi(-45);
     let mut heights = vec![0.0; 1024];
@@ -1750,12 +1752,41 @@ fn a_sampled_center_and_its_row_top_sum_index_chunks_in_the_same_order() {
         id: 257,
         offset: 0.0,
     });
-    surface.layout(Rect { h: 68.0, ..VIEW }, Scale(1.0), Duration::ZERO);
     let point = Point::new(4.0, 0.5);
-    assert!(surface.row_rect(387).unwrap().contains(point));
-    assert_eq!(surface.hit(point).map(|hit| hit.id), Some(387));
-    let shown = surface.shown_rows().find(|row| row.id == 387).unwrap();
-    assert_eq!(Some(shown.rect), surface.row_rect(shown.id));
+    for h in [68.0, 4.0, 4.0, 68.0] {
+        surface.layout(Rect { h, ..VIEW }, Scale(1.0), Duration::ZERO);
+        assert!(surface.row_rect(387).unwrap().contains(point));
+        assert_eq!(
+            surface.hit(point).map(|hit| hit.id),
+            Some(387),
+            "height={h}"
+        );
+        for shown in surface.shown_rows() {
+            assert_eq!(Some(shown.rect), surface.row_rect(shown.id));
+        }
+    }
+}
+
+#[test]
+fn a_small_row_after_a_long_prefix_keeps_its_center_on_resize() {
+    let mut heights = vec![0.5_f32 / 89.0; 1024];
+    heights[..64].fill(65_536.0);
+    let pool = Rig::new().inline_pool();
+    let rows = crate::surface_support::rows(heights.len());
+    let mut surface = Surface::new(Arc::new(Heights(heights)), &pool);
+    surface.set_rows(rows.clone(), &crate::surface_support::everything(&rows));
+    surface.scroll_to(Anchor::Row {
+        id: 65,
+        offset: 0.0,
+    });
+    let point = Point::new(4.0, 0.5);
+    drain(&pool, &mut surface, Rect { h: 4.0, ..VIEW });
+    let expected = surface.hit(point).unwrap();
+    assert!(surface.row_rect(expected.id).unwrap().contains(point));
+    for h in [1.0, 1.0, 4.0] {
+        drain(&pool, &mut surface, Rect { h, ..VIEW });
+        assert_eq!(surface.hit(point), Some(expected.clone()));
+    }
 }
 
 #[test]
@@ -1774,15 +1805,17 @@ fn a_prepared_sample_at_a_rounded_chunk_boundary_keeps_its_action() {
 
 #[test]
 fn a_rounded_tall_row_end_cannot_skip_the_next_sample() {
-    let mut heights = vec![0.0625; 1024];
-    heights[..64].fill(0.0);
-    heights[0] = 31.0;
-    heights[1] = 2.0_f32.powi(-48);
-    heights[64..67].copy_from_slice(&[1.0, 2.0_f32.powi(-52), 1.5 + 2.0_f32.powi(-19)]);
-    let surface = measured_heights(heights, VIEW, Scale(1.0));
-    let point = Point::new(4.0, 33.5);
-    assert!(surface.row_rect(68).unwrap().contains(point));
-    assert_eq!(surface.hit(point).and_then(|hit| hit.hit), Some(68));
+    for count in [256, 1024] {
+        let mut heights = vec![0.0625; count];
+        heights[..64].fill(0.0);
+        heights[0] = 31.0;
+        heights[1] = 2.0_f32.powi(-48);
+        heights[64..67].copy_from_slice(&[1.0, 2.0_f32.powi(-52), 1.5 + 2.0_f32.powi(-19)]);
+        let surface = measured_heights(heights, VIEW, Scale(1.0));
+        let point = Point::new(4.0, 33.5);
+        assert!(surface.row_rect(68).unwrap().contains(point));
+        assert_eq!(surface.hit(point).and_then(|hit| hit.hit), Some(68));
+    }
 }
 
 #[test]

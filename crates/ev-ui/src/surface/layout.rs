@@ -235,7 +235,8 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         if dx != 0.0 || dy != 0.0 {
             self.dirty = true;
             for row in &mut self.shown {
-                row.rect = row.rect.translate(dx, dy);
+                row.rect.x += dx;
+                row.rect.y = rect.y + row.local_y;
             }
         }
         None
@@ -277,11 +278,12 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
                     sample.fill_gaps = true;
                     return;
                 };
-                let y = window_y(self.shown_view.y, pick.top, sample.scroll);
+                let local_y = window_y(0.0, pick.top, sample.scroll);
                 shown.push(Shown {
                     id: row.id,
                     index,
-                    rect: Rect::new(x, y, width, row.height),
+                    rect: Rect::new(x, self.shown_view.y + local_y, width, row.height),
+                    local_y,
                     held,
                 });
             },
@@ -512,13 +514,19 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         let Some(first) = self.index.cursor_at(scroll) else {
             return;
         };
-        let top = self.index.top_of(&first);
+        let (mut prefix, mut within) = self.index.top_parts(&first);
+        let top = prefix + within;
         let mut cursor = first;
-        let mut y = top;
         loop {
-            self.view.rows.push(Pick { cursor, top: y });
-            y += f64::from(self.index.row(&cursor).height);
-            if y >= bottom || !self.index.next_positive(&mut cursor) {
+            self.view.rows.push(Pick {
+                cursor,
+                top: prefix + within,
+            });
+            if !self
+                .index
+                .next_positive_top(&mut cursor, &mut prefix, &mut within)
+                || prefix + within >= bottom
+            {
                 break;
             }
             if self.view.rows.len() == WALK_ROWS {
@@ -915,11 +923,12 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         let viewport = self.viewport;
         for pick in &self.view.rows {
             let row = self.index.row(&pick.cursor);
-            let y = window_y(viewport.y, pick.top, self.view.scroll);
+            let local_y = window_y(0.0, pick.top, self.view.scroll);
             self.shown.push(Shown {
                 id: row.id,
                 index: pick.cursor.index(),
-                rect: Rect::new(viewport.x, y, viewport.w, row.height),
+                rect: Rect::new(viewport.x, viewport.y + local_y, viewport.w, row.height),
+                local_y,
                 held: if external
                     && row
                         .data
@@ -1004,18 +1013,15 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         // even an unprepared estimate has geometry. the displayed rows
         // give its full width, which can extend beyond the viewport clip.
         let first = self.shown.first()?.rect;
-        let rect = Rect::new(
-            first.x,
-            window_y(self.shown_view.y, pick.top, sample.scroll),
-            first.w,
-            row.height,
-        );
+        let local_y = window_y(0.0, pick.top, sample.scroll);
+        let rect = Rect::new(first.x, self.shown_view.y + local_y, first.w, row.height);
         // a prepared chunk that covered no sample cannot authorize an
         // action. only the immutable presented table carries that proof.
         (!rect.intersect(self.shown_view).is_empty()).then_some(Shown {
             id: row.id,
             index: pick.cursor.index(),
             rect,
+            local_y,
             held: None,
         })
     }
