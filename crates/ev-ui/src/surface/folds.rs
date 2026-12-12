@@ -23,6 +23,10 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     /// content grow upward, away from the pointer). A restore or a reveal
     /// uses `set_folded` and leaves the anchor alone.
     pub fn toggle_folded(&mut self, id: u64, folded: bool) {
+        // pinning a new anchor can round its offset and move the view.
+        if self.is_folded(id) == folded {
+            return;
+        }
         if let Some(at) = self.index.find(id) {
             let top = self.index.top(at) - self.resolve_scroll();
             if self.index.get(at).is_some_and(|r| !r.hidden)

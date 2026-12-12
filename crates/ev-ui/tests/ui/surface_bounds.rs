@@ -1394,6 +1394,37 @@ impl Prepare for Heights {
     }
 }
 
+#[test]
+fn repeating_a_fold_state_cannot_move_a_ready_reflow() {
+    let rect = Rect { h: 80.0, ..VIEW };
+    let pool = Rig::new().inline_pool();
+    let mut heights = vec![20.1; 10];
+    heights[0] = 10.0;
+    let rows = crate::surface_support::rows(heights.len());
+    let mut surface = Surface::new(Arc::new(Heights(heights)), &pool);
+    surface.set_rows(rows.clone(), &crate::surface_support::everything(&rows));
+    surface.set_reach(0.0, 0.0, 0.0);
+    surface.scroll_to(Anchor::Row { id: 2, offset: 0.0 });
+    let mut view = ev_ui::SurfaceView::new(ev_ui::Id::new("rows"), surface);
+    let mut rig = crate::common::Rig::new(rect.w, rect.h, 1.0, |_| {});
+    rig.app().paint = Some(Box::new(move |cx| {
+        view.stage_reflow(cx, rect);
+        assert_eq!(pool.run_pending(usize::MAX), 4);
+        view.stage_reflow(cx, rect);
+        assert!(view.reflow_ready());
+        // pinning row 5 would round its offset and expose unprepared row 1.
+        view.surface_mut().toggle_folded(5, false);
+        assert!(view.reflow_ready());
+        view.commit_reflow();
+        for row in view.surface().shown_rows() {
+            assert!(row.chunk.is_some(), "row {} was never prepared", row.id);
+        }
+        assert_eq!(view.layout().unwrap().rows_in_view, 1..5);
+    }));
+    rig.send(ev_host::Event::Visibility(true));
+    assert!(rig.frame());
+}
+
 fn check_trailing_estimate(heights: Vec<f32>) {
     let pool = Rig::new().inline_pool();
     let count = heights.len();
