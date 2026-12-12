@@ -373,6 +373,49 @@ fn a_frame_delivered_after_hiding_does_not_rearm_the_wait() {
 }
 
 #[test]
+fn a_driver_adopting_a_hidden_window_does_not_arm_a_wait() {
+    let mut env = queued();
+    env.rig.send(Event::Visibility(false));
+    let mut driver = common::driver(Box::new(|_| {}), 400., 300.);
+    driver.adopt_window(env.rig.window);
+    *env.rig.driver_mut() = driver;
+    check_hidden_paint(env);
+}
+
+#[test]
+fn hiding_in_after_build_retires_the_wait_before_paint() {
+    let mut env = queued();
+    // settle the independent frame request from losing keyboard focus.
+    env.rig.send(Event::Focus(false));
+    env.rig.settle();
+    env.rig.app().after_build = Some(Box::new(|cx| cx.native_window().unwrap().hide()));
+    check_hidden_paint(env);
+}
+
+fn check_hidden_paint(mut env: Env) {
+    let view = env.view.clone();
+    let pool = env.pool.clone();
+    env.rig.app().paint = Some(Box::new(move |cx| {
+        let mut view = view.borrow_mut();
+        let rect = Rect::new(0., 0., 400., 300.);
+        let layout = view.surface_mut().layout_in(cx, rect, Duration::ZERO);
+        if layout.awaiting_worker {
+            // finish before the host can deliver any visibility event
+            assert_eq!(pool.run_pending(1), 1);
+        }
+    }));
+    env.rig.script.command(Command::Menu(1));
+    assert!(env.rig.frame());
+    assert_eq!(env.pool.queued(), 0);
+    assert!(!env.rig.script.wake_pending(), "hidden paint armed a wake");
+    env.rig.app().after_build = None;
+    env.rig.send(Event::Visibility(true));
+    assert!(env.rig.frame());
+    assert_eq!(env.view.borrow().surface().stats().prepares_pool, 1);
+    assert!(!env.rig.wants_frame());
+}
+
+#[test]
 fn removing_a_pending_target_cancels_the_wait() {
     let mut env = queued();
     env.view.borrow_mut().surface_mut().set_rows(

@@ -1183,6 +1183,12 @@ impl<A: App, P: Presenter> Driver<A, P> {
             self.app.build(&mut ui);
         }
         self.with_cx(host, (window, "after build"), false, A::after_build);
+        // a driver can adopt a hidden window, or after_build can hide it
+        // before the host delivers the visibility event. retire this
+        // frame's ticket before paint can lend it to a worker.
+        if !host.window(window).is_some_and(scene_visible) {
+            self.frame_wakes.set_visible(false);
+        }
         self.core.finish_build();
         self.core.inter.end_frame();
         phases.build = nanos(t);
