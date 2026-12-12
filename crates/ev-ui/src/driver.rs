@@ -29,6 +29,9 @@
 //! - a visible scene missed its drawable. Retry once on the next host
 //!   frame, then wait for fresh demand. Visibility and size changes
 //!   renew the retry allowance;
+//! - the display explicitly dropped the latest visible submission. its
+//!   callback wakes one retry, even if later frames reused the same pixels.
+//!   the retry cannot start another retry.
 //! - a layout change moved a different node under a stationary pointer
 //!   (that frame already shows the new hover; a focus or press change
 //!   asks for one more).
@@ -436,7 +439,44 @@ pub struct FrameStats {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PendingSubmission {
     Retry,
+    DropRetry,
     Parked,
+}
+
+// paint generations and measurement spans can change while the same
+// on-screen submission is still awaiting display feedback.
+#[derive(Default)]
+struct DropWatch {
+    signal: Option<Arc<dyn Fn() + Send + Sync>>,
+    serial: Option<NonZeroU64>,
+}
+
+impl DropWatch {
+    // the callback can arrive during present. arm before committing and
+    // check the actual submission serial when the host delivers the wake.
+    fn arm(
+        &self,
+        presenter: &mut impl Presenter,
+        visible: bool,
+        pending: Option<PendingSubmission>,
+    ) -> bool {
+        let independent = matches!(pending, None | Some(PendingSubmission::Parked));
+        let signal = self.signal.as_ref().filter(|_| visible && independent);
+        presenter.wake_on_drop(signal) && signal.is_some()
+    }
+
+    fn commit(&mut self, presenter: &mut impl Presenter, armed: bool, submitted: Option<u64>) {
+        self.serial = submitted.filter(|_| armed).and_then(NonZeroU64::new);
+        if armed && self.serial.is_none() {
+            presenter.wake_on_drop(None);
+        }
+    }
+
+    fn cancel(&mut self, presenter: &mut impl Presenter) {
+        if self.serial.take().is_some() {
+            presenter.wake_on_drop(None);
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -475,6 +515,7 @@ pub struct Driver<A: App, P: Presenter> {
     frame: Frame,
     last: Option<Box<LastSubmission>>,
     frame_wakes: FrameWakes,
+    drop_watch: DropWatch,
     size: Size,
     scale: Scale,
     stats: FrameStats,
@@ -546,6 +587,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             frame: Frame::new(),
             last,
             frame_wakes: FrameWakes::default(),
+            drop_watch: DropWatch::default(),
             size: Size::default(),
             scale: Scale::default(),
             stats: FrameStats::default(),
@@ -613,7 +655,8 @@ impl<A: App, P: Presenter> Driver<A, P> {
         &self.presenter
     }
 
-    /// mutable access forces the next frame through the presenter.
+    /// mutable access cancels drop recovery for the current submission
+    /// and forces the next frame through the presenter.
     /// if a replacement reuses submission serials, call [`Self::reset_latency`]
     /// before the next frame or [`Self::poll_latency`].
     ///
@@ -621,6 +664,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
     /// [`Presenter::has_pointer_scene`] is enabled, scene serials must stay
     /// unique across the handoff. resetting latency preserves pointer history.
     pub fn presenter_mut(&mut self) -> &mut P {
+        self.drop_watch.cancel(&mut self.presenter);
         self.force_present();
         &mut self.presenter
     }
@@ -666,6 +710,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
     /// in `Handler::start`: for an owner that needs the window's scale
     /// before it builds the application.
     pub fn adopt_window(&mut self, window: WindowId) {
+        self.drop_watch.cancel(&mut self.presenter);
         self.force_present();
         self.frame_wakes.set_visible(true);
         self.window = Some(window);
@@ -737,9 +782,19 @@ impl<A: App, P: Presenter> Driver<A, P> {
         self.core.theme = theme;
     }
 
-    /// Asks the host for a frame; `cause` is kept when it is the first
-    /// since the frame before.
     fn want(&mut self, host: &mut dyn Host, cause: Cause) {
+        // independent demand supersedes a queued retry. keep the limit
+        // on consecutive misses, but watch the new scene if it submits.
+        self.pending = match self.pending {
+            Some(PendingSubmission::DropRetry) => None,
+            Some(PendingSubmission::Retry) => Some(PendingSubmission::Parked),
+            other => other,
+        };
+        self.request_frame(host, cause);
+    }
+
+    /// preserve the first cause since the previous frame.
+    fn request_frame(&mut self, host: &mut dyn Host, cause: Cause) {
         self.cause.get_or_insert(cause);
         if let Some(w) = self.window.and_then(|id| host.window(id)) {
             w.request_frame();
@@ -857,6 +912,8 @@ impl<A: App, P: Presenter> Driver<A, P> {
             return;
         };
         self.started = true;
+        let wake = host.waker();
+        self.drop_watch.signal = Some(Arc::new(move || wake.wake()));
         self.with_cx(host, (window, "start"), true, A::start);
     }
 
@@ -1275,6 +1332,15 @@ impl<A: App, P: Presenter> Driver<A, P> {
         let Some(window) = self.window else {
             return;
         };
+        if self.pending == Some(PendingSubmission::DropRetry)
+            && (self.drop_watch.serial.is_none() || !host.window(window).is_some_and(scene_visible))
+        {
+            // a host request already in flight cannot be withdrawn.
+            self.pending = None;
+            self.cause = None;
+            self.drop_watch.cancel(&mut self.presenter);
+            return;
+        }
         let frame_wake = self.frame_wakes.begin(host.waker());
         #[cfg(feature = "perf")]
         crate::selection_measure::frame_start(window);
@@ -1302,6 +1368,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         // frame's ticket before paint can lend it to a worker.
         if !host.window(window).is_some_and(scene_visible) {
             self.frame_wakes.set_visible(false);
+            self.drop_watch.cancel(&mut self.presenter);
         }
         self.core.finish_build();
         self.core.inter.end_frame();
@@ -1486,10 +1553,8 @@ impl<A: App, P: Presenter> Driver<A, P> {
                 kind: "paint",
                 at: paint_request,
             })
-        } else if moved {
-            Some(Cause::of("hover"))
         } else {
-            (self.pending == Some(PendingSubmission::Retry)).then_some(Cause::of("retry"))
+            moved.then_some(Cause::of("hover"))
         };
         if self.last_presentation.is_some() {
             self.capture_requested();
@@ -1521,7 +1586,8 @@ impl<A: App, P: Presenter> Driver<A, P> {
             host.now()
         });
         let palette = &self.core.theme.palette;
-        let previous = self.presenter.serial();
+        let presenter = &mut self.presenter;
+        let previous = presenter.serial();
         // sample before the backend can take uploads. an atlas reset
         // during presentation invalidates the next match.
         let mut revision = self
@@ -1533,21 +1599,22 @@ impl<A: App, P: Presenter> Driver<A, P> {
                 epoch: self.atlas.epoch(),
             });
         let mut elided = false;
+        let mut armed = false;
         #[cfg(feature = "perf")]
         let mut render_timing = None;
         let stats = host.window(window).map(|w| {
             // even a successful draw while hidden (such as a resize)
             // cannot stand in for the next visible submission.
-            if revision.is_some() && !scene_visible(w) {
+            let visible = scene_visible(w);
+            if !visible {
                 revision = None;
             }
             // a draw trace needs the presenter's actual outcome and timing
             // even when the window could keep showing the same pixels.
             #[cfg(feature = "perf")]
             if measure_begin.is_some() {
-                let (stats, timing) =
-                    self.presenter
-                        .present_measured(&self.frame, palette, w, time);
+                armed = self.drop_watch.arm(presenter, visible, self.pending);
+                let (stats, timing) = presenter.present_measured(&self.frame, palette, w, time);
                 render_timing = timing;
                 return stats;
             }
@@ -1559,7 +1626,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
                 && self
                     .atlas
                     .can_reuse(current.epoch, self.frame.atlas_slot_limit())
-                && self.presenter.reuse_frame(&mut self.frame, w)
+                && presenter.reuse_frame(&mut self.frame, w)
             {
                 last.elided += 1;
                 elided = true;
@@ -1568,18 +1635,22 @@ impl<A: App, P: Presenter> Driver<A, P> {
                     ..RenderStats::default()
                 };
             }
-            self.presenter.present(&self.frame, palette, w, time)
+            armed = self.drop_watch.arm(presenter, visible, self.pending);
+            presenter.present(&self.frame, palette, w, time)
         });
         // None means there was no attempt to classify.
         let disposition = (!elided).then(|| {
-            stats.as_ref().map_or(Presentation::Failed, |stats| {
-                self.presenter.disposition(stats)
-            })
+            stats
+                .as_ref()
+                .map_or(Presentation::Failed, |stats| presenter.disposition(stats))
         });
         self.stats.render = stats.unwrap_or_default();
-        let serial = self.presenter.serial();
+        let serial = presenter.serial();
         let submitted =
             (disposition == Some(Presentation::Submitted) && serial > previous).then_some(serial);
+        if !elided {
+            self.drop_watch.commit(presenter, armed, submitted);
+        }
         let accepted = submitted.is_some()
             || (disposition == Some(Presentation::Submitted) && previous == 0 && serial == 0);
         if !elided && let Some(last) = &mut self.last {
@@ -1633,7 +1704,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
                 self.oldest_input = None;
                 None
             }
-            Some(Presentation::Unavailable) if self.pending.is_none() => {
+            Some(Presentation::Unavailable) if self.pending.is_none() && self.cause.is_none() => {
                 Some(PendingSubmission::Retry)
             }
             Some(Presentation::Covered | Presentation::Unavailable) => {
@@ -1812,6 +1883,8 @@ impl<A: App, P: Presenter> Driver<A, P> {
         }
         if let Some(cause) = again {
             self.want(host, cause);
+        } else if self.pending == Some(PendingSubmission::Retry) {
+            self.request_frame(host, Cause::of("retry"));
         }
         if let Some(at) = wake_at {
             self.schedule(host, at);
@@ -1871,6 +1944,7 @@ impl<A: App, P: Presenter> Handler for Driver<A, P> {
         match &event {
             Event::Frame(time) => self.run_frame(host, time),
             Event::Resized { size, scale } => {
+                self.drop_watch.cancel(&mut self.presenter);
                 self.force_present();
                 let size = Size::new(size.0.max(0.0), size.1.max(0.0));
                 let scale = Scale(if *scale > 0.0 { *scale } else { 1.0 });
@@ -1902,6 +1976,7 @@ impl<A: App, P: Presenter> Handler for Driver<A, P> {
                     self.pending = None;
                     self.want(host, Cause::of("visible"));
                 } else {
+                    self.drop_watch.cancel(&mut self.presenter);
                     self.force_present();
                 }
             }
@@ -1932,6 +2007,7 @@ impl<A: App, P: Presenter> Handler for Driver<A, P> {
             Event::CloseRequested => {
                 self.flush_pending_input(host);
                 if !self.deliver(host, None, &event) {
+                    self.drop_watch.cancel(&mut self.presenter);
                     self.frame_wakes.set_visible(false);
                     host.close_window(window);
                     host.quit();
@@ -1947,7 +2023,28 @@ impl<A: App, P: Presenter> Handler for Driver<A, P> {
         }
         let completed = self.frame_wakes.take();
         // host_wake can hide the window before its visibility event arrives.
-        if self.app.host_wake(host)
+        let app = self.app.host_wake(host);
+        let dropped = self.pending.is_none()
+            && self
+                .drop_watch
+                .serial
+                .is_some_and(|s| self.presenter.was_dropped(s.get()));
+        if dropped {
+            self.force_present();
+            if self
+                .window
+                .and_then(|id| host.window(id))
+                .is_some_and(scene_visible)
+            {
+                if self.cause.is_none() {
+                    self.pending = Some(PendingSubmission::DropRetry);
+                    self.request_frame(host, Cause::of("retry"));
+                }
+                return;
+            }
+            self.drop_watch.cancel(&mut self.presenter);
+        }
+        if app
             || ((completed || self.presenter.images_need_retry())
                 && self
                     .window

@@ -1,0 +1,220 @@
+//! an explicit display drop can wake one rebuild of the latest visible scene.
+
+use super::*;
+
+#[test]
+fn a_drop_during_submit_retries_once_then_parks_on_unavailable() {
+    let mut script = script();
+    let window = script.windows()[0];
+    script.handler_mut().presenter_mut().drop_at = Some(DropAt::Submit(Presentation::Unavailable));
+    assert!(script.frame(window));
+    assert!(script.wake_pending());
+    assert!(script.frame(window));
+    assert_eq!(
+        script.handler().last_presentation(),
+        Some(Presentation::Unavailable)
+    );
+    assert!(!script.wake_pending());
+    assert!(!script.frame(window));
+    assert!(script.next_timer_delay().is_none());
+
+    // independent work after a parked retry can be watched again.
+    script.command(Command::Menu(1));
+    assert!(script.frame(window));
+    script.handler().presenter().report_drop(2);
+    assert!(script.wake_pending());
+    assert!(script.frame(window));
+    assert_eq!(script.handler().presenter().serial(), 3);
+    assert!(!script.frame(window));
+}
+
+#[test]
+fn a_missing_drawable_retry_only_arms_for_new_demand() {
+    for new_demand in [false, true] {
+        let mut script = script();
+        let window = script.windows()[0];
+        script.handler_mut().presenter_mut().next = Presentation::Unavailable;
+        assert!(script.frame(window));
+        if new_demand {
+            script.send(window, at(pointer_move(50.0, 20.0), 500_000_000));
+        }
+        assert!(script.frame(window));
+        script.handler().presenter().report_drop(1);
+        assert_eq!(script.wake_pending(), new_demand);
+        assert_eq!(script.frame(window), new_demand);
+        assert!(!script.frame(window));
+    }
+}
+
+#[test]
+fn a_callback_without_a_new_submission_cannot_repeat_an_old_retry() {
+    let mut script = script();
+    let window = script.windows()[0];
+    assert!(script.frame(window));
+    let presenter = script.handler_mut().presenter_mut();
+    presenter.repeat = true;
+    presenter.drop_at = Some(DropAt::Submit(Presentation::Submitted));
+    script.command(Command::Menu(1));
+    assert!(script.frame(window));
+    assert_eq!(script.handler().presenter().serial(), 1);
+    assert!(script.wake_pending());
+    assert!(!script.frame(window));
+}
+
+#[test]
+fn a_drop_during_reuse_survives_polling_and_reset() {
+    let mut script = script_with(true, Atlas::default());
+    let window = script.windows()[0];
+    script.handler_mut().presenter_mut().drop_at = Some(DropAt::Reuse);
+    script.handler_mut().presenter_mut().reports_through = 0;
+    assert!(script.frame(window));
+    script.send(window, at(pointer_move(50.0, 20.0), 1_500_000_000));
+    assert!(script.frame(window));
+    assert_eq!(script.handler().latency_counts().pending, 1);
+    script.command(Command::Menu(1));
+    assert!(script.frame(window));
+    assert_eq!(script.handler().elided_frames(), 1);
+    assert_eq!(script.handler_mut().poll_latency().dropped, 1);
+    script.handler_mut().reset_latency();
+
+    assert!(script.wake_pending());
+    assert!(script.frame(window));
+    assert_eq!(script.handler().presenter().serial(), 3);
+    assert_eq!(script.handler().stats().oldest_input, None);
+    assert_eq!(script.handler().latency_counts(), LatencyCounts::default());
+    assert!(!script.frame(window));
+}
+
+#[test]
+fn an_offscreen_capture_advancing_the_serial_cannot_hide_a_drop() {
+    let mut script = script();
+    let window = script.windows()[0];
+    script.handler_mut().presenter_mut().drop_at = Some(DropAt::Capture);
+    script.handler_mut().app_mut().paint = Some(Box::new(|cx| cx.capture(1)));
+    assert!(script.frame(window));
+    assert_eq!(script.handler().presenter().serial(), 2);
+    assert!(script.wake_pending());
+    assert!(script.frame(window));
+    assert_eq!(script.handler().presenter().serial(), 3);
+    assert!(!script.frame(window));
+}
+
+#[test]
+fn a_newer_draw_supersedes_both_in_flight_and_late_feedback() {
+    let mut script = script();
+    let window = script.windows()[0];
+    assert!(script.frame(window));
+    script.handler().presenter().report_drop(1);
+    assert!(script.resize(window, (200.0, 150.0), 1.0));
+    assert!(script.wake_pending());
+    assert!(!script.frame(window));
+    script.handler().presenter().report_drop(1);
+    assert!(!script.wake_pending());
+    script.handler().presenter().report_drop(2);
+    assert!(script.wake_pending());
+    assert!(script.frame(window));
+    assert_eq!(script.handler().presenter().serial(), 3);
+    assert!(!script.frame(window));
+}
+
+#[test]
+fn independent_demand_absorbs_the_drop_and_can_arm_a_new_watch() {
+    for wake_first in [false, true] {
+        let mut script = script_with(true, Atlas::default());
+        let window = script.windows()[0];
+        assert!(script.frame(window));
+        script.handler().presenter().report_drop(1);
+        if wake_first {
+            assert!(script.wake_pending());
+        }
+        script.command(Command::Menu(1));
+        if !wake_first {
+            assert!(script.wake_pending());
+        }
+        assert!(script.frame(window));
+        assert_eq!(script.handler().presenter().serial(), 2);
+        assert!(!script.frame(window));
+        script.handler().presenter().report_drop(2);
+        assert!(script.wake_pending());
+        assert!(script.frame(window));
+        assert_eq!(script.handler().presenter().serial(), 3);
+        assert!(!script.frame(window));
+    }
+}
+
+#[test]
+fn hiding_cancels_the_watch_and_a_queued_retry() {
+    let mut script = script();
+    let window = script.windows()[0];
+    assert!(script.frame(window));
+    script.send(window, Event::Visibility(false));
+    script.handler().presenter().report_drop(1);
+    assert!(!script.wake_pending());
+    script.send(window, Event::Visibility(true));
+    assert!(script.frame(window));
+    script.handler().presenter().report_drop(2);
+    assert!(script.wake_pending());
+    script.send(window, Event::Visibility(false));
+    // the already queued host event cannot be withdrawn. skip its build.
+    assert!(script.frame(window));
+    assert_eq!(script.handler().app().builds, 2);
+    assert!(!script.frame(window));
+    script.send(window, Event::Visibility(true));
+    assert!(script.frame(window));
+    assert_eq!(script.handler().presenter().serial(), 3);
+    assert!(!script.frame(window));
+}
+
+#[test]
+fn the_app_can_hide_the_window_during_the_drop_wake() {
+    let mut script = script();
+    let window = script.windows()[0];
+    // losing focus has its own independent frame request.
+    script.send(window, Event::Focus(false));
+    while script.frame(window) {}
+    let latest = script.handler().presenter().serial();
+    script.handler_mut().app_mut().on_wake =
+        Some(Box::new(move |host| host.window(window).unwrap().hide()));
+    script.handler().presenter().report_drop(latest);
+    assert!(script.wake_pending());
+    assert_eq!(script.handler().app().wakes, 1);
+    assert!(!script.frame(window));
+}
+
+#[test]
+fn a_presenter_handoff_retires_queued_recovery_even_if_serials_restart() {
+    let mut script = script();
+    let window = script.windows()[0];
+    assert!(script.frame(window));
+    script.handler().presenter().report_drop(1);
+    assert!(script.wake_pending());
+    let presenter = script.handler_mut().presenter_mut();
+    presenter.serial = 0;
+    presenter.dropped.set([0; 2]);
+    script.handler_mut().reset_latency();
+    assert!(script.frame(window));
+    assert_eq!(script.handler().app().builds, 1);
+    assert!(!script.frame(window));
+    script.command(Command::Menu(1));
+    assert!(script.frame(window));
+    script.handler().presenter().report_drop(1);
+    assert!(script.wake_pending());
+    assert!(script.frame(window));
+    assert_eq!(script.handler().presenter().serial(), 2);
+}
+
+#[test]
+fn neither_a_positive_nor_a_missing_receipt_requests_a_frame() {
+    for through in [0, 1] {
+        let mut script = script();
+        let window = script.windows()[0];
+        script.handler_mut().presenter_mut().reports_through = through;
+        assert!(script.frame(window));
+        script.advance(Duration::from_secs(1));
+        assert!(!script.wake_pending());
+        script.host().waker().wake();
+        assert!(script.wake_pending());
+        assert!(!script.frame(window));
+        assert!(script.next_timer_delay().is_none());
+    }
+}

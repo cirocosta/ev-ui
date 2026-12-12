@@ -10,6 +10,7 @@
 //! must be presented inside the resize transaction. The optional methods
 //! report what a platform presenter knows; the defaults say "unknown".
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use ev_draw::color::Palette;
@@ -114,8 +115,14 @@ pub trait Presenter {
 
     /// true only if the display explicitly reported dropping this serial.
     /// leave this false when feedback is missing, delayed or unsupported.
-    /// the driver checks this only when [`Self::presented_at`] returns none.
     fn was_dropped(&self, _serial: u64) -> bool {
+        false
+    }
+
+    /// opt in before a draw by returning true. signal once, after publishing
+    /// [`Self::was_dropped`] for that on-screen submission. retain only a weak
+    /// reference. a new call replaces the previous watch. `None` cancels it.
+    fn wake_on_drop(&mut self, _signal: Option<&Arc<dyn Fn() + Send + Sync>>) -> bool {
         false
     }
 
