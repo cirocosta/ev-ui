@@ -59,6 +59,8 @@ pub trait Handler {
 pub trait Host {
     /// Opens a window and returns its id at once. The window's first
     /// [`Event::Resized`] arrives after the current callback returns.
+    /// on macOS the initial size schedules a frame on the display clock
+    /// when available. requests before that tick coalesce with it.
     fn open_window(&mut self, options: WindowOptions) -> WindowId;
     /// Closes a window. No event follows; the handler already knows.
     fn close_window(&mut self, window: WindowId);
