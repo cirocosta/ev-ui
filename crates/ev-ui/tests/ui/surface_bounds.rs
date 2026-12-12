@@ -1166,6 +1166,66 @@ fn check_unsampled_geometry<L: RowList, P: Prepare<Row = L::Row>>(
 }
 
 #[test]
+fn an_empty_snapshot_diff_preserves_only_current_sampled_geometry() {
+    let (pool, mut surface, list) = fixture(768, 0.125, false);
+    drain(&pool, &mut surface, VIEW);
+    surface.set_rows(list.clone(), &[]);
+    check_unsampled_geometry(&surface, 9, 1.0);
+    let (next, edits) = grow(&list.0, 8, 1);
+    let changed = Counted(next, list.1);
+    surface.set_rows(changed.clone(), &edits);
+    surface.set_rows(changed, &[]);
+    assert!(surface.hit(Point::new(4.0, 1.0)).is_none());
+    assert_eq!(surface.presented_rect(9), None);
+}
+
+#[test]
+fn a_same_height_worker_preserves_hover_during_staged_reflow() {
+    check_held_reflow(1, false);
+}
+
+#[test]
+fn a_height_change_revokes_hover_even_after_a_same_height_worker() {
+    // the painter grows row 1000 at widths below 800.
+    check_held_reflow(1000, true);
+}
+
+fn check_held_reflow(first: u64, grows: bool) {
+    let (pool, mut surface, list) = fixture(usize::try_from(first).unwrap() + 767, 0.125, false);
+    surface.scroll_to(Anchor::Row {
+        id: first,
+        offset: 0.0,
+    });
+    drain(&pool, &mut surface, VIEW);
+    let mut view = ev_ui::SurfaceView::new(ev_ui::Id::new("rows"), surface);
+    let mut rig = crate::common::Rig::new(VIEW.w, VIEW.h, 1.0, |_| {});
+    rig.app().paint = Some(Box::new(move |cx| {
+        view.stage_reflow(cx, VIEW);
+        assert!(view.reflow_ready());
+        view.surface_mut().set_rows(list.clone(), &[]);
+        assert!(!view.reflow_ready());
+        check_unsampled_geometry(view.surface(), first + 8, 1.0);
+        let narrow = Rect { w: 799.0, ..VIEW };
+        view.stage_reflow(cx, narrow);
+        for _ in 0..2 {
+            assert_eq!(pool.run_pending(1), 1);
+            view.stage_reflow(cx, narrow);
+            assert!(!view.reflow_ready());
+            assert_eq!(view.surface().shown_viewport(), VIEW);
+            if grows {
+                assert_eq!(view.surface().row_top(first + 1), Some(8.0));
+                assert!(view.surface().hit(Point::new(4.0, 1.0)).is_none());
+                assert_eq!(view.surface().presented_rect(first + 8), None);
+            } else {
+                check_unsampled_geometry(view.surface(), first + 8, 1.0);
+            }
+        }
+    }));
+    rig.send(ev_host::Event::Visibility(true));
+    assert!(rig.frame());
+}
+
+#[test]
 fn stale_and_failed_chunks_keep_unsampled_geometry() {
     use crate::surface_support::{TextPrepare, bump_epoch, everything, rows};
     struct Labels;

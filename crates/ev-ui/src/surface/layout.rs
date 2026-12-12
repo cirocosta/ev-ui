@@ -357,12 +357,14 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
 
     /// Stores a prepared row: its height and its chunk.
     fn install(&mut self, cursor: &Cursor, height: f32, held: HeldBox) {
-        self.external.index_changed();
         let height = if height.is_finite() {
             height.max(0.0)
         } else {
             0.0
         };
+        let same_height =
+            self.sampled.is_some() && self.index.row(cursor).height.to_bits() == height.to_bits();
+        self.advance_index_revision(same_height);
         let entry = self.index.edit_measured(
             cursor,
             Some(height),

@@ -468,14 +468,32 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         stats.bytes_retained += u64::from(held.chunk.instance_count()) * 32;
     }
 
-    /// Installs a new snapshot. `changes` lists what differs from the
-    /// previous one in ascending order; the first call passes one change
-    /// covering everything. Heights and chunks of unchanged rows are kept;
-    /// a changed row whose id survives keeps showing its previous chunk
-    /// until the new revision is prepared.
+    /// keep the external work and reflow guards strict. only geometry
+    /// queries can follow an update that leaves the current sample valid.
+    pub(super) fn advance_index_revision(&mut self, same_geometry: bool) {
+        let previous = self.external.index_revision();
+        self.external.index_changed();
+        if same_geometry
+            && let Some(sample) = &mut self.sampled
+            && sample.revision == previous
+        {
+            sample.revision = self.external.index_revision();
+        }
+    }
+
+    /// installs a new snapshot. `changes` lists every difference from the
+    /// previous one in ascending order. the first call passes one change
+    /// covering everything. an empty list declares the same rows in the
+    /// same order with unchanged ids, depths and revisions.
+    ///
+    /// heights and chunks of unchanged rows are kept. a changed row whose
+    /// id survives keeps showing its previous chunk until the new revision
+    /// is prepared.
     pub fn set_rows(&mut self, rows: L, changes: &[Change]) {
         self.reconcile_selection(changes);
-        self.external.index_changed();
+        self.advance_index_revision(
+            changes.is_empty() && self.rows.is_some() && rows.len() == self.index.len(),
+        );
         let before = match self.anchor {
             Anchor::Row { id, .. } => self.index.find(id).map(|i| (id, i)),
             Anchor::Tail => None,
