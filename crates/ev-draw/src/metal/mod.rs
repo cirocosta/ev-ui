@@ -849,7 +849,7 @@ impl MetalRenderer {
         record(&mut timing, |t| &mut t.command_buffer, buffer_start);
         let command_buffer =
             command_buffer.ok_or_else(|| MetalError::new("creating a command buffer"))?;
-        let damage = self.damage(target, present, frame, palette, &command_buffer);
+        let damage = self.damage(target, present, frame, palette, &command_buffer, reused);
         let input = (&frame_buffer, &layout);
         let (draw_calls, instances, images_drawn) = self.encode_pass(
             &command_buffer,

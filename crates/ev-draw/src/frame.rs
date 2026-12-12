@@ -212,13 +212,24 @@ impl Frame {
         all(target_os = "linux", feature = "linux-preview")
     ))]
     pub(crate) fn copy_submission_from(&mut self, src: &Self) {
+        self.back.clone_from(&src.back);
+        self.fore.clone_from(&src.fore);
+        self.copy_except_spans(src);
+    }
+
+    // Metal can keep the old spans when it has already compared them.
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", feature = "linux-preview")
+    ))]
+    pub(crate) fn copy_except_spans(&mut self, src: &Self) {
+        debug_assert_eq!(self.back, src.back);
+        debug_assert_eq!(self.fore, src.fore);
         self.reclaims = FrameReclaims::default();
         self.size = src.size;
         self.scale = src.scale;
         self.clear = src.clear;
         self.slots.clone_from(&src.slots);
-        self.back.clone_from(&src.back);
-        self.fore.clone_from(&src.fore);
         self.owners.clone_from(&src.owners);
         self.arena_id = src.arena_id;
         self.arena_epoch = src.arena_epoch;

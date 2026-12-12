@@ -9,8 +9,8 @@ use objc2_metal::{MTLCommandBuffer, MTLCommandBufferStatus, MTLScissorRect};
 use super::{Buffer, Layout, MetalError, OffscreenTarget};
 use super::{CommandBuffer, MetalRenderer, Present, Target};
 use crate::color::Palette;
-use crate::frame::{Frame, Layer, Slot};
-use crate::instance::{SEGMENT, SOFT};
+use crate::frame::{Frame, Layer, Slot, SlotId};
+use crate::instance::{Instance, SEGMENT, SOFT};
 
 // keep subpixel precision in device space. apply the bound to one
 // logical pixel too, so flushing a subnormal offset cannot move a draw.
@@ -33,12 +33,14 @@ impl MetalRenderer {
         frame: &Frame,
         palette: &Palette,
         command: &CommandBuffer,
+        reused: bool,
     ) -> Option<MTLScissorRect> {
-        let (Target::Offscreen(target), Present::Now, true) =
-            (target, present, frame.image_draws().is_empty())
-        else {
-            self.history = None;
-            return None;
+        let target = match (target, present) {
+            (Target::Offscreen(target), Present::Now) if frame.image_draws().is_empty() => target,
+            _ => {
+                self.history = None;
+                return None;
+            }
         };
         let last = self.history.get_or_insert_with(Box::default);
         // check the installed table. Workers can already be assembling
@@ -47,22 +49,46 @@ impl MetalRenderer {
         let contrast = self.text_contrast.to_bits();
         // both fences are retained, so identity proves the previous
         // successful submission went to this exact target. Never wait.
-        let same = last
+        let same_target = last
             .fence
             .as_deref()
             .zip(target.latest.as_deref())
             .is_some_and(|(a, b)| ptr::eq(a, b) && a.status() == MTLCommandBufferStatus::Completed);
-        let rect = if same
+        let old = &last.frame;
+        let rect = if same_target
             && last.atlas == atlas
             && self.atlas_cost.uploaded_bytes == 0
             && last.contrast == contrast
             && last.palette == *palette
+            && old.size() == frame.size()
+            && old.scale() == frame.scale()
+            && old.clear() == frame.clear()
         {
-            changed(&last.frame, frame, target.width(), target.height())
+            // index list reuse proves the spans and layer counts match.
+            // slots and owner generations can change independently.
+            let same_retained = reused
+                && old.arena_id == frame.arena_id
+                && old.slots() == frame.slots()
+                && old.owners == frame.owners;
+            if same_retained
+                && old
+                    .layers()
+                    .zip(frame.layers())
+                    .all(|(a, b)| same_transients(a.mid, b.mid) && same_transients(a.over, b.over))
+            {
+                // explicit submissions still render. keep the snapshot.
+                last.fence = Some(command.clone());
+                return None;
+            }
+            changed(old, frame, target.width(), target.height(), same_retained)
         } else {
             None
         };
-        last.frame.copy_submission_from(frame);
+        if same_target && reused {
+            last.frame.copy_except_spans(frame);
+        } else {
+            last.frame.copy_submission_from(frame);
+        }
         last.palette.clone_from(palette);
         last.atlas = atlas;
         last.contrast = contrast;
@@ -100,28 +126,46 @@ impl MetalRenderer {
     }
 }
 
-fn changed(old: &Frame, new: &Frame, width: usize, height: usize) -> Option<MTLScissorRect> {
-    if old.size() != new.size() || old.scale() != new.scale() || old.clear() != new.clear() {
-        return None;
+// compare the GPU words together. avoid a branch per color or coordinate.
+fn same_transients(a: &[(Instance, SlotId)], b: &[(Instance, SlotId)]) -> bool {
+    fn bits(&(instance, id): &(Instance, SlotId)) -> [u32; 9] {
+        let Instance {
+            rect,
+            fill,
+            border,
+            glyph,
+            shape,
+        } = instance;
+        let [x, y, w, h] = rect.map(f32::to_bits);
+        [x, y, w, h, fill, border, glyph, shape, id.0]
     }
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| bits(a) == bits(b))
+}
+
+fn changed(
+    old: &Frame,
+    new: &Frame,
+    width: usize,
+    height: usize,
+    same_retained: bool,
+) -> Option<MTLScissorRect> {
     let scale = old.scale().0;
     if !(f32::MIN_POSITIVE..=DEVICE_LIMIT).contains(&scale) {
         return None;
     }
     let mut area = Area {
+        width,
+        height,
         left: width,
         top: height,
         right: 0,
         bottom: 0,
         scale,
     };
-    area.include_changes(old, new)?;
-    area.include_changes(new, old)?;
-    let w = area.right.min(width).saturating_sub(area.left);
-    let h = area.bottom.min(height).saturating_sub(area.top);
-    // on M6 the gallery costs 63% of a full pass at half area and 99%
-    // at 90% area. Leave margin for scenes with less overdraw.
-    (w > 0 && h > 0 && w * h <= width * height / 2).then_some(MTLScissorRect {
+    area.include_changes(old, new, same_retained)?;
+    area.include_changes(new, old, same_retained)?;
+    let (w, h) = area.size();
+    (w > 0 && h > 0).then_some(MTLScissorRect {
         x: area.left,
         y: area.top,
         width: w,
@@ -130,6 +174,8 @@ fn changed(old: &Frame, new: &Frame, width: usize, height: usize) -> Option<MTLS
 }
 
 struct Area {
+    width: usize,
+    height: usize,
     left: usize,
     top: usize,
     right: usize,
@@ -138,9 +184,16 @@ struct Area {
 }
 
 impl Area {
+    fn size(&self) -> (usize, usize) {
+        (
+            self.right.min(self.width).saturating_sub(self.left),
+            self.bottom.min(self.height).saturating_sub(self.top),
+        )
+    }
+
     // compare corresponding paint positions in each layer and segment.
     // adding a transient can renumber every later slot without moving it.
-    fn include_changes(&mut self, frame: &Frame, other: &Frame) -> Option<()> {
+    fn include_changes(&mut self, frame: &Frame, other: &Frame, same_retained: bool) -> Option<()> {
         let mut layers = other.layers();
         let mut owners = frame.span_owners();
         let mut prior_owners = other.span_owners();
@@ -152,27 +205,29 @@ impl Area {
                 fore: &[],
                 over: &[],
             });
-            for (side, (spans, before)) in [(layer.back, prior.back), (layer.fore, prior.fore)]
-                .into_iter()
-                .enumerate()
-            {
-                for (index, span) in spans.iter().enumerate() {
-                    let slot = frame.slots().get(span.slot.0 as usize)?;
-                    // a reclaimed range can reappear with the same address
-                    // and slot but different contents. compare generations.
-                    let owner = owners[side].next()?;
-                    if let Some(old) = before.get(index)
-                        && prior_owners[side].next()? == owner
-                        && old.range == span.range
-                        && other.slots().get(old.slot.0 as usize) == Some(slot)
-                    {
-                        continue;
+            if !same_retained {
+                for (side, (spans, before)) in [(layer.back, prior.back), (layer.fore, prior.fore)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    for (index, span) in spans.iter().enumerate() {
+                        let slot = frame.slots().get(span.slot.0 as usize)?;
+                        // a reclaimed range can reappear with the same address
+                        // and slot but different contents. compare generations.
+                        let owner = owners[side].next()?;
+                        if let Some(old) = before.get(index)
+                            && prior_owners[side].next()? == owner
+                            && old.range == span.range
+                            && other.slots().get(old.slot.0 as usize) == Some(slot)
+                        {
+                            continue;
+                        }
+                        self.clip(slot)?;
                     }
-                    self.clip(slot)?;
-                }
-                // leave both iterators at the next layer's first span.
-                for _ in spans.len()..before.len() {
-                    prior_owners[side].next()?;
+                    // leave both iterators at the next layer's first span.
+                    for _ in spans.len()..before.len() {
+                        prior_owners[side].next()?;
+                    }
                 }
             }
             for (draws, before) in [(layer.mid, prior.mid), (layer.over, prior.over)] {
@@ -222,7 +277,11 @@ impl Area {
         self.top = self.top.min((y + dy - 2.0).floor() as usize);
         self.right = self.right.max((x + dx + w + 2.0).ceil() as usize);
         self.bottom = self.bottom.max((y + dy + h + 2.0).ceil() as usize);
-        Some(())
+        // the union only grows. on M6 the gallery costs 63% of a full
+        // pass at half area and 99% at 90% area. leave margin for scenes
+        // with less overdraw and stop here for full-window scrolls.
+        let (w, h) = self.size();
+        (w * h <= self.width * self.height / 2).then_some(())
     }
 }
 

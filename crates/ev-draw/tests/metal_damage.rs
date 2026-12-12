@@ -77,6 +77,47 @@ fn hover_moves_across_layers_and_renumbers_a_later_slot() {
 }
 
 #[test]
+fn a_transient_changes_layers_without_changing_the_index_list() {
+    let Some(mut env) = env(64, 64) else { return };
+    let mut target = env.target(100, 60);
+    let cover = env.quads(&[(Rect::new(0.0, 0.0, 20.0, 20.0), BLUE)]);
+    let mark = quad(2.0, 2.0, 5.0, 5.0, RED);
+    for front in [false, true] {
+        env.begin(100.0, 60.0, 1.0, WHITE);
+        let slot = env.slot(0.0, 0.0);
+        if !front {
+            env.frame.mid(mark, slot);
+        }
+        env.frame.layer();
+        env.frame.draw(&cover, slot);
+        if front {
+            env.frame.mid(mark, slot);
+            compare(&mut env, &mut target, true, "moving between layers");
+            assert_eq!(env.read(&mut target).at(3, 4), RED);
+        } else {
+            env.render_into(&mut target, &Palette::default());
+            assert_eq!(env.read(&mut target).at(3, 4), BLUE);
+        }
+    }
+}
+
+#[test]
+fn damage_is_bounded_at_half_the_visible_area() {
+    let Some(mut env) = env(64, 64) else { return };
+    let mut target = env.target(100, 60);
+    // include the two-pixel margin and clip it to the target edges.
+    for (width, partial) in [(48.0, true), (49.0, false)] {
+        env.begin(100.0, 60.0, 1.0, WHITE);
+        let slot = env.slot(0.0, 0.0);
+        env.frame.mid(quad(0.0, 0.0, width, 60.0, RED), slot);
+        env.render_into(&mut target, &Palette::default());
+        env.wait();
+        env.begin(100.0, 60.0, 1.0, WHITE);
+        compare(&mut env, &mut target, partial, "visible damage");
+    }
+}
+
+#[test]
 fn scrolling_covers_both_clips_and_handles_opacity() {
     let Some(mut env) = env(64, 64) else { return };
     let row = env.quads(&[
@@ -95,6 +136,10 @@ fn scrolling_covers_both_clips_and_handles_opacity() {
             compare(&mut env, &mut target, true, "scroll");
         } else {
             env.render_into(&mut target, &Palette::default());
+            env.wait();
+            // an identical explicit submission still advances the fence.
+            let steady = env.render_into(&mut target, &Palette::default());
+            assert!(steady.index_list_reused);
             env.wait();
         }
     }
@@ -236,15 +281,15 @@ fn reclaimed_ranges_change_pixels_and_a_stale_replay_invalidates_history() {
     env.begin(100.0, 60.0, 1.0, WHITE);
     let slot = env.frame.slot(Slot::new(Point::default(), clip, 1.0));
     env.frame.draw(&old, slot);
-    let overlay = env.slot(-2.0, 0.0);
-    env.frame.over(quad(42.0, 1.0, 2.0, 8.0, BLUE), overlay);
+    let overlay = env.slot(0.0, 0.0);
+    env.frame.over(quad(40.0, 1.0, 2.0, 8.0, BLUE), overlay);
     env.render_into(&mut target, &palette);
     env.wait();
     let stale = std::mem::take(&mut env.frame);
     drop(old);
     env.renderer.discard_frame(&mut env.frame);
 
-    // the index list is unchanged. a second, distant change would
+    // the index list and slots are unchanged. a distant change would
     // incorrectly limit the scissor to the transient alone.
     let replacement = env.quads(&[(clip, GREEN)]);
     assert_eq!(
@@ -256,6 +301,7 @@ fn reclaimed_ranges_change_pixels_and_a_stale_replay_invalidates_history() {
     env.frame.draw(&replacement, slot);
     let overlay = env.slot(0.0, 0.0);
     env.frame.over(quad(42.0, 1.0, 2.0, 8.0, BLUE), overlay);
+    assert_eq!(stale.slots(), env.frame.slots());
     let updated = env.render_into(&mut target, &palette);
     let pixels = env.read(&mut target);
     assert_eq!(pixels.at(3, 4), GREEN);
