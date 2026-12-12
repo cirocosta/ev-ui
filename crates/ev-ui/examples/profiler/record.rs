@@ -14,17 +14,33 @@ pub enum Scope {
     Hash,
     Paint,
     Present,
+    Timeline,
 }
 
 impl Scope {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Frame,
         Self::Build,
         Self::Layout,
         Self::Hash,
         Self::Paint,
         Self::Present,
+        Self::Timeline,
     ];
+
+    pub fn children(self) -> &'static [Self] {
+        match self {
+            Self::Frame => &[
+                Self::Build,
+                Self::Layout,
+                Self::Hash,
+                Self::Paint,
+                Self::Present,
+            ],
+            Self::Paint => &[Self::Timeline],
+            _ => &[],
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -34,10 +50,16 @@ pub struct Sample {
     pub allocs: u64,
     pub bytes: u64,
     pub skipped: bool,
+    pub interval_ns: u64,
+    pub instructions: u64,
+    pub instances: u32,
+    pub draws: u32,
+    pub input_ns: u64,
+    pub gpu_ns: Option<u64>,
 }
 
 impl Sample {
-    pub fn elapsed(self) -> u64 {
+    pub fn elapsed(&self) -> u64 {
         self.ns[Scope::Frame as usize]
     }
 }
@@ -50,20 +72,28 @@ pub fn record<A: App, P: Presenter>(
     window: WindowId,
     event: Event,
 ) -> Option<Sample> {
-    if !matches!(event, Event::Frame(_)) {
+    let Event::Frame(time) = event else {
         driver.event(host, window, event);
         return None;
-    }
+    };
     let before = driver.stats().frames;
     let ((), cost) = ev_gauge::measure(|| driver.event(host, window, event));
     let stats = driver.stats();
     let p = stats.phases;
     (stats.frames != before).then_some(Sample {
         number: stats.frames,
-        ns: [cost.nanos, p.build, p.layout, p.hash, p.paint, p.render],
+        ns: [cost.nanos, p.build, p.layout, p.hash, p.paint, p.render, 0],
         allocs: cost.allocs,
         bytes: cost.alloc_bytes,
         skipped: stats.render.skipped,
+        interval_ns: time.interval,
+        instructions: cost.instructions,
+        instances: stats.render.instances,
+        draws: stats.render.draw_calls,
+        input_ns: p.input,
+        gpu_ns: stats
+            .gpu_time
+            .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)),
     })
 }
 

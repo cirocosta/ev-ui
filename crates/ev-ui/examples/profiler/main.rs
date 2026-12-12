@@ -1,19 +1,17 @@
 //! A profiler whose workload is drawing its own measurements.
 #![allow(clippy::cast_precision_loss)]
 
+mod bench;
 mod record;
+mod stats;
 
-use ev_draw::arena::{Arena, HeapBlocks};
-use ev_draw::atlas::Atlas;
 use ev_draw::color::{Paint, Rgba};
 use ev_draw::frame::Slot;
 use ev_draw::geom::{Point, Rect};
 use ev_draw::instance::Instance;
-use ev_draw::render::NullRenderer;
-use ev_draw::text::FixedShaper;
-use ev_host::{Command, Event, Handler, Host, Script, WindowId, WindowOptions};
-use ev_ui::{App, Driver, Id, NullPresenter, PaintCx, Presenter, Role, Sizing, Theme, Ui};
-use std::sync::Arc;
+use ev_host::{Command, Event, Handler, Host, WindowId, WindowOptions};
+use ev_ui::{App, Driver, Id, PaintCx, Presenter, Role, Sizing, Ui};
+use std::time::Instant;
 
 use record::{History, Scope};
 
@@ -22,6 +20,7 @@ static ALLOC: ev_gauge::alloc::Counting = ev_gauge::alloc::Counting;
 
 struct Profiler {
     history: History,
+    timeline_ns: u64,
 }
 
 const VISIBLE: usize = 360;
@@ -36,12 +35,13 @@ impl App for Profiler {
         let Some(area) = cx.visible_rect(Id::new("timeline")) else {
             return;
         };
+        let start = Instant::now();
         let frame = cx.frame();
         let slot = frame.slot(Slot::new(Point::default(), area, 1.));
         let samples = self.history.samples.iter().rev().take(VISIBLE);
         let peak = samples
             .clone()
-            .map(|s| s.elapsed())
+            .map(record::Sample::elapsed)
             .max()
             .unwrap_or(1)
             .max(1);
@@ -55,6 +55,7 @@ impl App for Profiler {
                 slot,
             );
         }
+        self.timeline_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
     }
 }
 
@@ -65,8 +66,10 @@ impl<P: Presenter> Handler for Session<P> {
         self.0.start(host);
     }
     fn event(&mut self, host: &mut dyn Host, window: WindowId, event: Event) {
-        if let Some(sample) = record::record(&mut self.0, host, window, event) {
-            self.0.app_mut().history.push(sample);
+        if let Some(mut sample) = record::record(&mut self.0, host, window, event) {
+            let app = self.0.app_mut();
+            sample.ns[Scope::Timeline as usize] = std::mem::take(&mut app.timeline_ns);
+            app.history.push(sample);
         }
     }
     fn command(&mut self, host: &mut dyn Host, command: Command) {
@@ -77,56 +80,38 @@ impl<P: Presenter> Handler for Session<P> {
     }
 }
 
-fn headless(capacity: usize) -> Script<Session<NullPresenter>> {
-    let heap = Arc::new(HeapBlocks::new());
-    let arena = Arena::new(heap.clone(), 1 << 16);
-    let atlas = Atlas::default();
-    let renderer = NullRenderer::new(arena.clone(), heap, atlas.clone());
-    let app = Profiler {
-        history: History::new(capacity),
-    };
-    let options = WindowOptions {
-        size: (1280., 800.),
+fn window_options() -> WindowOptions {
+    WindowOptions {
+        title: "Profiler".into(),
+        size: (1320., 820.),
+        min_size: (960., 680.),
         ..WindowOptions::default()
-    };
-    let driver = Driver::new(
-        app,
-        NullPresenter(renderer),
-        Arc::new(FixedShaper),
-        atlas,
-        arena,
-        options,
-        Theme::dark(&FixedShaper),
-    );
-    Script::new(Session(driver))
+    }
 }
 
 fn main() -> Result<(), String> {
-    let frames = 1000;
-    let mut script = headless(frames);
-    let window = script.windows()[0];
-    for _ in 0..VISIBLE + frames {
-        if !script.frame(window) {
-            return Err("profiler stopped requesting frames".into());
+    let mut args = std::env::args().skip(1);
+    let mut frames = 1000;
+    let mut null = !cfg!(target_os = "macos");
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--benchmark" => (),
+            "--null" => null = true,
+            "--frames" => {
+                frames = args
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .filter(|n| (1..=65536).contains(n))
+                    .ok_or("--frames needs a count between 1 and 65536")?;
+            }
+            "--help" | "-h" => {
+                println!("profiler --benchmark [--frames N] [--null]");
+                return Ok(());
+            }
+            _ => return Err(format!("unknown argument {arg}")),
         }
     }
-    let samples = &script.handler().0.app().history.samples;
-    println!(
-        "Null renderer, frames {}..{}, {} skipped",
-        samples[0].number,
-        samples[frames - 1].number,
-        samples.iter().filter(|s| s.skipped).count()
-    );
-    for scope in Scope::ALL {
-        let sum = samples.iter().map(|s| s.ns[scope as usize]).sum::<u64>();
-        println!("{scope:?}  {} ns/frame", sum / frames as u64);
-    }
-    println!(
-        "Rust allocations: {} ({} bytes)",
-        samples.iter().map(|s| s.allocs).sum::<u64>(),
-        samples.iter().map(|s| s.bytes).sum::<u64>()
-    );
-    Ok(())
+    bench::run(frames, null)
 }
 
 #[cfg(test)]
@@ -135,7 +120,7 @@ mod tests {
 
     #[test]
     fn records_one_completed_frame_per_tick() {
-        let mut script = headless(16);
+        let mut script = bench::headless(16);
         let window = script.windows()[0];
         for expected in 1..=24 {
             assert!(script.frame(window));
@@ -146,7 +131,14 @@ mod tests {
                 sample.ns[Scope::Paint as usize],
                 driver.stats().phases.paint
             );
-            assert!(sample.elapsed() >= sample.ns[1..].iter().sum::<u64>());
+            assert!(
+                sample.elapsed()
+                    >= Scope::Frame
+                        .children()
+                        .iter()
+                        .map(|&s| sample.ns[s as usize])
+                        .sum::<u64>()
+            );
         }
         assert_eq!(script.handler().0.app().history.samples.len(), 16);
     }
