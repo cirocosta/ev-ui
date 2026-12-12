@@ -243,6 +243,7 @@ fn painted_field(
     text: &str,
     configure: impl FnOnce(&mut TextFieldStyle),
     width: f32,
+    scale: f32,
     delta: f32,
 ) -> (Script<Driver<Field, NullPresenter>>, Atlas) {
     let heap = Arc::new(HeapBlocks::new());
@@ -274,8 +275,8 @@ fn painted_field(
     let mut script = Script::new(driver);
     let window = script.windows()[0];
     for event in [
-        events::resized(width, 100.0, 1.0),
-        events::scroll(5.0, 5.0, 0.0, delta),
+        events::resized(width, 100.0, scale),
+        events::scroll(12.0, 8.0, 0.0, delta),
     ] {
         script.send(window, event);
         while script.frame(window) {}
@@ -300,6 +301,7 @@ fn shifted_glyphs(full: bool, shifted: Shifted) -> Vec<Rect> {
             style.single_line = single;
         },
         60.0,
+        1.0,
         if single { -2400.0 } else { -90.0 },
     );
     visible_glyphs(&script)
@@ -338,6 +340,7 @@ fn horizontal_clips_with_zero_width_glyphs_match_full_paint() {
                     style.text.size = 13.7;
                 },
                 300.0,
+                1.0,
                 delta,
             );
             if !full {
@@ -371,51 +374,56 @@ fn offset_glyphs_match_full_paint() {
 fn a_deep_horizontal_clip_preserves_the_full_paint_pen_origin() {
     use ev_draw::atlas::ReadyGlyph;
 
-    let mut text = "a".repeat(5300);
-    text.replace_range(5147..5148, "b");
-    let marker = |full| {
-        let (script, atlas) = painted_field(
-            full,
-            Arc::new(FixedShaper),
-            &text,
-            |style| {
-                style.single_line = true;
-                style.padding = Edges::all(4.5);
-                style.text.font = FontId(0);
-                style.text.size = 11.2;
-            },
-            300.0,
-            -34_500.0,
-        );
-        // after snapping, the pen starts at -1. adding that pixel only
-        // after accumulating advances moves b over a pixel boundary.
-        let (slot, phase) = (0..4)
-            .find_map(|subpixel| {
-                let key = GlyphKey {
-                    font: FontId(0),
-                    glyph: u32::from('b'),
-                    size_q: 45,
-                    subpixel,
-                };
-                match atlas.glyph_if_ready(key)? {
-                    ReadyGlyph::Slot(slot, _) => Some((slot, subpixel)),
-                    ReadyGlyph::Unplaceable => None,
-                }
-            })
-            .unwrap();
-        let x = script
-            .handler()
-            .presenter()
-            .0
-            .resolved()
-            .find_map(|(instance, transform)| {
-                (instance.glyph_slot() == Some(slot))
-                    .then(|| instance.rect().x + transform.offset[0])
-            })
-            .unwrap();
-        (x, phase)
-    };
-    let expected = marker(true);
-    assert_eq!(expected, (93.0, 0));
-    assert_eq!(marker(false), expected);
+    // both cancellation in the local origin and adding it only after
+    // accumulating advances can move b over a subpixel boundary.
+    for (scale, pad, size, size_q, delta, at, expected) in [
+        (1.0, 4.5, 11.2, 45, -34_500.0, 5147, (93.0, 0)),
+        (1.5, 5.0, 14.0, 84, -34_000.0, 4078, (260.0, 3)),
+    ] {
+        let mut text = "a".repeat(5300);
+        text.replace_range(at..=at, "b");
+        let marker = |full| {
+            let (script, atlas) = painted_field(
+                full,
+                Arc::new(FixedShaper),
+                &text,
+                |style| {
+                    style.single_line = true;
+                    style.padding = Edges::all(pad);
+                    style.text.font = FontId(0);
+                    style.text.size = size;
+                },
+                300.0,
+                scale,
+                delta,
+            );
+            let (slot, phase) = (0..4)
+                .find_map(|subpixel| {
+                    let key = GlyphKey {
+                        font: FontId(0),
+                        glyph: u32::from('b'),
+                        size_q,
+                        subpixel,
+                    };
+                    match atlas.glyph_if_ready(key)? {
+                        ReadyGlyph::Slot(slot, _) => Some((slot, subpixel)),
+                        ReadyGlyph::Unplaceable => None,
+                    }
+                })
+                .unwrap();
+            let x = script
+                .handler()
+                .presenter()
+                .0
+                .resolved()
+                .find_map(|(instance, transform)| {
+                    (instance.glyph_slot() == Some(slot))
+                        .then(|| instance.rect().x + transform.offset[0])
+                })
+                .unwrap();
+            (x, phase)
+        };
+        assert_eq!(marker(true), expected);
+        assert_eq!(marker(false), expected);
+    }
 }

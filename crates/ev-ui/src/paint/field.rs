@@ -51,12 +51,12 @@ impl Painter {
             let label = &t.labels[t.decl[i].label as usize];
             let (shaped, lines) = env.texts.parts(label.slot);
             let [x, y] = t.pos[i];
-            // both positions are snapped. subtract in device pixels so
-            // fractional scales don't change the key on a pure scroll.
-            let local = |pos: f32, base: f32| {
-                ((pos * env.scale).round() - (base * env.scale).round()) / env.scale
-            };
-            let origin = Point::new(local(x, unit.origin.x), local(y, unit.origin.y));
+            // use paint_unit's exact subtraction. converting both positions
+            // back to device pixels can change a distant glyph's phase.
+            let origin = Point::new(
+                horizontal_origin(shaped, lines, x - unit.origin.x, env.scale),
+                y - unit.origin.y,
+            );
             let top = unit.clip.y - y;
             let bottom = top + unit.clip.h;
             let ink = ink_bounds(env, shaped);
@@ -114,6 +114,31 @@ impl Painter {
             }
         }
     }
+}
+
+/// a fractional scroll can put the first pen a fraction of an ulp away
+/// from zero. keep the pen table only if the first glyph has the same
+/// pixel and phase, and every subsequent pen is exactly the same.
+#[allow(clippy::float_cmp)] // exact equality is required for reuse
+fn horizontal_origin(shaped: &Shaped, lines: &Lines, x: f32, scale: f32) -> f32 {
+    if x != 0.0
+        && let [line] = lines.lines.as_slice()
+        && let Some(g) = shaped.glyphs().first()
+    {
+        let first = shaped.style(g.run);
+        let phase = |pen: f32| ((pen + g.x_offset) * scale * 4.0).floor();
+        let pen = x + line.left;
+        if !first.underline
+            && !first.strike
+            && first.background.is_none()
+            && phase(pen) == phase(line.left)
+            && pen + g.advance == line.left + g.advance
+            && pen + line.width == line.left + line.width
+        {
+            return 0.0;
+        }
+    }
+    x
 }
 
 #[derive(Default)]
@@ -230,12 +255,26 @@ impl Layout {
         &lines[start..(start + BLOCK_LINES).min(lines.len())]
     }
 
+    #[allow(clippy::float_cmp)] // compare actual placement inputs exactly
     fn matches(&self, old: &Self, number: usize) -> bool {
         if self.scale.to_bits() != old.scale.to_bits()
-            || self.origin != old.origin
+            || self.origin.x != old.origin.x
             || self.fragment != old.fragment
         {
             return false;
+        }
+        // fractional scroll can change the subtraction but leave every
+        // baseline (and, for backgrounds, top) exactly where it was.
+        if self.origin.y != old.origin.y {
+            let background = self.shaped.style(0).background.is_some();
+            let same = |y: f32| self.origin.y + y == old.origin.y + y;
+            if self
+                .block(number)
+                .iter()
+                .any(|line| !same(line.baseline) || (background && !same(line.top)))
+            {
+                return false;
+            }
         }
         if Arc::ptr_eq(&self.lines, &old.lines) && Arc::ptr_eq(&self.shaped, &old.shaped) {
             return true;
