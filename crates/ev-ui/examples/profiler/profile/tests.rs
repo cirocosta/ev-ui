@@ -1,4 +1,76 @@
+use super::analysis::{Analysis, Cost};
 use super::*;
+
+#[test]
+fn self_and_inclusive_weights_handle_recursion_and_partial_selection() {
+    let mut b = Builder::new("test");
+    let a = b.symbol("a", "").unwrap();
+    let z = b.symbol("z", "").unwrap();
+    let aa = b.stack(&[a, a]).unwrap();
+    let az = b.stack(&[a, z]).unwrap();
+    let za = b.stack(&[z, a]).unwrap();
+    let id = b.track("work", Kind::Intervals, Unit::Time).unwrap();
+    b.span(id, 10..25, aa).unwrap();
+    b.span(id, 25..31, az).unwrap();
+    b.span(id, 41..57, za).unwrap();
+    let p = b.finish().unwrap();
+    let t = &p.tracks[0];
+    assert_eq!(t.extent(), 0..47);
+    let report = Analysis::new(&p, t, &(5..32));
+    assert_eq!(report.total(), 17);
+    assert_eq!(report.depth, 2);
+    assert_eq!(report.records, 0..3);
+    assert_eq!(report.hot, [a, z]);
+    assert_eq!(
+        report.symbol(a),
+        Cost {
+            total: 17,
+            direct: 11
+        }
+    );
+    assert_eq!(
+        report.symbol(z),
+        Cost {
+            total: 7,
+            direct: 6
+        }
+    );
+    let roots = report.children(StackId::ROOT);
+    assert_eq!(roots.len(), 2);
+    assert_eq!(report.children(roots[0]), [aa, az]);
+    assert_eq!(report.children(roots[1]), [za]);
+    assert_eq!(report.cost(roots[0]).total, 16);
+    assert_eq!(report.cost(roots[1]).total, 1);
+    assert_eq!(Analysis::new(&p, t, &(21..31)).total(), 0);
+    for start in 0..=47 {
+        for end in start..=47 {
+            let r = Analysis::new(&p, t, &(start..end));
+            let weight = |i| usize::from((start..end).contains(&i) && !(21..31).contains(&i));
+            assert_eq!(r.total(), (0..47).map(weight).sum::<usize>() as u64);
+            assert_eq!(
+                r.hot.iter().map(|&s| r.symbol(s).direct).sum::<u64>(),
+                r.total()
+            );
+        }
+    }
+}
+
+#[test]
+fn simultaneous_point_observations_count_once_at_the_boundary() {
+    let mut b = Builder::new("test");
+    let symbol = b.symbol("frame", "").unwrap();
+    let stack = b.stack(&[symbol]).unwrap();
+    let id = b.track("samples", Kind::Points, Unit::Time).unwrap();
+    b.point(id, 100, 5000, stack).unwrap();
+    b.point(id, 110, 3000, stack).unwrap();
+    b.point(id, 110, 4000, stack).unwrap();
+    let p = b.finish().unwrap();
+    let t = &p.tracks[0];
+    assert_eq!(t.extent(), 0..11);
+    assert_eq!(Analysis::new(&p, t, &(0..10)).total(), 5000);
+    assert_eq!(Analysis::new(&p, t, &(10..11)).total(), 7000);
+    assert_eq!(Analysis::new(&p, t, &(10..10)).total(), 0);
+}
 
 #[test]
 fn rebases_clocks_together_without_converting_counts_to_time() {

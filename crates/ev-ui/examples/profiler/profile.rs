@@ -2,6 +2,7 @@
 //! never a promise that the sampled leaf ran until the next observation.
 //! Call paths are interned. Recursion keeps each distinct caller edge.
 
+pub mod analysis;
 mod builder;
 #[cfg(test)]
 mod tests;
