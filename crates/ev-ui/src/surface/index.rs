@@ -540,6 +540,21 @@ impl<T> HeightIndex<T> {
         self.next(cursor, Walk::Unmeasured(key))
     }
 
+    /// a failed measurement can outlive its turn in the bounded job map.
+    /// leaving the window or folding a chunk expires the attempt.
+    pub(super) fn failed_in(
+        &self,
+        at: &Cursor,
+        active: &Range<usize>,
+        (width, scale): (u32, u32),
+    ) -> bool {
+        if !active.contains(&at.index) {
+            return false;
+        }
+        let chunk = &self.chunks[at.chunk];
+        !chunk.retry && chunk.core[at.at].measured == (width | FAILED, scale)
+    }
+
     /// preserve failures only in the overlap. expand that interval outwards
     /// across newly eligible rows, skipping whole subtrees without failures.
     /// a budgeted retry can continue at either edge on the next pass.

@@ -683,7 +683,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
                         width,
                         scale,
                     };
-                    if self.failed.contains_key(&key) {
+                    if self.failed_key(&cursor, key) {
                         continue;
                     }
                     if *attempts == 0
@@ -753,6 +753,14 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         true
     }
 
+    fn failed_key(&self, cursor: &Cursor, key: JobKey) -> bool {
+        self.failed.contains_key(&key)
+            || (self.measurement_key == (key.width, key.scale)
+                && self
+                    .index
+                    .failed_in(cursor, &self.measurement_window, self.measurement_key))
+    }
+
     fn record_failure(&mut self, cursor: &Cursor, key: JobKey) {
         // keep the old geometry but let the measurement cursor advance.
         self.index.mark_failed(cursor, (key.width, key.scale));
@@ -813,7 +821,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
                     width,
                     scale,
                 };
-                if !self.failed.contains_key(&key) {
+                if !self.failed_key(&pick.cursor, key) {
                     missing(key, row.data.needs_inline(width, scale, epoch));
                 }
             }

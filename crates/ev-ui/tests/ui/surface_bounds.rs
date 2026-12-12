@@ -1350,14 +1350,14 @@ fn a_held_view_fills_gaps_without_sampling_a_changed_snapshot() {
 #[test]
 fn stale_and_failed_chunks_keep_unsampled_geometry() {
     use crate::surface_support::{TextPrepare, bump_epoch, everything, rows};
-    struct Labels;
+    struct Labels(bool);
     impl Prepare for Labels {
         type Row = R;
         fn estimate(&self, _: &R, _: f32) -> f32 {
             0.125
         }
         fn allow_inline(&self, _: &R) -> bool {
-            false
+            self.0
         }
         fn prepare(&self, row: &R, cx: &mut PrepareCx<'_>) -> Prepared {
             assert_ne!(row.id, 10, "deliberate failed label");
@@ -1369,17 +1369,33 @@ fn stale_and_failed_chunks_keep_unsampled_geometry() {
             }
         }
     }
-    let atlas = ev_draw::atlas::Atlas::with_page_limit(512, 1);
-    let pool = Rig::with_atlas(TextPrepare::new(), atlas.clone()).inline_pool();
-    let mut surface = Surface::new(Arc::new(Labels), &pool);
-    let list = rows(768);
-    surface.set_rows(list.clone(), &everything(&list));
-    drain(&pool, &mut surface, VIEW);
-    assert_eq!(surface.stats().failed_prepares, 1);
-    check_unsampled_geometry(&surface, 9, 1.0);
-    bump_epoch(&atlas);
-    check_unsampled_geometry(&surface, 9, 1.0);
-    check_unsampled_geometry(&surface, 10, 1.125);
+    for inline in [false, true] {
+        let atlas = ev_draw::atlas::Atlas::with_page_limit(512, 1);
+        let pool = Rig::with_atlas(TextPrepare::new(), atlas.clone()).inline_pool();
+        let mut surface = Surface::new(Arc::new(Labels(inline)), &pool);
+        let list = rows(768);
+        surface.set_rows(list.clone(), &everything(&list));
+        surface.scroll_to_top();
+        drain(&pool, &mut surface, VIEW);
+        assert_eq!(surface.stats().failed_prepares, 1);
+        check_unsampled_geometry(&surface, 9, 1.0);
+        // the second center now lands on failed row 10. even switching
+        // back to the ordinary walk keeps it in the same window.
+        let budget = if inline { BUDGET } else { Duration::ZERO };
+        for h in [96.0, 96.0, 8.0] {
+            for y in [0.375, 0.0] {
+                let layout = surface.layout(Rect { y, h, ..VIEW }, Scale(1.0), budget);
+                assert!(!layout.needs_frame);
+                assert_eq!(pool.run_pending(usize::MAX), 0);
+                assert_eq!(surface.stats().failed_prepares, 1);
+            }
+        }
+        drain(&pool, &mut surface, VIEW);
+        assert_eq!(surface.stats().failed_prepares, 1);
+        bump_epoch(&atlas);
+        check_unsampled_geometry(&surface, 9, 1.0);
+        check_unsampled_geometry(&surface, 10, 1.125);
+    }
 }
 
 #[test]

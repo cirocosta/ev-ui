@@ -265,6 +265,7 @@ struct Planner<'a, L: RowList, P: Prepare<Row = L::Row>> {
     exchange: &'a Arc<Exchange<L::Row, P>>,
     outstanding: &'a mut rustc_hash::FxHashMap<JobKey, Out>,
     failed: &'a mut rustc_hash::FxHashMap<JobKey, u32>,
+    previous_measurements: Range<usize>,
     tokens: &'a mut Vec<u32>,
     batch: &'a mut Batch,
     planned: &'a mut Vec<Planned>,
@@ -294,6 +295,15 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
         };
         if let Some(seen) = self.failed.get_mut(&key) {
             *seen = self.pass;
+            return None;
+        }
+        // a formerly skipped row can move onto a pixel center without
+        // leaving the window. remember it while the walk visits it.
+        if self
+            .index
+            .failed_in(at, &self.previous_measurements, (self.width, self.scale))
+        {
+            self.failed.insert(key, self.pass);
             return None;
         }
         let mut moving = None;
@@ -475,6 +485,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
                 self.measurement_key = (width, scale);
                 self.measurement_window = 0..0;
             }
+            let previous_measurements = self.measurement_window.clone();
             self.replan = self.index.enter_measurements(
                 &mut self.measurement_window,
                 &self.view.measure,
@@ -486,6 +497,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
                 exchange: &self.exchange,
                 outstanding: &mut self.outstanding,
                 failed: &mut self.failed,
+                previous_measurements,
                 tokens: &mut self.tokens,
                 batch: &mut self.batch,
                 planned: &mut self.planned,
