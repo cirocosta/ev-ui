@@ -1,9 +1,11 @@
-//! Aggregate call graphs from text exports.
+//! Aggregate call graphs and discrete observations from text exports.
 
+mod linux;
 #[cfg(test)]
 mod tests;
 
 use crate::profile::{Builder, Kind, MAX_DEPTH, Profile, StackId, SymbolId, TrackId, Unit};
+pub use linux::{PERF_EXPORT, looks_like_perf, perf};
 
 // bound scratch formatting before the builder applies its own label limits.
 const MAX_FIELD: usize = 128 * 1024;
@@ -19,8 +21,8 @@ fn count(text: &str) -> Option<u64> {
     decimal(text).filter(|n| *n != 0)
 }
 
-// sample encloses images in parentheses. nested parentheses in the image
-// are ordinary text.
+// both exporters enclose the image in parentheses. nested parentheses in
+// the image are ordinary text. sample scans from "(in ", perf from the end.
 fn matching_paren(chars: impl Iterator<Item = (usize, char)>, target: char) -> Option<usize> {
     let mut depth = 0;
     for (i, ch) in chars {

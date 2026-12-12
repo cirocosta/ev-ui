@@ -55,6 +55,7 @@ Total number in stack (recursive counted multiple, when >=5):
 Sort by top of stack, same collapsed (when >= 5):
 Binary Images:";
     assert!(looks_like_sample(input));
+    assert!(!looks_like_perf(input));
     let p = sample(input).unwrap();
     let [main, worker] = &p.tracks[..] else {
         panic!()
@@ -139,26 +140,106 @@ fn sample_keeps_image_variants_and_source_paths_with_spaces() {
 }
 
 #[test]
+fn perf_reverses_callchains_and_keeps_exact_per_thread_event_clocks() {
+    let input = "# perf script --header
+#
+pool  7 51/52 [003] 12345678.000000002: 10010 cycles:u:
+    7ff1 worker::operator+(int)+0xfe (/bin/Test App (deleted))
+    7ff2 run+0x5 (/bin/Test App)
+    7ff3 run+0x2 (/bin/Test App)
+
+pool  7 51/52 [002] 12345678.000000001: 20202 cycles:u:
+    ffff [unknown] ([kernel.kallsyms])
+pool  7 51/53 12345678.5: cycles:u:
+    7ff4 run (inlined)
+pool  7 51/52 [001] 12345679.000000: instructions: 7ff5 run (/bin/Test App)";
+    assert!(looks_like_perf(input));
+    assert!(!looks_like_sample(input));
+    let p = perf(input).unwrap();
+    let [a, b, c] = &p.tracks[..] else { panic!() };
+    assert_eq!((a.kind, a.unit, a.total), (Kind::Points, Unit::Samples, 2));
+    assert!(a.name.contains("pool  7 51/52"));
+    assert!(a.name.contains("cycles:u"));
+    assert!(b.name.contains("51/53"));
+    assert!(c.name.contains("instructions"));
+    assert!(p.notes.iter().any(|n| n.contains("period")));
+    assert_eq!((a.records[0].at, a.records[1].at), (0, 1));
+    assert_eq!(
+        (b.records[0].at, c.records[0].at),
+        (499_999_999, 999_999_999)
+    );
+    let stack = a.records[1].stack;
+    assert_eq!(names(&p, stack), ["run", "run", "worker::operator+(int)"]);
+    let path = p.path(stack);
+    assert_eq!(path[0], path[1]);
+    assert_eq!(p.symbol(path[2]).detail, "/bin/Test App (deleted)");
+    assert_eq!(names(&p, a.records[0].stack), ["0xffff"]);
+}
+
+#[test]
+fn perf_distinguishes_idle_threads_and_preserves_coincident_points() {
+    let p = perf(
+        "swapper 0 [000] 0.000: cpu-clock: 1 wait ([kernel.kallsyms])
+swapper 0 [001] 0.000: cpu-clock: 2 wait ([kernel.kallsyms])
+task 44 0.000: cpu-clock: 3 a (lib)
+task 44 0.000: cpu-clock: 4 b (lib)",
+    )
+    .unwrap();
+    assert_eq!(p.tracks.len(), 3);
+    assert_ne!(p.tracks[0].name, p.tracks[1].name);
+    assert_eq!(p.tracks[2].records.len(), 2);
+}
+
+#[test]
+fn perf_rejects_ambiguous_records_with_export_help() {
+    for bad in [
+        "task 1 cycles:\n1 a (lib)",
+        "task 1 0.000: cycles:\n",
+        "task 1 18446744074.1: cycles:\n1 a (lib)",
+        "task 1 0.0000000001: cycles:\n1 a (lib)",
+        "task 1 2.0: cycles:\ninvalid stack row",
+        "task 1 2.0: cycles:\n11 foo ()",
+        "task 1 2.0: cycles:\n1 a (lib)\n\n2 b (lib)",
+        "task 1 2.0: cycles:\n1 a (lib)\ntask 1 3.0: cycles:",
+        "task 1 2.0: sched:sched_switch: prev_comm=task",
+    ] {
+        let error = perf(bad).unwrap_err();
+        assert!(error.contains(PERF_EXPORT), "{bad}: {error}");
+        assert!(!error.contains("task"));
+    }
+}
+
+#[test]
 fn labels_bound_temporary_formatting_and_leave_input_out_of_errors() {
     let huge = "private".repeat(50_000);
     let mac = format!("Call graph:\n    1 Thread_1\n      1 run  (in app)  ({huge}:1)");
-    for result in [sample(&mac), folded(&format!("root;{huge} 4"))] {
+    let linux = format!("{huge} 1 1.0: cycles:\n11 foo (binary)");
+    for result in [
+        sample(&mac),
+        perf(&linux),
+        folded(&format!("root;{huge} 4")),
+    ] {
         assert!(!result.unwrap_err().contains("private"));
     }
 }
 
 #[test]
-fn bounded_working_stacks_for_aggregate_formats() {
+fn bounded_working_stacks_across_all_three_formats() {
     use std::fmt::Write;
     let mut graph = String::from("Call graph:\n    1 Thread_1\n");
+    let mut linux = String::from("task 1 1.0: cycles:\n");
     let mut plain = String::new();
     for i in 1..=MAX_DEPTH {
         writeln!(graph, "    {}1 f", "  ".repeat(i)).unwrap();
+        linux.push_str("1 f (lib)\n");
         plain.push_str("f;");
     }
     assert!(sample(&graph).is_ok());
+    assert!(perf(&linux).is_ok());
     assert!(folded(&format!("{} 1", plain.trim_end_matches(';'))).is_ok());
     writeln!(graph, "    {}1 f", "  ".repeat(MAX_DEPTH + 1)).unwrap();
+    linux.push_str("1 f (lib)\n");
     assert!(sample(&graph).is_err());
+    assert!(perf(&linux).is_err());
     assert!(folded(&format!("{plain}f 1")).is_err());
 }
