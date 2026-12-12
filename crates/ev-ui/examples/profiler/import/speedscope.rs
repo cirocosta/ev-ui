@@ -165,6 +165,54 @@ impl Reader {
             .ok_or_else(|| "speedscope frame index outside shared.frames".into())
     }
 
+    // retain only one interned path ID per sample until weights arrive.
+    fn paths(&mut self, samples: &RawValue) -> Result<Vec<StackId>, String> {
+        let mut paths = Vec::new();
+        // reuse the last stack or a common prefix. one edge per depth is
+        // enough. matching both caller and frame catches changed ancestors.
+        let mut prefix = Vec::new();
+        let mut previous = None;
+        each(
+            samples.get().as_bytes(),
+            "speedscope samples",
+            |sample: &RawValue| {
+                self.row()?;
+                if let Some((text, path)) = previous
+                    && text == sample.get()
+                {
+                    paths.push(path);
+                    return Ok(());
+                }
+                let mut stack = StackId::ROOT;
+                let mut depth = 0;
+                each(
+                    sample.get().as_bytes(),
+                    "speedscope frame indices",
+                    |index| {
+                        if let Some((frame, caller, cached)) = prefix.get_mut(depth) {
+                            if *frame != index || *caller != stack {
+                                *cached = self.builder.push(stack, self.frame(index)?)?;
+                                *frame = index;
+                                *caller = stack;
+                            }
+                            stack = *cached;
+                        } else {
+                            let path = self.builder.push(stack, self.frame(index)?)?;
+                            prefix.push((index, stack, path));
+                            stack = path;
+                        }
+                        depth += 1;
+                        Ok(())
+                    },
+                )?;
+                previous = Some((sample.get(), stack));
+                paths.push(stack);
+                Ok(())
+            },
+        )?;
+        Ok(paths)
+    }
+
     fn sampled(
         &mut self,
         track: TrackId,
@@ -173,27 +221,7 @@ impl Reader {
         weights: &RawValue,
     ) -> Result<(), String> {
         const MISMATCH: &str = "speedscope samples and weights must have equal lengths";
-        // retain only one interned path ID per sample until weights arrive.
-        let mut paths = Vec::new();
-        each(
-            samples.get().as_bytes(),
-            "speedscope samples",
-            |sample: &RawValue| {
-                self.row()?;
-                let mut stack = StackId::ROOT;
-                each(
-                    sample.get().as_bytes(),
-                    "speedscope frame indices",
-                    |index| {
-                        stack = self.builder.push(stack, self.frame(index)?)?;
-                        Ok(())
-                    },
-                )?;
-                paths.push(stack);
-                Ok(())
-            },
-        )?;
-        let mut paths = paths.into_iter();
+        let mut paths = self.paths(samples)?.into_iter();
         let mut total = 0_u128;
         let mut emitted = 0;
         each(weights.get().as_bytes(), "speedscope weights", |weight| {
