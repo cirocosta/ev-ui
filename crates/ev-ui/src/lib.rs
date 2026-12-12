@@ -41,6 +41,8 @@ mod input;
 mod interact;
 mod latency;
 mod layout;
+#[cfg(all(target_os = "linux", feature = "linux-preview"))]
+mod linux;
 mod logical_flow;
 #[cfg(target_os = "macos")]
 mod mac;
@@ -71,6 +73,11 @@ mod theme;
 mod trace;
 mod ui;
 mod view;
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "linux-preview")
+))]
+mod window;
 
 pub use context::Context;
 pub use driver::{App, Cause, Driver, EventCx, FRAME_TIMER, FrameStats, PhaseTimes};
@@ -85,7 +92,7 @@ pub use input::{Drag, DropState, Input, KeyPress, Response, UiEvent};
 pub use latency::{Latency, SAMPLES as LATENCY_SAMPLES};
 pub use logical_flow::{FlowAnchor, LogicalFlow, LogicalLayoutCx, SpanViewport};
 #[cfg(target_os = "macos")]
-pub use mac::{MetalPresenter, WindowConfig, run, run_with_fonts};
+pub use mac::{MetalPresenter, run, run_with_fonts};
 pub use paint::PaintCx;
 pub use present::{Capture, NullPresenter, Presentation, Presenter};
 pub use style::{Align, Anchor, Direction, Edges, Role, Shadow, Side, Sizing, Style, Truncate};
@@ -96,3 +103,8 @@ pub use theme::{FocusRing, Theme, slot};
 pub use ui::{FocusIndicator, Ui};
 pub use view::{Click, FrameRequest, SurfaceView, ViewResponse, inline_budget};
 pub use view::{DEFAULT_BUDGET, DEFAULT_LINE, DEFAULT_MARGIN, LINK};
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "linux-preview")
+))]
+pub use window::WindowConfig;

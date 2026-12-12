@@ -1,0 +1,140 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use ev_draw::linux_egl::{GraphicsWorker, SdlCursor, SdlSize};
+use ev_host::{
+    Appearance, ClipboardImage, Cursor, Host, Menu, TextInput, Time, Waker, Window, WindowId,
+    WindowOptions,
+};
+
+pub(super) const WINDOW: WindowId = WindowId(1);
+pub(super) type Graphics = Rc<RefCell<GraphicsWorker>>;
+
+pub(super) struct Desktop {
+    pub window: NativeWindow,
+    pub quit: bool,
+    pub timers: Vec<(Time, u64)>,
+    pub started: Instant,
+    pub waker: Waker,
+}
+
+impl Host for Desktop {
+    fn open_window(&mut self, _: WindowOptions) -> WindowId {
+        WINDOW
+    }
+    fn close_window(&mut self, _: WindowId) {
+        self.quit = true;
+    }
+    fn window(&mut self, window: WindowId) -> Option<&mut dyn Window> {
+        (window == WINDOW && !self.quit).then_some(&mut self.window)
+    }
+    fn waker(&self) -> Waker {
+        self.waker.clone()
+    }
+    fn now(&self) -> Time {
+        Time::default() + self.started.elapsed()
+    }
+    fn set_timer(&mut self, at: Time, token: u64) {
+        self.cancel_timer(token);
+        self.timers.push((at, token));
+    }
+    fn cancel_timer(&mut self, token: u64) {
+        self.timers.retain(|&(_, id)| id != token);
+    }
+    fn clipboard_text(&mut self) -> Option<String> {
+        None
+    }
+    fn set_clipboard_text(&mut self, _: &str) {}
+    fn clipboard_image(&mut self) -> Option<ClipboardImage> {
+        None
+    }
+    fn set_menus(&mut self, _: &[Menu]) {}
+    fn open_url(&mut self, _: &str) {}
+    fn activate(&mut self) {}
+    fn appearance(&self) -> Appearance {
+        Appearance::Dark
+    }
+    fn quit(&mut self) {
+        self.quit = true;
+    }
+}
+
+pub(super) struct NativeWindow {
+    pub graphics: Graphics,
+    pub size: (f32, f32),
+    pub scale: f32,
+    pub visible: bool,
+    pub focused: bool,
+    pub requested: bool,
+}
+
+impl NativeWindow {
+    #[allow(clippy::cast_precision_loss)] // SDL window pixels are small.
+    pub(super) fn resized(&mut self, size: SdlSize) -> Result<bool, String> {
+        let (w, h) = size.logical;
+        let (pw, ph) = size.pixels;
+        let valid = w > 0 && h > 0 && pw > 0 && ph > 0;
+        self.graphics
+            .borrow_mut()
+            .native_configure((valid && self.visible).then_some(size.pixels))?;
+        if valid {
+            self.size = (w as f32, h as f32);
+            self.scale = pw as f32 / w as f32;
+        }
+        Ok(valid)
+    }
+}
+
+impl Window for NativeWindow {
+    fn size(&self) -> (f32, f32) {
+        self.size
+    }
+    fn scale(&self) -> f32 {
+        self.scale
+    }
+    fn set_title(&mut self, title: &str) {
+        self.graphics.borrow().set_title(title);
+    }
+    fn set_size(&mut self, width: f32, height: f32) {
+        if let Some(size) = super::pixel_size((width, height)) {
+            self.graphics.borrow().set_window_size(size);
+        }
+    }
+    fn request_frame(&mut self) {
+        self.requested = true;
+    }
+    fn set_display_sync(&mut self, _: bool) {}
+    fn set_frame_lead(&mut self, _: Option<Duration>) {}
+    fn set_cursor(&mut self, cursor: Cursor) {
+        let cursor = match cursor {
+            Cursor::Arrow => SdlCursor::Arrow,
+            Cursor::IBeam => SdlCursor::IBeam,
+            Cursor::Crosshair => SdlCursor::Crosshair,
+            Cursor::PointingHand | Cursor::OpenHand | Cursor::ClosedHand => SdlCursor::Hand,
+            Cursor::ResizeHorizontal => SdlCursor::ResizeHorizontal,
+            Cursor::ResizeVertical => SdlCursor::ResizeVertical,
+            Cursor::Hidden => SdlCursor::Hidden,
+        };
+        self.graphics.borrow().set_cursor(cursor);
+    }
+    fn set_text_input(&mut self, _: Option<TextInput>) {} // SDL delivers committed text.
+    fn end_composition(&mut self) {}
+    fn set_secure_input(&mut self, _: bool) {}
+    fn is_focused(&self) -> bool {
+        self.focused
+    }
+    fn is_visible(&self) -> bool {
+        self.visible
+    }
+    fn hide(&mut self) {}
+    fn minimize(&mut self) {}
+    fn toggle_fullscreen(&mut self) {}
+    fn start_drag(&mut self) {}
+    fn titlebar_double_click(&mut self) {}
+    fn set_traffic_lights(&mut self, _: (f32, f32)) {}
+    fn set_appearance(&mut self, _: Appearance) {}
+    fn as_any(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}

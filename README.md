@@ -110,6 +110,23 @@ Smaller blocks can require more draw calls. Set `prepare_threads` to a
 `NonZeroUsize` to budget workers across windows. Both settings apply only
 at startup.
 
+### Linux X11 preview
+
+The same single-window app and `WindowConfig::run` work unchanged on Linux
+with the `linux-preview` feature. Run the launcher on the initial thread
+with SDL2, OpenGL 4.3, and a thread-enabled libX11 built with its thread
+safety constructor (the default in modern libX11).
+
+```sh
+SDL_VIDEODRIVER=x11 cargo run --release -p ev-ui --features linux-preview --example toggle
+```
+
+The preview supports committed text, keyboard, pointer, wheel, resize,
+minimize/reveal events and close. It does not offer native IME preedit,
+system clipboard, accessibility, browser, menus or the multi-window
+`WindowConfig::open` API. Its redraw timer is paced independently of
+physical display feedback; do not use it to measure presentation latency.
+
 ## Develop and measure
 
 The checkout pins Rust in `rust-toolchain.toml`. From the repository root:
