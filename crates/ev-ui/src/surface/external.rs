@@ -54,6 +54,7 @@ impl External {
 /// A second work pass, indexed mutation or ordinary layout invalidates it.
 pub struct SurfaceWork {
     stamp: Stamp,
+    had_budget: bool,
 }
 
 /// Work no longer matches this surface, atlas or final shaping geometry.
@@ -130,6 +131,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         self.warm_dirty = false;
         SurfaceWork {
             stamp: self.external_stamp(),
+            had_budget: !budget.is_zero(),
         }
     }
 
@@ -159,11 +161,12 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             self.present_external();
             self.shown_view = span.clip;
         }
-        let (visible, _, unready) = self.survey();
+        let (visible, _, needs_frame) = self.frame_demand(work.had_budget);
         let placeholders = self.shown.iter().filter(|row| row.held.is_none()).count();
         #[allow(clippy::cast_possible_truncation)] // SurfaceLayout's floats are diagnostic
         let layout = SurfaceLayout {
-            needs_frame: unready > 0,
+            needs_frame,
+            awaiting_worker: !self.waiting.is_empty(),
             content_height: self.content_extent() as f32,
             scroll: scroll as f32,
             rows_in_view: self.view.cursor.map_or(0..0, |c| c.index()..self.view.end),

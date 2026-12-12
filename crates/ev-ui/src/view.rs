@@ -18,10 +18,9 @@
 //! - Keys, when the node has focus: Page Up and Page Down scroll by 90%
 //!   of the node's height, Home goes to the first row, End to the tail,
 //!   and the arrows scroll by a line.
-//! - Frames: the view asks for another frame while rows in view wait for a
-//!   prepare or show a placeholder, and the pointer moving over the node
-//!   gives a frame (the host's `Resized` and the driver's tracking of
-//!   reserved nodes do that), so hover and the cursor follow it.
+//! - the view asks for another frame when the UI can advance work. a
+//!   worker-owned row wakes only the window waiting for it. pointer
+//!   movement over the node still gives a frame for hover and the cursor.
 //! - Inline budget: rows in view with no chunk are prepared on the UI
 //!   thread for at most `budget` (2 ms by default), cut down to what is
 //!   left of the frame's time before its refresh target less `margin`;
@@ -547,10 +546,10 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
 
     /// Stages a change to the given visible rectangle without exposing it.
     pub fn stage_reflow(&mut self, cx: &PaintCx, rect: Rect) {
-        self.surface.stage_reflow(rect, cx.scale());
-        let waiting = !self.surface.reflow_ready();
+        let (needs_frame, waiting) = self.surface.stage_reflow(rect, cx);
         if let Some(layout) = &mut self.last {
-            layout.needs_frame = waiting;
+            layout.needs_frame = needs_frame;
+            layout.awaiting_worker = waiting;
         }
     }
 
@@ -565,8 +564,8 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
     }
 
     /// Lays the surface out for the node's rectangle and draws it. Call it
-    /// from `App::paint`. A frame it asks for, for rows that wait for the
-    /// pool, names the caller in the frame's cause.
+    /// from `App::paint`. a frame it requests for inline work names the
+    /// caller in the frame's cause.
     #[track_caller]
     pub fn paint(&mut self, cx: &mut PaintCx) {
         self.paint_with(cx, |_, _, chunk, frame, slot| frame.draw(chunk, slot));
@@ -630,9 +629,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
                 ..rect
             };
             let layout = self.surface.layout(layout_rect, cx.scale(), budget);
-            if layout.needs_frame {
-                cx.request_frame();
-            }
+            self.surface.request_progress(cx);
             self.last = Some(layout);
         }
         self.draw_rows(cx, clip, edge, true, |surface, frame| {
@@ -664,9 +661,6 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
         let layout = self.surface.place_external(work, span, scale);
         if let Ok(layout) = layout {
             self.flow_placed = true;
-            if layout.needs_frame {
-                cx.request_frame();
-            }
             self.last = Some(layout);
         } else {
             self.flow_placed = false;
@@ -701,6 +695,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
         if clip.is_empty() {
             self.hover = None;
         } else {
+            self.surface.request_progress(cx);
             self.draw_rows(cx, clip, edge, false, |surface, frame| {
                 surface.paint_clipped(frame, clip);
             });

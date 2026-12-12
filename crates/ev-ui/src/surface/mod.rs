@@ -197,9 +197,13 @@ pub enum Anchor {
 /// What a frame needs to know after [`Surface::layout`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct SurfaceLayout {
-    /// Rows in view are placeholders or wait for a prepare: ask for
-    /// another frame.
+    /// another frame can advance work on the UI thread.
     pub needs_frame: bool,
+    /// only the pool can advance visible work. wait for a result or new
+    /// input. when both flags are false the view is settled.
+    /// [`crate::SurfaceView`] handles both cases. direct users can call
+    /// [`Surface::request_progress`] while painting a visible surface.
+    pub awaiting_worker: bool,
     /// The height of all visible rows; lossy past 2^24 px, use it for
     /// scroll bars only.
     pub content_height: f32,

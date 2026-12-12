@@ -558,17 +558,6 @@ impl App for Gallery {
         }
     }
 
-    fn wake(&mut self) -> bool {
-        // results for rows in view are taken by the layout the view asks
-        // for; results for rows around it wait for the next layout, and a
-        // window that shows nothing new draws nothing
-        self.tabs[self.active]
-            .view
-            .layout()
-            .is_some_and(|l| l.needs_frame)
-            || self.sidebar.layout().is_some_and(|l| l.needs_frame)
-    }
-
     fn event(&mut self, cx: &mut EventCx, _target: Option<Id>, event: &Event) {
         if let Event::Appearance(appearance) = event {
             let dark = *appearance == ev_host::Appearance::Dark;

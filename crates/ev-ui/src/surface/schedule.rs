@@ -22,13 +22,17 @@
 //! every new job to queue, the chunks to free), which takes the pool's
 //! queue lock once for each 256 operations, so a resize that makes
 //! hundreds of jobs stale does not take it hundreds of times; absorbing
-//! takes the result lock once. Both are held for pushes and pops only.
+//! takes the result lock once. a visible wait checks the same queue under
+//! that lock before parking. callbacks run after unlocking.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ev_draw::geom::Scale;
+use rustc_hash::FxHashSet;
+
+use crate::frame_wake::FrameWake;
 
 use super::index::{Cursor, HeightIndex};
 use super::pool::{Batch, NO_HANDLE, Submission, Target, Worker};
@@ -53,21 +57,53 @@ pub(super) struct Done {
 /// The queue of finished prepares of one surface.
 #[derive(Default)]
 pub(super) struct Results {
-    queue: Mutex<Vec<Done>>,
+    queue: Mutex<ResultQueue>,
     ready: AtomicBool,
 }
 
+#[derive(Default)]
+struct ResultQueue {
+    done: Vec<Done>,
+    watched: FxHashSet<JobKey>,
+    wake: Option<FrameWake>,
+}
+
 impl Results {
-    /// Queues a result; calls `wake` only when the queue was empty.
+    /// a stale or offscreen job can arrive first. the pool callback still
+    /// sees each empty-to-nonempty transition, but the view's wake belongs
+    /// to the first *matching* job, even if that queue is already nonempty.
     pub fn push(&self, done: Done, wake: &(dyn Fn() + Send + Sync)) {
-        let first = {
+        let (first, frame) = {
             let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-            q.push(done);
-            q.len() == 1
+            let frame = if q.wake.is_some() && q.watched.contains(&done.key) {
+                q.wake.take()
+            } else {
+                None
+            };
+            q.done.push(done);
+            self.ready.store(true, Ordering::Release);
+            (q.done.len() == 1, frame)
         };
-        self.ready.store(true, Ordering::Release);
+        if let Some(frame) = frame {
+            frame.wake();
+        }
         if first {
             wake();
+        }
+    }
+
+    /// a result can arrive between layout's absorb and the decision to
+    /// park. check for it while excluding concurrent pushes.
+    pub fn watch(&self, keys: &[JobKey], frame: &FrameWake) {
+        let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        q.watched.clear();
+        q.watched.extend(keys);
+        if q.done.iter().any(|done| q.watched.contains(&done.key)) {
+            q.wake = None;
+            drop(q);
+            frame.wake();
+        } else {
+            q.wake = Some(frame.clone());
         }
     }
 
@@ -80,7 +116,7 @@ impl Results {
         }
         let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         self.ready.store(false, Ordering::Relaxed);
-        std::mem::swap(&mut *q, into);
+        std::mem::swap(&mut q.done, into);
     }
 }
 
@@ -120,6 +156,17 @@ impl<R, P> Exchange<R, P> {
         let mut parked = self.parked.lock().unwrap_or_else(PoisonError::into_inner);
         parked[token as usize] = None;
         free.push(token);
+    }
+}
+
+impl<R: Row, P: Prepare<Row = R>> Exchange<R, P> {
+    /// a worker takes its parked row before it starts the prepare. consult
+    /// application code only after releasing the exchange lock.
+    pub fn can_inline(&self, token: u32) -> bool {
+        let parked = self.parked.lock().unwrap_or_else(PoisonError::into_inner);
+        let row = parked[token as usize].as_ref().map(|(row, _)| row.clone());
+        drop(parked);
+        row.is_some_and(|row| self.prepare.allow_inline(&row))
     }
 }
 
