@@ -162,6 +162,9 @@ struct Queue {
     grave: Vec<HeldBox>,
     // one closed surface can wait for an idle worker
     retired: Option<Retired>,
+    // one large field can be reclaimed in blocks between prepares.
+    releasing: bool,
+    release: Option<Box<dyn FnMut() -> bool + Send>>,
 }
 
 impl Queue {
@@ -176,6 +179,8 @@ impl Queue {
             // a sweep step retires about this many chunks: room for a few
             grave: Vec::with_capacity(4096),
             retired: None,
+            releasing: false,
+            release: None,
         }
     }
 
@@ -441,9 +446,11 @@ impl Shared {
                         // with a wake. free the chunks outside the lock.
                         let grave = std::mem::take(&mut q.grave);
                         let retired = q.retired.take();
+                        let release = q.release.take();
                         drop(q);
                         drop(grave);
                         drop(retired);
+                        drop(release);
                         return;
                     }
                     spent.append(&mut q.grave);
@@ -453,6 +460,15 @@ impl Shared {
                     if let Some(retired) = q.retired.take() {
                         drop(q);
                         drop(retired);
+                        break None;
+                    }
+                    if let Some(mut release) = q.release.take() {
+                        drop(q);
+                        if release() {
+                            locked(&self.queue).release = Some(release);
+                        } else {
+                            locked(&self.queue).releasing = false;
+                        }
                         break None;
                     }
                     if !spent.is_empty() {
@@ -542,6 +558,8 @@ impl Drop for WorkerSlots {
 /// A threaded pool can hold one closed surface's retained index and
 /// pending chunks for an idle worker to free. If that slot is occupied,
 /// the caller releases them. Inline pools always release them on the caller.
+/// native fields share one additional slot for reclaiming a large draft.
+/// each block yields to new prepares. the same fallback applies when busy.
 ///
 /// Dropping the last owner signals shutdown without joining workers or
 /// queuing the pool for cleanup. Each worker can finish one in-flight job,
@@ -555,6 +573,19 @@ pub struct Pool {
 }
 
 impl Pool {
+    /// hand one large table to an idle worker. like a closed surface,
+    /// release it on the calling thread if the slot is already occupied.
+    pub(crate) fn release_draft(&self, release: impl FnMut() -> bool + Send + 'static) {
+        let mut q = self.shared.ui_locked();
+        if q.releasing || !self.shared.threaded {
+            return;
+        }
+        q.releasing = true;
+        q.release = Some(Box::new(release));
+        drop(q);
+        self.shared.wake_workers.notify_one();
+    }
+
     /// Starts `threads` workers. `wake` tells the UI thread that results
     /// are ready; it is called only when a surface's result queue was empty,
     /// so a burst of results wakes once.
@@ -713,6 +744,44 @@ mod tests {
     fn parts() -> (Arc<dyn Shaper>, Atlas, Arena) {
         let arena = Arena::new(Arc::new(HeapBlocks::new()), 64);
         (Arc::new(FixedShaper), Atlas::default(), arena)
+    }
+
+    #[test]
+    fn one_releasing_draft_yields_to_new_surface_work() {
+        use std::sync::mpsc;
+        let timeout = Duration::from_secs(5);
+        let (s, a, r) = parts();
+        let pool = Pool::new(1, s, a, r, Arc::new(|| {}));
+        let log = Arc::new(Log::default());
+        let (start, started) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        let (end, done) = mpsc::channel();
+        let records = Arc::clone(&log);
+        let mut first = true;
+        pool.release_draft(move || {
+            if std::mem::take(&mut first) {
+                locked(&records.0).push(1);
+                start.send(()).unwrap();
+                wait.recv_timeout(timeout).unwrap();
+                true
+            } else {
+                locked(&records.0).push(3);
+                end.send(()).unwrap();
+                false
+            }
+        });
+        started.recv_timeout(timeout).unwrap();
+        let other = Arc::new(());
+        let seen = Arc::downgrade(&other);
+        pool.release_draft(move || {
+            let _ = &other;
+            panic!("second table should be dropped by the caller");
+        });
+        assert!(seen.upgrade().is_none());
+        submit(&pool, vec![job(0, &log, 2)]);
+        resume.send(()).unwrap();
+        done.recv_timeout(timeout).unwrap();
+        assert_eq!(*locked(&log.0), [1, 2, 3]);
     }
 
     /// Records the tokens it ran.

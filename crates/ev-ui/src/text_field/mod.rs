@@ -852,6 +852,9 @@ impl Ui<'_> {
     ) -> TextFieldResponse {
         let full = self.core.scoped(id);
         let viewport = Id::within(full, VIEWPORT);
+        if let Some(pool) = self.draft_pool {
+            state.layout.share_pool(pool);
+        }
         let now = self.core.input.time;
         state.clock = now;
         let rect = self.core.prev.rect_of(viewport);

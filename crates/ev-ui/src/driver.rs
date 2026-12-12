@@ -451,6 +451,7 @@ pub struct Driver<A: App, P: Presenter> {
     laid: layout::Laid,
     frame: Frame,
     frame_wakes: FrameWakes,
+    pub(crate) draft_pool: Option<Arc<crate::surface::Pool>>,
     size: Size,
     scale: Scale,
     stats: FrameStats,
@@ -516,6 +517,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             laid: layout::Laid::default(),
             frame: Frame::new(),
             frame_wakes: FrameWakes::default(),
+            draft_pool: None,
             size: Size::default(),
             scale: Scale::default(),
             stats: FrameStats::default(),
@@ -1180,6 +1182,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             let mut ui = Ui {
                 core: &mut self.core,
                 shaper: &*self.shaper,
+                draft_pool: self.draft_pool.as_ref(),
             };
             self.app.build(&mut ui);
         }

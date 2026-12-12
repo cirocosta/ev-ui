@@ -21,7 +21,7 @@
 mod paragraphs;
 
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use ev_draw::geom::{Point, Rect};
@@ -33,6 +33,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::TextFieldStyle;
 use super::buffer::{Buffer, Unchanged};
+use crate::surface::Pool;
 use paragraphs::{Entry, Paragraphs, Placed};
 
 /// group small offscreen paragraphs. one larger paragraph can take an
@@ -243,6 +244,7 @@ impl LongWrap {
 #[derive(Default)]
 pub(crate) struct Layout {
     paras: Paragraphs,
+    pool: Weak<Pool>,
     built: Option<Built>,
     next_generation: u64,
     /// paragraphs before this cursor are measured at the target width
@@ -253,6 +255,12 @@ pub(crate) struct Layout {
     anchor: Option<ResizeAnchor>,
     /// scratch for splicing at most two blocks into `paras`.
     fresh: Vec<Entry>,
+}
+
+impl Drop for Layout {
+    fn drop(&mut self) {
+        self.release_large_table();
+    }
 }
 
 /// What a field gives the painter: where the selection and the caret go,
@@ -343,6 +351,20 @@ fn same_width(a: Option<f32>, b: Option<f32>) -> bool {
 }
 
 impl Layout {
+    pub fn share_pool(&mut self, pool: &Arc<Pool>) {
+        if self.pool.as_ptr() != Arc::as_ptr(pool) {
+            self.pool = Arc::downgrade(pool);
+        }
+    }
+
+    fn release_large_table(&mut self) {
+        if self.len() >= 1024
+            && let Some(pool) = self.pool.upgrade()
+        {
+            pool.release_draft(std::mem::take(&mut self.paras).release());
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.paras.len()
     }
@@ -545,6 +567,12 @@ impl Layout {
             }
             let (old, bytes) = self.changed(buf, style, mask);
             let replaced_all = old.len() == self.len();
+            let replace = if replaced_all {
+                self.release_large_table();
+                0..self.len()
+            } else {
+                old.clone()
+            };
             let text = buf.slice(bytes.clone());
             // one row per hard line must already fill the capped field.
             // otherwise offscreen measurement could change the outer layout.
@@ -566,7 +594,7 @@ impl Layout {
                 start += len + 1;
                 Entry::new(len, style.line_height, para)
             });
-            let added = self.paras.splice(old.clone(), &mut self.fresh, fresh);
+            let added = self.paras.splice(replace, &mut self.fresh, fresh);
             if let Some(long) = &mut self.long {
                 if old.contains(&long.index) {
                     self.long = None;
@@ -1500,6 +1528,24 @@ mod tests {
             layout.prepare(source(&text), side, &mut scroll, 56.0, 4.0 * height, false);
             assert_eq!(layout.caret(text.head, side).y - scroll, 7.0);
         }
+    }
+
+    #[test]
+    fn releasing_a_draft_visits_one_block_per_step() {
+        let mut text = buf(&"field\n".repeat(1024));
+        let mut layout = Layout::default();
+        resize(&mut layout, &mut text, 1, Some(200.0));
+        let first = Arc::downgrade(&layout.para(0).shaped);
+        let middle = Arc::downgrade(&layout.para(512).shaped);
+        let last = Arc::downgrade(&layout.para(1024).shaped);
+        let mut release = std::mem::take(&mut layout.paras).release();
+        assert!(release());
+        assert!(last.upgrade().is_none());
+        assert!(middle.upgrade().is_some());
+        assert!(first.upgrade().is_some());
+        while release() {}
+        assert!(middle.upgrade().is_none());
+        assert!(first.upgrade().is_none());
     }
 
     #[cfg(target_os = "macos")]

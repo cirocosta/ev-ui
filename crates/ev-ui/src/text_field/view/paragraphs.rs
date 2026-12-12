@@ -103,6 +103,16 @@ pub(crate) struct Paragraphs {
 }
 
 impl Paragraphs {
+    /// keep destruction of thousands of separate glyph and line arrays
+    /// from monopolizing the worker when a visible prepare arrives.
+    pub(super) fn release(self) -> impl FnMut() -> bool {
+        let mut blocks = self.blocks;
+        move || {
+            blocks.pop();
+            !blocks.is_empty()
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.end.index
     }
