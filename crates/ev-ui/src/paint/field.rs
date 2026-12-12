@@ -77,7 +77,14 @@ impl Painter {
             );
             let top = unit.clip.y - y;
             let bottom = top + unit.clip.h;
-            let ink = ink_bounds(env, shaped);
+            // the renderer snaps the slot separately, then converts
+            // bitmap positions to device pixels again. allow one pixel
+            // for snapping and a rounding step per scale, sum and
+            // conversion at the largest local coordinate.
+            let distance =
+                unit.origin.x.abs().max(unit.origin.y.abs()) + unit.clip.w.max(unit.clip.h);
+            let slack = env.scale.recip() + 4.0 * f32::EPSILON * distance;
+            let ink = ink_bounds(env, shaped).inset(-slack);
             // line boxes cover backgrounds. glyphs and strokes can reach
             // the viewport from several lines outside those boxes.
             let rows = &lines.lines;

@@ -243,6 +243,33 @@ impl Shaper for Shifted {
     }
 }
 
+struct DistantEmoji;
+
+impl Shaper for DistantEmoji {
+    fn font(&self, name: &str, weight: u16, italic: bool) -> FontId {
+        FixedShaper.font(name, weight, italic)
+    }
+
+    fn metrics(&self, font: FontId) -> FontMetrics {
+        FixedShaper.metrics(font)
+    }
+
+    fn shape(&self, text: &str, runs: &[StyleRun], out: &mut Vec<ShapedGlyph>) {
+        FixedShaper.shape(text, runs, out);
+        if let Some(first) = out.first_mut() {
+            first.x_offset = 5_999_987.5;
+        }
+    }
+
+    fn glyph_bounds(&self, size_q: u16) -> Rect {
+        FixedShaper.glyph_bounds(size_q)
+    }
+
+    fn rasterize(&self, key: GlyphKey, out: &mut Bitmap) {
+        FixedShaper.rasterize(key, out);
+    }
+}
+
 /// this rasterizer advertises a bitmap taller than the default allowance.
 struct ExtraTall;
 
@@ -551,6 +578,46 @@ fn check_distinct_groups(single: bool) {
 #[test]
 fn a_far_horizontal_offset_skips_the_gap_between_groups() {
     check_distinct_groups(true);
+}
+
+#[test]
+fn a_displaced_emoji_can_enter_the_clip_after_slot_snapping() {
+    let text = "\u{1f642}".to_string() + &"x".repeat(1_048_576);
+    let edge = |full| {
+        let (script, _) = painted_field(
+            full,
+            Arc::new(DistantEmoji),
+            &text,
+            |style| {
+                style.single_line = true;
+                style.text.size = 10.0;
+                style.text.line_height = 10.0;
+                style.padding = Edges::all(2.0);
+            },
+            300.0,
+            1.5,
+            -6_000_000.0,
+        );
+        if !full {
+            assert!(script.handler().stats().render.instances < 1024);
+        }
+        script
+            .handler()
+            .presenter()
+            .0
+            .resolved()
+            .find_map(|(glyph, slot)| {
+                let r = glyph.rect();
+                glyph.is_color_bitmap().then_some(
+                    (r.x * 1.5 + 0.5).floor()
+                        + (slot.offset[0] * 1.5 + 0.5).floor()
+                        + (r.w * 1.5 + 0.5).floor(),
+                )
+            })
+    };
+    let expected = edge(true);
+    assert_eq!(expected, Some(4.0)); // one column inside the clip at x = 3
+    assert_eq!(edge(false), expected);
 }
 
 #[test]
