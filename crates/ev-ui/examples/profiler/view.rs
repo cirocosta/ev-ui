@@ -437,7 +437,9 @@ impl View {
         ns[Scope::Timeline as usize] =
             u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
         timed(&mut ns[Scope::Flame as usize], || self.flame(canvas, flame));
-        timed(&mut ns[Scope::Table as usize], || self.table(canvas, table));
+        timed(&mut ns[Scope::Table as usize], || {
+            self.table(canvas, table, history.scope_count());
+        });
         timed(&mut ns[Scope::Footer as usize], || {
             self.footer(canvas, history);
         });
@@ -453,7 +455,12 @@ impl View {
         };
         canvas.fill(Rect::new(x, y + 26., 7., 7.), color, 4.);
         let pen = canvas.text(x + 13., y + 34., Small, color, name);
-        canvas.text(pen + 17., y + 34., Normal, MUTED, "ev-ui  /  self");
+        let source = if history.explorer() {
+            "ev-ui  /  profile explorer"
+        } else {
+            "ev-ui  /  self"
+        };
+        canvas.text(pen + 17., y + 34., Normal, MUTED, source);
 
         let mut end = area.max().x - 20.;
         for (action, label, width) in [
@@ -514,7 +521,7 @@ impl View {
             .next_back()
             .and_then(|s| s.gpu_ns);
         let values = [
-            ("P50  FRAME", Some(us(summary.p50)), "us"),
+            ("P50  CALLBACK", Some(us(summary.p50)), "us"),
             ("P95", Some(us(summary.p95)), "us"),
             ("P99", Some(us(summary.p99)), "us"),
             ("PEAK", Some(us(summary.peak)), "us"),
@@ -680,7 +687,12 @@ impl View {
             let sample = samples[self.index(history, point.x)];
             let left = (point.x + 12.).min(plot.max().x - 218.);
             canvas.line((point.x, plot.y), (point.x, plot.max().y), 1., TEXT);
-            canvas.fill(Rect::new(left, plot.y + 3., 218., 55.), 0x080b11, 6.);
+            let height = if sample.interaction.is_some() {
+                75.
+            } else {
+                55.
+            };
+            canvas.fill(Rect::new(left, plot.y + 3., 218., height), 0x080b11, 6.);
             canvas.text(
                 left + 12.,
                 plot.y + 24.,
@@ -702,6 +714,19 @@ impl View {
                     sample.allocs, sample.instances
                 )),
             );
+            if let Some(action) = sample.interaction {
+                canvas.fit(
+                    left + 12.,
+                    plot.y + 64.,
+                    194.,
+                    Small,
+                    GREEN,
+                    buffer.format(format_args!(
+                        "{action:?} input   +{:.2} us",
+                        us(sample.input_ns)
+                    )),
+                );
+            }
         }
     }
 
@@ -802,7 +827,7 @@ impl View {
         }
     }
 
-    fn table(&mut self, canvas: &mut Canvas, area: Rect) {
+    fn table(&mut self, canvas: &mut Canvas, area: Rect, scopes: usize) {
         let mut buffer = Label::new();
         canvas.fill(area, PANEL, 10.);
         let x = area.x + 17.;
@@ -820,6 +845,7 @@ impl View {
         canvas.right(right, yt, Small, DIM, last);
         let summary = &self.stats;
         let mut rows = Scope::ALL;
+        let rows = &mut rows[..scopes];
         rows.sort_unstable_by_key(|&k| std::cmp::Reverse(summary.exclusive(k)));
         let max = summary.exclusive(rows[0]).max(1);
         let count = (((area.h - 82.) / 25.).floor() as usize).clamp(1, rows.len());

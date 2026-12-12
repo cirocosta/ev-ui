@@ -19,6 +19,14 @@ pub enum Backend {
     Null,
     Metal,
     AppKit,
+    ExplorerNull,
+    ExplorerMetal,
+}
+
+impl Backend {
+    pub fn explorer(self) -> bool {
+        matches!(self, Self::ExplorerNull | Self::ExplorerMetal)
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
@@ -63,6 +71,9 @@ impl Trace {
     }
 
     pub fn baseline(&self, backend: Backend, recording: &History) -> Result<(), String> {
+        if self.backend.explorer() || backend.explorer() {
+            return Err("cannot compare explorer logs without a profile identity".into());
+        }
         let size = self.history.samples[0].viewport.map(f32::to_bits);
         if self.backend != backend
             || self
@@ -115,6 +126,13 @@ fn read_one<T: DeserializeOwned>(input: &mut impl BufRead, bytes: &mut Vec<u8>) 
 }
 
 fn validate(sample: &Sample, prev: Option<&Sample>, backend: Backend) -> io::Result<()> {
+    if backend.explorer() != sample.interaction.is_some()
+        || (backend == Backend::ExplorerMetal && sample.gpu_ns.unwrap_or(0) == 0)
+        || (backend == Backend::ExplorerNull && sample.gpu_ns.is_some())
+        || (backend.explorer() && sample.ns[Scope::Analyze as usize..].iter().any(|&n| n != 0))
+    {
+        return Err(invalid("invalid explorer interaction or scope"));
+    }
     if sample.number <= prev.map_or(0, |s| s.number)
         || sample.viewport.iter().any(|v| !v.is_finite() || *v <= 0.)
         || (backend != Backend::AppKit
@@ -274,6 +292,21 @@ mod tests {
         sample.bytes = 0;
         sample.viewport[0] = f32::NAN;
         assert!(validate(&sample, None, Backend::AppKit).is_err());
+    }
+
+    #[test]
+    fn explorer_samples_require_a_tag_and_matching_gpu_data() {
+        let mut sample = fixture().samples[0];
+        assert!(validate(&sample, None, Backend::ExplorerMetal).is_err());
+        sample.interaction = Some(crate::record::Interaction::Hover);
+        assert!(validate(&sample, None, Backend::Metal).is_err());
+        assert!(validate(&sample, None, Backend::ExplorerMetal).is_ok());
+        assert!(validate(&sample, None, Backend::ExplorerNull).is_err());
+        sample.gpu_ns = None;
+        assert!(validate(&sample, None, Backend::ExplorerMetal).is_err());
+        assert!(validate(&sample, None, Backend::ExplorerNull).is_ok());
+        sample.ns[Scope::Analyze as usize] = 1;
+        assert!(validate(&sample, None, Backend::ExplorerNull).is_err());
     }
 
     #[test]

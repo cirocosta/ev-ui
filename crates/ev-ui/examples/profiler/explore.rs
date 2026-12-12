@@ -18,6 +18,7 @@ mod table;
 #[cfg(test)]
 mod tests;
 mod time;
+pub(crate) mod workload;
 
 use crate::canvas::{
     Canvas,

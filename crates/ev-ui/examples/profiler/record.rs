@@ -87,6 +87,19 @@ impl From<Option<Presentation>> for Outcome {
     }
 }
 
+/// input routed before the callback of a scripted explorer frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Interaction {
+    Hover,
+    Zoom,
+    Pan,
+    Scroll,
+    Fit,
+    Chart,
+    Range,
+    Track,
+}
+
 #[derive(Clone, Copy, Default, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Sample {
@@ -101,6 +114,8 @@ pub struct Sample {
     pub instances: u32,
     pub draws: u32,
     pub input_ns: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interaction: Option<Interaction>,
     pub gpu_ns: Option<u64>,
 }
 
@@ -147,6 +162,7 @@ pub fn record<A: App, P: Presenter>(
         instances: stats.render.instances,
         draws: stats.render.draw_calls,
         input_ns: p.input,
+        interaction: None,
         gpu_ns: stats
             .gpu_time
             .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)),
@@ -169,6 +185,21 @@ impl History {
 
     pub fn full(&self) -> bool {
         self.samples.len() == self.capacity
+    }
+
+    pub fn explorer(&self) -> bool {
+        self.samples
+            .front()
+            .is_some_and(|s| s.interaction.is_some())
+    }
+
+    pub fn scope_count(&self) -> usize {
+        if self.explorer() {
+            // the seven view scopes only run while drawing frame history.
+            Scope::Analyze as usize
+        } else {
+            Scope::ALL.len()
+        }
     }
 
     pub fn push(&mut self, sample: Sample) {
