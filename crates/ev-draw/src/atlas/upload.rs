@@ -315,6 +315,18 @@ mod tests {
     }
 
     #[test]
+    fn an_oversized_background_image_cannot_hold_an_earlier_open_slot() {
+        let atlas = Atlas::new(512);
+        let mut demand = Demand::default();
+        let mut out = Vec::new();
+        let small = atlas.image(16, 16, &[1; 1024]);
+        atlas.image(512, 512, &vec![2; 512 * 512 * 4]);
+        assert!(!checkout(&mut demand, &atlas, &[small], 0, &mut out));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].pixels(), 1024);
+    }
+
+    #[test]
     fn partial_transfers_follow_stride_and_preserve_every_row() {
         let mut batch = UploadBatch::default();
         batch.rects.push(DirtyRect {

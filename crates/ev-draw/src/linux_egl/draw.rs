@@ -580,8 +580,8 @@ impl RetainedGl {
         Ok(checkout)
     }
 
-    /// A FIFO packet discarded before any GL work. Older frames already
-    /// retired; completing the reservation cannot overtake a GPU reader.
+    /// discard before any GL draw references the arena. older frames
+    /// already retired, and any atlas upload only used staging pixels.
     pub(super) fn discard_reserved(&mut self, serial: u64) {
         assert_eq!(self.flight.len(), 0);
         self.arena.collect(Completed::new(serial));

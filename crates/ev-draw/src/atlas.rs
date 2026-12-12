@@ -707,6 +707,16 @@ impl Inner {
     /// Places a bitmap; when its kind has no room and is at its page
     /// limit, starts a new epoch first. The caller holds the core lock.
     fn place(&self, core: &mut Core, bitmap: &Placed) -> SlotEntry {
+        // a large asset seals a batch on its own. keep it out of a small
+        // open run so it cannot hold earlier glyphs across opportunities.
+        if !core.open.is_empty()
+            && bitmap.w <= self.page_size
+            && bitmap.h <= self.page_size
+            && usize::from(bitmap.w) * usize::from(bitmap.h) * bytes_per_pixel(bitmap.kind)
+                >= SEAL_BYTES
+        {
+            self.seal(core);
+        }
         if let Some(entry) = core.place(self.page_size, self.max_pages, bitmap) {
             return entry;
         }

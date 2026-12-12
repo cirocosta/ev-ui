@@ -227,6 +227,8 @@ pub fn atlas_staging<const COHORT: usize>(run: &mut Run) {
     let mut builder = ChunkBuilder::new();
     let mut frame = Frame::new();
     let mut waits = Vec::new();
+    let mut apply = Vec::new();
+    let (mut prefix, mut visible, mut batches) = (0, 0, 0);
     let (mut staged, mut uploaded, mut regions) = (0, 0, 0);
     for first in (0x4e00..0x4e40).step_by(COHORT) {
         let text = (first..first + COHORT as u32)
@@ -263,36 +265,47 @@ pub fn atlas_staging<const COHORT: usize>(run: &mut Run) {
             )
         });
         let cost = renderer.last_atlas_cost();
+        prefix += cost.prefix_bytes;
+        visible += cost.visible_bytes;
+        batches += cost.batches;
+        apply.push(cost.apply_time.as_secs_f64() * 1e6);
         staged += cost.staged_bytes;
         uploaded += cost.uploaded_bytes;
         regions += cost.uploaded_regions;
         waits.push(cost.lock_wait.as_secs_f64() * 1e6);
         wait_renderer(&renderer);
 
-        renderer.render_to(
-            &frame,
-            &palette,
-            Target::Offscreen(&mut target),
-            Present::Now,
-        );
-        let warm = renderer.last_atlas_cost();
-        assert_eq!(
-            (
-                warm.staged_bytes,
-                warm.uploaded_bytes,
-                warm.uploaded_regions
-            ),
-            (0, 0, 0)
-        );
-        wait_renderer(&renderer);
+        check_warm_atlas(&mut renderer, &frame, &palette, &mut target);
     }
     assert_eq!(atlas.stats().misses, 64);
     assert!(uploaded > 0);
     let (_, wait_p99, _) = spread(&mut waits);
+    let (_, apply_p99, _) = spread(&mut apply);
+    run.note("prefix_bytes", prefix as f64);
+    run.note("visible_bytes", visible as f64);
+    run.note("batches", batches as f64);
+    run.note("apply_p99_us", apply_p99);
     run.note("staged_bytes", staged as f64);
     run.note("uploaded_bytes", uploaded as f64);
     run.note("uploaded_regions", regions as f64);
     run.note("lock_wait_p99_us", wait_p99);
+}
+
+fn check_warm_atlas(
+    renderer: &mut MetalRenderer,
+    frame: &Frame,
+    palette: &Palette,
+    target: &mut OffscreenTarget,
+) {
+    let stats = renderer.render_to(frame, palette, Target::Offscreen(target), Present::Now);
+    assert!(!stats.skipped);
+    let warm = renderer.last_atlas_cost();
+    assert_eq!(warm.staged_bytes, 0);
+    assert_eq!(warm.uploaded_bytes, 0);
+    assert_eq!(warm.uploaded_regions, 0);
+    assert_eq!(warm.batches, 0);
+    assert_eq!(warm.apply_time, Duration::ZERO);
+    wait_renderer(renderer);
 }
 
 /// Fills and renders one frame of `scene`, then waits for the GPU. With
