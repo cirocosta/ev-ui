@@ -1,7 +1,7 @@
-//! on macOS, a contending `parking_lot` caller can spend 10 ms yielding
-//! before it parks, too early for a fair unlock to wake it. the native
-//! mutex avoids that yield but lets a draining worker repeatedly barge
-//! ahead. give a waiting caller a turn between groups of short holds.
+//! on Linux, first contention in `parking_lot` can allocate its parking
+//! table on the render thread. on macOS a caller can spend 10 ms yielding
+//! before it parks. use native mutexes and give a waiting caller a turn
+//! between groups of short holds by the draining worker.
 
 use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 
@@ -11,11 +11,13 @@ use super::State;
 // across four batches (at most 1024 releases).
 const HANDOFF_BATCHES: u8 = 4;
 
+#[cfg_attr(target_os = "linux", derive(Default))]
 pub(super) struct StateLock {
     data: Mutex<State>,
     turn: Mutex<()>,
 }
 
+#[cfg(target_os = "macos")]
 impl Default for StateLock {
     fn default() -> Self {
         let lock = Self {
