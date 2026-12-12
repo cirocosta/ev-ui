@@ -12,8 +12,9 @@
 //! nothing) rather than failing.
 //!
 //! Epochs: when a bitmap fits a page but no page of its kind has room and
-//! the kind is at its limit, the atlas starts a new epoch: it drops every
-//! page and the key map and bumps [`Atlas::epoch`]. The invariant:
+//! the kind is at its limit, the atlas starts a new epoch. it drops all
+//! pages and old keys, preserving the glyph claim that triggered the
+//! reset, and bumps [`Atlas::epoch`].
 //!
 //! 1. Slot ids never repeat in the life of an atlas. Epoch `n` hands out
 //!    the ids from its base (the number of slots made before it) up, and
@@ -23,7 +24,7 @@
 //!    or above `base + count` was made after the last `take_updates` and
 //!    draws nothing either. [`Atlas::entry`] answers both with an empty
 //!    entry, never with another glyph's.
-//! 3. [`Atlas::epoch`] only grows, and changes after the key map and pages
+//! 3. [`Atlas::epoch`] only grows, and changes after the old keys and pages
 //!    were dropped. A chunk records the epoch it read before it asked for
 //!    its first slot (`ChunkBuilder::use_atlas`), so any bump during or
 //!    after its build makes `chunk.atlas_epoch() != atlas.epoch()`: the
@@ -373,7 +374,7 @@ struct Inner {
     page_size: u16,
     max_pages: u16,
     /// A copy of `Core::epoch` that is readable without its lock. It is
-    /// stored last when an epoch starts, after the key map and pages were
+    /// stored last when an epoch starts, after the old keys and pages were
     /// dropped.
     epoch: AtomicU64,
     shards: [Shard; SHARDS],
@@ -502,7 +503,7 @@ impl Atlas {
                 top: 0,
                 data: rgba,
             };
-            self.inner.place(&mut core, &bitmap)
+            self.inner.place(&mut core, &bitmap, None)
         } else {
             SlotEntry {
                 kind: COLOR,
@@ -741,6 +742,7 @@ impl Inner {
                     top: bitmap.top,
                     data: &bitmap.data,
                 },
+                Some(producer.key),
             )
         } else {
             SlotEntry {
@@ -750,9 +752,6 @@ impl Inner {
         };
         let slot = core.push_entry(entry);
         let reset = epoch != core.epoch;
-        if reset {
-            producer.restore_after_reset();
-        }
         self.seal_if_full(&mut core);
         let unplaceable = bitmap.width != 0
             && bitmap.height != 0
@@ -783,11 +782,11 @@ impl Inner {
 
     /// Places a bitmap; when its kind has no room and is at its page
     /// limit, starts a new epoch first. The caller holds the core lock.
-    fn place(&self, core: &mut Core, bitmap: &Placed) -> SlotEntry {
+    fn place(&self, core: &mut Core, bitmap: &Placed, producer: Option<GlyphKey>) -> SlotEntry {
         if let Some(entry) = core.place(self.page_size, self.max_pages, bitmap) {
             return entry;
         }
-        self.new_epoch(core);
+        self.new_epoch(core, producer);
         // an empty page takes any bitmap that fits one
         core.place(self.page_size, self.max_pages, bitmap)
             .unwrap_or_default()
@@ -810,13 +809,20 @@ impl Inner {
         }
     }
 
-    /// Drops every page, entry and key. Order matters to readers without
+    /// Drops every page, entry and old key. Order matters to readers without
     /// the core lock: the key map goes first and the epoch last, so a
     /// reader that sees the new epoch finds no key of the old one, and a
     /// reader that still sees the old one is stale by the time it is done.
-    fn new_epoch(&self, core: &mut Core) {
-        for shard in &self.shards {
-            shard.cells.write().clear();
+    fn new_epoch(&self, core: &mut Core, producer: Option<GlyphKey>) {
+        for (i, shard) in self.shards.iter().enumerate() {
+            let mut cells = shard.cells.write();
+            if let Some(first) = producer.filter(|k| shard_of(k) == i) {
+                // this cell will publish the first glyph of the new epoch.
+                // dropping it even briefly would let another caller claim it.
+                cells.retain(|key, _| *key == first);
+            } else {
+                cells.clear();
+            }
         }
         core.base = core
             .base
@@ -1068,6 +1074,32 @@ mod tests {
         let atlas = Atlas::new(64);
         let at = |i: usize| &raw const atlas.inner.shards[i] as usize;
         assert!(at(1) - at(0) >= 128);
+    }
+
+    #[test]
+    fn a_rollover_keeps_its_producer_claimed_while_later_shards_clear() {
+        let atlas = Atlas::with_page_limit(8, 1);
+        let in_shard = |i| (0..256).map(key).find(|key| shard_of(key) == i).unwrap();
+        let first = in_shard(0);
+        let marker = in_shard(1);
+        atlas.glyph(marker, &mut boxed(8, 8));
+        std::thread::scope(|scope| {
+            // hold the reset between clearing the marker and publishing
+            // the new epoch. the foreground must still find the producer.
+            let gate = atlas.inner.shards[2].cells.read();
+            let producer = scope.spawn(|| atlas.glyph(first, &mut boxed(8, 8)));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while atlas.glyph_if_ready(marker).is_some() {
+                assert!(Instant::now() < deadline, "reset did not reach the marker");
+                std::thread::yield_now();
+            }
+            let observed = atlas.try_glyph_entry(first, &mut 0, &mut |_| unreachable!());
+            drop(gate);
+            let slot = producer.join().unwrap();
+            assert!(matches!(observed, Err(GlyphMiss::Pending(_))));
+            assert_eq!(atlas.glyph(first, &mut |_| unreachable!()), slot);
+            assert_eq!(atlas.stats().misses, 2);
+        });
     }
 
     #[test]
