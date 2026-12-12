@@ -135,6 +135,67 @@ fn dragging_selects_across_wrapped_lines() {
 }
 
 #[test]
+fn replacing_the_text_ends_the_previous_drag() {
+    let line = "abcdefghijklmnopqrst\n";
+    let text = line.repeat(512);
+    let x = Field::x_of(1);
+    let y = Field::y_of(0);
+    let selections = [false, true].map(|moved| {
+        let mut f = field(&text);
+        f.key_with(ev_host::Key::Down, META);
+        f.send(pointer_down_n(Field::x_of(9), y, 1));
+        let at = text.len() - 3 * line.len() + 9;
+        assert_eq!(f.selection(), (at, at));
+
+        f.state.borrow_mut().set_text("abcdefg");
+        f.state.borrow_mut().select(0, 0);
+        if moved {
+            f.rig.send(pointer_move(x, y));
+        }
+        f.send(pointer_up_n(x, y, 1));
+        let selection = f.selection();
+        f.click_at(x, y);
+        assert_eq!(f.selection(), (1, 1));
+        selection
+    });
+    assert_eq!(selections, [(0, 0); 2]);
+}
+
+#[test]
+fn replacing_the_text_stops_edge_scrolling_while_held() {
+    let mut f = field(&"old\n".repeat(20));
+    let x = Field::x_of(1);
+    f.send(pointer_down_n(x, Field::y_of(0), 1));
+    f.rig.send(pointer_move(x, 200.0));
+    assert!(f.rig.frame());
+    assert!(f.rig.wants_frame());
+
+    f.state.borrow_mut().set_text("abcdefg");
+    assert!(f.rig.frame());
+    assert_eq!(f.selection(), (7, 7));
+    assert!(!f.rig.wants_frame());
+}
+
+#[test]
+fn editing_and_rejected_replacements_keep_the_drag() {
+    let mut f = Field::new();
+    *f.state.borrow_mut() = ev_ui::TextFieldState::bounded(8);
+    f.focus();
+    f.set("abcdefg", 0, 0);
+    let y = Field::y_of(0);
+    f.send(pointer_down_n(Field::x_of(3), y, 1));
+    f.state.borrow_mut().insert("!");
+    f.send(pointer_move(Field::x_of(5), y));
+    assert_eq!(f.selection(), (3, 5));
+
+    f.state.borrow_mut().set_text("too large");
+    assert!(f.state.borrow_mut().take_limit_hit());
+    f.send(pointer_up_n(Field::x_of(1), y, 1));
+    assert_eq!(f.text(), "abc!defg");
+    assert_eq!(f.selection(), (3, 1));
+}
+
+#[test]
 fn dragging_past_the_bottom_edge_scrolls_while_held() {
     let text: String = (0..20).map(|i| format!("line {i}\n")).collect();
     let mut f = field(&text);

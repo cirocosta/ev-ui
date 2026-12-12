@@ -417,8 +417,8 @@ impl TextFieldState {
         &self.buf.text
     }
 
-    /// Replaces the text and forgets the undo history. The caret goes to
-    /// the end.
+    /// Replaces the text, ends any drag and forgets the undo history.
+    /// The caret goes to the end.
     pub fn set_text(&mut self, text: &str) {
         if !self.fits(self.buf.len(), text.len()) {
             return;
@@ -430,6 +430,8 @@ impl TextFieldState {
             let extra = text.len() - self.buf.len() + room.min(4096);
             self.buf.text.reserve(extra);
         }
+        self.drag = None;
+        self.edge_at = None;
         self.published = None;
         self.buf.replacements.clear();
         self.buf.splice(0..self.buf.len(), text);
