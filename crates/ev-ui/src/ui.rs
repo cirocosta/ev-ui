@@ -682,8 +682,10 @@ impl Ui<'_> {
     /// changes (data, theme, anything of the application). The responses
     /// of widgets inside a skipped closure are not observed in that
     /// frame, so the owner folds [`Ui::interacted_within`] into the key
-    /// to rebuild the subtree when the user touches it. A cached subtree
-    /// should not depend on the window size except through layout.
+    /// to rebuild the subtree when the user touches it. A field with a
+    /// pending text callback or composition change must run even if
+    /// interception hid that input. A cached subtree should not depend
+    /// on the window size except through layout.
     pub fn cached(&mut self, id: Id, key: u64, children: impl FnOnce(&mut Ui)) {
         let Some(key) = self.core.cache_key(id, key) else {
             children(self);

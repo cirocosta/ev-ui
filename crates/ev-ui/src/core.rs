@@ -224,6 +224,9 @@ pub(crate) struct Core {
     /// the native mark left by text taken in `pre_input` since the last
     /// queued edit. consumed by the next edit, or at the end of the batch.
     pub claimed_mark: Option<bool>,
+    // the previous declaration that must observe a pending text edit
+    // even when its cache key has no visible input to track.
+    text_edit_node: Option<usize>,
     /// latest screen reader update awaiting submission. `Some(None)`
     /// clears the host's snapshot. a retry can leave this untouched.
     #[allow(
@@ -297,6 +300,7 @@ impl Core {
             pending_input: None,
             evicted_mark: None,
             claimed_mark: None,
+            text_edit_node: None,
             semantics: None,
             text_input_keep: None,
             text_input_end: None,
@@ -351,7 +355,13 @@ impl Core {
         self.nodes_cached = 0;
         // the keys of the frame are the key presses nobody consumed yet
         self.input.keys.clear();
+        let mut text_edit = self.claimed_mark.is_some() || self.evicted_mark.is_some();
         for e in &self.events {
+            text_edit |= e.claimed_mark.is_some()
+                || matches!(e.event, Event::Text(..))
+                    && self
+                        .text_snapshot
+                        .is_some_and(|(owner, _)| e.target == Some(owner));
             if let Event::Key(k) = &e.event
                 && k.state == KeyState::Down
                 && !e.consumed()
@@ -363,6 +373,10 @@ impl Core {
                 });
             }
         }
+        self.text_edit_node = self
+            .text_snapshot
+            .filter(|_| text_edit)
+            .and_then(|(owner, _)| self.prev.find(owner));
         let style = Style {
             direction: Direction::Column,
             width: Sizing::Fixed(size.w),
@@ -588,11 +602,14 @@ impl Core {
         let Some(&rec) = self.prev.cached.find(key) else {
             return false;
         };
+        let (ps, pe) = (rec.start.node as usize, rec.end.node as usize);
+        if self.text_edit_node.is_some_and(|at| (ps..pe).contains(&at)) {
+            return false;
+        }
         let base = self.table.cache_position();
         if !self.copy_flow_blocks(rec.start.node, rec.end.node, base.node) {
             return false;
         }
-        let (ps, pe) = (rec.start.node as usize, rec.end.node as usize);
         let parent_index = self.parent();
         let shift = |i: u32| i - rec.start.node + base.node;
         let prev = &self.prev;

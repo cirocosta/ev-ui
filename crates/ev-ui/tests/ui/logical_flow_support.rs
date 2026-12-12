@@ -43,6 +43,7 @@ pub(crate) struct Page {
     pub(crate) layouts: usize,
     pub(crate) cache: bool,
     pub(crate) cache_key: u64,
+    pub(crate) intercept_commit: bool,
     pub(crate) cache_presentation: bool,
     pub(crate) claim_presentation: bool,
     pub(crate) presentation_retry: Option<ev_host::Time>,
@@ -84,6 +85,7 @@ impl Page {
             layouts: 0,
             cache: false,
             cache_key: 0,
+            intercept_commit: false,
             cache_presentation: true,
             claim_presentation: true,
             presentation_retry: None,
@@ -112,6 +114,13 @@ impl Page {
 }
 
 impl App for Page {
+    fn pre_input(&mut self, cx: &mut EventCx, _: Option<Id>, event: &Event) {
+        if self.intercept_commit && matches!(event, Event::Text(ev_host::TextEvent::Commit(_), _)) {
+            self.intercept_commit = false;
+            cx.handled();
+        }
+    }
+
     fn build(&mut self, ui: &mut Ui) {
         self.focused = ui.focused();
         if !self.logical {
