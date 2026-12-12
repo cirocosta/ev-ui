@@ -11,6 +11,7 @@ check:
 test:
 	cargo test --locked --workspace --all-features --exclude ev-host
 	cargo test --locked --all-features -p ev-host --lib
+	cargo test --locked --all-features -p ev-ui --example profiler
 
 native:
 	cargo test --locked -p ev-host --all-features --test mac_window

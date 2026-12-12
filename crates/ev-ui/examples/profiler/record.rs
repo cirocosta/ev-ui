@@ -1,0 +1,111 @@
+//! Measure at the driver boundary. An app building the next frame can see
+//! the previous frame's timings but the next frame's cause.
+
+use std::collections::VecDeque;
+
+use ev_host::{Event, Handler, Host, WindowId};
+use ev_ui::{App, Driver, Presenter};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    Frame,
+    Build,
+    Layout,
+    Hash,
+    Paint,
+    Present,
+}
+
+impl Scope {
+    pub const ALL: [Self; 6] = [
+        Self::Frame,
+        Self::Build,
+        Self::Layout,
+        Self::Hash,
+        Self::Paint,
+        Self::Present,
+    ];
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Sample {
+    pub number: u64,
+    pub ns: [u64; Scope::ALL.len()],
+    pub allocs: u64,
+    pub bytes: u64,
+    pub skipped: bool,
+}
+
+impl Sample {
+    pub fn elapsed(self) -> u64 {
+        self.ns[Scope::Frame as usize]
+    }
+}
+
+/// Forward every event once. A frame without an updated report (e.g. for
+/// another window) must not duplicate the last sample.
+pub fn record<A: App, P: Presenter>(
+    driver: &mut Driver<A, P>,
+    host: &mut dyn Host,
+    window: WindowId,
+    event: Event,
+) -> Option<Sample> {
+    if !matches!(event, Event::Frame(_)) {
+        driver.event(host, window, event);
+        return None;
+    }
+    let before = driver.stats().frames;
+    let ((), cost) = ev_gauge::measure(|| driver.event(host, window, event));
+    let stats = driver.stats();
+    let p = stats.phases;
+    (stats.frames != before).then_some(Sample {
+        number: stats.frames,
+        ns: [cost.nanos, p.build, p.layout, p.hash, p.paint, p.render],
+        allocs: cost.allocs,
+        bytes: cost.alloc_bytes,
+        skipped: stats.render.skipped,
+    })
+}
+
+pub struct History {
+    pub samples: VecDeque<Sample>,
+    capacity: usize,
+}
+
+impl History {
+    pub fn new(capacity: usize) -> Self {
+        assert!(capacity > 0);
+        Self {
+            samples: VecDeque::with_capacity(capacity),
+            capacity,
+        }
+    }
+
+    pub fn push(&mut self, sample: Sample) {
+        if self.samples.len() == self.capacity {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(sample);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrap_keeps_the_last_samples_without_allocating() {
+        let mut history = History::new(3);
+        ev_gauge::alloc::arm_trap();
+        for number in 1..=16 {
+            history.push(Sample {
+                number,
+                ..Sample::default()
+            });
+        }
+        assert_eq!(ev_gauge::alloc::take_trap(), None);
+        assert_eq!(history.samples.len(), 3);
+        assert_eq!(history.samples[0].number, 14);
+        assert_eq!(history.samples[2].number, 16);
+    }
+}
