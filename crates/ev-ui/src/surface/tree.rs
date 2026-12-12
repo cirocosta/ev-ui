@@ -14,24 +14,45 @@ use std::cell::Cell;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Node {
     pub sum: f64,
+    pub tallest: f32,
+    /// smallest exponent field of a positive visible height
+    pub min_exponent: u8,
+    pub failed: bool,
     pub vis: u32,
     pub cnt: u32,
     pub mind: u8,
+    /// width and scale shared by all unhidden measurements, or zero
+    /// for a mixture of widths, scales or unmeasured estimates.
+    pub measured: (u32, u32),
 }
 
 pub(super) const EMPTY: Node = Node {
     sum: 0.0,
+    tallest: 0.0,
+    min_exponent: u8::MAX,
+    failed: false,
     vis: 0,
     cnt: 0,
     mind: u8::MAX,
+    measured: (0, 0),
 };
 
 fn combine(a: Node, b: Node) -> Node {
     Node {
         sum: a.sum + b.sum,
+        tallest: a.tallest.max(b.tallest),
+        min_exponent: a.min_exponent.min(b.min_exponent),
+        failed: a.failed || b.failed,
         vis: a.vis + b.vis,
         cnt: a.cnt + b.cnt,
         mind: a.mind.min(b.mind),
+        measured: if a.vis == 0 {
+            b.measured
+        } else if b.vis == 0 || a.measured == b.measured {
+            a.measured
+        } else {
+            (0, 0)
+        },
     }
 }
 
@@ -119,17 +140,25 @@ impl Tree {
 
     /// The height and row count of every leaf before `leaf`.
     pub fn prefix(&self, leaf: usize) -> (f64, usize) {
-        let (mut sum, mut cnt) = (0.0, 0usize);
+        let mut sum = 0.0;
+        let count = self.visit_prefix(leaf, |h| sum += h);
+        (sum, count)
+    }
+
+    /// visit left siblings from leaf to root. adding the partial leaf
+    /// first keeps row tops monotone across chunk boundaries.
+    pub fn visit_prefix(&self, leaf: usize, mut visit: impl FnMut(f64)) -> usize {
+        let mut cnt = 0usize;
         let mut i = self.size + leaf;
         while i > 1 {
             self.step();
             if i & 1 == 1 {
-                sum += self.nodes[i - 1].sum;
+                visit(self.nodes[i - 1].sum);
                 cnt += self.nodes[i - 1].cnt as usize;
             }
             i >>= 1;
         }
-        (sum, cnt)
+        cnt
     }
 
     /// The leaf holding row `row` and the rows before that leaf. `row` must
@@ -159,11 +188,49 @@ impl Tree {
             if rest < left {
                 i *= 2;
             } else {
-                rest -= left;
                 i = 2 * i + 1;
+                // subtraction can round the residual to the right
+                // child's full sum and let a later descent enter padding.
+                let right = self.nodes[i].sum;
+                debug_assert!(right > 0.0);
+                rest = (rest - left).min(right.next_down());
             }
         }
         (i - self.size, rest)
+    }
+
+    /// last positive leaf meeting a monotone cutoff and its prefix.
+    /// keep the left siblings of right turns on the search path. each
+    /// split must add them bottom up, exactly as `prefix` does. a one-bit
+    /// difference can change which row contains a projected pixel center.
+    pub fn last_start(&self, includes: impl Fn(f64) -> bool) -> Option<(usize, f64, usize)> {
+        if self.root().sum <= 0.0 || !includes(0.0) {
+            return None;
+        }
+        let mut siblings = [0.0; usize::BITS as usize];
+        let (mut i, mut depth, mut top, mut count) = (1, 0, 0.0, 0);
+        while i < self.size {
+            self.step();
+            i *= 2;
+            if self.nodes[i + 1].sum <= 0.0 {
+                continue;
+            }
+            let left = &self.nodes[i];
+            let split = siblings[..depth]
+                .iter()
+                .rev()
+                .fold(left.sum, |sum, h| sum + h);
+            if includes(split) {
+                i += 1;
+                top = split;
+                count += left.cnt as usize;
+                if left.sum > 0.0 {
+                    siblings[depth] = left.sum;
+                    depth += 1;
+                }
+            }
+        }
+        Some((i - self.size, top, count))
     }
 
     /// The first leaf at or after `from` whose aggregate satisfies `pred`.
@@ -228,9 +295,13 @@ mod tests {
     fn leaf(sum: f64, cnt: u32, mind: u8) -> Node {
         Node {
             sum,
+            tallest: f32::from(sum > 0.0),
+            min_exponent: u8::MAX,
+            failed: false,
             vis: cnt,
             cnt,
             mind,
+            measured: (0, 0),
         }
     }
 
@@ -250,6 +321,11 @@ mod tests {
         assert_eq!(t.leaf_at_offset(1.0), (2, 0.0));
         assert_eq!(t.leaf_at_offset(6.5), (3, 1.5));
         assert_eq!(t.root().sum, 15.0);
+        // zero-height subtrees do not add height but still count rows.
+        for i in [0, 2, 3, 4] {
+            let (top, count) = t.prefix(i);
+            assert_eq!(t.last_start(|y| y <= top), Some((i, top, count)));
+        }
     }
 
     #[test]
