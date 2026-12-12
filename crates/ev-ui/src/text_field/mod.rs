@@ -177,7 +177,8 @@ pub enum Submit {
 /// How a field looks and what its keys do.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct TextFieldStyle {
-    /// The text. A nonpositive or nonfinite line height defaults to
+    /// The text. A nonfinite font size is treated as zero.
+    /// A nonpositive or nonfinite line height defaults to
     /// 1.2 times the font size, or one pixel if that is also invalid.
     pub text: TextStyle,
     /// The placeholder, shown while the field is empty.
@@ -920,16 +921,23 @@ impl Ui<'_> {
         // use the same positive height for sizing, wrapping and paging.
         // zero-height paragraphs could never fill a viewport on resize.
         let mut fallback;
-        let style = if style.text.line_height.is_finite() && style.text.line_height > 0.0 {
+        let valid_height = style.text.line_height.is_finite() && style.text.line_height > 0.0;
+        let style = if valid_height && style.text.size.is_finite() {
             style
         } else {
             fallback = *style;
-            let natural = style.text.size * 1.2;
-            fallback.text.line_height = if natural.is_finite() && natural > 0.0 {
-                natural
-            } else {
-                1.0
-            };
+            // a NaN in the layout key would restart every deferred pass.
+            if !fallback.text.size.is_finite() {
+                fallback.text.size = 0.0;
+            }
+            if !valid_height {
+                let natural = fallback.text.size * 1.2;
+                fallback.text.line_height = if natural.is_finite() && natural > 0.0 {
+                    natural
+                } else {
+                    1.0
+                };
+            }
             &fallback
         };
         let lh = style.text.line_height;

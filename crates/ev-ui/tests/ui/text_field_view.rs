@@ -1318,6 +1318,30 @@ fn a_wheel_step_during_a_long_wrap_changes_the_anchor() {
 }
 
 #[test]
+fn a_nonfinite_font_size_cannot_restart_draft_measurement_forever() {
+    for (size, line, expected) in [
+        (f32::NAN, 0.0, 1.0),
+        (f32::NAN, LINE, LINE),
+        (f32::INFINITY, 0.0, 1.0),
+        (f32::NEG_INFINITY, 0.0, 1.0),
+    ] {
+        let mut style = style();
+        style.text.size = size;
+        style.text.line_height = line;
+        let mut f = Field::with(style, 1.0, false);
+        f.state.borrow_mut().set_text(&"\n".repeat(512));
+        f.rig.send(Event::Visibility(true));
+        for _ in 0..10 {
+            if !f.rig.frame() {
+                break;
+            }
+        }
+        assert!(!f.rig.wants_frame(), "still measuring at size {size}");
+        assert_eq!(height_of(&f), 4.0 * expected + 2.0 * PAD);
+    }
+}
+
+#[test]
 fn fallback_line_height_applies_to_layout_and_resize_work() {
     for line_height in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         let mut style = style();
