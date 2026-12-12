@@ -1,5 +1,5 @@
 //! identify JSON exports by the outer object without loading a full value tree.
-use super::{browser, speedscope};
+use super::{browser, firefox, speedscope};
 use crate::profile::Profile;
 use serde::de::{Deserialize, Deserializer, Error, SeqAccess, Visitor};
 use serde_json::value::RawValue;
@@ -18,6 +18,10 @@ struct Document<'a> {
     profiles: Option<&'a RawValue>,
     #[serde(borrow)]
     shared: Option<&'a RawValue>,
+    #[serde(borrow)]
+    meta: Option<&'a RawValue>,
+    #[serde(borrow)]
+    threads: Option<&'a RawValue>,
 }
 
 pub(super) fn parse(bytes: &[u8]) -> Result<Profile, String> {
@@ -32,6 +36,10 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Profile, String> {
     if document.nodes.is_some() {
         return browser::parse_cpu(bytes);
     }
+    // newer processed Firefox profiles also have a top-level shared object.
+    if let (Some(meta), Some(threads)) = (document.meta, document.threads) {
+        return firefox::parse(meta, document.shared, threads);
+    }
     if document.profiles.is_some() || document.shared.is_some() {
         return speedscope::parse(
             document.shared.ok_or("speedscope needs shared.frames")?,
@@ -41,7 +49,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Profile, String> {
     Err(if document.head.is_some() {
         "legacy CPU profile, export a .cpuprofile with nodes and samples"
     } else {
-        "expected Chrome traceEvents, an event array, a .cpuprofile with nodes or speedscope JSON"
+        "expected Chrome traceEvents, an event array, a .cpuprofile with nodes, speedscope or processed Firefox JSON"
     }
     .into())
 }

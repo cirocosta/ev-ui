@@ -26,7 +26,8 @@ load, --open or a filename opens a recording on macOS. --summary prints it witho
 --range-ms starts at the first timestamp across all tracks. END is exclusive.
 Use decimal milliseconds with up to six fractional digits. The end clips to the recording.
 Stack reports accept Instruments .trace or Time Profiler XML, macOS sample,
-perf script, folded stacks, speedscope, V8 .cpuprofile and Chrome Trace Event JSON, including gzip.
+perf script, folded stacks, speedscope, Firefox or Samply processed JSON,
+V8 .cpuprofile and Chrome Trace Event JSON, including gzip.
 Screenshots require Metal. Comparisons require the same backend, size and scale.";
 
 #[derive(Default)]
