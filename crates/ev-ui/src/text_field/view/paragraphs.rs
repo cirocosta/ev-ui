@@ -20,38 +20,70 @@ struct Position {
 #[derive(Default)]
 struct Block {
     base: Position,
-    paras: Vec<Para>,
+    paras: Vec<Entry>,
     mixed_widths: bool,
 }
 
-/// a paragraph with its absolute coordinates
-pub(crate) struct Placed<'a> {
-    para: &'a Para,
-    pub start: usize,
-    pub top: f32,
+/// an unloaded hard line has an exact byte range and an estimated height.
+/// it is distinct from a measured paragraph with no wrap width yet.
+pub(super) struct Entry {
+    offset: usize,
+    y: f64,
+    pub len: usize,
+    height: f32,
+    pub body: Option<Para>,
 }
 
-impl Deref for Placed<'_> {
+impl Entry {
+    pub fn new(len: usize, line: f32, body: Option<Para>) -> Self {
+        Self {
+            offset: 0,
+            y: 0.0,
+            len,
+            height: body.as_ref().map_or(line, |p| p.lines.size.h),
+            body,
+        }
+    }
+
+    fn ready(&self, width: Option<f32>) -> bool {
+        self.body
+            .as_ref()
+            .is_some_and(|p| same_width(p.wrapped_to, width))
+    }
+}
+
+/// absolute coordinates with either optional or measured geometry
+pub(crate) struct Placed<T> {
+    pub body: T,
+    pub start: usize,
+    pub len: usize,
+    pub top: f32,
+    pub height: f32,
+}
+
+impl Deref for Placed<&Para> {
     type Target = Para;
 
     fn deref(&self) -> &Para {
-        self.para
+        self.body
     }
 }
 
 impl Block {
     #[allow(clippy::cast_possible_truncation)] // the drawing API uses f32
-    fn place<'a>(&self, para: &'a Para) -> Placed<'a> {
+    fn place<'a>(&self, para: &'a Entry) -> Placed<Option<&'a Para>> {
         Placed {
-            para,
+            body: para.body.as_ref(),
             start: self.base.byte + para.offset,
+            len: para.len,
             top: (self.base.top + para.y) as f32,
+            height: para.height,
         }
     }
 
     fn refresh_widths(&mut self) {
-        let width = self.paras[0].wrapped_to;
-        self.mixed_widths = self.paras.iter().any(|p| !same_width(p.wrapped_to, width));
+        let width = self.paras[0].body.as_ref().and_then(|p| p.wrapped_to);
+        self.mixed_widths = self.paras.iter().any(|p| !p.ready(width));
     }
 
     fn end(&self) -> Position {
@@ -86,12 +118,27 @@ impl Paragraphs {
             .saturating_sub(1)
     }
 
-    pub fn get(&self, index: usize) -> Option<Placed<'_>> {
+    fn lookup(&self, index: usize) -> Option<Placed<Option<&Para>>> {
         let b = self.blocks.get(self.block(index))?;
         Some(b.place(b.paras.get(index - b.base.index)?))
     }
 
-    pub fn partition_point(&self, before: impl Fn(Placed<'_>) -> bool) -> usize {
+    pub fn entry(&self, index: usize) -> Placed<Option<&Para>> {
+        self.lookup(index).expect("paragraph in layout")
+    }
+
+    pub fn get(&self, index: usize) -> Option<Placed<&Para>> {
+        let p = self.lookup(index)?;
+        Some(Placed {
+            body: p.body?,
+            start: p.start,
+            len: p.len,
+            top: p.top,
+            height: p.height,
+        })
+    }
+
+    pub fn partition_point(&self, before: impl Fn(Placed<Option<&Para>>) -> bool) -> usize {
         let k = self
             .blocks
             .partition_point(|b| before(b.place(&b.paras[0])));
@@ -130,8 +177,8 @@ impl Paragraphs {
     pub fn splice(
         &mut self,
         old: Range<usize>,
-        fresh: &mut Vec<Para>,
-        mut incoming: impl Iterator<Item = Para>,
+        fresh: &mut Vec<Entry>,
+        mut incoming: impl Iterator<Item = Entry>,
     ) -> usize {
         fresh.extend(incoming.by_ref().take(BLOCK * 2));
         let inserted = fresh.len();
@@ -192,7 +239,7 @@ impl Paragraphs {
 
     // stream long drafts into their destination blocks. only the two
     // boundary blocks can contribute survivors to the replacement.
-    fn replace_blocks(&mut self, old: Range<usize>, incoming: impl Iterator<Item = Para>) {
+    fn replace_blocks(&mut self, old: Range<usize>, incoming: impl Iterator<Item = Entry>) {
         let first = self.block(old.start);
         let (end, head, tail) = if self.blocks.is_empty() {
             (0, Vec::new(), Vec::new())
@@ -224,7 +271,7 @@ impl Paragraphs {
     /// on a resize back to the previous width, skip blocks we never touched
     pub fn next_wrap(&self, mut from: usize, width: Option<f32>) -> Option<usize> {
         for b in &self.blocks[self.block(from)..] {
-            if b.mixed_widths || !same_width(b.paras[0].wrapped_to, width) {
+            if b.mixed_widths || !b.paras[0].ready(width) {
                 break;
             }
             from = b.base.index + b.paras.len();
@@ -233,7 +280,11 @@ impl Paragraphs {
     }
 
     /// update line breaks, adjusting positions once for the entire range
-    pub fn update(&mut self, range: Range<usize>, mut visit: impl FnMut(usize, &mut Para) -> bool) {
+    pub fn update(
+        &mut self,
+        range: Range<usize>,
+        mut visit: impl FnMut(usize, usize, &mut Entry) -> bool,
+    ) {
         if range.is_empty() {
             return;
         }
@@ -244,9 +295,12 @@ impl Paragraphs {
             let hi = (range.end - b.base.index).min(b.paras.len());
             let mut changed = false;
             for (j, p) in b.paras[lo..hi].iter_mut().enumerate() {
-                changed |= visit(b.base.index + lo + j, p);
-                moved |= p.height.to_bits() != p.lines.size.h.to_bits();
-                p.height = p.lines.size.h;
+                if visit(b.base.index + lo + j, b.base.byte + p.offset, p) {
+                    changed = true;
+                    let height = p.body.as_ref().expect("measured paragraph").lines.size.h;
+                    moved |= p.height.to_bits() != height.to_bits();
+                    p.height = height;
+                }
             }
             if changed && !moved {
                 b.refresh_widths();

@@ -351,8 +351,8 @@ impl TextFieldState {
                 } else {
                     page_lines(cx)
                 };
-                self.work.wrapped += self.layout.prepare_motion(
-                    head,
+                self.work += self.layout.prepare_motion(
+                    cx.source(&self.buf),
                     side,
                     forward,
                     lines,

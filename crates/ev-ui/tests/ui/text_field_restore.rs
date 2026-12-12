@@ -1,0 +1,187 @@
+//! large draft interaction before the offscreen paragraphs are ready.
+
+use crate::common::events::{compose, key_down, pointer_down, resized, scroll, text_commit};
+use crate::common::field::*;
+use ev_host::{Event, Key};
+
+// 23 characters fit per visual row at this width.
+const PARAGRAPH: &str = "abcdefghijklmnopqrstuvwxyz0123456789\n";
+
+fn restore(text: &str, at: usize) -> Field {
+    let mut f = Field::new();
+    f.focus();
+    f.send(resized(150.0, 400.0, 1.0));
+    f.state.borrow_mut().set_text(text);
+    f.state.borrow_mut().select(at, at);
+    f.rig.send(Event::Visibility(true));
+    assert!(f.rig.frame());
+    f
+}
+
+#[test]
+fn the_first_frame_shapes_only_the_page_and_accepts_immediate_input() {
+    let text = PARAGRAPH.repeat(4096);
+    for (at, x, y) in [
+        (0, 0.0, 0.0),
+        (PARAGRAPH.len() * 2048 + 25, 2.0 * CHAR, 3.0 * LINE),
+        (text.len(), 0.0, 3.0 * LINE),
+    ] {
+        let mut f = restore(&text, at);
+        let stats = f.rig.stats();
+        assert!(stats.texts_shaped <= 4, "shaped {}", stats.texts_shaped);
+        assert_eq!(stats.texts_wrapped, stats.texts_shaped);
+        assert!(f.rig.wants_frame());
+        let caret = f.state.borrow().multiline_caret().unwrap();
+        assert_eq!((caret.x, caret.y), (x, y));
+        assert_eq!(f.text_input().unwrap().rect.y, PAD + y);
+
+        f.rig.send(text_commit("!"));
+        assert!(f.rig.frame());
+        assert_eq!(f.selection(), (at + 1, at + 1));
+        assert_eq!(&f.text()[at..=at], "!");
+        let expected = f.text_input().unwrap();
+        let first = f.drawn.borrow().caret[0];
+        assert_eq!(expected.rect.y, first[1]);
+        assert_eq!(first[0], PAD + x + CHAR);
+        let mut frames = 0;
+        while f.rig.frame() {
+            assert!(f.rig.stats().texts_shaped <= 256);
+            assert_eq!(f.text_input().unwrap(), expected);
+            assert_eq!(f.drawn.borrow().caret[0], first);
+            frames += 1;
+            assert!(frames < 512);
+        }
+        assert!(frames > 0);
+    }
+}
+
+#[test]
+fn a_wheel_step_and_click_use_the_actual_lines_on_both_sides_of_the_page() {
+    let text = PARAGRAPH.repeat(4096);
+    let middle = PARAGRAPH.len() * 2048;
+    for (head, lines, target) in [
+        (middle + 25, 1.0, middle - PARAGRAPH.len() * 2 + 23),
+        (0, -5.0, PARAGRAPH.len() * 2 + 23),
+        (0, -1_000_000.0, text.len() - PARAGRAPH.len() * 2 + 23),
+    ] {
+        let mut f = restore(&text, head);
+        f.rig.send(scroll(50.0, 20.0, 0.0, lines * LINE));
+        f.rig.send(pointer_down(Field::x_of(1), Field::y_of(0)));
+        assert!(f.rig.frame());
+        assert_eq!(f.selection(), (target + 1, target + 1), "{lines} lines");
+        assert!(f.rig.stats().texts_shaped < 150);
+    }
+}
+
+#[test]
+fn jumps_and_paging_into_unprepared_rows_resolve_the_selection_first() {
+    let text = PARAGRAPH.repeat(4096);
+    let mut f = restore(&text, 0);
+    let at = PARAGRAPH.len() * 3072 + 25;
+    f.state.borrow_mut().select(at, at);
+    assert!(f.state.borrow().multiline_caret().is_none());
+    f.rig.send(key_down(Key::PageDown));
+    assert!(f.rig.frame());
+    let target = at + 2 * PARAGRAPH.len();
+    assert_eq!(f.selection(), (target, target));
+    let caret = f.state.borrow().multiline_caret().unwrap();
+    assert_eq!((caret.x, caret.y), (2.0 * CHAR, 3.0 * LINE));
+    f.rig.send(key_down(Key::PageUp));
+    assert!(f.rig.frame());
+    assert_eq!(f.selection(), (at, at));
+}
+
+#[test]
+fn short_and_single_paragraph_drafts_stay_eager() {
+    for (text, count) in [("a\nb\nc".to_owned(), 3), ("a".repeat(65_536), 1)] {
+        let f = restore(&text, text.len());
+        assert_eq!(f.rig.stats().texts_shaped, count);
+        assert!(!f.rig.wants_frame());
+    }
+}
+
+#[test]
+fn an_uncapped_or_secret_field_measures_every_hard_line_at_once() {
+    for secret in [false, true] {
+        let mut style = style();
+        if !secret {
+            style.max_lines = u32::MAX;
+        }
+        let mut f = Field::with(style, 1.0, false);
+        f.state.borrow_mut().set_secret(secret);
+        f.state.borrow_mut().set_text(&"a\n".repeat(300));
+        f.rig.send(Event::Visibility(true));
+        assert!(f.rig.frame());
+        assert_eq!(f.rig.stats().texts_shaped, 301);
+        assert!(!f.rig.wants_frame());
+    }
+}
+
+#[test]
+fn resize_uses_the_painted_lines_for_input_then_publishes_the_new_caret() {
+    let text = PARAGRAPH.repeat(4096);
+    let first = PARAGRAPH.len() * 3072;
+    let mut f = restore(&text, first + 25);
+    f.rig.send(resized(300.0, 400.0, 1.0));
+    f.rig.send(pointer_down(Field::x_of(2), Field::y_of(3)));
+    assert!(f.rig.frame());
+    assert_eq!(f.selection(), (first + 25, first + 25));
+    assert_eq!(f.text_input().unwrap().rect.x, Field::x_of(25));
+    assert_eq!(f.drawn.borrow().caret[0][0], Field::x_of(25));
+    f.rig.send(compose("界", (1, 1), None));
+    assert!(f.rig.frame());
+    assert_eq!(
+        f.state.borrow().composition(),
+        Some((first + 25, first + 28))
+    );
+    assert_eq!(f.text_input().unwrap().rect.x, Field::x_of(27));
+    f.rig.send(resized(150.0, 400.0, 1.0));
+    assert!(f.rig.frame());
+    let input = f.text_input().unwrap();
+    assert_eq!(input.rect.x, Field::x_of(4));
+    while f.rig.frame() {
+        assert_eq!(f.text_input().unwrap(), input);
+    }
+}
+
+#[test]
+fn hidden_windows_park_progress_and_resume_from_the_same_view() {
+    let text = PARAGRAPH.repeat(4096);
+    let mut f = restore(&text, text.len());
+    let caret = f.state.borrow().multiline_caret().unwrap();
+    f.rig.send(Event::Visibility(false));
+    assert!(f.rig.frame());
+    assert_eq!(f.rig.stats().texts_shaped, 0);
+    assert!(!f.rig.wants_frame());
+    f.rig.send(Event::Visibility(true));
+    let mut shapes = 0;
+    while f.rig.frame() {
+        assert_eq!(f.state.borrow().multiline_caret().unwrap(), caret);
+        shapes += f.rig.stats().texts_shaped;
+        assert!(shapes <= 4097);
+    }
+    assert_eq!(shapes, 4094);
+}
+
+#[test]
+fn fractional_line_heights_keep_complete_geometry_at_both_clip_edges() {
+    let text = PARAGRAPH.repeat(4096);
+    for line in [12.1, 13.7, 15.3, 20.18, 22.65] {
+        let mut style = style();
+        style.text.line_height = line;
+        style.max_lines = 7;
+        let mut f = Field::with(style, 1.5, false);
+        f.focus();
+        f.send(resized(150.0, 400.0, 1.5));
+        f.state.borrow_mut().set_text(&text);
+        for key in [2900, 4000, 1500, 3998] {
+            let at = key * PARAGRAPH.len() + 2;
+            f.state.borrow_mut().select(0, at);
+            f.rig.send(Event::Visibility(true));
+            assert!(f.rig.frame());
+            assert!(f.drawn.borrow().selection.iter().any(|r| r[2] > 0.0));
+            assert_eq!(f.selection(), (0, at));
+        }
+        f.rig.settle();
+    }
+}

@@ -72,6 +72,7 @@ mod text_field_keys;
 mod text_field_masked;
 mod text_field_pointer;
 mod text_field_random;
+mod text_field_restore;
 mod text_field_switch;
 mod text_field_view;
 mod toolkit_api;
