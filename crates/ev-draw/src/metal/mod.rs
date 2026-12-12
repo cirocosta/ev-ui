@@ -90,7 +90,7 @@ use self::images::{MetalTexture, MetalTextures, Params};
 pub use self::offscreen::OffscreenTarget;
 use self::pipeline::{Pipeline, Pipelines};
 use self::presented::Presented;
-use crate::arena::{Arena, Completed, RendererClaim};
+use crate::arena::{Arena, RendererClaim};
 use crate::atlas::{Atlas, BatchLimits, UploadBatch};
 use crate::color::{Palette, Rgba};
 use crate::frame::Frame;
@@ -195,7 +195,7 @@ pub enum Present {
 /// What command buffer completion handlers tell the next frame.
 struct Completion {
     // command handlers retain this even after the renderer is gone.
-    _claim: Arc<RendererClaim>,
+    claim: Arc<RendererClaim>,
     serial: AtomicU64,
     gpu_nanos: AtomicU64,
     /// The last presented time, as `f64` seconds bits; zero until one.
@@ -411,7 +411,7 @@ impl MetalRenderer {
             ring: Ring::default(),
             lists: IndexLists::default(),
             completion: Arc::new(Completion {
-                _claim: claim,
+                claim,
                 serial: AtomicU64::new(0),
                 gpu_nanos: AtomicU64::new(0),
                 presented: AtomicU64::new(0),
@@ -514,8 +514,8 @@ impl MetalRenderer {
             .then(|| Duration::from_nanos(self.completion.gpu_nanos.load(Ordering::Relaxed)))
     }
 
-    /// The newest frame serial whose command buffer completed. Serials
-    /// count frames submitted, from 1, as `Arena::begin_submission` does.
+    /// the newest completed frame on this queue, or zero until its first
+    /// completion. serials count submissions across the arena's lifetime.
     pub fn completed_serial(&self) -> u64 {
         self.completion.serial.load(Ordering::Acquire)
     }
@@ -580,7 +580,7 @@ impl MetalRenderer {
         let completed = self.completed_serial();
         self.images.collect(completed);
         self.arena
-            .collect_after_discard(Completed::new(completed), &frame.reclaims);
+            .collect_after_discard(self.completion.claim.completed(completed), &frame.reclaims);
     }
 
     /// Draws `frame` into `target`. Never waits for the GPU, except for
@@ -857,7 +857,7 @@ impl MetalRenderer {
             .begin_submission(frame)
             .map_err(MetalError::new)?;
         self.arena
-            .collect_frame(Completed::new(completed), &frame.reclaims);
+            .collect_frame(self.completion.claim.completed(completed), &frame.reclaims);
         self.images.retain(self.serial);
         self.ring.mark_taken(self.serial);
         self.lists.mark_current(self.serial);

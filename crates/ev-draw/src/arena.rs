@@ -409,7 +409,20 @@ struct Batch {
 }
 
 /// held by the renderer and any outstanding work on its queue.
-pub(crate) struct RendererClaim(());
+pub(crate) struct RendererClaim {
+    #[cfg(target_os = "macos")]
+    prior_serial: u64,
+}
+
+#[cfg(target_os = "macos")]
+impl RendererClaim {
+    // Metal starts a fresh completion counter for each queue. apply the
+    // previous queue's proof only when the renderer normally collects,
+    // after it has reserved any replay of the previous frame.
+    pub(crate) fn completed(&self, serial: u64) -> Completed {
+        Completed::new(serial.max(self.prior_serial))
+    }
+}
 
 #[derive(Default)]
 struct State {
@@ -712,7 +725,10 @@ impl Arena {
         if state.renderer.upgrade().is_some() {
             return Err("arena already has a renderer or pending commands");
         }
-        let claim = Arc::new(RendererClaim(()));
+        let claim = Arc::new(RendererClaim {
+            #[cfg(target_os = "macos")]
+            prior_serial: state.serial,
+        });
         state.renderer = Arc::downgrade(&claim);
         Ok(claim)
     }
