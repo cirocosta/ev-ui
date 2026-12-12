@@ -3,6 +3,31 @@
 use super::*;
 
 #[test]
+fn an_idle_drop_waits_for_a_new_tick_at_startup_and_after_resize() {
+    let mut script = script_with(true, Atlas::default());
+    let window = script.windows()[0];
+    let tick = Duration::from_millis(10);
+    script.set_refresh_interval(tick);
+    for resize in [false, true] {
+        if resize {
+            assert!(script.resize(window, (240.0, 160.0), 2.0));
+        } else {
+            assert!(script.frame(window));
+        }
+        let dropped_at = script.host().now();
+        let serial = script.handler().presenter().serial();
+        script.handler().presenter().report_drop(serial);
+        assert!(script.wake_pending());
+        assert!(script.frame(window));
+        assert_eq!(script.host().now(), dropped_at + tick);
+        assert_eq!(script.handler().stats().cause.kind, "retry");
+        assert_eq!(script.handler().presenter().serial(), serial + 1);
+        assert!(!script.frame(window));
+        assert!(script.next_timer_delay().is_none());
+    }
+}
+
+#[test]
 fn a_drop_during_submit_retries_once_then_parks_on_unavailable() {
     let mut script = script();
     let window = script.windows()[0];
@@ -42,7 +67,9 @@ fn a_coalesced_app_change_keeps_its_missing_drawable_retry() {
     assert!(!script.wake_pending());
     assert_eq!(script.handler().app().wakes, 1);
     script.handler_mut().app_mut().wake_result = false;
+    let woke_at = script.host().now();
     assert!(script.frame(window));
+    assert_eq!(script.host().now(), woke_at, "fresh work stays immediate");
     assert_eq!(
         script.handler().last_presentation(),
         Some(Presentation::Unavailable)

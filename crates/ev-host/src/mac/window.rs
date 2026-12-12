@@ -501,6 +501,17 @@ impl Window for MacWindow {
         self.shared.programmatic.set(false);
     }
 
+    fn request_clock_frame(&mut self) {
+        // share the deferred frame and its hidden-view fallback with input.
+        self.shared.request_frame(|| {
+            self.shared.is_visible()
+                && try_appkit("clock display availability", || {
+                    self.view.display_link_can_tick()
+                })
+                .unwrap_or(false)
+        });
+    }
+
     fn request_frame(&mut self) {
         let wait = self.shared.clock.wheel_demand_waits();
         self.shared.request_frame(|| {

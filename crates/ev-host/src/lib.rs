@@ -148,6 +148,12 @@ pub trait Window {
     /// resize, a request at a held size resumes the clock instead of
     /// delivering an immediate frame.
     fn request_frame(&mut self);
+    /// Asks for one [`Event::Frame`] on the next display tick, even if
+    /// the clock is idle. An existing request keeps its timing. Hosts
+    /// without a usable clock fall back to [`Self::request_frame`].
+    fn request_clock_frame(&mut self) {
+        self.request_frame();
+    }
     /// Sets the display's vertical sync: on (the default) a frame waits for
     /// the next refresh, off (`displaySyncEnabled = false` on macOS) it
     /// goes to the screen as soon as it is ready. Off trades tearing for

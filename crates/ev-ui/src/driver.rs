@@ -30,7 +30,8 @@
 //!   frame, then wait for fresh demand. Visibility and size changes
 //!   renew the retry allowance;
 //! - the display explicitly dropped the latest visible submission. its
-//!   callback wakes one retry, even if later frames reused the same pixels.
+//!   callback wakes one retry on a fresh display tick, even if later
+//!   frames reused the same pixels. fresh work keeps its normal timing.
 //!   the retry cannot start another retry.
 //! - a layout change moved a different node under a stationary pointer
 //!   (that frame already shows the new hover; a focus or press change
@@ -809,7 +810,12 @@ impl<A: App, P: Presenter> Driver<A, P> {
     fn request_frame(&mut self, host: &mut dyn Host, cause: Cause) {
         self.cause.get_or_insert(cause);
         if let Some(w) = self.window.and_then(|id| host.window(id)) {
-            w.request_frame();
+            if self.pending == Some(PendingSubmission::DropRetry) {
+                // the display can drop an immediate retry in the same refresh.
+                w.request_clock_frame();
+            } else {
+                w.request_frame();
+            }
         }
     }
 

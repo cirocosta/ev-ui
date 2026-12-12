@@ -118,6 +118,29 @@ fn frame_arrives_only_on_request_and_advances_the_clock() {
 }
 
 #[test]
+fn a_clock_request_coalesces_and_falls_back_for_a_hidden_window() {
+    let mut script = Script::new(Rec::default());
+    let id = first(&script);
+    // leave the immediate frame from open_window alone.
+    script.host_mut().window(id).unwrap().request_clock_frame();
+    assert!(script.frame(id));
+    assert_eq!(script.host().now(), at(0));
+
+    let window = script.host_mut().window(id).unwrap();
+    window.request_clock_frame();
+    window.request_clock_frame();
+    assert!(script.frame(id));
+    assert_eq!(script.host().now(), at(DEFAULT_INTERVAL));
+    assert!(!script.frame(id));
+
+    script.send(id, Event::Visibility(false));
+    script.host_mut().window(id).unwrap().request_clock_frame();
+    assert!(script.frame(id));
+    assert_eq!(script.host().now(), at(DEFAULT_INTERVAL));
+    assert!(!script.frame(id));
+}
+
+#[test]
 fn frame_times_follow_the_virtual_clock() {
     let mut script = Script::new(Rec::default());
     let id = first(&script);

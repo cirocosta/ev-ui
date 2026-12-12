@@ -5,7 +5,9 @@
 //! - With no request the display link is paused and nothing runs. The
 //!   callback that delivers a frame pauses the link when the handler did
 //!   not ask for another, so there is no extra tick.
-//! - A request while the link is paused delivers an `Immediate` frame as
+//! - An explicit clock request resumes a paused link for one tick if
+//!   the view can receive it. Otherwise it follows ordinary scheduling.
+//! - An ordinary request on a paused link delivers an `Immediate` frame as
 //!   soon as the running callback and the events queued behind it are done,
 //!   and resumes the link if the handler asks again. When a wheel burst
 //!   falls behind, its continuing requests use the display link so an
