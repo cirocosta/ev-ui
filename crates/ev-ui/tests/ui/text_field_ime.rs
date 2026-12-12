@@ -645,6 +645,134 @@ fn edit_on_key(f: &mut Field, mut edit: impl FnMut(&mut ev_ui::TextFieldState) -
     f.rig.send(common::events::key_down(Key::F(2)));
 }
 
+fn marked_history() -> Field {
+    let mut f = field("", 0, 0);
+    f.type_text("abc");
+    f.send(compose("鍵", (1, 1), Some((1, 2))));
+    assert_eq!(f.text(), "a鍵c");
+    assert_eq!(host_mark(&f), Some((1, 2)));
+    f
+}
+
+fn check_interrupted_history(mut f: Field) {
+    let marked = f.text();
+    let mut inserted = marked.clone();
+    inserted.insert(f.selection().1, '!');
+    f.rig.send(commit_replacing("X", host_mark(&f).unwrap()));
+    f.rig.settle();
+    assert_eq!(f.text(), "aX!c");
+    assert_eq!(host_mark(&f), None);
+    for expected in [inserted.as_str(), &marked, "abc", ""] {
+        f.shortcut('z', META);
+        assert_eq!(f.text(), expected);
+    }
+    for expected in ["abc", &marked, &inserted, "aX!c"] {
+        f.shortcut('z', META | SHIFT);
+        assert_eq!(f.text(), expected);
+    }
+    assert_eq!(f.state.borrow().undo_steps(), 4);
+}
+
+#[test]
+fn a_paste_before_a_named_commit_keeps_the_mark_in_history() {
+    let mut f = marked_history();
+    f.rig.script.host_mut().clipboard = Some("!".into());
+    f.rig.send(common::events::key_char('v', META));
+    check_interrupted_history(f);
+}
+
+#[test]
+fn a_hook_insert_before_a_named_commit_keeps_the_mark_in_history() {
+    let mut f = marked_history();
+    let mut first = true;
+    edit_on_key(&mut f, move |state| {
+        if std::mem::take(&mut first) {
+            state.insert("!");
+            return true;
+        }
+        false
+    });
+    check_interrupted_history(f);
+}
+
+#[test]
+fn an_interrupted_mark_keeps_its_utf8_bytes_with_either_host_unit() {
+    for masked in [false, true] {
+        let mut f = field("", 0, 0);
+        f.state.borrow_mut().set_secret(masked);
+        f.type_text("abc");
+        f.send(compose("e\u{301}\u{1f511}", (4, 4), Some((1, 2))));
+        assert_eq!(host_mark(&f), Some((1, if masked { 3 } else { 5 })));
+        assert_eq!(f.text(), "ae\u{301}\u{1f511}c");
+        f.rig.script.host_mut().clipboard = Some("!".into());
+        f.rig.send(common::events::key_char('v', META));
+        check_interrupted_history(f);
+    }
+}
+
+#[test]
+fn commands_interrupting_a_mark_keep_both_undo_steps() {
+    use common::events::{key_char, key_down, key_down_with};
+
+    for (event, after) in [
+        (key_down(Key::Backspace), "ac"),
+        (key_down(Key::Delete), "a鍵"),
+        (key_char('k', CTRL), "a鍵"),
+        (key_down_with(Key::Enter, SHIFT), "a鍵\nc"),
+    ] {
+        let mut f = marked_history();
+        let ends = composition_ends(&f);
+        f.send(event);
+        assert_eq!(f.text(), after);
+        assert_eq!(host_mark(&f), None);
+        assert_eq!(composition_ends(&f), ends + 1);
+        for expected in ["a鍵c", "abc"] {
+            f.shortcut('z', META);
+            assert_eq!(f.text(), expected);
+        }
+        for expected in ["a鍵c", after] {
+            f.shortcut('z', META | SHIFT);
+            assert_eq!(f.text(), expected);
+        }
+    }
+}
+
+#[test]
+fn undoing_a_cut_inside_a_mark_restores_the_inner_selection() {
+    let mut f = field("abc", 1, 2);
+    f.send(compose("鍵盤", (0, 1), Some((1, 2))));
+    f.shortcut('x', META);
+    assert_eq!(f.text(), "a盤c");
+    f.shortcut('z', META);
+    assert_eq!(f.text(), "a鍵盤c");
+    assert_eq!(f.selection(), (1, 4));
+    f.shortcut('z', META);
+    assert_eq!(f.text(), "abc");
+    assert_eq!(f.selection(), (1, 2));
+}
+
+#[test]
+fn an_empty_or_refused_paste_preserves_the_live_mark() {
+    let mut f = field("", 0, 0);
+    *f.state.borrow_mut() = ev_ui::TextFieldState::bounded(5);
+    f.set("abc", 1, 2);
+    f.send(compose("鍵", (1, 1), Some((1, 2))));
+    let ends = composition_ends(&f);
+    for text in ["", "!"] {
+        f.rig.script.host_mut().clipboard = Some(text.into());
+        f.shortcut('v', META);
+        assert_eq!(f.text(), "a鍵c");
+        assert_eq!(f.state.borrow().undo_steps(), 0);
+        assert_eq!(host_mark(&f), Some((1, 2)));
+        assert_eq!(composition_ends(&f), ends);
+    }
+    assert!(f.state.borrow_mut().take_limit_hit());
+    f.send(commit_replacing("X", (1, 2)));
+    assert_eq!(f.text(), "aXc");
+    f.shortcut('z', META);
+    assert_eq!(f.text(), "abc");
+}
+
 #[test]
 fn a_key_hook_cannot_transfer_a_queued_commit_to_a_parked_mark() {
     for handled in [true, false] {

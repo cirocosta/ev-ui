@@ -971,9 +971,9 @@ impl Ui<'_> {
                     if (fresh || k.key == ev_host::Key::Escape)
                         && let Some(cmd) = keys::resolve(k, rules)
                     {
-                        ended_composition |= matches!(cmd, keys::Cmd::Undo | keys::Cmd::Redo)
-                            && state.composition.is_some();
+                        let had_mark = state.composition.is_some();
                         state.run(cmd, &cx, &mut out);
+                        ended_composition |= had_mark && state.composition.is_none();
                         // replay may supply text from a local copy or cut
                         // even when the host had an image on arrival.
                         if cmd == keys::Cmd::Paste && cx.clipboard.is_none() {
