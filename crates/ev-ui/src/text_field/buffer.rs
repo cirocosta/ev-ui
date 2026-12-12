@@ -27,6 +27,30 @@ pub(crate) struct Buffer {
     pub head: usize,
     /// The marked text of an input method, inside `text`.
     pub comp: Option<Range<usize>>,
+    /// named replacements still to come, in reverse event order. only
+    /// offsets survive decoding, including for a masked field.
+    pub(super) replacements: Vec<(usize, Range<usize>)>,
+    /// bytes at each end untouched since the last layout
+    pub(super) unchanged: Option<Unchanged>,
+    /// first visible byte and its screen offset at the start of a batch.
+    /// an edit above it moves the byte along with the text.
+    pub(super) visible: Option<(usize, f32)>,
+}
+
+/// Common ends compose across a batch without keeping an edit history.
+/// The prefix is measured from the start and the suffix from the end,
+/// so neither needs rebasing when the edit changes the buffer length.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Unchanged {
+    pub prefix: usize,
+    pub suffix: usize,
+}
+
+impl Unchanged {
+    pub fn exclude(&mut self, range: &Range<usize>, len: usize) {
+        self.prefix = self.prefix.min(range.start);
+        self.suffix = self.suffix.min(len - range.end);
+    }
 }
 
 /// What a word move or a word delete walks over.
@@ -149,6 +173,37 @@ impl Buffer {
     /// Replaces `range` with `with` and moves nothing else: the caller
     /// sets the selection.
     pub fn splice(&mut self, range: Range<usize>, with: &str) {
+        // an insertion at the first visible byte belongs on that row.
+        // a full replacement has no old viewport to preserve.
+        if range.start == 0 && range.end == self.len() {
+            self.visible = None;
+        } else if let Some((at, _)) = &mut self.visible
+            && range.start < *at
+        {
+            *at = if range.end <= *at {
+                *at - range.len() + with.len()
+            } else {
+                range.start
+            };
+        }
+        // keep insertions at either edge outside the named bytes. an edit
+        // inside them makes the original range ambiguous, so drop it.
+        self.replacements.retain_mut(|(_, named)| {
+            if range.end <= named.start {
+                named.start = named.start - range.len() + with.len();
+                named.end = named.end - range.len() + with.len();
+                true
+            } else {
+                range.start >= named.end
+            }
+        });
+        let len = self.len();
+        self.unchanged
+            .get_or_insert(Unchanged {
+                prefix: len,
+                suffix: len,
+            })
+            .exclude(&range, len);
         self.text.replace_range(range, with);
     }
 

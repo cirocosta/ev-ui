@@ -167,6 +167,25 @@ fn rows_prepare_with_the_row_shown_above_them() {
 }
 
 #[test]
+fn reversing_a_fold_before_layout_reuses_the_retained_neighbor_measurement() {
+    let list = Above::new(&[0, 1, 2, 2, 1, 0, 1]);
+    let (rig, pool, mut surface) = setup(&list);
+    surface.set_folded(2, true);
+    settle(&mut surface, &pool);
+    let prepared = rig.prepare.prepared();
+    surface.set_folded(2, false);
+    surface.set_folded(2, true);
+    for _ in 0..3 {
+        let layout = surface.layout(VIEW, Scale(2.0), Duration::ZERO);
+        assert_eq!(surface.shown_above(4), Some(1));
+        assert_eq!(last(&rig, 5), rev(&list, 4, Some(1)));
+        assert_eq!(pool.queued(), 0);
+        assert!(!layout.needs_frame, "the retained neighbor already matches");
+    }
+    assert_eq!(rig.prepare.prepared(), prepared);
+}
+
+#[test]
 fn a_fold_that_toggles_prepares_the_row_after_it_in_the_same_frame() {
     let list = Above::new(&[0, 1, 2, 2, 1, 0, 1]);
     let (rig, pool, mut surface) = setup(&list);

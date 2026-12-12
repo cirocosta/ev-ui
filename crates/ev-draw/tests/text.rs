@@ -469,3 +469,96 @@ fn rewrapping_equals_shaping_fresh() {
         }
     }
 }
+
+#[test]
+fn stepped_wrap_preserves_floating_point_order_and_empty_paragraphs() {
+    use ev_draw::text::WrapCursor;
+    use std::sync::Arc;
+
+    let text = format!(
+        "\n\nab {}   界a-b  \n\n{}\n",
+        "a".repeat(133),
+        " ".repeat(512)
+    );
+    let runs = [
+        run(21, 13.3, 16.5),
+        run(33, 8.4, 15.9),
+        run(text.len() - 54, 11.1, 13.75),
+    ];
+    let s = Arc::new(shape(&FixedShaper, &text, &runs));
+    for width in [None, Some(0.0), Some(36.0), Some(488.2), Some(2400.0)] {
+        let expected = wrap(&s, width);
+        for visits in [1, 2, 7, 132, 133, 134, usize::MAX] {
+            let mut cursor = WrapCursor::new(s.clone(), width);
+            assert!(cursor.advance(0).is_none());
+            let lines = (0..text.len() * 5)
+                .find_map(|_| cursor.advance(visits))
+                .expect("every positive budget makes progress");
+            assert_eq!(lines.size, expected.size);
+            assert_eq!(lines.lines, expected.lines);
+            assert!(cursor.advance(visits).is_none());
+        }
+    }
+}
+
+#[test]
+fn retaining_a_wrap_preserves_its_caret_positions_when_a_line_disappears() {
+    use ev_draw::text::{IndexedLines, IndexedWrapCursor};
+    use std::sync::Arc;
+
+    let text = format!("{}{}", "a".repeat(60), " ".repeat(131_072));
+    let s = Arc::new(shaped(&text));
+    let narrow = Some(300.0);
+    let wide = Some(400.0);
+    let mut layout = IndexedLines::new(&s, narrow);
+    let old = layout.clone();
+    assert!(Arc::ptr_eq(layout.shared(), old.shared()));
+    layout.wrap(&s, wide);
+    assert_eq!(old.lines.len(), 2);
+    assert_eq!(layout.lines.len(), 1);
+    let mut cursor = IndexedWrapCursor::new(Arc::clone(&s), wide);
+    let stepped = (0..10).find_map(|_| cursor.advance(65_536)).unwrap();
+    for (width, indexed) in [(narrow, old), (wide, layout), (wide, stepped)] {
+        let plain = wrap(&s, width);
+        let expected = plain.caret(&s, s.len(), Affinity::Downstream);
+        assert_eq!(indexed.caret(&s, s.len(), Affinity::Downstream), expected);
+        let at = Point::new(expected.x - 6.0, expected.y);
+        assert_eq!(indexed.index_at(&s, at), plain.index_at(&s, at));
+        let last = plain.lines.len() - 1;
+        let range = s.len() - 10..s.len();
+        assert_eq!(
+            indexed.line_selection(&s, last, range.clone()),
+            plain.lines[last].selection(&s, range)
+        );
+    }
+}
+
+#[test]
+fn stepped_wrap_charges_for_long_lines_and_empty_paragraphs() {
+    use ev_draw::text::WrapCursor;
+    use std::sync::Arc;
+
+    let s = Arc::new(shaped(&format!("{}\n\n", " ".repeat(128))));
+    let mut cursor = WrapCursor::new(s, Some(1.0));
+    assert!(cursor.advance(128).is_none(), "break scan");
+    assert!(cursor.advance(128).is_none(), "line metrics");
+    assert!(cursor.advance(1).is_none(), "first empty paragraph");
+    assert_eq!(cursor.advance(1).unwrap().lines.len(), 3);
+}
+
+#[test]
+fn stepped_wrap_caps_the_last_growth_at_the_remaining_lines() {
+    use ev_draw::text::WrapCursor;
+    use std::sync::Arc;
+
+    // enough lines to outgrow the allocation hint. trailing empty
+    // paragraphs also need one line each without any glyphs.
+    for suffix in ["", "\n\n"] {
+        let text = format!("{}{suffix}", "a".repeat(100_000));
+        let s = Arc::new(shaped(&text));
+        let mut cursor = WrapCursor::new(s, Some(1.0));
+        let lines = cursor.advance(usize::MAX).unwrap();
+        assert_eq!(lines.lines.len(), 100_000 + suffix.len());
+        assert_eq!(lines.lines.capacity(), lines.lines.len());
+    }
+}

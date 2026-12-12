@@ -596,6 +596,118 @@ fn removing_a_pending_target_cancels_the_wait() {
 }
 
 #[test]
+fn a_removed_staged_row_requires_a_fresh_reflow() {
+    for adopt in [false, true] {
+        let mut env = inline_env(2);
+        let view = env.view.clone();
+        let pool = env.pool.clone();
+        env.rig.app().paint = Some(Box::new(move |cx| {
+            let mut view = view.borrow_mut();
+            let rect = view.visible_rect(cx).unwrap();
+            view.stage_reflow(cx, rect);
+            assert!(view.reflow_ready());
+
+            let rows = List(Arc::new(vec![R(1, 0)]));
+            let changes = [Change {
+                old: 1..2,
+                new: 1..1,
+            }];
+            if adopt {
+                let mut built = Surface::new(Arc::new(Lines), &pool);
+                built.fill(rows, [], rect.w);
+                view.surface_mut().adopt(&mut built, &changes);
+            } else {
+                view.surface_mut().set_rows(rows, &changes);
+            }
+            assert!(!view.reflow_ready());
+            // an edit can also land between a peer readiness check and commit.
+            view.commit_reflow();
+            assert_eq!(view.surface().shown_rows().count(), 2);
+            assert_eq!(view.layout().unwrap().visible_rows, 2);
+
+            view.stage_reflow(cx, rect);
+            assert!(view.reflow_ready());
+            view.commit_reflow();
+            assert_eq!(view.surface().shown_rows().count(), 1);
+            assert_eq!(view.layout().unwrap().visible_rows, 1);
+        }));
+        env.rig.send(Event::Visibility(true));
+        assert!(env.rig.frame());
+        assert!(!env.rig.wants_frame());
+    }
+}
+
+#[test]
+fn leaving_an_external_origin_invalidates_a_staged_reflow() {
+    for id in [100, 101] {
+        let mut env = inline_env(0);
+        let view = env.view.clone();
+        let pool = env.pool.clone();
+        env.rig.app().paint = Some(Box::new(move |cx| {
+            let mut view = view.borrow_mut();
+            let rect = view.visible_rect(cx).unwrap();
+            view.surface_mut().set_external_offset(0.0);
+            view.stage_reflow(cx, rect);
+            assert!(view.reflow_ready());
+            view.surface_mut().scroll_to_top();
+            assert!(!view.reflow_ready());
+
+            view.surface_mut().set_external_offset(0.0);
+            view.surface_mut().set_rows(
+                List(Arc::new((1..=100).map(|id| R(id, 0)).collect())),
+                &[Change {
+                    old: 0..0,
+                    new: 0..100,
+                }],
+            );
+            view.stage_reflow(cx, rect);
+            pool.run_pending(usize::MAX);
+            view.stage_reflow(cx, rect);
+            assert!(view.reflow_ready());
+
+            // both an already visible target and a missing one can leave
+            // the anchor unchanged while restoring ordinary tail-follow.
+            view.surface_mut().reveal(id);
+            assert!(!view.reflow_ready());
+            view.commit_reflow();
+            assert_eq!(view.surface().shown_rows().count(), 0);
+            view.stage_reflow(cx, rect);
+            assert!(!view.reflow_ready());
+            pool.run_pending(usize::MAX);
+            view.stage_reflow(cx, rect);
+            assert!(view.reflow_ready());
+            view.commit_reflow();
+            assert_eq!(view.surface().shown_rows().last().unwrap().id, 100);
+            assert!(view.surface().shown_rows().all(|row| row.chunk.is_some()));
+        }));
+        env.rig.send(Event::Visibility(true));
+        assert!(env.rig.frame());
+    }
+}
+
+#[test]
+fn scrolling_invalidates_a_stage_even_when_the_index_is_unchanged() {
+    let mut env = inline_env(10);
+    let view = env.view.clone();
+    env.rig.app().paint = Some(Box::new(move |cx| {
+        let mut view = view.borrow_mut();
+        let rect = view.visible_rect(cx).unwrap();
+        view.stage_reflow(cx, rect);
+        assert!(view.reflow_ready());
+        view.surface_mut().scroll_by(ROW);
+        assert!(!view.reflow_ready());
+        view.commit_reflow();
+        assert_eq!(view.layout().unwrap().scroll, 0.0);
+        view.stage_reflow(cx, rect);
+        assert!(view.reflow_ready());
+        view.commit_reflow();
+        assert_eq!(view.layout().unwrap().scroll, ROW);
+    }));
+    env.rig.send(Event::Visibility(true));
+    assert!(env.rig.frame());
+}
+
+#[test]
 fn staged_reflow_wakes_to_commit_the_new_width() {
     let mut env = inline_env(1);
     let view = env.view.clone();

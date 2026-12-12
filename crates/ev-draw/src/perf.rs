@@ -30,6 +30,7 @@ pub const CASES: &[Case] = &[
     Case::new("draw.frame.steady", 50, frame_steady).zero_alloc(),
     Case::new("draw.frame.scroll", 100, frame_scroll).zero_alloc(),
     Case::new("draw.chunk.build", 200, chunk_build),
+    Case::new("draw.chunk.rebuild", 100, chunk_rebuild).zero_alloc(),
     Case::new("draw.text.shape", 500, text_shape),
     Case::new("draw.text.wrap", 100, text_wrap).zero_alloc(),
     Case::new("draw.atlas.hit", 20, atlas_hit).zero_alloc(),
@@ -67,6 +68,8 @@ pub const CASES: &[Case] = &[
     .zero_alloc(),
     #[cfg(target_os = "macos")]
     Case::new("draw.metal.layers", 150, crate::perf_metal::layers).zero_alloc(),
+    #[cfg(target_os = "macos")]
+    Case::new("draw.metal.transients", 150, crate::perf_metal::transients).zero_alloc(),
     #[cfg(target_os = "macos")]
     Case::new("draw.metal.scroll", 250, crate::perf_metal::scroll).zero_alloc(),
     #[cfg(target_os = "macos")]
@@ -287,6 +290,40 @@ fn chunk_build(run: &mut Run) {
         arena.collect(Completed::new(serial));
     }
     run.note("glyphs", f64::from(shaped.glyphs().len() as u32));
+}
+
+// move retained labels and hit regions without shaping or wrapping again.
+fn chunk_rebuild(run: &mut Run) {
+    let text = "open";
+    let shaped = Arc::new(shape(&FixedShaper, text, &single_run(text)));
+    let mut lines = Lines::default();
+    shaped.wrap(None, &mut lines);
+    let lines = Arc::new(lines);
+    let arena = Arena::new(Arc::new(HeapBlocks::new()), 1 << 12);
+    let atlas = Atlas::default();
+    let mut builder = ChunkBuilder::new();
+    let mut build = |old, x| {
+        for row in 0..64u16 {
+            let y = f32::from(row) * 16.0;
+            builder.hit(Rect::new(x, y, 48.0, 16.0), u64::from(row));
+            builder.text(
+                Point::new(x, y),
+                &shaped,
+                &lines,
+                &FixedShaper,
+                &atlas,
+                Scale(2.0),
+            );
+        }
+        builder.finish_reusing(Size::new(64.0, 1024.0), &arena, old)
+    };
+    let mut chunk = build(None, 0.0);
+    for tick in 1..=1000u16 {
+        chunk = run.sample(|| build(Some(chunk), f32::from(tick % 16)));
+        let serial = arena.begin_frame();
+        arena.collect(Completed::new(serial));
+    }
+    run.note("labels", chunk.texts().len() as f64);
 }
 
 fn text_shape(run: &mut Run) {

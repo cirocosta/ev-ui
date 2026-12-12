@@ -88,7 +88,7 @@ use parking_lot::{Mutex, RwLock};
 use crate::instance::Instance;
 
 mod owners;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod state_lock;
 
 /// The most instances an arena addresses across all its blocks: 2^31.
@@ -439,7 +439,7 @@ struct State {
     visited: u64,
     blocks: u32,
     reclaims: ReclaimStats,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     batches_since_turn: u8,
     waiting_for_replay: bool,
     shutdown: bool,
@@ -557,14 +557,10 @@ impl Table {
         }
     }
 
-    fn get(&self, id: u16) -> &dyn Block {
+    fn get(&self, id: u16) -> Option<&dyn Block> {
         let id = usize::from(id);
-        let segment = self.segments[id / SEGMENT]
-            .get()
-            .expect("a range names an open block");
-        &**segment[id % SEGMENT]
-            .get()
-            .expect("a range names an open block")
+        let segment = self.segments.get(id / SEGMENT)?.get()?;
+        segment[id % SEGMENT].get().map(AsRef::as_ref)
     }
 
     fn set(&self, id: u16, block: Box<dyn Block>) {
@@ -597,24 +593,24 @@ struct Inner {
 
 #[derive(Default)]
 struct Shared {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     state: state_lock::StateLock,
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     state: Mutex<State>,
     #[cfg(test)]
     gate: Mutex<()>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 type StateGuard<'a> = std::sync::MutexGuard<'a, State>;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 type StateGuard<'a> = parking_lot::MutexGuard<'a, State>;
 
 impl Shared {
     fn finish_batch(&self, st: StateGuard<'_>) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.state.finish_batch(st);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         parking_lot::MutexGuard::unlock_fair(st);
     }
 }
@@ -712,6 +708,11 @@ impl Arena {
         self.inner.capacity
     }
 
+    // published blocks stay open. submission separately checks range ownership.
+    pub(crate) fn has_block(&self, id: u16) -> bool {
+        self.inner.table.get(id).is_some()
+    }
+
     // an independent queue cannot attest that earlier submissions finished.
     // serialize construction across arena clones, never the frame path.
     pub(crate) fn claim_renderer(
@@ -782,7 +783,11 @@ impl Arena {
             start: range.start,
             len: range.len,
         };
-        inner.table.get(range.block).write(grant, data);
+        inner
+            .table
+            .get(range.block)
+            .expect("a range names an open block")
+            .write(grant, data);
         Lease {
             arena: self.clone(),
             range,
@@ -877,6 +882,11 @@ impl Arena {
     #[cfg(test)]
     pub(crate) fn hold_reclaimer(&self) -> MutexGuard<'_, ()> {
         self.inner.shared.gate.lock()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_state(&self) -> impl Drop + '_ {
+        self.inner.shared.state.lock()
     }
 
     /// tests and benchmark setup only. do not advance the renderer watermark.

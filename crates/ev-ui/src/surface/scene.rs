@@ -101,8 +101,8 @@ impl SelectionScene {
             })
     }
 
-    // Compare the ordered visible run, not just whether its endpoints still
-    // exist. Unfolding between two shown rows changes what a copy would read.
+    // copy visits every unfolded row, including zero-height estimates.
+    // reject the proof at the first unseen row between two shown rows.
     // A change strictly after the last shown row need not change this run.
     fn current_rows<L: RowList, P: Prepare<Row = L::Row>>(
         surface: &Surface<L, P>,

@@ -42,6 +42,7 @@ impl Frames {
             build(&mut Ui {
                 core,
                 shaper: &FixedShaper,
+                draft_pool: None,
             });
             core.finish_build();
             let mut fresh = Laid::default();
@@ -111,7 +112,10 @@ impl Frames {
             }
         }
         for (s, t) in a.scrolls.iter().zip(&b.scrolls) {
-            assert_eq!((s.offset, s.content), (t.offset, t.content));
+            assert_eq!(
+                (s.logical, s.offset, s.max, s.content),
+                (t.logical, t.offset, t.max, t.content)
+            );
         }
         kept
     }
@@ -119,6 +123,32 @@ impl Frames {
 
 const LIST: Id = Id::new("list");
 const ROW: Id = Id::new("row");
+
+#[test]
+fn fractional_scroll_reuses_placement_until_the_hit_boundary_moves() {
+    let mut frames = Frames::new();
+    for (step, offset) in [0.0, 0.2, 0.3, 0.4].into_iter().enumerate() {
+        let kept = frames.frame(2.0, step == 0, |ui| {
+            ui.set_scroll_offset(LIST, offset);
+            ui.scroll(LIST, &Style::column().grow(), |ui| {
+                let row = Style::row()
+                    .size(Sizing::GROW, Sizing::Fixed(50.0))
+                    .fill(Paint::indexed(1));
+                for i in 0..2 {
+                    ui.clickable(ROW.with(i), Role::ListItem, "row", &row, |_, _| {});
+                }
+            });
+        });
+        assert_eq!(kept, step != 0);
+        let table = &frames.retained.prev;
+        assert_eq!(table.position_calls.is_empty(), step == 1 || step == 3);
+        let hit = table.hit(Point::new(10.0, 49.9)).unwrap();
+        assert_eq!(
+            table.id(hit),
+            Id::within(LIST, ROW.with(u64::from(step >= 2)))
+        );
+    }
+}
 
 #[test]
 fn scroll_keeps_measurements_and_hashes_through_clips_and_floats() {
@@ -275,6 +305,7 @@ fn logical_pages_only_reuse_when_declared_offsets_match() {
         let mut ui = Ui {
             core: &mut core,
             shaper: &FixedShaper,
+            draft_pool: None,
         };
         page.set_offset(logical);
         ui.logical_flow(Id::new("page"), &mut page, &Style::column().grow(), |_| {});
