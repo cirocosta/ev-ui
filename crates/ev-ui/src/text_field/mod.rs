@@ -850,7 +850,7 @@ impl Ui<'_> {
             .core
             .text_snapshot
             .filter(|(owner, _)| *owner == full)
-            .map(|(_, generation)| generation);
+            .map(|(_, snapshot)| snapshot.generation);
         state.bind_replacements(&events, full, focused, generation);
         let rules = keys::Rules {
             submit: style.submit,
@@ -954,6 +954,12 @@ impl Ui<'_> {
             }
         }
         self.core.events = events;
+        if focused && !state.mark_fits_window() {
+            // keep the user's text as one undo step. the host cannot
+            // continue a mark it cannot describe in the next window.
+            state.end_composition(now);
+            ended_composition = true;
+        }
         if !focused
             && (replay_before_blur || self.core.inter.pending_focus.map(|(id, _)| id) != Some(full))
             && state.composition.is_some()
@@ -1067,8 +1073,8 @@ impl Ui<'_> {
                 };
                 match state.publish(at, generation) {
                     ime::Publish::Keep => self.core.text_input_keep = Some(full),
-                    ime::Publish::New(input, generation) => {
-                        self.core.text_input = Some((full, input, Some(generation)));
+                    ime::Publish::New(input, snapshot) => {
+                        self.core.text_input = Some((full, input, Some(snapshot)));
                     }
                 }
             }

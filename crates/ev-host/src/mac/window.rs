@@ -518,6 +518,10 @@ impl Window for MacWindow {
         super::input::update(&self.view, &self.shared, input);
     }
 
+    fn set_text_input_with_mark(&mut self, input: TextInput, mark: Option<(usize, usize)>) {
+        input::update_field(&self.view, &self.shared, input, mark);
+    }
+
     fn end_composition(&mut self) {
         super::input::end_composition(&self.view, &self.shared);
     }

@@ -44,10 +44,35 @@ use crate::{Event, Key, KeyEvent, KeyState, Modifiers, TextEvent, TextInput, Tim
 /// Composition in progress: the marked text and where it sits.
 pub(super) struct Marked {
     text: String,
-    /// UTF-16 offset of the marked text in `TextInput::text`.
-    start: usize,
-    /// Selected range inside the marked text.
+    /// both ranges count UTF-16 units in the current input window.
+    /// for masked fields the displayed length can differ from `text`.
+    range: (usize, usize),
     selection: (usize, usize),
+}
+
+impl Marked {
+    fn sync(&mut self, input: &TextInput, mark: (usize, usize)) {
+        let len = utf16_len(&input.text);
+        self.range = normalize_selection(mark, len);
+        self.selection = normalize_selection(input.selection, len);
+    }
+}
+
+/// replace provisional coordinates before `AppKit` can query the new window.
+pub(super) fn update_field(
+    view: &EvView,
+    shared: &WindowShared,
+    input: TextInput,
+    mark: Option<(usize, usize)>,
+) {
+    if let Some(range) = mark {
+        if let Some(marked) = shared.marked.borrow_mut().as_mut() {
+            marked.sync(&input, range);
+        }
+    } else {
+        end_composition(view, shared);
+    }
+    update(view, shared, Some(input));
 }
 
 /// Turns the input method on or off and keeps it in step with the caret.
@@ -445,7 +470,7 @@ pub(super) fn set_marked_text(
     let start = match (replaced, shared.marked.borrow().as_ref()) {
         // the method names where the marked text goes.
         (Some((from, _)), _) => from,
-        (None, Some(marked)) => marked.start,
+        (None, Some(marked)) => marked.range.0,
         (None, None) => shared.input.borrow().as_ref().map_or(0, |input| {
             normalize_selection(input.selection, utf16_len(&input.text)).0
         }),
@@ -458,8 +483,11 @@ pub(super) fn set_marked_text(
     let selection = (from, from.saturating_add(selected.length).min(len));
     *shared.marked.borrow_mut() = Some(Marked {
         text: text.clone(),
-        start,
-        selection,
+        range: (start, start.saturating_add(len)),
+        selection: (
+            start.saturating_add(selection.0),
+            start.saturating_add(selection.1),
+        ),
     });
     post_text(
         shared,
@@ -485,7 +513,7 @@ pub(super) fn unmark_text(shared: &WindowShared) {
 /// `markedRange`, in `TextInput::text` offsets.
 pub(super) fn marked_range(shared: &WindowShared) -> NSRange {
     match shared.marked.borrow().as_ref() {
-        Some(marked) => NSRange::new(marked.start, utf16_len(&marked.text)),
+        Some(marked) => NSRange::new(marked.range.0, marked.range.1 - marked.range.0),
         None => not_found(),
     }
 }
@@ -502,7 +530,7 @@ fn normalize_selection(selection: (usize, usize), len: usize) -> (usize, usize) 
 pub(super) fn selected_range(shared: &WindowShared) -> NSRange {
     if let Some(marked) = shared.marked.borrow().as_ref() {
         let (from, to) = marked.selection;
-        return NSRange::new(marked.start + from, to.saturating_sub(from));
+        return NSRange::new(from, to.saturating_sub(from));
     }
     match shared.input.borrow().as_ref() {
         Some(input) => {
@@ -621,5 +649,26 @@ mod tests {
         assert_eq!(utf16_slice(text, 1, 3), "\u{1f600}");
         assert_eq!(utf16_slice(text, 3, 99), "b");
         assert_eq!(utf16_slice(text, 9, 2), "");
+    }
+
+    #[test]
+    fn a_retained_mark_uses_the_accepted_window_and_units() {
+        let mut marked = Marked {
+            text: "e\u{301}".into(),
+            range: (2, 4),
+            selection: (3, 3),
+        };
+        let input = TextInput {
+            text: "•••••".into(),
+            selection: (4, 4),
+            ..TextInput::default()
+        };
+        marked.sync(&input, (3, 4));
+        assert_eq!(marked.range, (3, 4));
+        assert_eq!(marked.selection, (4, 4));
+        assert_eq!(
+            marked.text, "e\u{301}",
+            "unmark still commits the original text"
+        );
     }
 }

@@ -35,6 +35,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::edit::{Edit, Kind};
 use super::{Cx, Id, Published, TextFieldState};
+use crate::core::TextSnapshot;
 use crate::input::UiEvent;
 
 /// Texts up to this size are described whole.
@@ -55,7 +56,7 @@ pub(super) struct Origin {
 pub(super) enum Publish {
     /// What it was told before still holds.
     Keep,
-    New(TextInput, u64),
+    New(TextInput, TextSnapshot),
 }
 
 /// The byte offset of UTF-16 offset `at` in `text`, rounded down to a
@@ -95,8 +96,13 @@ pub(super) fn named_range(event: &TextEvent) -> Option<(usize, usize)> {
 /// a named mark owns the following implicit updates and commit or cancel.
 /// check the entire queue before any field sees it. focus can change
 /// between callbacks, and the new owner may be built before the old one.
-pub(crate) fn reject_stale_ranges(events: &[UiEvent], owner: Id, focus: Option<Id>) -> bool {
-    let mut start = None;
+pub(crate) fn reject_stale_ranges(
+    events: &[UiEvent],
+    owner: Id,
+    focus: Option<Id>,
+    marked: bool,
+) -> bool {
+    let mut start = marked.then_some(0);
     let mut rejecting = false;
     let mut rejected = false;
     for (i, event) in events.iter().enumerate() {
@@ -367,7 +373,7 @@ impl TextFieldState {
             return;
         };
         let inserted = self.buf.text[range.clone()].to_owned();
-        let caret = range.end;
+        let caret = self.buf.snap(range.end);
         self.buf.anchor = caret;
         self.buf.head = caret;
         self.history.push(Edit {
@@ -387,11 +393,19 @@ impl TextFieldState {
         self.finalize(now);
     }
 
+    pub(super) fn mark_fits_window(&self) -> bool {
+        self.buf.comp.as_ref().is_none_or(|mark| {
+            mark.len() <= WHOLE
+                && self.buf.is_boundary(mark.start)
+                && self.buf.is_boundary(mark.end)
+        })
+    }
+
     /// What the host should know after this frame. `rect` is the caret in
     /// window coordinates.
     pub(super) fn publish(&mut self, rect: Rect, generation: Option<u64>) -> Publish {
         let len = self.buf.len();
-        let (base, end) = if len <= WHOLE {
+        let (mut base, mut end) = if len <= WHOLE {
             (0, len)
         } else {
             let head = self.buf.head;
@@ -400,6 +414,17 @@ impl TextFieldState {
                 floor(&self.buf.text, (head + AROUND).min(len)),
             )
         };
+        // a long preedit can extend beyond the normal half-window.
+        // slide enough to include the entire accepted mark.
+        if let Some(mark) = &self.buf.comp {
+            if mark.start < base {
+                base = mark.start;
+                end = floor(&self.buf.text, base + WHOLE);
+            } else if mark.end > end {
+                end = mark.end;
+                base = floor(&self.buf.text, end.saturating_sub(WHOLE));
+            }
+        }
         // a window of a masked field starts and ends between clusters, so
         // that its bullets count whole ones
         let (base, end) = if self.secret {
@@ -424,24 +449,25 @@ impl TextFieldState {
         }
         now.generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
         let text = &self.buf.text[base..end];
-        // the rectangle of the start of the selection
-        let (shown, selection) = if self.secret {
-            (
-                // one bullet per cluster, never the text
-                std::iter::repeat_n(super::view::BULLET, text.graphemes(true).count()).collect(),
-                (
-                    byte_to_bullet(text, now.anchor - base),
-                    byte_to_bullet(text, now.head - base),
-                ),
-            )
+        let shown = if self.secret {
+            std::iter::repeat_n(super::view::BULLET, text.graphemes(true).count()).collect()
         } else {
-            (
-                text.to_owned(),
-                (
-                    byte_to_utf16(text, now.anchor - base),
-                    byte_to_utf16(text, now.head - base),
-                ),
-            )
+            text.to_owned()
+        };
+        let offset = |at| {
+            if self.secret {
+                byte_to_bullet(text, at - base)
+            } else {
+                byte_to_utf16(text, at - base)
+            }
+        };
+        let snapshot = TextSnapshot {
+            generation: now.generation,
+            mark: self
+                .buf
+                .comp
+                .as_ref()
+                .map(|r| (offset(r.start), offset(r.end))),
         };
         let input = TextInput {
             rect: ev_host::Rect {
@@ -451,11 +477,10 @@ impl TextFieldState {
                 height: rect.h,
             },
             text: shown,
-            selection,
+            selection: (offset(now.anchor), offset(now.head)),
         };
-        let generation = now.generation;
         self.published = Some(now);
-        Publish::New(input, generation)
+        Publish::New(input, snapshot)
     }
 }
 

@@ -24,6 +24,13 @@ use crate::theme::Theme;
 /// The id of the implicit root node.
 const ROOT_NODE: Id = Id::new("ev-ui.root");
 
+/// the identity and accepted mark of a field's published text window.
+#[derive(Clone, Copy)]
+pub(crate) struct TextSnapshot {
+    pub generation: u64,
+    pub mark: Option<(usize, usize)>,
+}
+
 /// What `Core::open` needs to know about a node.
 pub(crate) struct Spec<'a> {
     pub id: Id,
@@ -130,10 +137,10 @@ pub(crate) struct Core {
     /// hovered node's style gives.
     pub cursor: Option<Cursor>,
     /// the description published this frame and, for a field, its generation.
-    pub text_input: Option<(Id, TextInput, Option<u64>)>,
+    pub text_input: Option<(Id, TextInput, Option<TextSnapshot>)>,
     /// the field description that owns all ranges queued since the last
     /// frame. the driver drains the queue before accepting more input.
-    pub text_snapshot: Option<(Id, u64)>,
+    pub text_snapshot: Option<(Id, TextSnapshot)>,
     /// A screen reader snapshot the application published this frame, to
     /// replace the host's (`Some(None)` clears it); `None` leaves it.
     #[allow(
@@ -245,9 +252,14 @@ impl Core {
         self.cursor = None;
         self.text_input = None;
         self.text_input_keep = None;
-        self.text_input_end = self.text_snapshot.and_then(|(owner, _)| {
-            crate::text_field::reject_stale_ranges(&self.events, owner, self.inter.focus)
-                .then_some(owner)
+        self.text_input_end = self.text_snapshot.and_then(|(owner, snapshot)| {
+            crate::text_field::reject_stale_ranges(
+                &self.events,
+                owner,
+                self.inter.focus,
+                snapshot.mark.is_some(),
+            )
+            .then_some(owner)
         });
         self.secret_focus = false;
         self.clipboard.order = None;

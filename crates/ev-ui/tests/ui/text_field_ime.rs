@@ -481,3 +481,66 @@ fn an_adjacent_edit_must_not_split_a_new_cluster() {
     assert_eq!(f.text(), "a\u{301}b");
     assert_eq!(composition_ends(&f), before + 1);
 }
+
+fn host_mark(f: &Field) -> Option<(usize, usize)> {
+    f.rig.script.window(f.rig.window).unwrap().marked_range()
+}
+
+#[test]
+fn a_rebased_mark_is_named_again_in_the_new_description() {
+    let mut f = field("abcde", 0, 0);
+    f.rig.send(common::events::text_commit("!"));
+    f.rig.send(compose("k", (1, 1), Some((2, 3))));
+    f.rig.settle();
+    assert_eq!(f.text(), "!abkde");
+    assert_eq!(host_mark(&f), Some((3, 4)));
+    let range = host_mark(&f);
+    f.send(compose("か", (1, 1), range));
+    f.type_text("か");
+    assert_eq!(f.text(), "!abかde");
+    assert_eq!(host_mark(&f), None);
+    f.shortcut('z', META);
+    assert_eq!(f.text(), "!abcde");
+}
+
+#[test]
+fn the_retained_mark_moves_with_the_published_window() {
+    let original = format!("{}XYZ", "a".repeat(5000));
+    let mut f = field(&original, original.len(), original.len());
+    f.send(compose("k", (1, 1), Some((2045, 2046))));
+    assert_eq!(host_mark(&f), Some((2047, 2048)));
+    let range = host_mark(&f);
+    f.send(compose("か", (1, 1), range));
+    f.type_text("か");
+    assert_eq!(&f.text()[4998..], "aaかYZ");
+    f.shortcut('z', META);
+    assert_eq!(f.text(), original);
+}
+
+#[test]
+fn a_mark_larger_than_the_window_is_kept_as_one_finished_edit() {
+    let mut f = field("abc", 1, 2);
+    let before = composition_ends(&f);
+    let large = "x".repeat(5000);
+    f.send(compose(&large, (5000, 5000), Some((1, 2))));
+    assert_eq!(f.state.borrow().composition(), None);
+    assert_eq!(host_mark(&f), None);
+    assert_eq!(composition_ends(&f), before + 1);
+    assert_eq!(f.text(), format!("a{large}c"));
+    f.shortcut('z', META);
+    assert_eq!(f.text(), "abc");
+}
+
+#[test]
+fn a_long_preedit_can_use_both_halves_of_the_window() {
+    for caret in [0, 3000] {
+        let mut f = field(&"a".repeat(6000), 3000, 3000);
+        let marked = "k".repeat(3000);
+        f.send(compose(&marked, (caret, caret), None));
+        let input = f.text_input().unwrap();
+        let (from, to) = host_mark(&f).unwrap();
+        assert!(input.text.len() <= 4096);
+        assert_eq!(&input.text[from..to], marked);
+        assert_eq!(input.selection, (from + caret, from + caret));
+    }
+}

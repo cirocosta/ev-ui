@@ -1490,8 +1490,8 @@ impl<A: App, P: Presenter> Driver<A, P> {
         let published = published.filter(|(id, ..)| Some(*id) == focus);
         // only the accepted publication can own the next batch. a cached
         // field can keep its generation even when its caret rectangle moves.
-        if let Some((id, _, generation)) = &published {
-            self.core.text_snapshot = generation.map(|g| (*id, g));
+        if let Some((id, _, snapshot)) = &published {
+            self.core.text_snapshot = snapshot.map(|s| (*id, s));
         } else if kept.is_none() || kept != focus || kept != self.text_owner {
             self.core.text_snapshot = None;
         }
@@ -1533,11 +1533,17 @@ impl<A: App, P: Presenter> Driver<A, P> {
         if end_composition && let Some(w) = self.window.and_then(|id| host.window(id)) {
             w.end_composition();
         }
+        // a new field publication can rebase the mark even if its
+        // displayed text, selection and rectangle all compare equal.
         if !(unchanged && self.text_input.is_some() && !handover)
-            && (wanted != self.text_input || handover)
+            && (self.core.text_snapshot.is_some() || wanted != self.text_input || handover)
         {
             if let Some(w) = self.window.and_then(|id| host.window(id)) {
-                w.set_text_input(wanted.clone());
+                if let (Some((_, snapshot)), Some(input)) = (self.core.text_snapshot, &wanted) {
+                    w.set_text_input_with_mark(input.clone(), snapshot.mark);
+                } else {
+                    w.set_text_input(wanted.clone());
+                }
             }
             self.text_input = wanted;
         }

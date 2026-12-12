@@ -244,3 +244,18 @@ fn a_named_mark_and_its_commit_cannot_follow_focus_in_the_same_batch() {
         );
     }
 }
+
+#[test]
+fn an_accepted_mark_cannot_commit_into_the_next_owner() {
+    let mut t = two();
+    t.a.borrow_mut().set_text("abc");
+    t.click_a();
+    t.send(compose("k", (1, 1), Some((0, 1))));
+    t.rig.send(key_down(Key::Tab));
+    t.rig.send(text_commit("か"));
+    t.rig.send(text_commit("!"));
+    t.rig.settle();
+    assert_eq!(Two::text(&t.a), "kbc");
+    assert_eq!(Two::text(&t.b), "!");
+    assert_eq!(t.ends(), 1);
+}

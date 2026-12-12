@@ -47,6 +47,7 @@ pub struct ScriptWindow {
     title: String,
     cursor: Cursor,
     text_input: Option<TextInput>,
+    marked_range: Option<(usize, usize)>,
     text_input_sets: u32,
     semantics: Option<Arc<crate::Semantics>>,
     semantics_sets: u32,
@@ -131,6 +132,11 @@ impl ScriptWindow {
     /// The input method description the handler set, if enabled.
     pub fn text_input(&self) -> Option<&TextInput> {
         self.text_input.as_ref()
+    }
+
+    /// the accepted marked range in UTF-16 units of the current description.
+    pub fn marked_range(&self) -> Option<(usize, usize)> {
+        self.marked_range
     }
 
     /// The screen reader snapshot the handler last set.
@@ -239,6 +245,12 @@ impl Window for ScriptWindow {
     fn set_text_input(&mut self, input: Option<TextInput>) {
         self.text_input_sets += 1;
         self.text_input = input;
+        self.marked_range = None;
+    }
+
+    fn set_text_input_with_mark(&mut self, input: TextInput, mark: Option<(usize, usize)>) {
+        self.set_text_input(Some(input));
+        self.marked_range = mark;
     }
 
     fn set_semantics(&mut self, semantics: Option<Arc<crate::Semantics>>) {
@@ -251,6 +263,7 @@ impl Window for ScriptWindow {
 
     fn end_composition(&mut self) {
         self.composition_ends += 1;
+        self.marked_range = None;
     }
 
     fn set_secure_input(&mut self, on: bool) {
@@ -480,6 +493,7 @@ impl Host for ScriptHost {
             title: options.title,
             cursor: Cursor::Arrow,
             text_input: None,
+            marked_range: None,
             text_input_sets: 0,
             semantics: None,
             semantics_sets: 0,

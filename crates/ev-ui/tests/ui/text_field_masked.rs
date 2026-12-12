@@ -439,3 +439,21 @@ fn overlapping_replacements_in_a_full_batch_only_apply_once() {
     assert_eq!(f.state.borrow().undo_steps(), 1);
     assert_eq!(f.text(), format!("{}!", "a".repeat(4095)));
 }
+
+#[test]
+fn a_mark_can_change_while_the_bullets_and_selection_stay_equal() {
+    let mut f = masked("abc");
+    let old = f.text_input().unwrap();
+    f.send(compose("e\u{301}", (2, 2), Some((2, 3))));
+    assert_eq!(f.text_input().unwrap(), old);
+    let window = f.rig.script.window(f.rig.window).unwrap();
+    assert_eq!(window.marked_range(), Some((2, 3)));
+    let range = window.marked_range();
+    f.send(compose("X", (1, 1), range));
+    f.type_text("X");
+    assert_eq!(f.text(), "abX");
+    assert_eq!(
+        f.rig.script.window(f.rig.window).unwrap().marked_range(),
+        None
+    );
+}
