@@ -1070,7 +1070,8 @@ impl Ui<'_> {
             state.work.wrapped += state.layout.refine(&mut state.scroll, max_h);
         }
         if state.layout.pending() {
-            self.core.table.cached.pending_fields += 1;
+            let field = self.core.table.len();
+            self.core.table.cached.pending_fields.push(field);
             if can_refine {
                 self.request_frame();
             }

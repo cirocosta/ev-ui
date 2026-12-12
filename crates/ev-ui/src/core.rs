@@ -571,7 +571,7 @@ impl Core {
         };
         // keep the record for interaction queries, but let the field
         // advance its wrap even when this is an enclosing range.
-        if rec.start.pending_fields != rec.end.pending_fields {
+        if rec.pending {
             return false;
         }
         let base = self.table.cache_position();
@@ -726,6 +726,7 @@ impl Core {
         self.table.cached.push(CachedRec {
             start: base,
             end: self.table.cache_position(),
+            pending: false,
             copied: true,
             from: rec.start.node,
             key: rec.key,
@@ -781,6 +782,7 @@ impl Core {
             key,
             start,
             end,
+            pending: false,
             copied: false,
             from: NONE,
         });

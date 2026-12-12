@@ -1323,7 +1323,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             false
         };
         // hover follows the new layout before anything is painted
-        let moved = core.inter.refresh(&core.table, &core.input);
+        let moved = core.inter.refresh(&mut core.table, &core.input);
         phases.layout = nanos(t);
 
         let t = Instant::now();

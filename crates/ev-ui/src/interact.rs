@@ -559,7 +559,7 @@ impl Interaction {
     /// started and carries a payload outlives its node). Returns whether
     /// pressed or focus changed, which needs a frame; hover that moved
     /// is already right for the frame being painted.
-    pub fn refresh(&mut self, table: &Table, input: &Input) -> bool {
+    pub fn refresh(&mut self, table: &mut Table, input: &Input) -> bool {
         let before = self.snapshot();
         if let Some((node, fallback)) = self.painted_return.take()
             && self.pending_focus.is_none()
@@ -596,13 +596,22 @@ impl Interaction {
         }
         // a text field that wrapped its lines for another width than the
         // layout gave it needs one more frame to wrap them again
-        let rewrap = self.overlays.iter().any(|o| {
-            o.wraps
-                && table.find(o.viewport).is_some_and(|i| {
-                    o.wrapped_to
-                        .is_none_or(|w| (w - table.size[i][0]).abs() > 0.01)
-                })
-        });
+        let mut rewrap = false;
+        for o in &self.overlays {
+            if o.wraps
+                && !o.marks
+                && let Some(i) = table.find(o.viewport)
+                && o.wrapped_to
+                    .is_none_or(|w| (w - table.size[i][0]).abs() > 0.01)
+            {
+                rewrap = true;
+                if table.cached.records.is_empty() {
+                    break;
+                }
+                table.cached.pending_fields.push(i);
+            }
+        }
+        table.cached.finish_fields();
         before.pressed != self.pressed || before.focus != self.focus || rewrap
     }
 

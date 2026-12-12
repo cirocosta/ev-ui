@@ -1177,6 +1177,38 @@ fn paging_into_unseen_paragraphs_uses_the_new_wraps() {
 }
 
 #[test]
+fn a_cached_row_waits_for_the_measured_field_width() {
+    use ev_ui::{Sizing, Style};
+
+    let mut state = TextFieldState::new();
+    state.set_text(&"x".repeat(100));
+    state.select(0, 0);
+    let row = Style::row().size(Sizing::GROW, Sizing::GROW);
+    let mut rig = Rig::new(300.0, 400.0, 1.0, move |ui| {
+        ui.cached(Id::new("outer"), 0, |ui| {
+            ui.container(Id::new("row"), &row, |ui| {
+                ui.cached(Id::new("inner"), 0, |ui| {
+                    ui.text_field(FIELD, &mut state, "", &style());
+                });
+            });
+        });
+        ui.cached(Id::new("sibling"), 0, |ui| {
+            ui.spacer(Sizing::Fixed(1.0), Sizing::Fixed(1.0));
+        });
+    });
+    let para = Id::new("p").with(0);
+    assert_eq!(rig.rect(para).unwrap().h, 3.0 * LINE);
+    rig.send(resized(150.0, 400.0, 1.0));
+    rig.settle();
+    assert_eq!(rig.rect(para).unwrap().h, 5.0 * LINE);
+    assert_eq!(rig.stats().nodes_cached, 1);
+    rig.send(Event::Visibility(true));
+    assert!(rig.frame());
+    assert!(rig.stats().nodes_cached > 1);
+    assert!(!rig.wants_frame());
+}
+
+#[test]
 fn a_cached_field_finishes_a_deferred_resize_before_reuse() {
     use ev_ui::{Sizing, Style};
 

@@ -313,7 +313,6 @@ impl Table {
             scroll: u32::try_from(self.scrolls.len()).expect("scroll index"),
             overlay: u32::try_from(self.flow_overlays.len()).expect("overlay index"),
             claim: u32::try_from(self.absolute_claims.len()).expect("identity claim index"),
-            pending_fields: self.cached.pending_fields,
         }
     }
 
@@ -638,7 +637,9 @@ pub(crate) struct CacheKey {
 pub(crate) struct CachedRanges {
     pub records: Vec<CachedRec>,
     pub duplicate_nodes: bool,
-    pub pending_fields: u32,
+    /// node indices of fields still wrapping or waiting for a measured
+    /// width. sorted after layout, before the next frame can copy a range.
+    pub pending_fields: Vec<usize>,
     first: IdMap,
     variants: FxHashMap<CacheKey, u32>,
 }
@@ -648,7 +649,7 @@ impl CachedRanges {
         Self {
             records: Vec::new(),
             duplicate_nodes: false,
-            pending_fields: 0,
+            pending_fields: Vec::new(),
             first: IdMap::new(),
             variants: FxHashMap::default(),
         }
@@ -657,7 +658,7 @@ impl CachedRanges {
     pub fn clear(&mut self) {
         self.records.clear();
         self.duplicate_nodes = false;
-        self.pending_fields = 0;
+        self.pending_fields.clear();
         self.first.clear();
         self.variants.clear();
     }
@@ -672,6 +673,23 @@ impl CachedRanges {
 
     pub fn first(&self, id: Id) -> Option<&CachedRec> {
         Some(&self.records[self.first.get(id.raw())? as usize])
+    }
+
+    pub fn finish_fields(&mut self) {
+        if self.pending_fields.is_empty() || self.records.is_empty() {
+            return;
+        }
+        // ranges are recorded as they close, in order of increasing end.
+        // only the last pending field before each end can matter.
+        self.pending_fields.sort_unstable();
+        let mut fields = self.pending_fields.iter().copied().peekable();
+        let mut last = None;
+        for rec in &mut self.records {
+            while let Some(i) = fields.next_if(|&i| i < rec.end.node as usize) {
+                last = Some(i);
+            }
+            rec.pending = last.is_some_and(|i| i >= rec.start.node as usize);
+        }
     }
 
     pub fn find(&self, key: CacheKey) -> Option<&CachedRec> {
@@ -694,7 +712,6 @@ pub(crate) struct CachePosition {
     pub scroll: u32,
     pub overlay: u32,
     pub claim: u32,
-    pub pending_fields: u32,
 }
 
 /// A subtree range of `Ui::cached`, declared or copied.
@@ -703,6 +720,8 @@ pub(crate) struct CachedRec {
     pub key: CacheKey,
     pub start: CachePosition,
     pub end: CachePosition,
+    /// A field inside the range needs another declaration.
+    pub pending: bool,
     /// Copied from the frame on screen rather than declared.
     pub copied: bool,
     /// Where the range started in that frame.
