@@ -156,6 +156,96 @@ fn switch_tracks_and_copy_the_actual_untruncated_symbol() {
 }
 
 #[test]
+fn clock_navigation_keeps_real_samples_separate_from_flame_weights() {
+    let (mut rig, w) = inspect();
+    let chart = inspect_view(&rig).layout.chart;
+    rig.send(w, key(Key::char('g')));
+    draw(&mut rig, w);
+    let view = inspect_view(&rig);
+    assert_eq!(view.chart, Chart::Time);
+    let y = chart.y + BAND * 2. + 2.;
+    assert!(view.hit(Point::new(chart.x + chart.w * 0.5, y)).is_none());
+    click(&mut rig, w, chart.x + 0.5, y, 1);
+    assert_eq!(inspect_view(&rig).selection.record, Some(0));
+    for expected in [1, 2, 2] {
+        rig.send(w, key(Key::Right));
+        draw(&mut rig, w);
+        assert_eq!(inspect_view(&rig).selection.record, Some(expected));
+    }
+    rig.send(w, key(Key::char('+')));
+    draw(&mut rig, w);
+    assert_eq!(inspect_view(&rig).selection.time.shown, 25..75);
+    rig.send(w, key(Key::char('g')));
+    draw(&mut rig, w);
+    let view = inspect_view(&rig);
+    assert_eq!(view.selection.axis.shown, 0..9);
+    assert_eq!(view.selection.costs.total(), 9);
+    rig.send(w, key(Key::char('g')));
+    draw(&mut rig, w);
+    rig.send(w, key(Key::Enter));
+    draw(&mut rig, w);
+    let view = inspect_view(&rig);
+    assert_eq!(view.selection.range, 25..75);
+    assert_eq!(view.selection.costs.total(), 2);
+    assert_eq!(view.selection.record, None);
+    assert_eq!(view.timeline.observation(0), None);
+}
+
+#[test]
+fn interval_focus_skips_gaps_and_marker_flags_copy_event_names() {
+    let (mut rig, w) = inspect();
+    rig.send(w, key(Key::char(']')));
+    rig.send(w, key(Key::char('g')));
+    draw(&mut rig, w);
+    let chart = inspect_view(&rig).layout.chart;
+    let flag = chart.x + (chart.w * 0.42).floor();
+    click(&mut rig, w, flag, chart.y + BAND - 2., 1);
+    assert_eq!(inspect_view(&rig).selection.mark, Some(0));
+    rig.send(
+        w,
+        Event::Key(KeyEvent::new(KeyState::Down, Key::char('c')).with_modifiers(Modifiers::META)),
+    );
+    draw(&mut rig, w);
+    assert_eq!(rig.host().clipboard.as_deref(), Some("app"));
+    click(&mut rig, w, chart.x + 1., chart.y + BAND * 2. + 2., 2);
+    assert_eq!(inspect_view(&rig).selection.time.shown, 0..10);
+    assert_eq!(inspect_view(&rig).selection.mark, None);
+    rig.send(w, key(Key::Right));
+    draw(&mut rig, w);
+    let view = inspect_view(&rig);
+    assert_eq!(view.selection.record, Some(1));
+    assert!(view.selection.time.shown.contains(&80));
+    assert_eq!(view.selection.costs.total(), 30);
+}
+
+#[test]
+fn clock_hover_does_not_allocate_after_warmup() {
+    let (mut rig, w) = inspect();
+    rig.send(w, key(Key::char(']')));
+    rig.send(w, key(Key::char('g')));
+    draw(&mut rig, w);
+    let chart = inspect_view(&rig).layout.chart;
+    let mut hover = |i| {
+        rig.send(
+            w,
+            Event::Pointer(Pointer::new(
+                PointerKind::Moved,
+                (chart.x + i, chart.y + 2. * BAND + 1.),
+            )),
+        );
+        draw(&mut rig, w);
+    };
+    for i in 1..=8 {
+        hover(i as f32);
+    }
+    let before = ev_gauge::alloc::thread_counts();
+    for i in 10..=42 {
+        hover(i as f32);
+    }
+    assert_eq!(ev_gauge::alloc::thread_counts(), before);
+}
+
+#[test]
 fn warm_hover_uses_no_rust_allocations() {
     let (mut rig, w) = inspect();
     let chart = inspect_view(&rig).layout.chart;

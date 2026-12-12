@@ -1,20 +1,25 @@
 use super::{
-    Action, BAND, BLUE, Bold, Canvas, DIM, Explorer, Label, MINT, MUTED, Normal, PAD, PANEL, Rect,
-    Small, TEXT, amount, fraction, paint::scrollbar, percent, tick, tint,
+    Action, BAND, BLUE, Bold, Canvas, Chart, DIM, Explorer, Kind, Label, MINT, MUTED, Normal, PAD,
+    PANEL, Rect, Small, TEXT, Unit, amount, fraction, paint::scrollbar, percent, tick, tint,
 };
 
 impl Explorer {
     pub(super) fn chart(&mut self, canvas: &mut Canvas) {
         let area = self.layout.chart;
-        let page = self.layout.depth();
+        let page = self.chart_depth();
         let depth = self.selection.costs.depth;
         let top = self
             .selection
             .depth
             .clamp(0., depth.saturating_sub(page) as f32);
         self.selection.depth = top;
-        self.chart_header(canvas, area, depth);
         canvas.fill(area, 0x131820, 3.);
+        if self.chart == Chart::Time {
+            self.clock_chart(canvas, top, page);
+            self.chart_header(canvas, area, depth);
+            return;
+        }
+        self.chart_header(canvas, area, depth);
         if self.selection.costs.total() == 0 {
             canvas.text(
                 area.x + 16.,
@@ -89,46 +94,95 @@ impl Explorer {
 
     fn chart_header(&mut self, canvas: &mut Canvas, area: Rect, depth: usize) {
         let mut buf = Label::new();
-        let x = canvas.text(PAD, 163., Bold, TEXT, "Flame graph");
-        let text = buf.format(format_args!("{depth} levels"));
-        let x = canvas.text(x + 14., 163., Small, DIM, text);
-        let range = &self.selection.axis.shown;
-        let n = range.end - range.start;
-        let zoom = self.selection.axis.full.end as f64 / n as f64;
-        let x = canvas.text(x + 20., 163., Small, MUTED, "Width");
+        let mut x = PAD;
+        for (mode, label) in [(Chart::Flame, "Flame graph"), (Chart::Time, "Timeline")] {
+            if mode == Chart::Time && self.active().kind == Kind::Aggregate {
+                continue;
+            }
+            let width = canvas.width(Bold, label);
+            let r = Rect::new(x - 4., 147., width + 8., 26.);
+            let active = mode == self.chart;
+            let ink = if active || self.over(r) { TEXT } else { MUTED };
+            canvas.text(x, 163., Bold, ink, label);
+            if active {
+                canvas.fill(Rect::new(x, 170., width, 2.), MINT, 1.);
+            }
+            self.hits.push((r, Action::Chart(mode)));
+            x += width + 19.;
+        }
+        let timed = self.chart == Chart::Time;
+        let mut edge = canvas.area.w - PAD;
+        let controls = if timed {
+            [
+                (Action::Fit, "Fit", 44.),
+                (Action::In, "+", 30.),
+                (Action::Out, "-", 30.),
+                (Action::Step(1), "Next", 49.),
+                (Action::Step(-1), "Prev", 49.),
+                (Action::UseRange, "Use range", 88.),
+            ]
+        } else {
+            [
+                (Action::Fit, "Fit", 44.),
+                (Action::In, "+", 30.),
+                (Action::Out, "-", 30.),
+                (Action::Focus, "Focus", 63.),
+                (Action::Back, "Back", 52.),
+                (Action::Fit, "", 0.),
+            ]
+        };
+        for (action, label, w) in controls {
+            if w == 0.
+                || (action == Action::Back && self.history.is_empty())
+                || (action == Action::UseRange && self.selection.time.shown == self.selection.range)
+                || (matches!(action, Action::Step(_)) && self.selection.costs.records.is_empty())
+            {
+                continue;
+            }
+            edge -= w;
+            self.button(canvas, Rect::new(edge, area.y - 30., w, 24.), label, action);
+            edge -= 5.;
+        }
+        let (axis, unit) = if timed {
+            (&self.selection.time, Unit::Time)
+        } else {
+            (&self.selection.axis, self.active().unit)
+        };
+        let n = axis.shown.end - axis.shown.start;
+        let zoom = (axis.full.end - axis.full.start) as f64 / n as f64;
         let x = canvas.text(
             x + 8.,
             163.,
             Small,
-            BLUE,
-            amount(&mut buf, self.active().unit, n),
+            DIM,
+            buf.format(format_args!("{depth} levels")),
         );
-        canvas.text(
-            x + 10.,
+        let x = canvas.text(
+            x + 18.,
             163.,
             Small,
-            DIM,
-            buf.format(format_args!("{zoom:.1}x")),
+            MUTED,
+            if timed { "Span" } else { "Width" },
         );
-        let mut edge = canvas.area.w - PAD;
-        for (action, label, w) in [
-            (Action::Fit, "Fit", 44.),
-            (Action::In, "+", 30.),
-            (Action::Out, "-", 30.),
-            (Action::Focus, "Focus", 63.),
-            (Action::Back, "Back", 52.),
-        ] {
-            edge -= w;
-            if action != Action::Back || !self.history.is_empty() {
-                self.button(canvas, Rect::new(edge, area.y - 30., w, 24.), label, action);
-            }
-            edge -= 5.;
-        }
+        let x = canvas.text(x + 8., 163., Small, BLUE, amount(&mut buf, unit, n));
+        let extra = if timed && self.timeline.grouped > 0 {
+            buf.format(format_args!(
+                "{zoom:.1}x     {} grouped",
+                self.timeline.grouped
+            ))
+        } else {
+            buf.format(format_args!("{zoom:.1}x"))
+        };
+        canvas.fit(x + 10., 163., edge - x - 20., Small, DIM, extra);
     }
 
     pub(super) fn tooltip(&self, canvas: &mut Canvas) {
         let Some(pointer) = self.pointer else { return };
         if self.brush.is_some() {
+            return;
+        }
+        if self.chart == Chart::Time {
+            self.time_tooltip(canvas, pointer);
             return;
         }
         let Some(Action::Select(bar)) = self.hit(pointer) else {
@@ -180,7 +234,7 @@ impl Explorer {
     }
 }
 
-fn chart_label(name: &str, width: f32) -> &str {
+pub(super) fn chart_label(name: &str, width: f32) -> &str {
     if name.len() as f32 * 6.4 <= width {
         return name;
     }

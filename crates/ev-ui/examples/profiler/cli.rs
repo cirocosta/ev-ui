@@ -6,12 +6,13 @@ use crate::trace;
 pub const HELP: &str = "\
 profiler [--live [--save FILE]]
 profiler --benchmark [--frames N | --stress] [--null | --screenshot FILE.png] [--save FILE] [--compare BASE]
-profiler --open FILE [--track N] [--range-ms START..END] [--compare BASE] [--summary | --screenshot FILE.png]
+profiler --open FILE [--track N] [--range-ms START..END] [--compare BASE] [--summary | [--timeline] [--screenshot FILE.png]]
 
 With no arguments, open the live inspector on macOS or run the CPU benchmark elsewhere.
 --live saves up to the last 16384 frames on close. Use new paths for all outputs.
 --stress collects 81920 measured callbacks. --frames accepts 1 through 131072.
 --open shows a read-only recording on macOS. --summary prints it without a window.
+--timeline opens the time view of a timestamped stack profile.
 --track selects a thread or event lane by its 1-based number in the stack report.
 --range-ms starts at the first timestamp across all tracks. END is exclusive.
 Use decimal milliseconds with up to six fractional digits. The end clips to the recording.
@@ -24,6 +25,13 @@ pub struct Output {
     pub save: Option<PathBuf>,
     pub screenshot: Option<PathBuf>,
     pub compare: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Display {
+    Default,
+    Timeline,
+    Summary,
 }
 
 pub enum Task {
@@ -39,7 +47,7 @@ pub enum Task {
         range: Option<Range<u64>>,
         baseline: Option<PathBuf>,
         screenshot: Option<PathBuf>,
-        summary: bool,
+        display: Display,
     },
     Help,
 }
@@ -58,7 +66,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Task, String> {
     let mut track = None;
     let mut range = None;
     let mut null = false;
-    let mut summary = false;
+    let mut display = Display::Default;
     while let Some(arg) = args.next() {
         let mut file = || {
             args.next()
@@ -100,7 +108,16 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Task, String> {
                 );
             }
             "--null" => null = true,
-            "--summary" => summary = true,
+            "--timeline" | "--summary" => {
+                if display != Display::Default {
+                    return Err("choose --timeline or --summary once".into());
+                }
+                display = if arg == "--timeline" {
+                    Display::Timeline
+                } else {
+                    Display::Summary
+                };
+            }
             "--save" | "--screenshot" | "--compare" => {
                 let slot = match arg.as_str() {
                     "--save" => &mut output.save,
@@ -128,7 +145,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Task, String> {
             _ => return Err(format!("unknown argument {arg}")),
         }
     }
-    task(source, output, frames, track, range, null, summary)
+    task(source, output, frames, track, range, null, display)
 }
 
 // avoid a floating-point round trip at a selection boundary.
@@ -169,9 +186,14 @@ fn task(
     track: Option<usize>,
     range: Option<Range<u64>>,
     null: bool,
-    summary: bool,
+    display: Display,
 ) -> Result<Task, String> {
-    if summary && (!matches!(source, Some(Source::Open(_))) || output.screenshot.is_some()) {
+    if display == Display::Timeline && !matches!(source, Some(Source::Open(_))) {
+        return Err("--timeline requires --open".into());
+    }
+    if display == Display::Summary
+        && (!matches!(source, Some(Source::Open(_))) || output.screenshot.is_some())
+    {
         return Err("--summary requires --open without --screenshot".into());
     }
     if let Some(Source::Open(path)) = source {
@@ -184,7 +206,7 @@ fn task(
             range,
             baseline: output.compare,
             screenshot: output.screenshot,
-            summary,
+            display,
         });
     }
     if track.is_some() || range.is_some() {
@@ -250,7 +272,10 @@ mod tests {
     fn choose_one_source_and_one_destination_for_each_output() {
         assert!(matches!(
             args("--open a --summary"),
-            Ok(Task::Open { summary: true, .. })
+            Ok(Task::Open {
+                display: Display::Summary,
+                ..
+            })
         ));
         assert!(matches!(args("--save a --live"), Ok(Task::Live(Some(_)))));
         assert!(matches!(
@@ -283,6 +308,9 @@ mod tests {
             "--open a --frames 1",
             "--open a --null",
             "--open a --summary --screenshot b",
+            "--open a --summary --timeline",
+            "--timeline",
+            "--benchmark --timeline",
             "--benchmark --live",
             "--live --null",
             "--live --compare a",

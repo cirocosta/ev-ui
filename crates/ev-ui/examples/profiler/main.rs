@@ -187,11 +187,13 @@ fn main() -> Result<(), String> {
             range,
             baseline,
             screenshot,
-            summary,
+            display,
         } => {
+            let summary = display == cli::Display::Summary;
+            let time = display == cli::Display::Timeline;
             let trace = match import::Recording::open(&path)? {
-                import::Recording::Frames(_) if track.is_some() || range.is_some() => {
-                    return Err("--track and --range-ms need a stack profile".into());
+                import::Recording::Frames(_) if time || track.is_some() || range.is_some() => {
+                    return Err("--timeline, --track and --range-ms need a stack profile".into());
                 }
                 import::Recording::Frames(trace) => trace,
                 import::Recording::Stacks(profile) => {
@@ -203,6 +205,9 @@ fn main() -> Result<(), String> {
                         return Err(format!("--track must be in 1..={}", profile.tracks.len()));
                     }
                     let range = profile.window(&profile.tracks[current], range)?;
+                    if time && !cfg!(target_os = "macos") {
+                        return Err("--timeline requires the macOS viewer".into());
+                    }
                     if summary || !cfg!(target_os = "macos") {
                         print!("{}", profile.summary(current, &range));
                         if screenshot.is_some() {
@@ -215,7 +220,10 @@ fn main() -> Result<(), String> {
                         .unwrap_or_default()
                         .to_string_lossy()
                         .into_owned();
-                    let explorer = Box::new(Explorer::new(profile, file, current, range));
+                    let mut explorer = Box::new(Explorer::new(profile, file, current, range));
+                    if time {
+                        explorer.show_time()?;
+                    }
                     #[cfg(target_os = "macos")]
                     if let Some(out) = screenshot {
                         return bench::stack_screenshot(explorer, out);

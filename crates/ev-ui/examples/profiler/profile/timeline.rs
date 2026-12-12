@@ -34,12 +34,14 @@ pub struct Timeline {
     columns: Vec<Column>,
     rows: Vec<Vec<Tile>>,
     pub grouped: usize,
+    // One mark per visible flag. The event list retains coincident marks.
+    pub flags: Vec<(usize, usize)>,
 }
 
 impl Timeline {
     /// Cache only the visible rectangle. The owner discards this cache when
     /// the recording or active track changes.
-    pub fn update(&mut self, p: &Profile, track: &Track, view: Viewport) {
+    pub fn update(&mut self, profile: &Profile, track: &Track, view: Viewport) {
         if self.view.as_ref() == Some(&view) {
             return;
         }
@@ -47,6 +49,18 @@ impl Timeline {
         self.columns.clear();
         self.columns.resize(view.width, Column::default());
         self.grouped = 0;
+        self.flags.clear();
+        let marks = track.marks_inside(&view.range);
+        let scale = view.range.end - view.range.start;
+        let mut i = marks.start;
+        while i < marks.end && view.width != 0 {
+            let x = project(track.marks[i].at - view.range.start, scale, view.width);
+            self.flags.push((x, i));
+            // Keep flags legible, even for millions of coincident marks.
+            let edge = u128::from(scale) * (x + 8).min(view.width) as u128;
+            let next = view.range.start + u64::try_from(edge.div_ceil(view.width as u128)).unwrap();
+            i += track.marks[i..marks.end].partition_point(|m| m.at < next);
+        }
         for row in &mut self.rows {
             row.clear();
         }
@@ -76,7 +90,7 @@ impl Timeline {
                 }
                 end += 1;
             }
-            while let Some(node) = p.node(stack) {
+            while let Some(node) = profile.node(stack) {
                 let Some(y) = (usize::from(node.depth) - 1).checked_sub(view.top) else {
                     break;
                 };

@@ -116,6 +116,27 @@ impl Explorer {
         canvas.fill(Rect::new(area.x, area.y, area.w, 1.), LINE, 0.);
         let mut buf = Label::new();
         canvas.text(left, area.y + 23., Bold, TEXT, "Details");
+        if let Some(i) = self.selection.mark {
+            self.button(
+                canvas,
+                Rect::new(area.max().x - 69., area.y + 6., 53., 23.),
+                "Copy",
+                Action::Copy,
+            );
+            let m = self.active().marks[i];
+            let event = self.profile.symbol(m.symbol);
+            canvas.text(left, area.y + 57., Small, ACCENT, "Event");
+            canvas.text(
+                left + 60.,
+                area.y + 57.,
+                Small,
+                super::BLUE,
+                super::time::timestamp(&mut buf, m.at, 1),
+            );
+            canvas.fit(left, area.y + 85., width, Bold, TEXT, &event.name);
+            canvas.fit(left, area.y + 107., width, Normal, MUTED, &event.detail);
+            return;
+        }
         let Some(focus) = self.selection.focus else {
             canvas.text(
                 left,
@@ -132,7 +153,25 @@ impl Explorer {
             "Copy",
             Action::Copy,
         );
-        let stack = focus.stack;
+        if let Some(i) = self.selection.record {
+            let r = self.active().records[i];
+            canvas.fit(
+                left + 62.,
+                area.y + 23.,
+                width - 125.,
+                Small,
+                super::BLUE,
+                super::time::timestamp(&mut buf, r.at, 1),
+            );
+        }
+        self.stack_details(canvas, focus.stack);
+    }
+
+    fn stack_details(&mut self, canvas: &mut Canvas, stack: super::StackId) {
+        let area = self.layout.detail;
+        let left = area.x + 17.;
+        let width = area.w - 34.;
+        let mut buf = Label::new();
         let symbol = self.profile.node(stack).unwrap().symbol;
         let func = self.profile.symbol(symbol);
         let color = tint(&func.name);
@@ -174,7 +213,13 @@ impl Explorer {
         }
         canvas.fill(Rect::new(left, area.y + 140., width, 1.), LINE, 0.);
         canvas.text(left, area.y + 162., Bold, TEXT, "Call stack");
-        canvas.right(area.max().x - 17., area.y + 162., Small, DIM, "leaf first");
+        canvas.right(
+            area.max().x - 17.,
+            area.y + 162.,
+            Small,
+            DIM,
+            "selected first",
+        );
         let mut cursor = stack;
         let max = ((area.h - 172.) / 22.).floor() as usize;
         for i in 0..max {

@@ -284,7 +284,13 @@ impl Explorer {
             y + 18.,
             Small,
             MUTED,
-            "Scroll depth     Pinch to zoom     Double-click to focus     Esc back     [ ] track",
+            if self.chart == super::Chart::Time {
+                "Scroll depth     Pinch to zoom     Left / right sample     Enter use range     G flame graph"
+            } else if self.active().kind == Kind::Aggregate {
+                "Scroll depth     Pinch to zoom     Double-click to focus     Esc back     [ ] track"
+            } else {
+                "Scroll depth     Pinch to zoom     Double-click to focus     Esc back     G timeline     [ ] track"
+            },
         );
         let label = match self.active().kind {
             Kind::Points => "Sampled stacks",

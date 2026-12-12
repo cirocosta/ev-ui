@@ -1,4 +1,4 @@
-use super::{Action, BAND, Brush, Explorer, Graph, Point, ROW, ratio};
+use super::{Action, BAND, Brush, Chart, Explorer, Graph, Point, ROW, ratio};
 use ev_host::{Button, Event, Key, KeyEvent, KeyState, PointerKind, Scroll, ScrollUnit};
 use ev_ui::EventCx;
 
@@ -40,11 +40,9 @@ impl Explorer {
                         .chart
                         .contains(Point::new(m.position.0, m.position.1)) =>
             {
-                self.selection.axis.move_by(
-                    ratio(m.position.0, self.layout.chart),
-                    f64::from(-m.amount * 2.).exp(),
-                    0.,
-                );
+                let anchor = ratio(m.position.0, self.layout.chart);
+                self.axis_mut()
+                    .move_by(anchor, f64::from(-m.amount * 2.).exp(), 0.);
             }
             Event::Focus(false) => {
                 self.brush = None;
@@ -68,17 +66,20 @@ impl Explorer {
                 self.profile.tracks.len().saturating_sub(view.menu_rows()) as f32,
             );
         } else if view.chart.contains(p) {
-            let s = &mut self.selection;
             if e.modifiers.meta() || e.modifiers.ctrl() {
-                s.axis
+                self.axis_mut()
                     .move_by(ratio(p.x, view.chart), f64::from(-dy * 0.008).exp(), 0.);
             } else if dx.abs() > dy.abs() || e.modifiers.shift() {
                 let delta = if dx.abs() > dy.abs() { dx } else { dy };
-                s.axis
+                self.axis_mut()
                     .move_by(0.5, 1., f64::from(-delta / view.chart.w.max(1.)));
             } else {
-                s.depth = (s.depth - dy / BAND)
-                    .clamp(0., s.costs.depth.saturating_sub(view.depth()) as f32);
+                let limit = self
+                    .selection
+                    .costs
+                    .depth
+                    .saturating_sub(self.chart_depth());
+                self.selection.depth = (self.selection.depth - dy / BAND).clamp(0., limit as f32);
             }
         } else if view.table.contains(p) {
             let s = &mut self.selection;
@@ -93,7 +94,14 @@ impl Explorer {
                 if self.tracks.take().is_some() || self.brush.take().is_some() {
                     return true;
                 }
-                if self.history.is_empty() && self.selection.axis.shown == self.selection.axis.full
+                if self.chart == Chart::Time {
+                    if self.selection.time.shown == self.selection.time.full {
+                        Action::All
+                    } else {
+                        Action::Fit
+                    }
+                } else if self.history.is_empty()
+                    && self.selection.axis.shown == self.selection.axis.full
                 {
                     Action::All
                 } else {
@@ -112,16 +120,27 @@ impl Explorer {
             } => Action::In,
             Key::Char { base: '-', .. } => Action::Out,
             Key::Char { base: '0', .. } => Action::Fit,
+            Key::Char { base: 'g', .. } => Action::Chart(match self.chart {
+                Chart::Time => Chart::Flame,
+                Chart::Flame => Chart::Time,
+            }),
+            Key::Enter if self.chart == Chart::Time => Action::UseRange,
             Key::Enter => Action::Focus,
+            Key::Left | Key::Right if self.chart == Chart::Time && !k.modifiers.shift() => {
+                Action::Step(if k.key == Key::Left { -1 } else { 1 })
+            }
             Key::Left | Key::Right => {
-                self.selection
-                    .axis
+                self.axis_mut()
                     .move_by(0.5, 1., if k.key == Key::Left { -0.15 } else { 0.15 });
                 return true;
             }
             Key::Up | Key::Down => {
+                let limit = self
+                    .selection
+                    .costs
+                    .depth
+                    .saturating_sub(self.chart_depth()) as f32;
                 let s = &mut self.selection;
-                let limit = s.costs.depth.saturating_sub(self.layout.depth()) as f32;
                 s.depth = (s.depth + if k.key == Key::Up { -1. } else { 1. }).clamp(0., limit);
                 return true;
             }
@@ -137,6 +156,24 @@ impl Explorer {
                 self.action(cx, Action::Fit, false);
             }
             Action::All => self.select_range(self.domain()),
+            Action::Chart(chart) => self.set_chart(chart),
+            Action::UseRange => {
+                let range = self.selection.time.shown.clone();
+                if range != self.selection.range {
+                    self.select_range(range);
+                }
+            }
+            Action::Step(direction) => self.step_record(direction),
+            Action::Observation(i, stack) => self.choose_record(i, stack, zoom),
+            Action::Mark(i) => {
+                self.selection.mark = Some(i);
+                self.selection.record = None;
+            }
+            Action::Fit if self.chart == Chart::Time => {
+                let s = &mut self.selection;
+                s.time.show(s.time.full.clone());
+                s.depth = 0.;
+            }
             Action::Fit => {
                 self.history.clear();
                 let s = &mut self.selection;
@@ -153,15 +190,18 @@ impl Explorer {
                     s.axis.show(s.axis.full.clone());
                 }
             }
-            Action::In => self.selection.axis.move_by(0.5, 0.5, 0.),
-            Action::Out => self.selection.axis.move_by(0.5, 2., 0.),
+            Action::In => self.axis_mut().move_by(0.5, 0.5, 0.),
+            Action::Out => self.axis_mut().move_by(0.5, 2., 0.),
             Action::Focus => {
                 if let Some(bar) = self.selection.focus {
                     self.zoom_into(bar);
                 }
             }
             Action::Select(bar) => {
+                self.selection.record = None;
+                self.selection.mark = None;
                 if zoom {
+                    self.set_chart(Chart::Flame);
                     self.zoom_into(bar);
                 } else {
                     self.selection.focus = Some(bar);
@@ -187,7 +227,12 @@ impl Explorer {
             }
             Action::Track(i) => self.choose_track(i),
             Action::Copy => {
-                if let Some(sym) = self.selection.focus_symbol(&self.profile) {
+                let symbol = self
+                    .selection
+                    .mark
+                    .map(|i| self.active().marks[i].symbol)
+                    .or_else(|| self.selection.focus_symbol(&self.profile));
+                if let Some(sym) = symbol {
                     let func = self.profile.symbol(sym);
                     let mut text = func.name.clone();
                     if !func.detail.is_empty() {

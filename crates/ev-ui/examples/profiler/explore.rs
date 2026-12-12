@@ -15,6 +15,7 @@ mod paint;
 mod table;
 #[cfg(test)]
 mod tests;
+mod time;
 
 use crate::canvas::{
     Canvas,
@@ -26,6 +27,7 @@ use crate::profile::{
     analysis::Analysis,
     axis::{Axis, Overview, fraction, tick},
     graph::{Bar, Graph},
+    timeline::Timeline,
 };
 use brush::Brush;
 use ev_draw::geom::{Point, Rect};
@@ -47,10 +49,21 @@ const PAD: f32 = 20.;
 const BAND: f32 = 21.;
 const ROW: f32 = 25.;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Chart {
+    Flame,
+    Time,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Action {
     Tracks,
     Track(usize),
+    Chart(Chart),
+    UseRange,
+    Step(i8),
+    Observation(usize, StackId),
+    Mark(usize),
     All,
     Fit,
     Out,
@@ -104,6 +117,9 @@ struct Selection {
     costs: Analysis,
     graph: Graph,
     axis: Axis,
+    time: Axis,
+    record: Option<usize>,
+    mark: Option<usize>,
     focus: Option<Bar>,
     depth: f32,
     scroll: f32,
@@ -127,6 +143,9 @@ impl Selection {
         }
         let depth = common.saturating_sub(2) as f32;
         Self {
+            time: Axis::new(range.clone()),
+            record: None,
+            mark: None,
             range,
             costs,
             graph,
@@ -154,6 +173,8 @@ pub struct Explorer {
     track: usize,
     selection: Selection,
     overview: Overview,
+    chart: Chart,
+    timeline: Timeline,
     history: Vec<Camera>,
     layout: Layout,
     hits: Vec<(Rect, Action)>,
@@ -173,12 +194,43 @@ impl Explorer {
             track,
             selection,
             overview,
+            chart: Chart::Flame,
+            timeline: Timeline::default(),
             history: Vec::new(),
             layout: Layout::default(),
             hits: Vec::new(),
             pointer: None,
             brush: None,
             tracks: None,
+        }
+    }
+
+    pub fn show_time(&mut self) -> Result<(), String> {
+        if self.active().kind == Kind::Aggregate {
+            return Err("this profile contains weights without timestamps".into());
+        }
+        self.set_chart(Chart::Time);
+        Ok(())
+    }
+
+    fn set_chart(&mut self, chart: Chart) {
+        if chart == Chart::Time && self.active().kind == Kind::Aggregate {
+            return;
+        }
+        self.chart = chart;
+        self.hits.clear();
+    }
+
+    fn chart_depth(&self) -> usize {
+        self.layout
+            .depth()
+            .saturating_sub(usize::from(self.chart == Chart::Time))
+    }
+
+    fn axis_mut(&mut self) -> &mut Axis {
+        match self.chart {
+            Chart::Time => &mut self.selection.time,
+            Chart::Flame => &mut self.selection.axis,
         }
     }
 
@@ -198,6 +250,9 @@ impl Explorer {
         let shared_clock = self.active().kind != Kind::Aggregate
             && self.profile.tracks[index].kind != Kind::Aggregate;
         self.track = index;
+        if self.active().kind == Kind::Aggregate {
+            self.chart = Chart::Flame;
+        }
         self.overview = Overview::new(&self.profile, self.active(), 660);
         self.select_range(if shared_clock {
             self.selection.range.clone()
@@ -210,6 +265,7 @@ impl Explorer {
         self.brush = None;
         self.history.clear();
         self.hits.clear();
+        self.timeline = Timeline::default();
         self.selection = Selection::new(&self.profile, self.active(), range);
     }
 
@@ -246,6 +302,7 @@ impl Explorer {
             .iter()
             .rev()
             .find_map(|&(rect, action)| rect.contains(p).then_some(action))
+            .or_else(|| self.time_hit(p))
     }
 }
 
