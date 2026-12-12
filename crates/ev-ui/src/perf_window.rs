@@ -7,8 +7,8 @@
 //! host delivers the frame, the driver builds, lays out, paints and
 //! encodes it unless the last submission still applies. Waiting for the GPU
 //! after each submission keeps the buffer ring at its steady size and
-//! the wait outside the timing. Notes carry the
-//! average of each phase, the GPU time, the draw calls and the instances.
+//! the wait outside the timing. notes carry the average of each phase,
+//! the final sample's draw calls and instances, and its GPU time if submitted.
 //! Prepared rows come from an inline pool that runs between samples, so
 //! a sample never waits for a worker.
 //!
@@ -28,6 +28,7 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use ev_draw::arena::{Arena, HeapBlocks};
 use ev_draw::atlas::Atlas;
@@ -191,12 +192,25 @@ impl World {
         assert!(self.script.handler().presenter().wait_idle());
     }
 
+    fn sample_gpu_time(&self) -> Option<Duration> {
+        // FrameStats captures the latest completion before the GPU wait.
+        // an elided sample has no submission of its own.
+        let driver = self.script.handler();
+        let presentation = driver.last_presentation()?;
+        assert_eq!(presentation, crate::Presentation::Submitted);
+        let renderer = driver.presenter().renderer();
+        assert_eq!(renderer.completed_serial(), renderer.submitted_serial());
+        let time = renderer.last_gpu_time().expect("completed frame");
+        assert!(!time.is_zero(), "Metal sample has zero GPU time");
+        Some(time)
+    }
+
     fn finish(&self, run: &mut Run, sums: &Sums) {
         sums.note(run);
         let stats = self.script.handler().stats();
         run.note("draw_calls", f64::from(stats.render.draw_calls));
         run.note("instances", f64::from(stats.render.instances));
-        if let Some(gpu) = stats.gpu_time {
+        if let Some(gpu) = self.sample_gpu_time() {
             run.note("gpu_us", gpu.as_secs_f64() * 1e6);
         }
     }
@@ -327,9 +341,9 @@ fn resize(run: &mut Run) {
         for n in 0..SAMPLES {
             let width = 1400.0 + 4.0 * (n % 50) as f32;
             w.run_workers();
-            run.sample(|| w.script.resize(window, (width, HEIGHT), 2.0));
+            assert!(run.sample(|| w.script.resize(window, (width, HEIGHT), 2.0)));
             sums.add(w.script.handler().stats());
-            w.script.handler().presenter().wait_idle();
+            assert!(w.script.handler().presenter().wait_idle());
         }
         w.finish(run, &sums);
         // back to the size the other cases expect
@@ -343,18 +357,19 @@ fn hover(run: &mut Run) {
         let mut sums = Sums::default();
         w.settle();
         let window = w.window;
+        let sidebar = w.app().sidebar().surface().shown_viewport();
         for n in 0..SAMPLES * 2 {
-            // down the sidebar rows, then along the tab buttons
+            // the sidebar header does not request frames on pointer motion.
             let (x, y) = if n % 2 == 0 {
-                (140.0, 70.0 + (n * 7 % 800) as f32)
+                (140.0, sidebar.y + 1.0 + (n * 7 % 800) as f32)
             } else {
                 (40.0 + (n * 13 % 700) as f32, 22.0)
             };
             let event = Event::Pointer(ev_host::Pointer::new(ev_host::PointerKind::Moved, (x, y)));
             w.script.send(window, event);
-            run.sample(|| w.script.frame(window));
+            assert!(run.sample(|| w.script.frame(window)), "hover sample {n}");
             sums.add(w.script.handler().stats());
-            w.script.handler().presenter().wait_idle();
+            assert!(w.script.handler().presenter().wait_idle());
         }
         w.finish(run, &sums);
     });
@@ -480,8 +495,6 @@ mod tests {
 
     #[test]
     fn settle_paints_a_cold_jump_and_delivers_the_worker_wake() {
-        use std::time::Duration;
-
         if MetalRenderer::system_device().is_none() {
             return;
         }
@@ -504,6 +517,27 @@ mod tests {
         world.settle();
         world.check_scroll(1);
         world.start_scroll();
+    }
+
+    #[test]
+    fn an_elided_sample_does_not_report_the_previous_gpu_interval() {
+        if MetalRenderer::system_device().is_none() {
+            return;
+        }
+        let mut world = build().expect("offscreen gallery");
+        world.script.handler_mut().force_present();
+        world.settle();
+        let renderer = world.script.handler().presenter().renderer();
+        let submitted = renderer.submitted_serial();
+        let time = renderer.last_gpu_time().unwrap();
+        assert!(!time.is_zero());
+        assert_eq!(world.sample_gpu_time(), Some(time));
+
+        world.settle();
+        let driver = world.script.handler();
+        assert_eq!(driver.last_presentation(), None);
+        assert_eq!(driver.presenter().renderer().submitted_serial(), submitted);
+        assert_eq!(world.sample_gpu_time(), None);
     }
 
     #[test]
