@@ -1,0 +1,19 @@
+[
+{"ph":"M","pid":1,"tid":1,"name":"process_name","args":{"name":"Atlas replay"}},
+{"ph":"M","pid":1,"tid":1,"name":"thread_name","args":{"name":"Metal render thread"}},
+{"ph":"X","pid":1,"tid":1,"name":"atlas","cat":"Metal","ts":0.000,"dur":29.000,"args":{"attempt":0,"reversed":false,"deferred":false,"serial":1,"uploaded_bytes":1024}},
+{"ph":"X","pid":1,"tid":1,"name":"command buffer","cat":"Metal","ts":39.750,"dur":36.917,"args":{"attempt":0,"reversed":false,"deferred":false,"serial":1,"uploaded_bytes":1024}},
+{"ph":"X","pid":1,"tid":1,"name":"encode","cat":"Metal","ts":516.042,"dur":24.333,"args":{"attempt":0,"reversed":false,"deferred":false,"serial":1,"uploaded_bytes":1024}},
+{"ph":"X","pid":1,"tid":1,"name":"commit","cat":"Metal","ts":542.208,"dur":31.875,"args":{"attempt":0,"reversed":false,"deferred":false,"serial":1,"uploaded_bytes":1024}},
+{"ph":"X","pid":1,"tid":1,"name":"atlas","cat":"Metal","ts":2770.166,"dur":68.042,"args":{"attempt":1,"reversed":false,"deferred":true,"serial":1,"uploaded_bytes":262144}},
+{"ph":"X","pid":1,"tid":1,"name":"atlas","cat":"Metal","ts":2930.416,"dur":48.542,"args":{"attempt":2,"reversed":false,"deferred":true,"serial":1,"uploaded_bytes":262144}},
+{"ph":"X","pid":1,"tid":1,"name":"atlas","cat":"Metal","ts":3065.125,"dur":39.000,"args":{"attempt":3,"reversed":false,"deferred":true,"serial":1,"uploaded_bytes":262144}},
+{"ph":"X","pid":1,"tid":1,"name":"atlas","cat":"Metal","ts":3172.041,"dur":44.792,"args":{"attempt":4,"reversed":true,"deferred":true,"serial":1,"uploaded_bytes":262144}},
+{"ph":"X","pid":1,"tid":1,"name":"atlas","cat":"Metal","ts":3276.666,"dur":30.376,"args":{"attempt":5,"reversed":true,"deferred":true,"serial":1,"uploaded_bytes":262144}},
+{"ph":"X","pid":1,"tid":1,"name":"atlas","cat":"Metal","ts":3367.750,"dur":30.583,"args":{"attempt":6,"reversed":true,"deferred":true,"serial":1,"uploaded_bytes":262144}},
+{"ph":"X","pid":1,"tid":1,"name":"atlas","cat":"Metal","ts":3458.166,"dur":31.042,"args":{"attempt":7,"reversed":true,"deferred":true,"serial":1,"uploaded_bytes":262144}},
+{"ph":"X","pid":1,"tid":1,"name":"atlas","cat":"Metal","ts":3549.208,"dur":32.125,"args":{"attempt":8,"reversed":true,"deferred":false,"serial":2,"uploaded_bytes":262144}},
+{"ph":"X","pid":1,"tid":1,"name":"command buffer","cat":"Metal","ts":3588.542,"dur":4.791,"args":{"attempt":8,"reversed":true,"deferred":false,"serial":2,"uploaded_bytes":262144}},
+{"ph":"X","pid":1,"tid":1,"name":"encode","cat":"Metal","ts":3618.416,"dur":9.292,"args":{"attempt":8,"reversed":true,"deferred":false,"serial":2,"uploaded_bytes":262144}},
+{"ph":"X","pid":1,"tid":1,"name":"commit","cat":"Metal","ts":3629.250,"dur":9.500,"args":{"attempt":8,"reversed":true,"deferred":false,"serial":2,"uploaded_bytes":262144}}
+]
