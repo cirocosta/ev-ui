@@ -3,6 +3,7 @@
 
 use crate::common;
 
+use std::cell::Cell;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,7 +16,7 @@ use ev_draw::frame::Frame;
 use ev_draw::render::{NullRenderer, RenderStats, Renderer};
 use ev_draw::text::FixedShaper;
 use ev_host::{Command, Event, FrameKind, FrameTime, Host, Script, Time, Window, WindowOptions};
-use ev_ui::{Driver, Id, Presentation, Presenter, Role, Sizing, Style, Theme, Ui};
+use ev_ui::{Driver, Id, LatencyCounts, Presentation, Presenter, Role, Sizing, Style, Theme, Ui};
 
 /// Frame `n` is presented at `n` seconds, so a latency is easy to read.
 struct Tracking {
@@ -25,6 +26,9 @@ struct Tracking {
     next: Presentation,
     last: Presentation,
     reports_through: u64,
+    dropped: [u64; 2],
+    repeat: bool,
+    lookups: Cell<usize>,
 }
 
 impl Presenter for Tracking {
@@ -50,7 +54,9 @@ impl Presenter for Tracking {
                 ..RenderStats::default()
             };
         }
-        self.serial += 1;
+        if !self.repeat {
+            self.serial += 1;
+        }
         self.inner.render(frame, palette)
     }
 
@@ -63,8 +69,16 @@ impl Presenter for Tracking {
     }
 
     fn presented_at(&self, serial: u64) -> Option<Time> {
-        (serial > 0 && serial <= self.serial && serial <= self.reports_through)
-            .then(|| Time::from_nanos(serial * 1_000_000_000))
+        self.lookups.set(self.lookups.get() + 1);
+        (serial > 0
+            && serial <= self.serial
+            && serial <= self.reports_through
+            && !self.was_dropped(serial))
+        .then(|| Time::from_nanos(serial * 1_000_000_000))
+    }
+
+    fn was_dropped(&self, serial: u64) -> bool {
+        serial > 0 && self.dropped.contains(&serial)
     }
 }
 
@@ -82,6 +96,9 @@ fn script_with(retains: bool, atlas: Atlas) -> Script<Driver<TestApp, Tracking>>
         next: Presentation::Submitted,
         last: Presentation::Submitted,
         reports_through: u64::MAX,
+        dropped: [0; 2],
+        repeat: false,
+        lookups: Cell::new(0),
     };
     let shaper = Arc::new(FixedShaper);
     let theme = Theme::dark(&*shaper);
@@ -147,6 +164,131 @@ fn latency_is_presented_time_minus_the_oldest_input_of_each_frame() {
 }
 
 #[test]
+fn the_oldest_of_eight_pending_inputs_can_report_on_the_ninth_frame() {
+    let mut script = script();
+    let window = script.windows()[0];
+    while script.frame(window) {}
+    let first = script.handler().presenter().serial() + 1;
+    script.handler_mut().presenter_mut().reports_through = 0;
+    for i in 0..=8 {
+        if i == 8 {
+            script.handler_mut().presenter_mut().reports_through = first;
+        }
+        let x = if i % 2 == 0 { 50.0 } else { 500.0 };
+        let input = (first + i) * 1_000_000_000 - 500_000_000;
+        script.send(window, at(pointer_move(x, 20.0), input));
+        let before = script.handler().presenter().lookups.get();
+        assert!(script.frame(window));
+        let presenter = script.handler().presenter();
+        assert_eq!(presenter.serial(), first + i);
+        // at most one read per previous serial and one for the new input.
+        assert!(presenter.lookups.get() - before <= 9);
+        assert_eq!(
+            script.handler().stats().oldest_input,
+            Some(Time::from_nanos(input))
+        );
+    }
+    let driver = script.handler();
+    assert_eq!(
+        driver.stats().presented[7],
+        driver.presenter().presented_at(first)
+    );
+    assert!(driver.stats().presented[7].is_some());
+    assert_eq!(
+        driver.latency_counts(),
+        LatencyCounts {
+            presented: 1,
+            pending: 8,
+            ..LatencyCounts::default()
+        }
+    );
+    assert_eq!(driver.latency().samples, 1);
+    assert_eq!(driver.latency().max, Duration::from_millis(500));
+    assert!(!script.frame(window));
+}
+
+#[test]
+fn idle_collection_counts_out_of_order_displays_and_drops_once() {
+    let mut script = script();
+    let window = script.windows()[0];
+    while script.frame(window) {}
+    let first = script.handler().presenter().serial() + 1;
+    script.handler_mut().presenter_mut().reports_through = 0;
+    for i in 0..4 {
+        let x = if i % 2 == 0 { 50.0 } else { 500.0 };
+        let input = (first + i) * 1_000_000_000 - (i + 1) * 100_000_000;
+        script.send(window, at(pointer_move(x, 20.0), input));
+        assert!(script.frame(window));
+    }
+    let frames = script.frames_delivered(window);
+    let driver = script.handler_mut();
+    assert_eq!(driver.latency_counts().pending, 4);
+    driver.presenter_mut().dropped = [first + 3, first + 1];
+    driver.presenter_mut().reports_through = first;
+    let counts = driver.poll_latency();
+    assert_eq!(
+        counts,
+        LatencyCounts {
+            presented: 1,
+            dropped: 2,
+            evicted: 0,
+            pending: 1
+        }
+    );
+    assert_eq!(counts.submitted(), 4);
+    assert_eq!(driver.poll_latency(), counts);
+    driver.presenter_mut().reports_through = u64::MAX;
+    let counts = driver.poll_latency();
+    assert_eq!(
+        counts,
+        LatencyCounts {
+            presented: 2,
+            dropped: 2,
+            evicted: 0,
+            pending: 0
+        }
+    );
+    assert_eq!(driver.latency().samples, 2);
+    assert_eq!(driver.latency().p50, Duration::from_millis(100));
+    assert_eq!(driver.latency().max, Duration::from_millis(300));
+    assert!(!script.wake_pending());
+    assert!(script.next_timer_delay().is_none());
+    assert!(!script.frame(window));
+    assert_eq!(script.frames_delivered(window), frames);
+
+    script.handler_mut().app_mut().build =
+        Box::new(move |ui| assert_eq!(ui.latency_counts(), counts));
+    script.send(window, Event::Visibility(true));
+    assert!(script.frame(window));
+    assert_eq!(script.handler().latency_counts(), counts);
+}
+
+#[test]
+fn a_repeated_serial_cannot_claim_another_input_or_cross_a_reset() {
+    let mut script = script();
+    let window = script.windows()[0];
+    while script.frame(window) {}
+    script.handler_mut().presenter_mut().reports_through = 0;
+    script.send(window, at(pointer_move(50.0, 20.0), 1_500_000_000));
+    assert!(script.frame(window));
+    script.handler_mut().presenter_mut().repeat = true;
+    script.send(window, at(pointer_move(500.0, 20.0), 1_750_000_000));
+    assert!(script.frame(window));
+    let driver = script.handler_mut();
+    assert_eq!(driver.latency_counts().submitted(), 1);
+    assert_eq!(driver.latency_counts().pending, 1);
+    driver.reset_latency();
+    driver.presenter_mut().reports_through = u64::MAX;
+    assert_eq!(driver.poll_latency(), LatencyCounts::default());
+    driver.presenter_mut().repeat = false;
+    driver.presenter_mut().serial = 0;
+    script.send(window, at(pointer_move(50.0, 20.0), 750_000_000));
+    assert!(script.frame(window));
+    assert_eq!(script.handler().latency_counts().submitted(), 1);
+    assert_eq!(script.handler().latency().max, Duration::from_millis(250));
+}
+
+#[test]
 fn a_skipped_frame_cannot_reuse_the_previous_presentation_time() {
     let mut script = script();
     let window = script.windows()[0];
@@ -165,6 +307,13 @@ fn a_skipped_frame_cannot_reuse_the_previous_presentation_time() {
     assert_eq!(script.handler().latency().samples, 0);
     assert!(!script.frame(window));
 
+    // input-free frames can age the submission out of frame history
+    // without displacing its still-pending latency measurement.
+    for _ in 0..9 {
+        script.send(window, Event::Visibility(true));
+        assert!(script.frame(window));
+    }
+    assert_eq!(script.handler().latency_counts().pending, 1);
     // a later draw can collect the delayed report without crediting its own serial
     script.handler_mut().presenter_mut().reports_through = serial + 1;
     script.send(window, Event::Visibility(true));

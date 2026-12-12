@@ -204,6 +204,88 @@ fn a_steady_frame_allocates_nothing() {
 }
 
 #[test]
+fn tracking_and_draining_delayed_presentation_reports_allocates_nothing() {
+    use std::sync::Arc;
+
+    use common::events::{at, scroll};
+    use ev_draw::arena::{Arena, HeapBlocks};
+    use ev_draw::atlas::Atlas;
+    use ev_draw::color::Palette;
+    use ev_draw::frame::Frame;
+    use ev_draw::render::RenderStats;
+    use ev_draw::text::FixedShaper;
+    use ev_host::{FrameTime, Script, Time, Window, WindowOptions};
+    use ev_ui::{App, Driver, Presenter, Theme};
+
+    struct Empty;
+    impl App for Empty {
+        fn build(&mut self, _: &mut Ui) {}
+    }
+
+    #[derive(Default)]
+    struct Delayed {
+        serial: u64,
+        ready: bool,
+    }
+    impl Presenter for Delayed {
+        fn present(
+            &mut self,
+            _: &Frame,
+            _: &Palette,
+            _: &mut dyn Window,
+            _: &FrameTime,
+        ) -> RenderStats {
+            self.ready = false;
+            self.serial += 1;
+            RenderStats::default()
+        }
+
+        fn serial(&self) -> u64 {
+            self.serial
+        }
+
+        fn presented_at(&self, serial: u64) -> Option<Time> {
+            (self.ready && serial.is_multiple_of(2)).then(|| Time::from_nanos(serial * 100))
+        }
+
+        fn was_dropped(&self, serial: u64) -> bool {
+            self.ready && !serial.is_multiple_of(2)
+        }
+    }
+
+    let mut script = Script::new(Driver::new(
+        Empty,
+        Delayed::default(),
+        Arc::new(FixedShaper),
+        Atlas::default(),
+        Arena::new(Arc::new(HeapBlocks::new()), 64),
+        WindowOptions::default(),
+        Theme::dark(&FixedShaper),
+    ));
+    let window = script.windows()[0];
+    while script.frame(window) {}
+    for batch in 1..=70 {
+        let (count, (counts, summary)) = allocations(|| {
+            for _ in 0..10 {
+                script.send(window, at(scroll(10.0, 10.0, 0.0, 1.0), 1));
+                assert!(script.frame(window));
+            }
+            let driver = script.handler_mut();
+            driver.presenter_mut().ready = true;
+            (driver.poll_latency(), driver.latency())
+        });
+        if batch > 2 {
+            assert_eq!(count, 0, "batch {batch}");
+        }
+        assert_eq!(counts.presented, batch * 4);
+        assert_eq!(counts.dropped, batch * 4);
+        assert_eq!(counts.evicted, batch * 2);
+        assert_eq!(counts.pending, 0);
+        assert_eq!(u64::from(summary.samples), counts.presented.min(256));
+    }
+}
+
+#[test]
 fn a_static_logical_page_allocates_nothing_and_stops_requesting_frames() {
     let mut w = logical_flow_support::Window::new(16_777_216.5, 2.0);
     w.script.handler_mut().app_mut().cache = true;

@@ -112,6 +112,13 @@ pub trait Presenter {
         None
     }
 
+    /// true only if the display explicitly reported dropping this serial.
+    /// leave this false when feedback is missing, delayed or unsupported.
+    /// the driver checks this only when [`Self::presented_at`] returns none.
+    fn was_dropped(&self, _serial: u64) -> bool {
+        false
+    }
+
     /// Opt in only if pointer events and display feedback use one clock
     /// and the event-time scene can be identified. No default path change.
     fn has_pointer_scene(&self) -> bool {
