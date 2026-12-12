@@ -40,6 +40,7 @@ mod shaped;
 
 use crate::atlas::{Bitmap, GlyphKey};
 use crate::color::Paint;
+use crate::geom::Rect;
 
 pub use cache::{CacheStats, DEFAULT_CACHE_BYTES, ShapeCache};
 #[cfg(target_os = "macos")]
@@ -188,6 +189,21 @@ pub trait Shaper: Send + Sync {
     /// In left-to-right text clusters do not decrease along the output;
     /// right-to-left runs may decrease, and layout then keeps the order.
     fn shape(&self, text: &str, runs: &[StyleRun], out: &mut Vec<ShapedGlyph>);
+
+    /// a finite rectangle enclosing every bitmap at this size, including
+    /// fallback fonts and all subpixel variants. `size_q` is the font
+    /// size in quarter device pixels, as in [`GlyphKey`]. the rectangle
+    /// is in device pixels relative to the snapped pen, after applying
+    /// glyph offsets and flooring x and rounding y. a bitmap starts at
+    /// `(left, -top)` in these coordinates.
+    ///
+    /// clipped paint can skip glyphs outside this bound. override it
+    /// for a rasterizer with ink farther from the pen than two em plus
+    /// two pixels of rounding and antialiasing on any side.
+    fn glyph_bounds(&self, size_q: u16) -> Rect {
+        let radius = f32::from(size_q) / 2.0 + 2.0;
+        Rect::new(-radius, -radius, 2.0 * radius, 2.0 * radius)
+    }
 
     /// Draws one glyph into `out`, which arrives empty. Leaving it empty
     /// (a space) is valid. `key.size_q` is in device pixels times four.
