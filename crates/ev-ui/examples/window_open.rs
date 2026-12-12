@@ -9,7 +9,7 @@ mod cadence {
 
     // include both intervals that cross the measurement boundaries.
     // without a presentation on either side the result is inconclusive.
-    pub(super) fn max_gap(times: &[Time], start: Time, until: Time) -> Option<Duration> {
+    fn max_gap(times: &[Time], start: Time, until: Time) -> Option<Duration> {
         let begin = times.partition_point(|&at| at < start).checked_sub(1)?;
         let end = times.partition_point(|&at| at < until);
         times
@@ -17,6 +17,51 @@ mod cadence {
             .windows(2)
             .map(|pair| pair[1] - pair[0])
             .max()
+    }
+
+    // allow 1% timestamp jitter on a fixed-rate display.
+    pub(super) fn matches_refresh(gap: Duration, refresh: Duration) -> bool {
+        gap.abs_diff(refresh) <= refresh / 100
+    }
+
+    pub(super) fn measure(
+        times: &[Time],
+        requested: Time,
+        until: Time,
+        refresh: Duration,
+    ) -> Result<Duration, &'static str> {
+        if refresh.is_zero() {
+            return Err("no initial display ticks");
+        }
+        let before = times.partition_point(|&at| at < requested);
+        let baseline = times[..before]
+            .last_chunk::<9>()
+            .ok_or("need eight primary intervals before the open request")?;
+        if !baseline
+            .windows(2)
+            .all(|pair| matches_refresh(pair[1] - pair[0], refresh))
+        {
+            return Err("primary cadence already unstable before the open request");
+        }
+        max_gap(times, requested, until).ok_or("missing primary presentations around the open")
+    }
+
+    #[test]
+    fn require_a_steady_primary_before_the_request() {
+        let t = Time::from_nanos;
+        let mut frames: [_; 12] = std::array::from_fn(|i| t(i as u64 * 100));
+        let refresh = Duration::from_nanos(100);
+        let check = |times: &[Time]| measure(times, t(900), t(1100), refresh);
+        assert_eq!(check(&frames), Ok(refresh));
+        assert!(check(&frames[1..]).is_err());
+        frames[9] = t(951);
+        assert_eq!(check(&frames), Ok(Duration::from_nanos(151)));
+        frames[9] = t(900);
+        frames[4] = t(401);
+        assert_eq!(check(&frames), Ok(refresh));
+        frames[4] = t(402);
+        assert!(check(&frames).is_err());
+        assert!(measure(&frames, t(900), t(1100), Duration::ZERO).is_err());
     }
 
     #[test]
@@ -43,7 +88,7 @@ mod native {
     };
     use ev_ui::{App, Context, Driver, Id, MetalPresenter, Presenter, Style, Ui, WindowConfig};
 
-    use super::cadence::max_gap;
+    use super::cadence::{matches_refresh, measure};
 
     const OPEN: u64 = 1;
     const DRAIN: u64 = 2;
@@ -220,13 +265,9 @@ mod native {
                 "wait_before_open={:.3?} request_to_secondary={first:.3?}",
                 self.start - requested
             );
-            if refresh.is_zero() {
-                return Err("no initial display ticks".into());
-            }
             // include time spent waiting for a frame as well as the open.
             let until = self.start + self.elapsed[1] + refresh * 8;
-            let max = max_gap(&primary, requested, until)
-                .ok_or("missing primary presentations around the open")?;
+            let max = measure(&primary, requested, until, refresh)?;
             println!("primary_max_gap={max:.3?}");
             first.ok_or("no confirmed secondary presentation")?;
             if self.elapsed[1] >= refresh || max > refresh + refresh / 2 {
@@ -244,11 +285,17 @@ mod native {
         fn event(&mut self, host: &mut dyn Host, id: WindowId, event: Event) {
             let mut open = false;
             if let Event::Frame(frame) = &event
-                && self.windows.len() == 1
+                && self.windows.first().is_some_and(|w| w.id == id)
                 && frame.kind == FrameKind::Clock
             {
-                self.refresh = Duration::from_nanos(frame.interval);
-                open = self.after_frame && self.requested.is_some();
+                let interval = Duration::from_nanos(frame.interval);
+                if self.requested.is_none() {
+                    self.refresh = interval;
+                } else if !matches_refresh(interval, self.refresh) {
+                    return self.finish(host, Err("primary refresh rate changed".into()));
+                } else {
+                    open = self.windows.len() == 1 && self.after_frame;
+                }
             }
             if let Some(window) = self.windows.iter_mut().find(|w| w.id == id) {
                 window.driver.event(host, id, event);
