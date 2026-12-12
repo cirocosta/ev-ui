@@ -146,6 +146,14 @@ struct ResizeAnchor {
     screen_y: f32,
 }
 
+impl ResizeAnchor {
+    // shrinking the page can hide the old caret row. preserve its
+    // original offset for a reversal, but keep this placement in view.
+    fn y(self, page: f32, line: f32) -> f32 {
+        self.screen_y.min((page - line).max(0.0))
+    }
+}
+
 /// only one partial result per field. a splice can move the paragraph
 /// while leaving its glyphs and complete lines intact.
 struct LongWrap {
@@ -531,12 +539,6 @@ impl Layout {
             mask,
             comp: buf.comp.clone(),
         });
-        if self.pending() && self.len() <= WRAP_PARAGRAPHS && buf.len() <= WRAP_GLYPHS {
-            work.wrapped += self.rewrap(0..self.len());
-            if self.long.is_none() {
-                self.next_wrap = None;
-            }
-        }
         work
     }
 
@@ -577,6 +579,7 @@ impl Layout {
         buf: &Buffer,
         side: Affinity,
         scroll: &mut f32,
+        previous_page: f32,
         page: f32,
         reveal: bool,
     ) -> u32 {
@@ -585,7 +588,8 @@ impl Layout {
         }
         let anchor = self.anchor.unwrap_or_else(|| {
             let (y, height) = self.line_metrics(buf.head, side);
-            let (at, side, top) = if reveal || (y + height > *scroll && y < *scroll + page) {
+            let (at, side, top) = if reveal || (y + height > *scroll && y < *scroll + previous_page)
+            {
                 (buf.head, side, y)
             } else {
                 let (at, side) = self.index_at(Point::new(0.0, *scroll));
@@ -598,6 +602,17 @@ impl Layout {
             ResizeAnchor { at, side, screen_y }
         });
         self.anchor = Some(anchor);
+        // even a short draft can scroll. save the old line's position
+        // before the eager rewrap replaces its geometry.
+        if self.len() <= WRAP_PARAGRAPHS && buf.len() <= WRAP_GLYPHS {
+            let count = self.rewrap(0..self.len());
+            if self.long.is_none() {
+                self.next_wrap = None;
+            }
+            let (top, height) = self.line_metrics(anchor.at, anchor.side);
+            *scroll = self.clamp_scroll(top - anchor.y(page, height), page);
+            return count;
+        }
         let first = self.para_of(anchor.at);
         let mut wrapped = self.rewrap(first..first + 1);
         for at in [buf.head, buf.anchor] {
@@ -627,7 +642,8 @@ impl Layout {
         // at either end, cover the rows exposed by clamping the scroll.
         let p = self.para(k);
         let line_top = p.lines.lines[line].top;
-        let mut top = anchor.screen_y - line_top;
+        let y = anchor.y(page, p.lines.lines[line].height);
+        let mut top = y - line_top;
         let mut bottom = top + p.height;
         loop {
             let short = bottom - top < page;
@@ -644,7 +660,7 @@ impl Layout {
             }
         }
         // wrapping neighbors can move the paragraph but not the line in it.
-        *scroll = self.clamp_scroll(self.para(k).top + line_top - anchor.screen_y, page);
+        *scroll = self.clamp_scroll(self.para(k).top + line_top - y, page);
         wrapped
     }
 
@@ -678,8 +694,8 @@ impl Layout {
         if wrapped > 0
             && let Some(anchor) = self.anchor
         {
-            let (top, _) = self.line_metrics(anchor.at, anchor.side);
-            *scroll = self.clamp_scroll(top - anchor.screen_y, page);
+            let (top, height) = self.line_metrics(anchor.at, anchor.side);
+            *scroll = self.clamp_scroll(top - anchor.y(page, height), page);
         }
         wrapped
     }
@@ -1003,7 +1019,8 @@ mod tests {
             Mask::Plain,
         );
         assert_eq!(work.shaped, 0);
-        assert_eq!(work.wrapped, 5);
+        let wrapped = layout.prepare(&text, Affinity::Downstream, &mut 0.0, 56.0, 56.0, false);
+        assert_eq!(work.wrapped + wrapped, 5);
         assert!(layout.height() > 5.0 * 14.0);
     }
 
@@ -1211,7 +1228,7 @@ mod tests {
                     mask,
                 );
                 assert!(layout.pending());
-                layout.prepare(&field.buf, side, &mut scroll, 56.0, false);
+                layout.prepare(&field.buf, side, &mut scroll, 56.0, 56.0, false);
                 let offset = layout.caret(field.buf.head, side).y - scroll;
                 assert!(layout.refine(&mut scroll, 56.0) <= 256);
                 assert_eq!(layout.caret(field.buf.head, side).y - scroll, offset);
@@ -1244,6 +1261,7 @@ mod tests {
                 &FixedShaper,
                 Mask::Plain,
             );
+            layout.prepare(&text, Affinity::Downstream, &mut 0.0, 56.0, 56.0, false);
             assert!(!layout.pending());
             let capacity: usize = (0..64).map(|k| layout.para(k).lines.lines.capacity()).sum();
             assert!(capacity <= 64 * limit, "capacity {capacity} at {width}px");
@@ -1271,7 +1289,7 @@ mod tests {
             layout.forget_anchor();
             let mut scroll = 0.0;
             let (_, sample) = ev_gauge::measure(|| {
-                layout.prepare(&text, Affinity::Downstream, &mut scroll, 56.0, false)
+                layout.prepare(&text, Affinity::Downstream, &mut scroll, 56.0, 56.0, false)
             });
             sample.instructions
         };
@@ -1328,14 +1346,20 @@ mod tests {
         resize(&mut layout, &mut text, 1, None);
         resize(&mut layout, &mut text, 1, Some(480.0));
         // the first actual width and both selection endpoints are eager.
-        assert_eq!(layout.prepare(&text, side, &mut scroll, 56.0, true), 2);
+        assert_eq!(
+            layout.prepare(&text, side, &mut scroll, 56.0, 56.0, true),
+            2
+        );
         layout.refine(&mut scroll, 56.0);
         assert!(!layout.pending());
 
         let old = Arc::clone(layout.para(1).lines.shared());
         for reverse in [true, false] {
             resize(&mut layout, &mut text, 1, Some(560.0));
-            assert_eq!(layout.prepare(&text, side, &mut scroll, 56.0, false), 0);
+            assert_eq!(
+                layout.prepare(&text, side, &mut scroll, 56.0, 56.0, false),
+                0
+            );
             assert_eq!(layout.refine(&mut scroll, 56.0), 0);
             assert_eq!(layout.long.as_ref().unwrap().index, 1);
             if reverse {
@@ -1430,7 +1454,7 @@ mod tests {
             let generation = layout.para(0).generation;
             let mut scroll = layout.caret(text.head, side).y - 28.0;
             resize(&mut layout, &mut text, 1, Some(560.0));
-            let eager = layout.prepare(&text, side, &mut scroll, 56.0, false);
+            let eager = layout.prepare(&text, side, &mut scroll, 56.0, 56.0, false);
             assert_eq!(eager, u32::from(len == 65536));
             let mut wraps = eager + layout.refine(&mut scroll, 56.0);
             if len > 65536 {
@@ -1470,7 +1494,7 @@ mod tests {
             );
         }
         let mut scroll = layout.caret(text.head, side).y - 28.0;
-        let visible = layout.prepare(&text, side, &mut scroll, 112.0, false);
+        let visible = layout.prepare(&text, side, &mut scroll, 112.0, 112.0, false);
         let background = layout.refine(&mut scroll, 112.0);
         assert_eq!(layout.visible(scroll, 112.0), 6..7);
         assert_eq!((visible, background), (1, 2));

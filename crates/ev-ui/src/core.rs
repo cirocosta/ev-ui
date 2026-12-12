@@ -298,6 +298,16 @@ impl Core {
         self.open.last().map_or(NONE, |o| o.index)
     }
 
+    /// width available to a full-width child of this new column.
+    pub fn column_width(&self, column: &Style) -> Option<f32> {
+        crate::layout::column_width(
+            &self.table,
+            self.open.iter().map(|o| o.index as usize),
+            column.sanitized(),
+            self.input.scale.0,
+        )
+    }
+
     pub fn in_flow(&self) -> bool {
         self.table
             .flows

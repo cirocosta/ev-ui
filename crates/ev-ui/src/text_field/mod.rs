@@ -33,12 +33,12 @@
 //!
 //! # Layout
 //!
-//! The wrap width is the viewport's width on the frame on screen. The
-//! first frame, and a frame after the width changed, wrap for the old
-//! width, and the painter asks for one more frame to wrap for the new
-//! one (`Interaction::refresh`). The height is declared from the lines,
-//! between `min_lines` and `max_lines`, so a field that grows needs no
-//! extra frame. The field takes the width of its parent.
+//! A field fills its parent. In columns sized independently of their
+//! contents, the field can wrap to this frame's snapped viewport before
+//! declaring its height and paragraphs. Where the width depends on later
+//! layout, the field uses the previous viewport and `Interaction::refresh`
+//! requests another frame if needed. Input always targets the last drawn
+//! lines. The height grows between `min_lines` and `max_lines`.
 //!
 //! Long drafts rewrap the viewport and selection first. Offscreen
 //! paragraphs retain their previous heights until later frames update
@@ -228,6 +228,29 @@ impl TextFieldStyle {
             min_lines: 1,
             max_lines: 1,
             ..self
+        }
+    }
+
+    fn outer(&self, focused: bool) -> Style {
+        // the text does not move when focus changes the border
+        let border = self.border.map_or(0.0, |(w, _)| w);
+        Style {
+            width: Sizing::GROW,
+            direction: Direction::Column,
+            padding: Edges {
+                left: self.padding.left + border,
+                top: self.padding.top + border,
+                right: self.padding.right + border,
+                bottom: self.padding.bottom + border,
+            },
+            fill: self.fill,
+            radius: self.radius,
+            border: match self.focus_border {
+                Some(own) if focused => Some(own),
+                _ => self.border,
+            },
+            cursor: Some(Cursor::IBeam),
+            ..Style::default()
         }
     }
 }
@@ -837,7 +860,7 @@ impl Ui<'_> {
             &fallback
         };
         let lh = style.text.line_height;
-        let wrap_to = if single {
+        let previous = if single {
             None
         } else {
             rect.map(|r| r.w.max(0.0))
@@ -872,7 +895,7 @@ impl Ui<'_> {
         let mut ended_composition = false;
         let mut earlier_copy: Option<String> = None;
         let events = std::mem::take(&mut self.core.events);
-        let input_width = state.layout.input_width(wrap_to);
+        let input_width = state.layout.input_width(previous);
         let rules = keys::Rules {
             submit: style.submit,
             single_line: single,
@@ -979,24 +1002,16 @@ impl Ui<'_> {
         }
         state.press_epoch = self.core.press_epoch;
 
-        let cx = Cx {
+        let mut cx = Cx {
             shaper: self.shaper,
             style,
-            width: wrap_to,
+            width: input_width,
             now,
             page,
             clipboard: None,
         };
         if single {
             state.flatten();
-        }
-        state.ensure_layout(&cx);
-        // a frame already requested before the window hid can still run.
-        if state.layout.pending() && self.core.presentation_visible && self.core.window_visible {
-            state.work.wrapped += state.layout.refine(&mut state.scroll, page);
-            if state.layout.pending() {
-                self.request_frame();
-            }
         }
 
         // a drag past the edge scrolls, and keeps asking for frames
@@ -1008,10 +1023,28 @@ impl Ui<'_> {
             self.request_frame();
         }
 
-        // size
-        let content = state.layout.height().max(lh);
+        // queued input belonged to the previous frame. resolve the new
+        // width only for the lines and geometry we are about to publish.
+        let outer = style.outer(focused);
+        let wrap_to = if single {
+            None
+        } else {
+            self.core.column_width(&outer).or(previous)
+        };
         let min_h = lines_of(style.min_lines.max(1)) * lh;
         let max_h = (lines_of(style.max_lines.max(style.min_lines).max(1)) * lh).max(min_h);
+        cx.width = wrap_to;
+        state.ensure_view(&cx, max_h);
+        // a frame already requested before the window hid can still run.
+        if state.layout.pending() && self.core.presentation_visible && self.core.window_visible {
+            state.work.wrapped += state.layout.refine(&mut state.scroll, max_h);
+            if state.layout.pending() {
+                self.request_frame();
+            }
+        }
+
+        // size
+        let content = state.layout.height().max(lh);
         let height = if single {
             lh
         } else {
@@ -1032,7 +1065,7 @@ impl Ui<'_> {
         }
         state.scroll = state.scroll.clamp(0.0, (extent - room).max(0.0));
 
-        self.declare(id, state, placeholder, style, height, lh);
+        self.declare(id, state, placeholder, style, height, outer);
 
         // what the painter and the input method need
         let changed = state.revision != revision;
@@ -1109,32 +1142,10 @@ impl Ui<'_> {
         placeholder: &str,
         style: &TextFieldStyle,
         height: f32,
-        lh: f32,
+        mut outer: Style,
     ) {
         let single = style.single_line;
-        // the text does not move when focus changes the border
-        let border = style.border.map_or(0.0, |(w, _)| w);
-        let drawn = match style.focus_border {
-            Some(own) if state.focused => Some(own),
-            _ => style.border,
-        };
-        let pad = Edges {
-            left: style.padding.left + border,
-            top: style.padding.top + border,
-            right: style.padding.right + border,
-            bottom: style.padding.bottom + border,
-        };
-        let outer = Style {
-            width: Sizing::GROW,
-            height: Sizing::Fixed(height + pad.top + pad.bottom),
-            direction: Direction::Column,
-            padding: pad,
-            fill: style.fill,
-            radius: style.radius,
-            border: drawn,
-            cursor: Some(Cursor::IBeam),
-            ..Style::default()
-        };
+        outer.height = Sizing::Fixed(height + outer.padding.top + outer.padding.bottom);
         self.core.open(&Spec {
             id,
             // a screen reader is told it is secure text, and no value
@@ -1191,7 +1202,7 @@ impl Ui<'_> {
             self.paragraph(0, &state.layout.para(0));
         } else {
             let from = state.scroll;
-            let visible = state.layout.visible(from, height.max(lh));
+            let visible = state.layout.visible(from, height);
             let top = state.layout.para(visible.start).top;
             let last = state.layout.para(visible.end - 1);
             let after = last.top + last.height;
@@ -1401,6 +1412,12 @@ fn unpress(keys: &mut Vec<KeyPress>, k: &KeyEvent) {
 impl TextFieldState {
     /// Brings the layout up to date and counts what it did.
     fn ensure_layout(&mut self, cx: &Cx) {
+        self.ensure_view(cx, cx.page);
+    }
+
+    // input needs the existing page. a new declaration can grow until
+    // it runs out of paragraphs or reaches the current line limit.
+    fn ensure_view(&mut self, cx: &Cx, height: f32) {
         let mask = self.mask();
         let w = self.layout.ensure(
             &mut self.buf,
@@ -1418,6 +1435,7 @@ impl TextFieldState {
                 self.affinity,
                 &mut self.scroll,
                 cx.page,
+                height,
                 self.reveal,
             );
         }

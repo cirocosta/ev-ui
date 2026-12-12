@@ -114,6 +114,151 @@ fn a_resize_settles_in_a_frame_or_two() {
 }
 
 #[test]
+fn the_first_resize_frame_wraps_the_caret_and_moves_the_following_button() {
+    let mut f = Field::with(style(), 1.0, true);
+    f.focus();
+    f.set(&"x".repeat(35), 35, 35);
+    for (width, row, column) in [(150.0, 1, 12), (300.0, 0, 35)] {
+        let before = f.seen.borrow().frames;
+        f.rig.send(resized(width, 400.0, 1.0));
+        assert!(f.rig.frame());
+        assert_eq!(f.seen.borrow().frames, before + 1);
+        let drawn = f.drawn.borrow();
+        let caret = drawn.caret[0];
+        assert_eq!(caret[0], Field::x_of(column));
+        assert_eq!(caret[1], PAD + row as f32 * LINE);
+        let clip = drawn.caret_clips[0];
+        assert!(caret[0] + caret[2] <= clip[0] + clip[2]);
+        let height = (row + 1) as f32 * LINE + 2.0 * PAD;
+        assert_eq!(height_of(&f), height);
+        assert_eq!(f.rig.rect(BUTTON).unwrap().y, height);
+        assert_eq!(f.rig.stats().texts_shaped, 0);
+        assert!(!f.rig.wants_frame());
+    }
+}
+
+#[test]
+fn the_first_resize_frame_keeps_a_short_scrolling_draft_at_its_caret() {
+    let mut f = field(&"x".repeat(1000), 990, 990);
+    for width in [150.0, 300.0] {
+        f.rig.send(resized(width, 400.0, 1.0));
+        assert!(f.rig.frame());
+        let caret = f.state.borrow().multiline_caret().unwrap();
+        assert_eq!(caret.y, LINE * 3.0);
+        assert_eq!(f.drawn.borrow().caret[0][1], caret.y + PAD);
+    }
+}
+
+#[test]
+fn the_first_resize_frame_wraps_newly_visible_rows_when_a_field_grows() {
+    let paragraph = "abcdefghijklmnopqrstuvwxyz0123456789\n";
+    let mut state = TextFieldState::new();
+    state.set_text(&paragraph.repeat(4096));
+    let at = 3000 * paragraph.len();
+    state.select(at, at);
+    let mut rig = Rig::new(300.0, 400.0, 1.0, move |ui| {
+        let mut style = style();
+        style.max_lines = if ui.input().size.w >= 300.0 { 1 } else { 6 };
+        ui.text_field(FIELD, &mut state, "", &style);
+    });
+    rig.send(resized(150.0, 400.0, 1.0));
+    assert!(rig.frame());
+    for i in 0..3 {
+        let rect = rig.rect(Id::new("p").with(3000 + i)).unwrap();
+        assert_eq!(rect.y, PAD + i as f32 * 2.0 * LINE);
+        assert_eq!(rect.h, 2.0 * LINE);
+    }
+}
+
+#[test]
+fn a_click_queued_before_the_first_resize_frame_uses_the_previous_wrap() {
+    let mut f = field(&"x".repeat(72), 0, 0);
+    let (x, y) = (Field::x_of(1), Field::y_of(1));
+    f.rig.send(resized(150.0, 400.0, 1.0));
+    f.rig.send(pointer_down_n(x, y, 1));
+    f.rig.send(pointer_up_n(x, y, 1));
+    assert!(f.rig.frame());
+    assert_eq!(f.selection(), (49, 49), "48 glyphs on the old line");
+    f.rig.send(pointer_down_n(x, y, 1));
+    assert!(f.rig.frame());
+    assert_eq!(f.selection(), (24, 24), "23 glyphs on the new line");
+}
+
+#[test]
+fn the_first_resize_frame_moves_selected_and_marked_text_together() {
+    let mut f = field(&"x".repeat(35), 20, 30);
+    f.state
+        .borrow_mut()
+        .set_marks(&[(20..30, style().selection)], 1.0);
+    f.rig.send(resized(150.0, 400.0, 1.0));
+    assert!(f.rig.frame());
+    let drawn = f.drawn.borrow();
+    assert_eq!(drawn.selection.len(), 4);
+    let lines: Vec<_> = drawn.selection.iter().filter(|r| r[3] == LINE).collect();
+    assert_eq!(*lines[0], [Field::x_of(20), PAD, 3.0 * CHAR, LINE]);
+    assert_eq!(*lines[1], [PAD, PAD + LINE, 7.0 * CHAR, LINE]);
+}
+
+#[test]
+fn the_first_resize_frame_resolves_nested_columns_at_snapped_edges() {
+    use ev_ui::{Align, Edges, Sizing, Style};
+
+    let mut state = TextFieldState::new();
+    state.set_text(&"x".repeat(100));
+    state.select(0, 0);
+    let outer = Style::column()
+        .size(Sizing::GROW, Sizing::GROW)
+        .padding(Edges::all(1.25))
+        .align(Align::Start, Align::Center);
+    let inner = Style::column()
+        .size(Sizing::Percent(75.0), Sizing::GROW)
+        .padding(Edges::all(0.75))
+        .align(Align::Start, Align::End);
+    let bounded = Style::column().size(Sizing::grow_between(35.0, 260.0), Sizing::GROW);
+    let mut field = style();
+    field.padding = Edges::all(1.375);
+    field.border = Some((0.75, field.caret));
+    let mut rig = Rig::new(500.0, 400.0, 2.0, move |ui| {
+        ui.container(Id::new("outer"), &outer, |ui| {
+            ui.container(Id::new("inner"), &inner, |ui| {
+                ui.container(Id::new("bounded"), &bounded, |ui| {
+                    ui.text_field(FIELD, &mut state, "", &field);
+                });
+            });
+        });
+    });
+    for scale in [1.0, 1.5, 2.0] {
+        for n in 0..24 {
+            rig.send(resized(218.25 + n as f32 * 0.25, 400.0, scale));
+            assert!(rig.frame());
+            let view = rig.rect(Id::new("v")).unwrap();
+            assert!(!rig.wants_frame(), "width mismatch at {scale}, {view:?}");
+        }
+    }
+}
+
+#[test]
+fn a_row_with_later_siblings_waits_for_layout_before_rewrapping() {
+    use ev_ui::{Sizing, Style};
+
+    let mut state = TextFieldState::new();
+    state.set_text(&"x".repeat(35));
+    let row = Style::row().size(Sizing::GROW, Sizing::GROW);
+    let mut rig = Rig::new(350.0, 400.0, 1.0, move |ui| {
+        ui.container(Id::new("row"), &row, |ui| {
+            ui.text_field(FIELD, &mut state, "", &style());
+            ui.spacer(Sizing::Fixed(50.0), Sizing::Fixed(20.0));
+        });
+    });
+    rig.send(resized(200.0, 400.0, 1.0));
+    assert!(rig.frame());
+    assert_eq!(rig.rect(FIELD).unwrap().h, LINE + 2.0 * PAD);
+    rig.send(pointer_down_n(Field::x_of(1), Field::y_of(0), 1));
+    assert!(rig.frame());
+    assert_eq!(rig.rect(FIELD).unwrap().h, 2.0 * LINE + 2.0 * PAD);
+}
+
+#[test]
 fn the_caret_keeps_scrolling_to_where_it_is() {
     let mut f = field(&lines(12), 0, 0);
     let max = f.state.borrow().scroll_offset();
@@ -654,11 +799,16 @@ fn dragging_near_the_end_of_an_unwrapped_line_selects_the_exact_bytes() {
 
 #[test]
 fn the_first_frame_before_wrap_width_is_known_bounds_glyphs() {
+    use ev_ui::{Sizing, Style};
+
     let mut state = TextFieldState::new();
     state.set_text(&"word ".repeat(14000));
+    let row = Style::row().size(Sizing::GROW, Sizing::GROW);
     let driver = common::driver(
         Box::new(move |ui| {
-            ui.text_field(FIELD, &mut state, "", &style());
+            ui.container(Id::new("row"), &row, |ui| {
+                ui.text_field(FIELD, &mut state, "", &style());
+            });
         }),
         300.0,
         400.0,
@@ -765,14 +915,13 @@ fn a_click_during_resize_hits_the_line_that_was_painted() {
     let paragraph = "abcdefghijklmnopqrstuvwxyz0123456789\n";
     let mut f = field(&paragraph.repeat(1024), 0, 0);
     f.rig.send(resized(150.0, 400.0, 1.0));
-    // the first frame clips to the new width but still shows one line
-    // per paragraph. the next frame will have two.
+    // only the visible paragraphs and a bounded prefix have rewrapped.
     assert!(f.rig.frame());
-    assert_eq!(f.rig.stats().texts_wrapped, 0);
+    assert!((1..512).contains(&f.rig.stats().texts_wrapped));
     f.rig
         .send(pointer_down_n(Field::x_of(1), Field::y_of(1), 1));
     assert!(f.rig.frame());
-    let at = paragraph.len() + 1;
+    let at = 23 + 1;
     assert_eq!(f.selection(), (at, at));
 }
 
@@ -860,15 +1009,13 @@ fn a_deferred_resize_keeps_clicks_on_the_painted_text_and_parks_when_hidden() {
     let mut f = field(&"x      ".repeat(10_000), 0, 0);
     f.rig.send(resized(150.0, 400.0, 1.0));
     assert!(f.rig.frame());
+    assert_eq!(f.rig.stats().texts_wrapped, 0);
     f.rig
         .send(pointer_down_n(Field::x_of(1), Field::y_of(1), 1));
     f.rig.send(pointer_up_n(Field::x_of(1), Field::y_of(1), 1));
-    assert!(f.rig.frame());
-    assert_eq!(f.rig.stats().texts_wrapped, 0);
-    assert_eq!(f.selection(), (50, 50), "seven words on the old line");
-
     f.rig.send(Event::Visibility(false));
     assert!(f.rig.frame(), "the resize already requested a frame");
+    assert_eq!(f.selection(), (50, 50), "seven words on the old line");
     assert_eq!(
         f.rig.stats().texts_wrapped,
         0,
@@ -894,7 +1041,6 @@ fn a_wheel_step_during_a_long_wrap_changes_the_anchor() {
     let mut f = field(&"x      ".repeat(10_000), 0, 0);
     f.send(scroll(50.0, 20.0, 0.0, -(20.0 * LINE + 3.0)));
     f.rig.send(resized(150.0, 400.0, 1.0));
-    assert!(f.rig.frame());
     assert!(f.rig.frame());
     assert_eq!(f.rig.stats().texts_wrapped, 0);
     f.send(scroll(50.0, 20.0, 0.0, -LINE));
