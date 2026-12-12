@@ -232,6 +232,35 @@ fn push_runs(
 }
 
 impl IndexLists {
+    /// Images and transients occupy no retained entries. Consecutive
+    /// backs on either side of them can share the opaque draw, even
+    /// across layers. A fore entry or a block switch breaks the run.
+    pub(super) fn opaque_runs(&self) -> impl Iterator<Item = Run> {
+        let mut runs = self
+            .layers
+            .iter()
+            .flat_map(|layer| &self.runs[layer.back.clone()])
+            .copied()
+            .peekable();
+        std::iter::from_fn(move || {
+            let mut run = runs.next()?;
+            while let Some(next) =
+                runs.next_if(|next| next.block == run.block && next.first == run.first + run.count)
+            {
+                run.count += next.count;
+            }
+            Some(run)
+        })
+    }
+
+    /// Number of retained entries preceding a run boundary, across all
+    /// layers. Empty segments leave the boundary where it was.
+    pub(super) fn entries_before(&self, end: usize) -> u32 {
+        self.runs[..end]
+            .last()
+            .map_or(0, |run| run.first + run.count)
+    }
+
     /// Brings the list up to date for `frame`. Returns whether it was
     /// reused and the bytes written. The list is not tagged: the caller
     /// calls [`IndexLists::mark_current`] once the frame is submitted (a
@@ -358,6 +387,28 @@ mod index_retry {
     use crate::geom::{Point, Rect, Scale, Size};
     use crate::instance::Instance;
     use crate::metal::{MetalBlocks, MetalRenderer, OffscreenTarget, Present, Target};
+
+    #[test]
+    fn repeated_spans_cannot_wrap_the_retained_entry_count() {
+        let span = super::Span {
+            range: super::Range {
+                block: 0,
+                start: 0,
+                len: 1 << 31,
+            },
+            slot: SlotId(0),
+        };
+        let bounds = super::Bounds {
+            blocks: &[1 << 31],
+            slots: 1,
+        };
+        let mut end = 0;
+        let mut runs = Vec::new();
+        let result = super::push_runs(&mut runs, &[span, span], &mut end, bounds);
+        assert!(result.is_err());
+        assert_eq!(end, 1 << 31);
+        assert_eq!(runs[0].count, 1 << 31);
+    }
 
     const SIZE: Size = Size::new(32.0, 16.0);
     const BLACK: Rgba = Rgba::hex(0x0000_00ff);

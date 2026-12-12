@@ -1033,6 +1033,13 @@ impl Ui<'_> {
     /// [`UiEvent::consume`]; the application gets the rest in
     /// `App::event` after the build, except pointer moves. Edits replayed
     /// while the underlay is suppressed are private to text fields.
+    ///
+    /// a built-in scroll container keeps the latest consumed sample in a
+    /// run with no offset or interaction change and the same hit, phase,
+    /// unit, modifiers and inversion. gesture boundaries stay separate.
+    /// at 4,096 entries, stationary samples give way to other input before
+    /// the oldest events are evicted. [`crate::App::pre_input`] sees every
+    /// wheel sample before routing.
     pub fn events(&self) -> impl Iterator<Item = &UiEvent> {
         self.core
             .events

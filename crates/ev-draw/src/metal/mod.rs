@@ -9,13 +9,18 @@
 //! - Arena instances live in [`MetalBlocks`] buffers and are never copied;
 //!   the frame writes an index list (instance, slot), the slot table, and
 //!   the transient `mid` and `over` instances.
-//! - A frame is a list of layers, drawn bottom first; each draws its
-//!   `back` spans, `mid` transients, `fore` spans, then `over` transients
-//!   (empty segments are skipped, so a layer takes at most four draws, and
-//!   more where its spans switch arena blocks). The index list is laid out
+//! - A frame paints layers bottom first. Each paints its `back` spans,
+//!   images, `mid` transients, `fore` spans, then `over` transients.
+//!   The index list is laid out
 //!   `[L0 back][L0 fore][L1 back][L1 fore]...` and rewritten only when the
 //!   spans or the layer boundaries change (`Frame::spans_signature`, then
 //!   an exact comparison). A pure scroll writes the slot table.
+//! - A potentially opaque plain back enables a first draw per back run
+//!   in the same render pass. It writes opaque pixel-aligned fills and
+//!   the solid centers of large rounded backs with their depths. The
+//!   blended draws keep paint order, including the antialiased rims,
+//!   and skip covered fragments. They run alone without a plain candidate
+//!   or depth storage, or above 2^24 retained entries.
 //! - `render_to` never waits for the GPU. A completion handler on each
 //!   command buffer records the finished serial. the next call hands it to
 //!   `Arena::collect_frame` and picks buffers whose last frame is done.
@@ -49,6 +54,7 @@ mod atlas_pages;
 #[cfg(test)]
 mod atlas_retry;
 mod blocks;
+mod depth;
 mod frame_buffers;
 mod images;
 mod offscreen;
@@ -76,6 +82,7 @@ use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use self::atlas_pages::AtlasPages;
 pub use self::blocks::MetalBlocks;
 use self::blocks::{Buffer, Mapped};
+use self::depth::DepthTarget;
 use self::frame_buffers::{
     Bounds, IndexLists, Layout, PALETTE_OFFSET, Ring, Run, SLOTS_OFFSET, UNIFORMS_OFFSET,
 };
@@ -230,8 +237,8 @@ pub struct PoolStats {
 pub struct MetalRenderer {
     device: Device,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
-    pipeline: Pipeline,
-    image_pipeline: Pipeline,
+    pipelines: Pipelines,
+    depth: DepthTarget,
     store: Option<ImageStore>,
     images: FrameImages,
     pass: Retained<MTLRenderPassDescriptor>,
@@ -371,10 +378,7 @@ impl MetalRenderer {
         let queue = device
             .newCommandQueue()
             .ok_or_else(|| MetalError::new("creating a command queue"))?;
-        let Pipelines {
-            quad: pipeline,
-            image: image_pipeline,
-        } = pipeline::build(&device)?;
+        let pipelines = pipeline::build(&device)?;
         let pass = MTLRenderPassDescriptor::new();
         // SAFETY: attachment 0 always exists on a pass descriptor.
         let attachment = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
@@ -382,8 +386,8 @@ impl MetalRenderer {
         attachment.setStoreAction(MTLStoreAction::Store);
         Ok(Self {
             queue,
-            pipeline,
-            image_pipeline,
+            pipelines,
+            depth: DepthTarget::new(&pass),
             store: None,
             images: FrameImages::new(),
             pass,
@@ -417,6 +421,38 @@ impl MetalRenderer {
     pub fn set_images(&mut self, store: &ImageStore) {
         store.attach_textures(Arc::new(MetalTextures::new(self.device.clone())));
         self.store = Some(store.clone());
+    }
+
+    /// reuse the last successful draw with identical commands and no
+    /// intervening render attempts. on success, advance the image clock
+    /// and discard the frame. a reported drop, missing or prefetched
+    /// draws, fallbacks and new textures leave it intact for a new render.
+    pub fn reuse_frame(&mut self, frame: &mut Frame) -> bool {
+        if self.completion.ring.last_was_dropped(self.serial) {
+            return false;
+        }
+        let draws = frame.image_draws();
+        if draws.is_empty() {
+            if let Some(store) = &self.store {
+                store.advance_frame();
+            }
+        } else {
+            let Some(store) = &self.store else {
+                return false;
+            };
+            let resolved = self.images.all();
+            if self.images.deferred_at.is_some()
+                || resolved.len() != draws.len()
+                || resolved
+                    .iter()
+                    .any(|last| last.image.gpu::<MetalTexture>().is_none())
+                || !store.reuse_images(resolved)
+            {
+                return false;
+            }
+        }
+        self.discard_frame(frame);
+        true
     }
 
     /// a visible image was refused a queue slot and one has since opened.
@@ -531,7 +567,8 @@ impl MetalRenderer {
     /// Clears a frame after its last CPU reader, including offscreen capture.
     pub fn discard_frame(&mut self, frame: &mut Frame) {
         frame.clear_draws();
-        let completed = self.completion.serial.load(Ordering::Acquire);
+        let completed = self.completed_serial();
+        self.images.collect(completed);
         self.arena
             .collect_after_discard(Completed::new(completed), &frame.reclaims);
     }
@@ -725,7 +762,7 @@ impl MetalRenderer {
         let buffer = self.ring.take(&self.device, layout.total, completed)?;
         buffer.write(PALETTE_OFFSET, &palette.colors);
         buffer.write(SLOTS_OFFSET, frame.slots());
-        fill_transients(buffer, &layout, frame);
+        fill_transients(buffer, &layout, frame, &self.lists);
 
         self.images.resolve(self.store.as_ref(), frame);
 
@@ -758,7 +795,8 @@ impl MetalRenderer {
             (None, _) => return Err(MetalError::new("a target without a texture")),
         };
         let slots = (self.pages.slot_base(), self.pages.slot_count());
-        write_uniforms(buffer, &texture, frame, (self.text_contrast, slots));
+        let size = (texture.width(), texture.height());
+        write_uniforms(buffer, size, frame, (self.text_contrast, slots));
         let frame_buffer = buffer.buffer.clone();
 
         self.attachment.setTexture(Some(&texture));
@@ -770,16 +808,14 @@ impl MetalRenderer {
         record(&mut timing, |t| &mut t.command_buffer, buffer_start);
         let command_buffer =
             command_buffer.ok_or_else(|| MetalError::new("creating a command buffer"))?;
-        let encoder = command_buffer
-            .renderCommandEncoderWithDescriptor(&self.pass)
-            .ok_or_else(|| MetalError::new("creating a render encoder"))?;
-
-        #[cfg(feature = "perf")]
-        let encode = mark(&timing);
-        let (draw_calls, instances, images_drawn) =
-            self.encode_commands(&encoder, frame, (&frame_buffer, &layout), &texture);
-        #[cfg(feature = "perf")]
-        record(&mut timing, |t| &mut t.encode, encode);
+        let (draw_calls, instances, images_drawn) = self.encode_pass(
+            &command_buffer,
+            frame,
+            (&frame_buffer, &layout),
+            size,
+            #[cfg(feature = "perf")]
+            &mut timing,
+        )?;
 
         // the frame is certain now: only a submitted frame gets a serial,
         // and with it the buffers it reads. A skipped or failed one took
@@ -813,14 +849,27 @@ impl MetalRenderer {
         Ok((stats, Some(command_buffer)))
     }
 
-    fn encode_commands(
-        &self,
-        encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    fn encode_pass(
+        &mut self,
+        command_buffer: &CommandBuffer,
         frame: &Frame,
         (buffer, layout): (&Buffer, &Layout),
-        texture: &ProtocolObject<dyn MTLTexture>,
-    ) -> (u32, u32, u32) {
-        encoder.setRenderPipelineState(&self.pipeline);
+        size: (usize, usize),
+        #[cfg(feature = "perf")] timing: &mut Option<&mut RenderTiming>,
+    ) -> Result<(u32, u32, u32), MetalError> {
+        let instances = self.lists.entries_before(self.lists.runs.len());
+        let entries = if self.pipelines.depth.is_some() && frame.opaque_candidate {
+            instances
+        } else {
+            0
+        };
+        let attached = self.depth.attach(&self.device, size, entries);
+        let depth = self.pipelines.depth.as_ref().filter(|_| attached);
+        let encoder = command_buffer
+            .renderCommandEncoderWithDescriptor(&self.pass)
+            .ok_or_else(|| MetalError::new("creating a render encoder"))?;
+        #[cfg(feature = "perf")]
+        let encode = mark(timing);
         // SAFETY: the frame buffer holds the slot table, palette, and
         // uniforms at these offsets (see `Layout`), and the entry table is
         // a live buffer; all stay alive through the command buffer, which
@@ -831,12 +880,13 @@ impl MetalRenderer {
             encoder.setVertexBuffer_offset_atIndex(Some(buffer), UNIFORMS_OFFSET, 4);
             encoder.setVertexBuffer_offset_atIndex(Some(&self.pages.entries().buffer), 0, 5);
         }
-        self.pages.bind(encoder);
+        self.pages.bind(&encoder);
 
+        let blended = depth.map_or(&self.pipelines.color, |depth| &depth.blended);
         let mut draws = Draws {
-            encoder,
-            quads: &self.pipeline,
-            images: &self.image_pipeline,
+            encoder: &encoder,
+            quads: &blended.quad,
+            images: &blended.image,
             imaging: false,
             instances: None,
             index: None,
@@ -845,23 +895,24 @@ impl MetalRenderer {
         };
         let list = self.lists.current();
         let list_buffer = list.map(|l| &l.buffer);
-        let mut instances = 0;
-        self.draw_layers(
-            &mut draws,
-            frame,
-            list_buffer,
-            (buffer, layout),
-            #[allow(clippy::cast_precision_loss)] // target sizes are far below 2^24
-            (texture.width() as f32, texture.height() as f32),
-            &mut instances,
-        );
+        if let Some(depth) = depth {
+            encoder.setRenderPipelineState(&depth.opaque);
+            encoder.setDepthStencilState(Some(&depth.write));
+            self.draw_spans(&mut draws, list_buffer, self.lists.opaque_runs());
+            encoder.setDepthStencilState(Some(&depth.read));
+        }
+        encoder.setRenderPipelineState(&blended.quad);
+        #[allow(clippy::cast_precision_loss)] // target sizes are far below 2^24
+        let viewport = (size.0 as f32, size.1 as f32);
+        self.draw_layers(&mut draws, frame, list_buffer, (buffer, layout), viewport);
         encoder.endEncoding();
-        (draws.calls, instances, draws.images_drawn)
+        #[cfg(feature = "perf")]
+        record(timing, |t| &mut t.encode, encode);
+        Ok((draws.calls, instances, draws.images_drawn))
     }
 
-    /// Draws every layer, bottom first: its back spans, mid transients,
-    /// fore spans, over transients. The transients sit in the frame buffer
-    /// in that order.
+    /// Draws each layer's back spans, images, mid transients, fore spans
+    /// and over transients, starting with the bottom layer.
     fn draw_layers(
         &self,
         draws: &mut Draws<'_>,
@@ -869,17 +920,16 @@ impl MetalRenderer {
         list: Option<&Buffer>,
         (buffer, layout): (&Buffer, &Layout),
         viewport: (f32, f32),
-        instances: &mut u32,
     ) {
         let mut next = 0;
         for (n, (layer, runs)) in frame.layers().zip(&self.lists.layers).enumerate() {
             let back = &self.lists.runs[runs.back.clone()];
-            self.draw_spans(draws, list, back, instances);
+            self.draw_spans(draws, list, back.iter().copied());
             self.draw_images(draws, n, frame.scale().0, viewport);
             let mid = Transients::new(&mut next, layer.mid.len());
             draw_transients(draws, buffer, layout, &mid);
             let fore = &self.lists.runs[runs.fore.clone()];
-            self.draw_spans(draws, list, fore, instances);
+            self.draw_spans(draws, list, fore.iter().copied());
             let over = Transients::new(&mut next, layer.over.len());
             draw_transients(draws, buffer, layout, &over);
         }
@@ -893,7 +943,8 @@ impl MetalRenderer {
             };
             draws.select(true);
             let params = Params::new(&resolved.draw, &resolved.slot, scale, viewport);
-            images::encode(draws.encoder, texture, &params);
+            let preceding = self.lists.entries_before(self.lists.layers[n].back.end);
+            images::encode(draws.encoder, texture, &params, preceding);
             draws.calls += 1;
             draws.images_drawn += 1;
         }
@@ -903,8 +954,7 @@ impl MetalRenderer {
         &self,
         draws: &mut Draws<'_>,
         list: Option<&Buffer>,
-        runs: &[Run],
-        instances: &mut u32,
+        runs: impl Iterator<Item = Run>,
     ) {
         let Some(list) = list else {
             return;
@@ -916,7 +966,6 @@ impl MetalRenderer {
             draws.bind(1, Source::List, list, 0);
             draws.bind(0, Source::Block(run.block), block, 0);
             draws.draw(run.first, run.count);
-            *instances += run.count;
         }
     }
 
@@ -997,14 +1046,14 @@ impl MetalRenderer {
 /// and the slot table's range.
 fn write_uniforms(
     buffer: &Mapped,
-    texture: &ProtocolObject<dyn MTLTexture>,
+    size: (usize, usize),
     frame: &Frame,
     (contrast, (slot_base, slot_count)): (f32, (u32, u32)),
 ) {
     #[allow(clippy::cast_precision_loss)] // target sizes are far below 2^24
     let uniforms = [
-        (texture.width() as f32).to_bits(),
-        (texture.height() as f32).to_bits(),
+        (size.0 as f32).to_bits(),
+        (size.1 as f32).to_bits(),
         frame.scale().0.to_bits(),
         contrast.to_bits(),
         slot_base,
@@ -1014,22 +1063,31 @@ fn write_uniforms(
 }
 
 /// Writes the transient entries and instances after the slot table.
-fn fill_transients(buffer: &mut Mapped, layout: &Layout, frame: &Frame) {
+fn fill_transients(buffer: &mut Mapped, layout: &Layout, frame: &Frame, lists: &IndexLists) {
+    const TRANSIENT: u32 = 1 << 31;
+    const _: () = assert!(crate::arena::MAX_INSTANCES <= TRANSIENT as u64);
     let slots = frame.slots().len();
     let count = frame.mid_instances().len() + frame.over_instances().len();
     if count == 0 {
         return;
     }
     // in draw order: each layer's mid, then its over
-    let ordered = || frame.layers().flat_map(|l| l.mid.iter().chain(l.over));
-    for (n, (instance, _)) in ordered().enumerate() {
+    let ordered = frame.layers().flat_map(|l| l.mid.iter().chain(l.over));
+    for (n, (instance, _)) in ordered.enumerate() {
         buffer.write(layout.instances + n * size_of::<Instance>(), &[*instance]);
     }
-    let pairs = buffer.pairs_mut(layout.index, count);
-    for (n, (pair, (_, slot))) in pairs.iter_mut().zip(ordered()).enumerate() {
-        // a slot id the frame never made reads slot 0: wrong place, in bounds
-        let slot = if (slot.0 as usize) < slots { slot.0 } else { 0 };
-        *pair = [u32::try_from(n).unwrap_or(u32::MAX), slot];
+    // the instance and pair already have the same index. Use the first
+    // word for depth instead, tagged above any arena index.
+    let mut pairs = buffer.pairs_mut(layout.index, count).iter_mut();
+    for (layer, runs) in frame.layers().zip(&lists.layers) {
+        for (entries, end) in [(layer.mid, runs.back.end), (layer.over, runs.fore.end)] {
+            let order = TRANSIENT | lists.entries_before(end);
+            for ((_, slot), pair) in entries.iter().zip(pairs.by_ref()) {
+                // a slot id the frame never made reads slot 0, in bounds
+                let slot = if (slot.0 as usize) < slots { slot.0 } else { 0 };
+                *pair = [order, slot];
+            }
+        }
     }
 }
 

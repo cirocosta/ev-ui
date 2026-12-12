@@ -80,6 +80,26 @@ fn setup() -> (Vec<Chunk>, NullRenderer, Frame) {
     (chunks(&arena), renderer, Frame::new())
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn the_first_callers_do_not_initialize_arena_locks() {
+    let arena = Arena::new(Arc::new(HeapBlocks::new()), 1024);
+    let ready = std::sync::Barrier::new(2);
+    let probe = || {
+        ready.wait();
+        let (count, ()) = allocations(|| {
+            for _ in 0..4096 {
+                std::hint::black_box(arena.stats());
+            }
+        });
+        assert_eq!(count, 0);
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(probe);
+        probe();
+    });
+}
+
 #[test]
 fn a_steady_frame_allocates_nothing() {
     let (chunks, mut renderer, mut frame) = setup();

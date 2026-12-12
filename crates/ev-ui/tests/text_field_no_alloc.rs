@@ -72,6 +72,25 @@ fn a_steady_focused_frame_allocates_nothing() {
 }
 
 #[test]
+fn a_focused_field_draining_no_images_allocates_nothing() {
+    let mut state = ev_ui::TextFieldState::default();
+    let mut rig = common::Rig::new(300.0, 100.0, 1.0, move |ui| {
+        ui.focus(FIELD);
+        ui.text_field(FIELD, &mut state, "", &style());
+        ui.accept_pasted_image(FIELD);
+        assert_eq!(ui.drain_pasted_images_for(FIELD).count(), 0);
+    });
+    for round in 0..40 {
+        rig.send(Event::Visibility(true));
+        let (n, drawn) = allocations(|| rig.frame());
+        assert!(drawn);
+        if round >= 20 {
+            assert_eq!(n, 0, "round {round}");
+        }
+    }
+}
+
+#[test]
 fn a_steady_frame_with_the_caret_off_allocates_nothing() {
     let mut f = Field::new();
     warm(&mut f);
@@ -162,17 +181,19 @@ fn scrolling_a_warm_long_paragraph_reuses_blocks_and_allocates_only_for_input() 
 
 #[test]
 fn fractional_horizontal_scroll_reuses_the_fragment_buffers() {
-    let mut f = Field::with(single_style(), 1.5, false);
-    f.set(&"a".repeat(65_536), 0, 0);
-    f.send(common::events::scroll(30.0, 12.0, -34_500.0, 0.0));
-    for round in 0..32 {
-        let dx = if round % 2 == 0 { -1.0 } else { 1.0 };
-        f.rig.send(common::events::scroll(30.0, 12.0, dx, 0.0));
-        let (count, drawn) = allocations(|| f.rig.frame());
-        assert!(drawn);
-        if round >= 16 {
-            assert_eq!(count, 0, "round {round}");
-            assert!(f.rig.stats().render.instances < 1024);
+    for (len, offset) in [(65_536, 34_500.0), (1_048_576, 6_289_955.0)] {
+        let mut f = Field::with(single_style(), 1.5, false);
+        f.set(&"a".repeat(len), 0, 0);
+        f.send(common::events::scroll(30.0, 12.0, -offset, 0.0));
+        for round in 0..32 {
+            let dx = if round % 2 == 0 { -1.0 } else { 1.0 };
+            f.rig.send(common::events::scroll(30.0, 12.0, dx, 0.0));
+            let (count, drawn) = allocations(|| f.rig.frame());
+            assert!(drawn);
+            if round >= 16 {
+                assert_eq!(count, 0, "round {round}");
+                assert!(f.rig.stats().render.instances < 1024);
+            }
         }
     }
 }

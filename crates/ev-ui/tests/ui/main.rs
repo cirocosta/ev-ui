@@ -77,5 +77,6 @@ mod text_field_switch;
 mod text_field_view;
 mod toolkit_api;
 mod truncate;
+mod wheel_history;
 
 mod delayed_scene;

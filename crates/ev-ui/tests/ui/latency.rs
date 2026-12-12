@@ -20,6 +20,7 @@ use ev_ui::{Driver, Id, Presentation, Presenter, Role, Sizing, Style, Theme, Ui}
 /// Frame `n` is presented at `n` seconds, so a latency is easy to read.
 struct Tracking {
     inner: NullRenderer,
+    retains: bool,
     serial: u64,
     next: Presentation,
     last: Presentation,
@@ -27,6 +28,10 @@ struct Tracking {
 }
 
 impl Presenter for Tracking {
+    fn retains_output(&self) -> bool {
+        self.retains
+    }
+
     fn present(
         &mut self,
         frame: &Frame,
@@ -64,11 +69,15 @@ impl Presenter for Tracking {
 }
 
 fn script() -> Script<Driver<TestApp, Tracking>> {
+    script_with(false, Atlas::default())
+}
+
+fn script_with(retains: bool, atlas: Atlas) -> Script<Driver<TestApp, Tracking>> {
     let heap = Arc::new(HeapBlocks::new());
     let arena = Arena::new(heap.clone(), 1 << 14);
-    let atlas = Atlas::default();
     let presenter = Tracking {
         inner: NullRenderer::new(arena.clone(), heap, atlas.clone()),
+        retains,
         serial: 0,
         next: Presentation::Submitted,
         last: Presentation::Submitted,
@@ -623,3 +632,5 @@ fn semantics_disclose_current_content_without_a_frame() {
     assert_eq!(host.semantics().unwrap().nodes[0].label, "A");
     assert_eq!(host.announcements(), ["A", "Details available"]);
 }
+
+mod elision;

@@ -8,7 +8,7 @@ mod support;
 use std::time::Duration;
 
 use ev_draw::chunk::{Chunk, ChunkBuilder};
-use ev_draw::color::{Palette, PaletteIndex, Rgba};
+use ev_draw::color::{Paint, Palette, PaletteIndex, Rgba};
 use ev_draw::frame::{Slot, SlotId};
 use ev_draw::geom::{Point, Rect, Size};
 use ev_draw::image::{Budgets, ImageDraw, ImageKey, ImageStore, Pixels};
@@ -294,6 +294,94 @@ fn paint_order_is_back_image_mid_fore_over_and_layers_stack() {
         Rgba::new(10, 20, 30, 255),
         "a higher layer is above"
     );
+}
+
+#[test]
+fn clipped_back_fills_match_blended_paint_order_at_every_scale() {
+    let Some(mut env) = env(1 << 10, 64) else {
+        return;
+    };
+    let store = store_for(&mut env, Budgets::default());
+    let key = ImageKey::of(b"depth order");
+    store.insert_rgba(key, 8, 8, quadrants(4)).unwrap();
+    let glyph = env.atlas.image(4, 4, &quadrants(2));
+    let ground = quad(0.0, 0.0, 48.0, 32.0, BLUE);
+    let fills = [
+        quad(0.0, 0.0, 30.0, 32.0, WHITE.with_alpha(120)),
+        Instance::quad(Rect::new(2.0, 2.0, 22.0, 24.0), Paint::indexed(7)),
+        quad(2.25, 14.0, 30.5, 8.0, GREEN),
+        quad(6.0, 6.0, 14.0, 10.0, RED).radius(3.0),
+        quad(12.0, 2.0, 16.0, 6.0, BLUE).border(1.0, GREEN.into()),
+        quad(14.0, 12.0, 18.0, 8.0, WHITE.with_alpha(128)),
+        Instance::shadow(Rect::new(24.0, 20.0, 8.0, 6.0), RED.into(), 0.0, 6.0),
+        Instance::glyph(Rect::new(26.0, 8.0, 4.0, 4.0), glyph, BLUE.into()).color_bitmap(),
+    ];
+    let mut builder = ChunkBuilder::new();
+    builder.back(ground);
+    let base = builder.finish(Size::new(48.0, 32.0), &env.arena);
+    for fill in fills {
+        builder.back(fill);
+    }
+    let panel = builder.finish(Size::new(48.0, 32.0), &env.arena);
+    let mut palette = palette();
+    for scale in [1.0, 1.5, 2.0] {
+        let mut expected = Vec::new();
+        for retained in [false, true] {
+            env.begin(48.0, 32.0, scale, Rgba::TRANSPARENT);
+            let slot = env.slot(0.0, 0.0);
+            // transients alone give the same paint order with no back runs
+            if retained {
+                env.frame.draw(&base, slot);
+            } else {
+                env.frame.mid(ground, slot);
+            }
+            env.frame.layer();
+            env.frame
+                .image(ImageDraw::new(Rect::new(0.0, 0.0, 40.0, 32.0), key), slot);
+            env.frame.mid(quad(0.0, 9.0, 48.0, 4.0, RED), slot);
+            env.frame.over(
+                Instance::segment(
+                    Point::new(0.0, 23.0),
+                    Point::new(42.0, 23.0),
+                    2.0,
+                    BLUE.into(),
+                ),
+                slot,
+            );
+            env.frame.layer();
+            let clipped = env.frame.slot(Slot::new(
+                Point::new(2.5, 0.25),
+                Rect::new(8.5, 4.25, 28.0, 25.25),
+                1.0,
+            ));
+            if retained {
+                env.frame.draw(&panel, clipped);
+            } else {
+                for fill in fills {
+                    env.frame.mid(fill, clipped);
+                }
+            }
+            env.frame.over(quad(8.0, 8.0, 4.0, 6.0, WHITE), slot);
+            for (i, (alpha, opacity)) in [(255, 1.0), (128, 1.0), (255, 0.9995), (255, 0.5)]
+                .into_iter()
+                .enumerate()
+            {
+                palette.set(PaletteIndex(7), Rgba::new(42, 87, 190, alpha));
+                env.frame.slot_mut(clipped).opacity = opacity;
+                let (pixels, stats) = env.render(&palette);
+                assert_eq!(stats.images, 1);
+                if retained {
+                    assert_eq!(stats.index_list_reused, i != 0);
+                    pixels.assert_same(
+                        &expected[i],
+                        &format!("scale {scale}, alpha {alpha}, opacity {opacity}"),
+                    );
+                } else {
+                    expected.push(pixels);
+                }
+            }
+        }
+    }
 }
 
 #[test]

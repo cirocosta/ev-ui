@@ -5,8 +5,10 @@
 //! All buffers are reused from frame to frame: starting a frame clears
 //! them and keeps their capacity, so a steady frame allocates nothing.
 
+use std::collections::VecDeque;
+
 use ev_draw::geom::{Point, Rect, Scale, Size};
-use ev_host::{Cursor, Event, FrameTime, KeyState, TextInput, Time, WindowId};
+use ev_host::{ClipboardImage, Cursor, Event, FrameTime, KeyState, TextInput, Time, WindowId};
 
 use crate::driver::FrameStats;
 use crate::id::{Id, ROOT};
@@ -47,6 +49,18 @@ struct Open {
     scope: Id,
 }
 
+const MAX_PASTED_IMAGES: usize = 16;
+const MAX_PASTED_BYTES: usize = 128 << 20;
+
+pub(crate) struct ImagePaste {
+    pub order: usize,
+    pub owner: Id,
+    pub image: ClipboardImage,
+    /// the text field itself consumed this key as an image paste.
+    pub handled_by_field: bool,
+    bytes: usize,
+}
+
 /// The host's clipboard as the build can see it. The host is not
 /// reachable while a frame is built: the driver samples paste shortcuts
 /// on arrival and commits the winning copy after the frame.
@@ -59,13 +73,12 @@ pub(crate) struct Clipboard {
     /// The last host text retained after a frame.
     pub text: Option<String>,
     /// This frame's paste samples are ordered by the input that read them.
-    pub pastes: Vec<(usize, Option<String>)>,
+    pub pastes: VecDeque<(usize, Option<String>)>,
     /// Text staged for a host write after the frame.
     pub pending: Option<String>,
-    /// The clipboard's image, read for a paste shortcut that found no text,
-    /// with the field that had the keyboard then: kept for the frame that
-    /// handles that shortcut, for that field only, and no longer.
-    pub image: Option<(crate::Id, ev_host::ClipboardImage)>,
+    /// only image pastes need this storage. keep their original event order
+    /// even when stationary wheel samples leave gaps in the queue.
+    pub images: Vec<ImagePaste>,
     /// The widgets that take a pasted image, as the last frame declared
     /// them: the driver reads the clipboard's image only while one of
     /// them has the keyboard.
@@ -76,11 +89,63 @@ pub(crate) struct Clipboard {
 }
 
 impl Clipboard {
+    pub(crate) fn read_image(
+        &mut self,
+        order: usize,
+        owner: Id,
+        read: impl FnOnce() -> Option<ClipboardImage>,
+    ) {
+        if self.images.len() == MAX_PASTED_IMAGES || !self.accepted.contains(&owner) {
+            return;
+        }
+        // sum the small bounded list so taking or evicting a receipt also
+        // returns its budget, without querying the host for its size again.
+        let used = self.images.iter().map(|paste| paste.bytes).sum::<usize>();
+        if used == MAX_PASTED_BYTES {
+            return;
+        }
+        let Some(image) = read() else {
+            return;
+        };
+        let bytes = image.len();
+        if bytes <= MAX_PASTED_BYTES - used {
+            self.images.push(ImagePaste {
+                order,
+                owner,
+                image,
+                handled_by_field: false,
+                bytes,
+            });
+        }
+    }
+
+    pub(crate) fn evict_paste(&mut self, order: usize) {
+        if self
+            .pastes
+            .pop_front_if(|(sample, _)| *sample == order)
+            .is_some()
+            && self
+                .images
+                .first()
+                .is_some_and(|paste| paste.order == order)
+        {
+            self.images.remove(0);
+        }
+    }
+
+    pub(crate) fn field_pasted_image(&mut self, order: usize) {
+        if let Ok(index) = self
+            .images
+            .binary_search_by_key(&order, |paste| paste.order)
+        {
+            self.images[index].handled_by_field = true;
+        }
+    }
+
     pub(crate) fn sample_at(&self, order: usize) -> Option<&str> {
         let end = self.pastes.partition_point(|(sample, _)| *sample <= order);
-        self.pastes[..end]
-            .last()
-            .map_or(self.text.as_deref(), |(_, text)| text.as_deref())
+        end.checked_sub(1)
+            .map_or(self.text.as_deref(), |i| self.pastes[i].1.as_deref())
     }
 
     pub(crate) fn forget_paste(&mut self, order: usize) {
@@ -121,7 +186,7 @@ pub(crate) struct Core {
     /// Scratch: style indices of the frame on screen to this frame's.
     style_map: Vec<u16>,
     /// The events since the last frame, in arrival order.
-    pub events: Vec<UiEvent>,
+    pub events: VecDeque<UiEvent>,
     /// An animation or a state change needs another frame.
     pub request: bool,
     /// The first call that set `request`, when it said.
@@ -197,7 +262,7 @@ impl Core {
             chain: Vec::new(),
             chain_start: 0,
             style_map: Vec::new(),
-            events: Vec::new(),
+            events: VecDeque::new(),
             request: false,
             request_from: None,
             wake_at: None,
@@ -658,8 +723,7 @@ impl Core {
             end: self.table.cache_position(),
             copied: true,
             from: rec.start.node,
-            from_exact: rec.exact,
-            ..rec
+            key: rec.key,
         });
     }
 
@@ -714,8 +778,6 @@ impl Core {
             end,
             copied: false,
             from: NONE,
-            exact: [0.0; 2],
-            from_exact: [0.0; 2],
         });
     }
 
@@ -898,5 +960,42 @@ impl Core {
         self.texts.sweep();
         self.states.sweep();
         std::mem::swap(&mut self.table, &mut self.prev);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Encoded(usize);
+
+    impl ev_host::ImageSource for Encoded {
+        fn size(&self) -> usize {
+            self.0
+        }
+
+        fn to_vec(&self) -> Vec<u8> {
+            panic!("image admission must not copy the bytes")
+        }
+    }
+
+    #[test]
+    fn image_budget_rejects_only_the_excess_and_returns_bytes_on_eviction() {
+        let mut clipboard = Clipboard::default();
+        let field = Id::new("field");
+        clipboard.accepted.push(field);
+        let sizes = [1, usize::MAX, MAX_PASTED_BYTES, MAX_PASTED_BYTES - 1];
+        for (order, size) in sizes.into_iter().enumerate() {
+            clipboard.pastes.push_back((order, None));
+            clipboard.read_image(order, field, || Some(ClipboardImage::new(Encoded(size))));
+        }
+        clipboard.read_image(4, field, || panic!("no budget to read another image"));
+        assert_eq!(clipboard.images.len(), 2);
+        assert_eq!(clipboard.images[0].order, 0);
+        assert_eq!(clipboard.images[1].order, 3);
+        clipboard.evict_paste(0);
+        clipboard.read_image(5, field, || Some(ClipboardImage::new(Encoded(1))));
+        assert_eq!(clipboard.images.len(), 2);
+        assert_eq!(clipboard.images[1].order, 5);
     }
 }

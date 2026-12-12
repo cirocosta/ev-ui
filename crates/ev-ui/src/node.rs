@@ -94,8 +94,7 @@ pub(crate) struct Decl {
 #[derive(Copy, Clone, PartialEq)]
 pub(crate) struct Label {
     pub node: u32,
-    /// The text cache slot, and the revision of its glyphs and lines when
-    /// the label was declared.
+    /// the text cache slot and revision of the current glyphs and lines
     pub slot: u32,
     pub rev: u64,
     /// Natural width, longest unbreakable segment, and height after
@@ -317,26 +316,17 @@ impl Table {
         }
     }
 
-    /// Whether everything layout reads is the same as in `other`, so that
-    /// `other`'s layout results hold for this table too. The declared
-    /// scroll offsets of this table are what the other one applied.
-    pub fn same_inputs(&self, other: &Table) -> bool {
-        self.same_measure_inputs(other)
-            && self
-                .flows
-                .active()
-                .iter()
-                .zip(other.flows.active())
-                .all(|(a, b)| {
-                    a.offset.to_bits() == b.offset.to_bits()
-                        && a.blocks
-                            .iter()
-                            .zip(&b.blocks)
-                            .all(|(l, r)| l.virtual_extent == r.virtual_extent)
-                })
+    /// the same tree has the same scrollers in declaration order
+    pub fn same_offsets(&self, other: &Table) -> bool {
+        self.scrolls
+            .iter()
+            .zip(&other.scrolls)
+            .all(|(a, b)| a.offset.to_bits() == b.offset.to_bits())
     }
 
-    pub fn same_measure_inputs(&self, other: &Table) -> bool {
+    /// the tree, styles and anchors must match before comparing individual
+    /// labels and scroll offsets
+    pub fn same_tree(&self, other: &Table) -> bool {
         let (left, right) = (self.flows.active(), other.flows.active());
         self.hot == other.hot
             && left.len() == right.len()
@@ -351,19 +341,33 @@ impl Table {
             // follows from the structure or does not reach layout or paint
             && self.decl.iter().zip(&other.decl).all(|(a, b)| a.id == b.id)
             && self.styles == other.styles
-            && self.labels == other.labels
+            && self.labels.len() == other.labels.len()
             && self.floats == other.floats
             && self.scrolls.len() == other.scrolls.len()
             && self
                 .scrolls
                 .iter()
                 .zip(&other.scrolls)
-                .all(|(a, b)| a.node == b.node && a.offset.to_bits() == b.offset.to_bits())
+                .all(|(a, b)| a.node == b.node)
     }
 
-    /// Takes `other`'s layout results, which hold for this table when
-    /// `same_inputs` is true. `other` is left with this table's old
-    /// results, which nothing reads.
+    /// take the exact sizes for positioning. keep the previous snapped
+    /// geometry available for anchors and the paint hash comparison.
+    pub fn take_measurements(&mut self, other: &mut Table) {
+        std::mem::swap(&mut self.intrinsic, &mut other.intrinsic);
+        std::mem::swap(&mut self.min, &mut other.min);
+        std::mem::swap(&mut self.size, &mut other.xsize);
+        self.resize_geometry();
+    }
+
+    pub fn resize_geometry(&mut self) {
+        let n = self.len();
+        self.xsize.resize(n, [0.0; 2]);
+        self.pos.resize(n, [0.0; 2]);
+        self.clip.resize(n, Rect::default());
+    }
+
+    /// take all layout results when the offsets also match
     pub fn take_layout(&mut self, other: &mut Table) {
         std::mem::swap(&mut self.intrinsic, &mut other.intrinsic);
         std::mem::swap(&mut self.min, &mut other.min);
@@ -592,11 +596,13 @@ pub(crate) enum UnitKind {
     Clip,
     /// a clipping field viewport with independently retained text blocks.
     Field,
+    /// a field of short paragraphs that can share a chunk when they fit.
+    FieldIfClipped,
 }
 
 impl UnitKind {
     pub fn clips(self) -> bool {
-        matches!(self, Self::Clip | Self::Field)
+        matches!(self, Self::Clip | Self::Field | Self::FieldIfClipped)
     }
 }
 
@@ -696,10 +702,6 @@ pub(crate) struct CachedRec {
     pub copied: bool,
     /// Where the range started in that frame.
     pub from: u32,
-    /// Exact position of the range's first node after layout, and the
-    /// one it had in the frame it was copied from.
-    pub exact: [f32; 2],
-    pub from_exact: [f32; 2],
 }
 
 /// A copied range during layout: what is known to be the same as in the

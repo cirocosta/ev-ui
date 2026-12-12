@@ -24,12 +24,22 @@ struct Field {
     state: TextFieldState,
     style: TextFieldStyle,
     full: bool,
+    parent_scroll: Option<f32>,
     pixels: Vec<u8>,
 }
 
 impl App for Field {
     fn build(&mut self, ui: &mut Ui) {
-        ui.text_field(Id::new("field"), &mut self.state, "", &self.style);
+        let mut field = |ui: &mut Ui| {
+            ui.text_field(Id::new("field"), &mut self.state, "", &self.style);
+        };
+        if let Some(offset) = self.parent_scroll {
+            let root = Id::new("root");
+            ui.set_scroll_offset(root, offset);
+            ui.scroll(root, &crate::Style::column().grow(), field);
+        } else {
+            field(ui);
+        }
         if !self.full && !self.state.selected_text().is_empty() {
             // one descriptor per long paragraph, independent of line
             // count. these fixtures have just one paragraph.
@@ -99,6 +109,7 @@ fn render(full: bool, single: bool, line_height: f32, pad: Option<f32>) -> Vec<V
         state: TextFieldState::new(),
         style,
         full,
+        parent_scroll: None,
         pixels: Vec::new(),
     };
     let driver = Driver::new(
@@ -186,6 +197,11 @@ enum Shifted {
     Vertical,
     FarHorizontal,
     FarVertical,
+    HorizontalOffsets([f32; 3]),
+    Backwards,
+    Corner { single: bool, mixed: bool },
+    VerticalPair(f32, f32),
+    AcrossParagraphs,
     Tall,
     ExtraTall,
     PaintedSpaces,
@@ -201,14 +217,51 @@ impl Shaper for Shifted {
         FixedShaper.metrics(font)
     }
 
+    #[allow(clippy::cast_precision_loss)] // these fixtures have at most 65,536 clusters
     fn shape(&self, text: &str, runs: &[StyleRun], out: &mut Vec<ShapedGlyph>) {
         FixedShaper.shape(text, runs, out);
         for glyph in out {
             match (self, glyph.cluster) {
                 (Self::FarHorizontal, 128) => glyph.x_offset = 48_384.0,
                 (Self::FarHorizontal, 8192) => glyph.x_offset = -49_152.0,
+                (Self::Corner { single, mixed }, at) => {
+                    let step = if *single { 128 } else { 80 };
+                    let hit = *mixed && at == 200 * step;
+                    if at % step == 0 {
+                        if *single {
+                            glyph.x_offset = -6.0 * at as f32;
+                            glyph.y_offset = if hit { 0.0 } else { 100.0 };
+                        } else {
+                            glyph.y_offset = -10.0 * (at / 10) as f32;
+                            glyph.x_offset = if hit { 0.0 } else { 1000.0 };
+                        }
+                    } else if *mixed && at % step <= 2 {
+                        // these glyphs reach only the opposite axis.
+                        if *single {
+                            glyph.x_offset = 500_000.0;
+                        } else {
+                            glyph.y_offset = 500_000.0;
+                        }
+                    }
+                }
+                (Self::HorizontalOffsets(offsets), at) => {
+                    if let Some(&x) = offsets.get(at as usize % 128) {
+                        glyph.x_offset = x;
+                    }
+                }
+                (Self::Backwards, at) => match at % 128 {
+                    0 => glyph.x_offset = -500_000.0,
+                    1 => glyph.x_offset = 500_000.0,
+                    3 => glyph.advance = -1200.0,
+                    4 => glyph.advance = 1212.0,
+                    _ => {}
+                },
                 (Self::FarVertical, 100) => glyph.y_offset = 8090.0,
                 (Self::FarVertical, 8192) => glyph.y_offset = -8190.0,
+                (Self::VerticalPair(y, _), 100) | (Self::VerticalPair(_, y), 101) => {
+                    glyph.y_offset = *y;
+                }
+                (Self::AcrossParagraphs, 390) => glyph.y_offset = -590.0,
                 // spaces still hang in layout. rasterize them to make
                 // both clipping mistakes and excess work visible.
                 (Self::PaintedSpaces | Self::OffsetSpace(..), _)
@@ -240,6 +293,33 @@ impl Shaper for Shifted {
             out.height = if matches!(self, Self::Tall) { 24 } else { 94 };
             out.data.resize(usize::from(out.width * out.height), 255);
         }
+    }
+}
+
+struct DistantEmoji;
+
+impl Shaper for DistantEmoji {
+    fn font(&self, name: &str, weight: u16, italic: bool) -> FontId {
+        FixedShaper.font(name, weight, italic)
+    }
+
+    fn metrics(&self, font: FontId) -> FontMetrics {
+        FixedShaper.metrics(font)
+    }
+
+    fn shape(&self, text: &str, runs: &[StyleRun], out: &mut Vec<ShapedGlyph>) {
+        FixedShaper.shape(text, runs, out);
+        if let Some(first) = out.first_mut() {
+            first.x_offset = 5_999_987.5;
+        }
+    }
+
+    fn glyph_bounds(&self, size_q: u16) -> Rect {
+        FixedShaper.glyph_bounds(size_q)
+    }
+
+    fn rasterize(&self, key: GlyphKey, out: &mut Bitmap) {
+        FixedShaper.rasterize(key, out);
     }
 }
 
@@ -334,6 +414,7 @@ fn painted_field(
         state,
         style,
         full,
+        parent_scroll: None,
         pixels: Vec::new(),
     };
     let driver = Driver::new(
@@ -507,6 +588,79 @@ fn offset_glyphs_match_full_paint() {
     }
 }
 
+#[test]
+fn a_glyph_can_reach_the_clip_from_an_offscreen_paragraph() {
+    let text = "a".repeat(200) + "\n" + &"a".repeat(400);
+    let paint = |full| {
+        let (script, _) = painted_field(
+            full,
+            Arc::new(Shifted::AcrossParagraphs),
+            &text,
+            |style| {
+                style.text.size = 10.0;
+                style.text.line_height = 10.0;
+                style.padding = Edges::default();
+                style.max_lines = 64;
+            },
+            60.0,
+            1.0,
+            0.0,
+        );
+        visible_glyphs(&script)
+    };
+    let expected = paint(true);
+    assert_eq!(expected.len(), 101);
+    assert_eq!(paint(false), expected);
+}
+
+#[test]
+fn a_tall_field_skips_gaps_between_displaced_glyphs() {
+    let text = vec!["a".repeat(384); 64].join("\n");
+    for (shaper, bound) in [
+        (Shifted::FarVertical, 5),
+        (Shifted::VerticalPair(-8190.0, 0.0), 5),
+        (Shifted::VerticalPair(8090.0, -8190.0), 5),
+        (Shifted::VerticalPair(8090.0, 14.0), 5),
+        // one displaced glyph per paragraph can reach the window
+        // from another four blocks fifty paragraphs away.
+        (Shifted::VerticalPair(5600.0, -5600.0), 9),
+    ] {
+        let paint = |full| {
+            let (mut script, _) = painted_field(
+                full,
+                Arc::new(shaper),
+                &text,
+                |style| {
+                    style.text.size = 10.0;
+                    style.text.line_height = 14.0;
+                    style.padding = Edges::all(4.0);
+                    style.max_lines = 2048;
+                },
+                300.0,
+                1.0,
+                0.0,
+            );
+            let window = script.windows()[0];
+            [0.0, 1e6, 3377.0, 0.0].map(|offset| {
+                script.handler_mut().app_mut().parent_scroll = Some(offset);
+                script.send(window, events::resized(300.0, 400.0, 1.0));
+                while script.frame(window) {}
+                if !full {
+                    let sent = script.handler().stats().render.instances;
+                    assert!(
+                        sent <= bound * 384 + 1,
+                        "{shaper:?} at {offset} sent {sent}"
+                    );
+                }
+                visible_glyphs(&script)
+            })
+        };
+        let expected = paint(true);
+        assert!(expected.iter().all(|frame| frame.len() >= 1384));
+        assert_eq!(paint(false), expected);
+    }
+}
+
 fn check_distinct_groups(single: bool) {
     let paint = |full| {
         let (mut script, _) = painted_field(
@@ -551,6 +705,191 @@ fn check_distinct_groups(single: bool) {
 #[test]
 fn a_far_horizontal_offset_skips_the_gap_between_groups() {
     check_distinct_groups(true);
+}
+
+#[test]
+fn a_long_line_skips_gaps_between_displaced_glyphs() {
+    let text = "a".repeat(65_536);
+    let offsets = Shifted::HorizontalOffsets;
+    for (shaper, underline, visible) in [
+        (offsets([-500_000.0, 500_000.0, 0.0]), false, 48),
+        (offsets([-500_000.0, 500_000.0, -196_608.0]), true, 48),
+        (offsets([-500_000.0, -12.0, 0.0]), true, 48),
+        (offsets([-196_608.0, 196_608.0, 0.0]), true, 49),
+        (Shifted::Backwards, true, 47),
+    ] {
+        let paint = |full| {
+            let (mut script, _) = painted_field(
+                full,
+                Arc::new(shaper),
+                &text,
+                |style| {
+                    style.fill = None;
+                    style.single_line = true;
+                    style.padding = Edges::default();
+                    style.text.size = 10.0;
+                    style.text.line_height = 10.0;
+                    style.text.underline = underline;
+                },
+                300.0,
+                1.0,
+                0.0,
+            );
+            let window = script.windows()[0];
+            [0.0, -195_415.0, -1200.0, -1e6, 1e6].map(|delta| {
+                script.send(window, events::scroll(12.0, 8.0, delta, 0.0));
+                while script.frame(window) {}
+                if !full {
+                    let sent = script.handler().stats().render.instances;
+                    assert!(sent < 1024, "{shaper:?} at {delta} sent {sent}");
+                }
+                (visible_glyphs(&script), visible_rules(&script))
+            })
+        };
+        let expected = paint(true);
+        assert_eq!(expected[0].0.len(), visible, "{shaper:?}");
+        assert_eq!(expected[0].1.len(), usize::from(underline));
+        assert_eq!(paint(false), expected, "{shaper:?}");
+    }
+}
+
+#[test]
+fn the_same_displaced_glyph_must_reach_both_axes() {
+    let text = "a".repeat(65_536);
+    for (single, mixed, visible) in [
+        (true, false, 49),
+        (true, true, 48),
+        (false, false, 39),
+        (false, true, 38),
+    ] {
+        let paint = |full| {
+            let (mut script, _) = painted_field(
+                full,
+                Arc::new(Shifted::Corner { single, mixed }),
+                &text,
+                |style| {
+                    style.fill = None;
+                    style.single_line = single;
+                    style.max_lines = 4;
+                    style.padding = Edges::default();
+                    style.text.size = 10.0;
+                    style.text.line_height = 10.0;
+                    style.text.underline = mixed;
+                },
+                if single { 300.0 } else { 60.0 },
+                if mixed { 1.5 } else { 1.0 },
+                0.0,
+            );
+            let window = script.windows()[0];
+            let mut paint = 0;
+            [0.0, -1.0, -3090.0, 1e6].map(|delta| {
+                // force fresh full paint. ordinary label hashes round
+                // away fractional origin changes below 1/64 px.
+                if full {
+                    paint += 1;
+                    script.handler_mut().app_mut().style.text.paint =
+                        ev_draw::color::Paint::indexed(paint);
+                }
+                script.send(window, events::scroll(12.0, 8.0, 0.0, delta));
+                while script.frame(window) {}
+                if !full {
+                    let sent = script.handler().stats().render.instances;
+                    assert!(sent < 1024, "single {single} mixed {mixed} sent {sent}");
+                }
+                (visible_glyphs(&script), visible_rules(&script))
+            })
+        };
+        let expected = paint(true);
+        assert_eq!(expected[0].0.len(), visible);
+        assert_eq!(paint(false), expected);
+    }
+}
+
+#[test]
+fn a_displaced_emoji_can_enter_the_clip_after_slot_snapping() {
+    let text = "\u{1f642}".to_string() + &"x".repeat(1_048_576);
+    let edge = |full| {
+        let (script, _) = painted_field(
+            full,
+            Arc::new(DistantEmoji),
+            &text,
+            |style| {
+                style.single_line = true;
+                style.text.size = 10.0;
+                style.text.line_height = 10.0;
+                style.padding = Edges::all(2.0);
+            },
+            300.0,
+            1.5,
+            -6_000_000.0,
+        );
+        if !full {
+            assert!(script.handler().stats().render.instances < 1024);
+        }
+        script
+            .handler()
+            .presenter()
+            .0
+            .resolved()
+            .find_map(|(glyph, slot)| {
+                let r = glyph.rect();
+                glyph.is_color_bitmap().then_some(
+                    (r.x * 1.5 + 0.5).floor()
+                        + (slot.offset[0] * 1.5 + 0.5).floor()
+                        + (r.w * 1.5 + 0.5).floor(),
+                )
+            })
+    };
+    let expected = edge(true);
+    assert_eq!(expected, Some(4.0)); // one column inside the clip at x = 3
+    assert_eq!(edge(false), expected);
+}
+
+#[test]
+fn a_deep_clip_preserves_the_original_decoration_extents() {
+    use ev_draw::color::Paint;
+
+    let text = "x".repeat(65_535) + " ";
+    let quads = |full| {
+        let (script, _) = painted_field(
+            full,
+            Arc::new(FixedShaper),
+            &text,
+            |style| {
+                style.single_line = true;
+                style.padding = Edges::default();
+                style.text.size = 14.0;
+                style.text.line_height = 18.0;
+                style.text.paint = Paint::indexed(99);
+                style.text.background = Some(Paint::indexed(98));
+                style.text.underline = true;
+                style.text.strike = true;
+            },
+            300.0,
+            1.5,
+            -1e9,
+        );
+        if !full {
+            assert!(script.handler().stats().render.instances < 1024);
+        }
+        script
+            .handler()
+            .presenter()
+            .0
+            .resolved()
+            .filter_map(|(instance, _)| {
+                let paint = instance.fill_paint();
+                (instance.glyph_slot().is_none()
+                    && (paint == Paint::indexed(99) || paint == Paint::indexed(98)))
+                .then_some(instance.rect())
+            })
+            .collect::<Vec<_>>()
+    };
+    // at 1.5x scaling a cropped origin and width separately used to
+    // change the right edge from 434.5 to 434.4375 device pixels.
+    let expected = quads(true);
+    assert_eq!(expected.len(), 3);
+    assert_eq!(quads(false), expected);
 }
 
 #[test]
@@ -732,5 +1071,43 @@ fn a_deep_horizontal_clip_preserves_the_full_paint_pen_origin() {
         };
         assert_eq!(marker(true), expected);
         assert_eq!(marker(false), expected);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn coretext_swashes_can_enter_the_clip_from_another_block() {
+    use ev_draw::text::CoreTextShaper;
+
+    let shaper = Arc::new(CoreTextShaper::new());
+    let font = shaper.font("Zapfino", 400, false);
+    let text = "q".repeat(24) + "ĥ" + &"q".repeat(12);
+    for (line_height, max_lines, height) in [(50.0, 7, 346.0), (12.0, 2, 100.0)] {
+        let paint = |full| {
+            let (mut script, _) = painted_field(
+                full,
+                shaper.clone(),
+                &text,
+                |style| {
+                    style.padding = Edges::default();
+                    style.text.font = font;
+                    style.text.size = 40.0;
+                    style.text.line_height = line_height;
+                    style.max_lines = max_lines;
+                },
+                100.0,
+                1.0,
+                0.0,
+            );
+            let window = script.windows()[0];
+            script.send(window, events::resized(100.0, height, 1.0));
+            while script.frame(window) {}
+            visible_glyphs(&script)
+        };
+        let expected = paint(true);
+        assert_ne!(expected.len(), 0);
+        let actual = paint(false);
+        assert_eq!(actual.len(), expected.len(), "line height {line_height}");
+        assert_eq!(actual, expected);
     }
 }

@@ -44,6 +44,22 @@ pub enum Presentation {
 
 /// Draws frames for a window.
 pub trait Presenter {
+    /// Opt in at driver creation if the target retains its last submitted
+    /// pixels. Leave submitted frame metadata intact in `finish_frame`.
+    /// Event-time pointer routing always needs a fresh scene serial.
+    fn retains_output(&self) -> bool {
+        false
+    }
+
+    /// Called only for an identical visible frame after opting in. Return
+    /// false without changing the frame if the target or renderer state
+    /// requires another draw. On true, release any resources for the
+    /// unsubmitted frame here. Neither `present` nor `finish_frame` runs.
+    /// Image draws require a backend check for newly resolved textures.
+    fn reuse_frame(&mut self, frame: &mut Frame, _window: &mut dyn Window) -> bool {
+        frame.image_draws().is_empty()
+    }
+
     /// Draws one frame for a window. `time.kind` says how to present: a
     /// `Resize` frame must be presented inside the resize transaction.
     fn present(

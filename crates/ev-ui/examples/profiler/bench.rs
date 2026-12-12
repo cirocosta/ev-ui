@@ -144,25 +144,47 @@ fn measure<P: Presenter>(
         .checked_sub(frames)
         .ok_or("incomplete recording")?;
     app.history.samples.drain(..first);
-    if let Some(path) = &output.save {
-        trace::save(path, backend, &app.history)?;
-    }
     let baseline = report(backend, &app.history, output.compare.as_deref())?;
+    if let Some(path) = &output.save {
+        trace::Destination::create(path.clone())?.write(backend, &app.history)?;
+    }
     if let Some(path) = &output.screenshot {
-        app.view.freeze(&app.history, baseline);
-        app.screenshot = Some(path.clone());
-        if !script.frame(window) {
-            return Err("missing capture frame".into());
-        }
-        return script
-            .handler_mut()
-            .0
-            .app_mut()
-            .written
-            .take()
-            .ok_or("no capture returned")?;
+        return capture(&mut script, window, baseline, path.clone());
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub fn screenshot(
+    history: History,
+    baseline: Option<Summary>,
+    path: std::path::PathBuf,
+) -> Result<(), String> {
+    let mut script = metal(1)?;
+    let window = *script.windows().first().ok_or("no inspector window")?;
+    script.handler_mut().0.app_mut().history = history;
+    capture(&mut script, window, baseline, path)
+}
+
+fn capture<P: Presenter>(
+    script: &mut Script<Session<P>>,
+    window: ev_host::WindowId,
+    baseline: Option<Summary>,
+    path: std::path::PathBuf,
+) -> Result<(), String> {
+    let app = script.handler_mut().0.app_mut();
+    app.view = crate::View::replay(&app.history, baseline);
+    app.screenshot = Some(path);
+    if !script.frame(window) {
+        return Err("missing capture frame".into());
+    }
+    script
+        .handler_mut()
+        .0
+        .app_mut()
+        .written
+        .take()
+        .ok_or("no capture returned")?
 }
 
 pub fn report(
@@ -282,7 +304,9 @@ mod tests {
     use ev_host::{FrameTime, Window};
     use ev_ui::Presentation;
 
-    struct Failed;
+    struct Failed {
+        finished: bool,
+    }
 
     impl Presenter for Failed {
         fn present(
@@ -292,11 +316,17 @@ mod tests {
             _: &mut dyn Window,
             _: &FrameTime,
         ) -> RenderStats {
+            self.finished = false;
             RenderStats::default()
         }
 
         fn disposition(&self, _: &RenderStats) -> Presentation {
+            assert!(!self.finished, "disposition queried after finish_frame");
             Presentation::Failed
+        }
+
+        fn finish_frame(&mut self, _: &mut Frame) {
+            self.finished = true;
         }
     }
 
@@ -304,7 +334,7 @@ mod tests {
     fn a_failed_submission_cannot_be_a_fast_sample() {
         let arena = Arena::new(Arc::new(HeapBlocks::new()), 1 << 16);
         let script = start(
-            Failed,
+            Failed { finished: false },
             Arc::new(FixedShaper),
             Atlas::default(),
             arena,

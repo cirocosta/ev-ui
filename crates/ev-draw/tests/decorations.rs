@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use ev_draw::arena::{Arena, HeapBlocks};
 use ev_draw::atlas::Atlas;
-use ev_draw::chunk::ChunkBuilder;
+use ev_draw::chunk::{ChunkBuilder, LineFragment};
 use ev_draw::color::Paint;
 use ev_draw::geom::{Point, Rect, Scale, Size};
 use ev_draw::instance::Instance;
@@ -392,14 +392,20 @@ fn sparse_fragments_keep_run_boundaries_and_the_original_hanging_edge() {
     assert_eq!(line.glyphs, 0..11);
     assert_eq!(line.width, 84.0);
     let at = Point::new(0.25, 1.75);
-    let part = |glyphs, dx| ev_draw::text::Line {
+    let x = at.x + line.left;
+    let part = |glyphs, dx, start, end| LineFragment {
         glyphs,
-        left: at.x + line.left + dx,
-        ..line.clone()
+        pen: x + dx,
+        run_start: x + start,
+        run_end: x + end,
     };
     // omit a zero advance, a whole unstyled run and two trailing spaces.
     // the last fragment still contains one hanging space.
-    let parts = [part(0..1, 0.0), part(2..3, 12.0), part(5..9, 48.0)];
+    let parts = [
+        part(0..1, 0.0, 0.0, 24.0),
+        part(2..3, 12.0, 0.0, 24.0),
+        part(5..9, 48.0, 48.0, 120.0),
+    ];
     let heap = Arc::new(HeapBlocks::new());
     let arena = Arena::new(heap.clone(), 256);
     let atlas = Atlas::new(256);
@@ -425,10 +431,15 @@ fn sparse_fragments_keep_run_boundaries_and_the_original_hanging_edge() {
     );
 
     // text_lines still treats coincident lines as independent placements.
+    let placed = [&parts[0], &parts[1]].map(|part| ev_draw::text::Line {
+        glyphs: part.glyphs.clone(),
+        left: part.pen,
+        ..line.clone()
+    });
     builder.text_lines(
         Point::new(0.0, at.y),
         &shaped,
-        &parts[..2],
+        &placed,
         &FixedShaper,
         &atlas,
         scale,
