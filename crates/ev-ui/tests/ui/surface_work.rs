@@ -119,6 +119,18 @@ fn indexed_context_mutation_after_work_empties_old_presentation() {
 }
 
 #[test]
+fn an_empty_snapshot_diff_still_invalidates_external_work() {
+    let mut f = Fixture::new();
+    let (area, span) = area(299.5, 1.0, 0.0);
+    let work = f.surface.work_external(&area, BIG);
+    f.surface.set_rows(f.list.clone(), &[]);
+    assert_eq!(
+        f.surface.place_external(work, span, Scale(1.0)).err(),
+        Some(ExternalStale)
+    );
+}
+
+#[test]
 fn another_surface_second_work_and_ordinary_fast_paths_reject_old_tokens() {
     let mut f = Fixture::new();
     let (area, span) = area(299.5, 1.0, 0.0);
