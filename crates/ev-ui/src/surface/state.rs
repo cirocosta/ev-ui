@@ -610,6 +610,9 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Drop for Surface<L, P> {
             .extend(self.outstanding.values().map(|out| out.handle));
         self.batch.jobs.clear();
         self.pool.apply(&mut self.batch);
+        if self.pool.threaded && self.stats.chunks_retained != 0 {
+            self.pool.retire_index(&mut self.index, &mut self.shown);
+        }
     }
 }
 
