@@ -4,9 +4,18 @@ use std::{ffi::OsString, ops::Range, path::PathBuf};
 use crate::trace;
 
 pub const HELP: &str = "\
+profiler record [--output FILE] [--duration SECONDS] [view options] [--] COMMAND [ARGS...]
+profiler [load] FILE [view options]
 profiler [--live [--save FILE]]
 profiler --benchmark [--frames N | --stress] [--null | --screenshot FILE.png] [--save FILE] [--compare BASE]
-profiler [load] FILE [--track N] [--range-ms START..END] [--compare BASE] [--summary | [--timeline] [--screenshot FILE.png]]
+
+record runs a program once, saves its profile and opens it. Put all profiler
+options before COMMAND. Defaults to a new profile in the current directory.
+macOS uses Xcode Time Profiler (.trace), Linux uses perf (.perf) and prints a summary.
+--duration limits recording on macOS. It does not limit the program's runtime.
+
+View options
+  [--track N] [--range-ms START..END] [--compare BASE] [--summary | [--timeline] [--screenshot FILE.png]]
 
 With no arguments, open the live inspector on macOS or run the CPU benchmark elsewhere.
 --live saves up to the last 16384 frames on close. Use new paths for all outputs.
@@ -42,7 +51,7 @@ pub enum Task {
         output: Output,
     },
     Open {
-        path: PathBuf,
+        input: Input,
         track: Option<usize>,
         range: Option<Range<u64>>,
         baseline: Option<PathBuf>,
@@ -52,11 +61,67 @@ pub enum Task {
     Help,
 }
 
-#[derive(PartialEq, Eq)]
+pub enum Input {
+    File(PathBuf),
+    Record {
+        command: Vec<OsString>,
+        output: Option<PathBuf>,
+        seconds: Option<u32>,
+    },
+}
+
 enum Source {
     Live,
     Benchmark,
-    Open(PathBuf),
+    Open(Input),
+}
+
+// The first positional after record transfers ownership of the rest of
+// the command line to the target, without shell expansion.
+fn next_option(
+    source: &mut Option<Source>,
+    args: &mut impl Iterator<Item = OsString>,
+) -> Result<Option<String>, String> {
+    while let Some(arg) = args.next() {
+        if let Some(Source::Open(Input::Record {
+            command,
+            output,
+            seconds,
+        })) = source
+        {
+            if arg == "--output" {
+                if output.replace(file(args, "--output")?).is_some() {
+                    return Err("choose --output once".into());
+                }
+                continue;
+            }
+            if arg == "--duration" {
+                let n = args
+                    .next()
+                    .and_then(|s| s.to_str()?.parse().ok())
+                    .filter(|&n| n > 0)
+                    .ok_or("--duration needs a positive number of seconds")?;
+                if seconds.replace(n).is_some() {
+                    return Err("choose --duration once".into());
+                }
+                continue;
+            }
+            // Forward everything after the executable, including empty and
+            // non-UTF-8 arguments. Never interpret options a second time.
+            if arg == "--" || !arg.as_encoded_bytes().starts_with(b"-") {
+                if arg != "--" {
+                    command.push(arg);
+                }
+                command.extend(args);
+                return Ok(None);
+            }
+        }
+        return arg
+            .into_string()
+            .map(Some)
+            .map_err(|_| "expected a profiler option".into());
+    }
+    Ok(None)
 }
 
 pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Task, String> {
@@ -64,12 +129,20 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Task, String> {
     let mut output = Output::default();
     let mut frames = None;
     let mut source = match args.peek() {
+        Some(arg) if arg == "record" => {
+            args.next();
+            Some(Source::Open(Input::Record {
+                command: Vec::new(),
+                output: None,
+                seconds: None,
+            }))
+        }
         Some(arg) if arg == "load" => {
             args.next();
-            Some(Source::Open(file(&mut args, "load")?))
+            Some(Source::Open(Input::File(file(&mut args, "load")?)))
         }
         Some(arg) if !arg.as_encoded_bytes().starts_with(b"-") => {
-            Some(Source::Open(file(&mut args, "open")?))
+            Some(Source::Open(Input::File(file(&mut args, "open")?)))
         }
         _ => None,
     };
@@ -77,8 +150,8 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Task, String> {
     let mut range = None;
     let mut null = false;
     let mut display = Display::Default;
-    while let Some(arg) = args.next() {
-        let arg = arg.to_str().ok_or("expected a profiler option")?;
+    while let Some(option) = next_option(&mut source, &mut args)? {
+        let arg = option.as_str();
         match arg {
             "--live" | "--benchmark" | "--open" => {
                 if source.is_some() {
@@ -86,7 +159,7 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Task, String> {
                 }
                 source = Some(match arg {
                     "--live" => Source::Live,
-                    "--open" => Source::Open(file(&mut args, arg)?),
+                    "--open" => Source::Open(Input::File(file(&mut args, arg)?)),
                     _ => Source::Benchmark,
                 });
             }
@@ -212,12 +285,17 @@ fn task(
     if output.screenshot.is_some() && (null || !cfg!(target_os = "macos")) {
         return Err("--screenshot requires Metal".into());
     }
-    if let Some(Source::Open(path)) = source {
+    if let Some(Source::Open(input)) = source {
+        if let Input::Record { command, .. } = &input
+            && command.first().is_none_or(|arg| arg.is_empty())
+        {
+            return Err("record needs a command. Try profiler record ./my-program".into());
+        }
         if frames.is_some() || null || output.save.is_some() {
-            return Err("--open cannot record new samples".into());
+            return Err("use --frames, --null and --save with the self-profiler".into());
         }
         return Ok(Task::Open {
-            path,
+            input,
             track,
             range,
             baseline: output.compare,
@@ -230,7 +308,7 @@ fn task(
     }
     let measuring =
         null || frames.is_some() || output.screenshot.is_some() || output.compare.is_some();
-    if source == Some(Source::Live) {
+    if matches!(source, Some(Source::Live)) {
         if measuring {
             return Err("--live accepts only --save".into());
         }
@@ -255,11 +333,52 @@ mod tests {
     }
 
     #[test]
+    fn record_requires_a_command_and_preserves_its_arguments() {
+        for bad in [
+            "record",
+            "record --",
+            "record --output file.trace",
+            "record --duration 0 x",
+            "record --duration 2 --duration 1 x",
+            "record --output a --output b x",
+            "record --benchmark x",
+            "record --live x",
+            "record --open x",
+            "record --save file x",
+            "record --frames 2 x",
+            "--output x",
+            "--duration 1",
+        ] {
+            assert!(args(bad).is_err(), "{bad}");
+        }
+        assert!(args("record echo --open --help --").is_ok());
+        let tokens = [
+            "record",
+            "--summary",
+            "--duration",
+            "2",
+            "--",
+            "./run",
+            "--track",
+            "0",
+            "a b",
+            "",
+            "--help",
+            "a;b",
+        ];
+        let task = parse(tokens.map(OsString::from).into_iter());
+        assert!(matches!(task, Ok(Task::Open {
+            input: Input::Record { command, seconds: Some(2), output: None },
+            track: None, display: Display::Summary, ..
+        }) if command == tokens[5..]));
+    }
+
+    #[test]
     fn load_or_a_filename_opens_the_same_recording() {
         for command in ["load run.xml", "run.xml", "--open run.xml"] {
             assert!(matches!(
                 args(&format!("{command} --track 3 --summary")),
-                Ok(Task::Open { path, track: Some(2), display: Display::Summary, .. })
+                Ok(Task::Open { input: Input::File(path), track: Some(2), display: Display::Summary, .. })
                     if path == std::path::Path::new("run.xml")
             ));
         }
@@ -274,7 +393,7 @@ mod tests {
         use std::os::unix::ffi::OsStringExt;
         let raw = OsString::from_vec(b"my \xff.trace".to_vec());
         assert!(
-            matches!(parse([raw.clone()].into_iter()), Ok(Task::Open { path, .. }) if path == std::path::Path::new(&raw))
+            matches!(parse([raw.clone()].into_iter()), Ok(Task::Open { input: Input::File(path), .. }) if path == std::path::Path::new(&raw))
         );
     }
 

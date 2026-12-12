@@ -3,6 +3,7 @@
 
 mod bench;
 mod canvas;
+mod capture;
 mod cli;
 mod explore;
 pub mod import;
@@ -182,13 +183,21 @@ fn main() -> Result<(), String> {
         } => bench::run(frames, null || !cfg!(target_os = "macos"), &output),
         Task::Live(save) => live(save),
         Task::Open {
-            path,
+            input,
             track,
             range,
             baseline,
             screenshot,
             display,
         } => {
+            let path = match input {
+                cli::Input::File(path) => path,
+                cli::Input::Record {
+                    command,
+                    output,
+                    seconds,
+                } => capture::record(&command, output.as_deref(), seconds)?,
+            };
             let summary = display == cli::Display::Summary;
             let time = display == cli::Display::Timeline;
             let trace = match import::Recording::open(&path)? {

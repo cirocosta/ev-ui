@@ -5,13 +5,12 @@ use super::{EXPORT, Profile, xml};
 use crate::import::{MAX_BYTES, limited};
 use std::{
     path::Path,
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
 
-const XCODE: &str = "/Applications/Xcode.app/Contents/Developer";
 const QUERY: &str = r#"/trace-toc/run/data/table[@schema="time-profile"]"#;
 const TIMEOUT: Duration = Duration::from_secs(120);
 const EXPIRED: &str = "Instruments export timed out after 120 seconds";
@@ -27,14 +26,8 @@ pub fn bundle(path: &Path) -> Result<Profile, String> {
     {
         return Err("expected an Instruments .trace bundle".into());
     }
-    let mut command = Command::new("/usr/bin/xcrun");
-    if std::env::var_os("DEVELOPER_DIR").is_none()
-        && Path::new(XCODE).join("usr/bin/xctrace").is_file()
-    {
-        command.env("DEVELOPER_DIR", XCODE);
-    }
-    let mut child = command
-        .args(["xctrace", "export", "--input"])
+    let mut child = crate::capture::xctrace()
+        .args(["export", "--input"])
         .arg(path)
         .args(["--xpath", QUERY])
         .stdin(Stdio::null())
