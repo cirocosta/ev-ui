@@ -107,6 +107,22 @@ use crate::render::RenderStats;
 #[cfg(feature = "perf")]
 use crate::render::{RenderInterval, RenderTiming};
 
+fn acquire_drawable(
+    layer: &CAMetalLayer,
+    wait: &mut Option<Duration>,
+    #[cfg(feature = "perf")] timing: Option<&mut RenderTiming>,
+) -> Option<Retained<ProtocolObject<dyn CAMetalDrawable>>> {
+    let begin = Duration::from_secs_f64(CACurrentMediaTime());
+    let drawable = layer.nextDrawable();
+    let end = Duration::from_secs_f64(CACurrentMediaTime());
+    *wait = Some(end.saturating_sub(begin));
+    #[cfg(feature = "perf")]
+    if let Some(timing) = timing {
+        timing.drawable = Some(RenderInterval { begin, end });
+    }
+    drawable
+}
+
 #[cfg(feature = "perf")]
 fn mark(timing: &Option<&mut RenderTiming>) -> Option<Duration> {
     timing
@@ -836,15 +852,12 @@ impl MetalRenderer {
 
         // as late as possible: the drawable is held only from here on
         let acquired = if let Target::Layer(layer) = &*target {
-            let begin = Duration::from_secs_f64(CACurrentMediaTime());
-            let drawable = layer.nextDrawable();
-            let end = Duration::from_secs_f64(CACurrentMediaTime());
-            self.drawable_wait = Some(end.saturating_sub(begin));
-            #[cfg(feature = "perf")]
-            if let Some(timing) = timing.as_deref_mut() {
-                timing.drawable = Some(RenderInterval { begin, end });
-            }
-            let Some(drawable) = drawable else {
+            let Some(drawable) = acquire_drawable(
+                layer,
+                &mut self.drawable_wait,
+                #[cfg(feature = "perf")]
+                timing.as_deref_mut(),
+            ) else {
                 self.history = None;
                 let skipped = RenderStats {
                     skipped: true,
