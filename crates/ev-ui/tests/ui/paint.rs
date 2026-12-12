@@ -10,6 +10,7 @@ use common::Rig;
 use common::events::{pointer_move, scroll};
 use ev_draw::color::{Paint, Rgba};
 use ev_draw::frame::Slot;
+use ev_draw::geom::{Point, Rect};
 use ev_draw::instance::Instance;
 use ev_draw::text::{FontId, TextStyle};
 use ev_ui::{Anchor, Id, Role, Sizing, Style, Ui};
@@ -64,6 +65,26 @@ fn a_filled_box_is_one_quad_at_its_window_position() {
     assert!((instance.border_width() - 1.0).abs() < 1e-3);
     assert_eq!(instance.border_paint(), Paint::indexed(6));
     assert!((slot.opacity - 1.0).abs() < f32::EPSILON);
+}
+
+#[test]
+fn a_large_rounded_button_has_one_hit_box_and_three_background_pieces() {
+    let rig = Rig::new(400.0, 300.0, 1.5, |ui| {
+        let style = Style::row()
+            .size(Sizing::Fixed(320.0), Sizing::Fixed(110.0))
+            .fill(RED)
+            .radius(6.0);
+        ui.clickable(BOX, Role::Button, "card", &style, |_, _| {});
+    });
+    let all = drawn(&rig);
+    assert_eq!(all.len(), 3);
+    assert_eq!(window_rect(&all[1].0, &all[1].1), [0.0, 12.0, 320.0, 86.0]);
+    assert_eq!(all[1].0.corner_radius(), 0.0);
+    assert_eq!(rig.rect(BOX), Some(Rect::new(0.0, 0.0, 320.0, 110.0)));
+    let geometry = rig.driver().geometry();
+    for y in [5.0, 50.0, 105.0] {
+        assert_eq!(geometry.hit(Point::new(20.0, y)).unwrap().id(), BOX);
+    }
 }
 
 #[test]

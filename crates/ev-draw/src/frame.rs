@@ -305,7 +305,9 @@ impl Frame {
     }
 
     pub fn draw_spans(&mut self, chunk: &Chunk, slot: SlotId) {
-        let (back, fore) = (chunk.back(), chunk.fore());
+        let clip = self.slots.get(slot.0 as usize).map(|s| &s.clip);
+        let back = chunk.back_for(self.scale, clip);
+        let fore = chunk.fore();
         self.slot_limit = self.slot_limit.max(chunk.atlas_slot_limit());
         #[cfg(all(target_os = "linux", feature = "linux-preview"))]
         self.note_slot_min(chunk.atlas_slot_min());
