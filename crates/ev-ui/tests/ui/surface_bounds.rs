@@ -1982,6 +1982,38 @@ fn ordinary_and_sampled_views_sum_index_chunks_in_the_same_order() {
 }
 
 #[test]
+fn a_center_after_a_large_scroll_keeps_monotone_chunk_boundaries() {
+    let u = 2.0_f32.powi(-25);
+    let mut heights = vec![0.0; 1024];
+    heights[..256].fill(524_288.0);
+    heights[256] = 0.0625 - u / 2.0;
+    heights[320] = 0.0625 - u / 2.0;
+    heights[321] = u / 3.0;
+    heights[384] = u / 3.0;
+    heights[385] = u;
+    heights[448..].fill(0.125);
+    let pool = Rig::new().inline_pool();
+    let rows = crate::surface_support::rows(heights.len());
+    let mut surface = Surface::new(Arc::new(Heights(heights)), &pool);
+    surface.set_rows(rows.clone(), &crate::surface_support::everything(&rows));
+    surface.scroll_to(Anchor::Row {
+        id: 257,
+        offset: 0.0,
+    });
+    let point = Point::new(4.0, 0.125);
+    for h in [4.0, 68.0, 4.0] {
+        surface.layout(Rect { h, ..VIEW }, Scale(4.0), Duration::ZERO);
+        assert!(surface.row_rect(322).unwrap().y <= surface.row_rect(385).unwrap().y);
+        assert!(surface.row_rect(386).unwrap().contains(point));
+        assert_eq!(
+            surface.hit(point).map(|hit| hit.id),
+            Some(386),
+            "height={h}"
+        );
+    }
+}
+
+#[test]
 fn a_small_row_after_a_long_prefix_keeps_its_center_on_resize() {
     let mut heights = vec![0.5_f32 / 89.0; 1024];
     heights[..64].fill(65_536.0);

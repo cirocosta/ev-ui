@@ -516,18 +516,23 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             return;
         };
         let (mut prefix, mut within) = self.index.top_parts(&first);
-        let top = prefix + within;
+        let mut row_top = self.index.row_tops();
+        let top = row_top(&first, prefix, within);
+        let mut current = top;
         let mut cursor = first;
         loop {
             self.view.rows.push(Pick {
                 cursor,
-                top: prefix + within,
+                top: current,
             });
             if !self
                 .index
                 .next_positive_top(&mut cursor, &mut prefix, &mut within)
-                || prefix + within >= bottom
             {
+                break;
+            }
+            current = row_top(&cursor, prefix, within);
+            if current >= bottom {
                 break;
             }
             if self.view.rows.len() == WALK_ROWS {

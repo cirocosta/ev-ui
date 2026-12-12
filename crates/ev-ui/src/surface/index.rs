@@ -91,6 +91,7 @@ struct Chunk<T> {
     /// Height of the rows whose own cover is zero.
     sum0: f64,
     tallest: f32,
+    min_exponent: u8,
     failed: bool,
     // a whole-chunk fold can expire failed marks without touching rows.
     retry: bool,
@@ -114,6 +115,7 @@ impl<T> Chunk<T> {
         let (mut sum, mut vis, mut mind, mut held) = (0.0, 0, u8::MAX, 0);
         self.measured = (0, 0);
         self.tallest = 0.0;
+        self.min_exponent = u8::MAX;
         self.failed = false;
         for r in &self.core {
             mind = mind.min(r.depth);
@@ -121,6 +123,12 @@ impl<T> Chunk<T> {
             if r.cover == 0 {
                 sum += f64::from(r.h);
                 self.tallest = self.tallest.max(r.h);
+                if r.h > 0.0 {
+                    #[allow(clippy::cast_possible_truncation)]
+                    // positive heights have a zero sign bit
+                    let exponent = (r.h.to_bits() >> 23) as u8;
+                    self.min_exponent = self.min_exponent.min(exponent);
+                }
                 self.failed |= r.failed();
                 if vis == 0 {
                     self.measured = r.measurement();
@@ -139,6 +147,7 @@ impl<T> Chunk<T> {
         Node {
             sum: if hidden { 0.0 } else { self.sum0 },
             tallest: if hidden { 0.0 } else { self.tallest },
+            min_exponent: if hidden { u8::MAX } else { self.min_exponent },
             failed: !hidden && self.failed,
             vis: if hidden { 0 } else { self.vis0 },
             cnt: self.core.len() as u32,
@@ -332,13 +341,14 @@ impl<T> HeightIndex<T> {
     /// The top of the row at `cursor`: the height of the visible rows
     /// before it.
     pub fn top_of(&self, cursor: &Cursor) -> f64 {
-        let (prefix, within) = self.top_parts(cursor);
-        prefix + within
+        let mut top = self.within(cursor);
+        self.tree.visit_prefix(cursor.chunk, |h| top += h);
+        top
     }
 
-    pub(super) fn top_parts(&self, cursor: &Cursor) -> (f64, f64) {
+    fn within(&self, cursor: &Cursor) -> f64 {
         let chunk = &self.chunks[cursor.chunk];
-        let before: f64 = if chunk.tag > 0 {
+        if chunk.tag > 0 {
             0.0
         } else {
             chunk.core[..cursor.at]
@@ -346,8 +356,38 @@ impl<T> HeightIndex<T> {
                 .filter(|r| r.cover == 0)
                 .map(|r| f64::from(r.h))
                 .sum()
-        };
-        (self.tree.prefix(cursor.chunk).0, before)
+        }
+    }
+
+    pub(super) fn top_parts(&self, cursor: &Cursor) -> (f64, f64) {
+        (self.tree.prefix(cursor.chunk).0, self.within(cursor))
+    }
+
+    /// an f64 has 29 more significant bits than an f32. if even the
+    /// smallest positive height fits exactly at the total height, all
+    /// partial sums are exact and the walk can reuse the chunk prefix.
+    pub(super) fn row_tops(&self) -> impl FnMut(&Cursor, f64, f64) -> f64 {
+        let root = self.tree.root();
+        let unit = f32::from_bits(u32::from(root.min_exponent) << 23);
+        let exact = root.sum <= f64::from(unit) * f64::from(1_u32 << 29);
+        // at a wider range of heights reuse the left siblings instead.
+        let (mut chunk, mut len) = (usize::MAX, 0);
+        let mut path = [0.0; usize::BITS as usize];
+        move |cursor, prefix, within| {
+            // each set bit is one left sibling on the path.
+            if exact || cursor.chunk.count_ones() <= 1 {
+                return prefix + within;
+            }
+            if chunk != cursor.chunk {
+                chunk = cursor.chunk;
+                len = 0;
+                self.tree.visit_prefix(chunk, |h| {
+                    path[len] = h;
+                    len += 1;
+                });
+            }
+            path[..len].iter().fold(within, |sum, h| sum + h)
+        }
     }
 
     /// The top of row `index`; `len` gives the total.
@@ -408,20 +448,21 @@ impl<T> HeightIndex<T> {
     /// use the same prefix and local sum as `top_of` for the returned top.
     pub(super) fn last_start(&self, includes: impl Fn(f64) -> bool) -> Option<(Cursor, f64)> {
         let (chunk, prefix, start) = self.tree.last_start(&includes)?;
+        let mut row_top = self.row_tops();
         let mut before = 0.0;
         let mut last = None;
         for (at, row) in self.chunks[chunk].core.iter().enumerate() {
             if Walk::Positive.accepts(row, false) {
-                let top = prefix + before;
-                if !includes(top) {
-                    break;
-                }
                 let cursor = Cursor {
                     index: start + at,
                     chunk,
                     at,
                     start,
                 };
+                let top = row_top(&cursor, prefix, before);
+                if !includes(top) {
+                    break;
+                }
                 last = Some((cursor, top));
                 before += f64::from(row.h);
             }

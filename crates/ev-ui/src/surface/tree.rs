@@ -15,6 +15,8 @@ use std::cell::Cell;
 pub(super) struct Node {
     pub sum: f64,
     pub tallest: f32,
+    /// smallest exponent field of a positive visible height
+    pub min_exponent: u8,
     pub failed: bool,
     pub vis: u32,
     pub cnt: u32,
@@ -27,6 +29,7 @@ pub(super) struct Node {
 pub(super) const EMPTY: Node = Node {
     sum: 0.0,
     tallest: 0.0,
+    min_exponent: u8::MAX,
     failed: false,
     vis: 0,
     cnt: 0,
@@ -38,6 +41,7 @@ fn combine(a: Node, b: Node) -> Node {
     Node {
         sum: a.sum + b.sum,
         tallest: a.tallest.max(b.tallest),
+        min_exponent: a.min_exponent.min(b.min_exponent),
         failed: a.failed || b.failed,
         vis: a.vis + b.vis,
         cnt: a.cnt + b.cnt,
@@ -136,17 +140,25 @@ impl Tree {
 
     /// The height and row count of every leaf before `leaf`.
     pub fn prefix(&self, leaf: usize) -> (f64, usize) {
-        let (mut sum, mut cnt) = (0.0, 0usize);
+        let mut sum = 0.0;
+        let count = self.visit_prefix(leaf, |h| sum += h);
+        (sum, count)
+    }
+
+    /// visit left siblings from leaf to root. adding the partial leaf
+    /// first keeps row tops monotone across chunk boundaries.
+    pub fn visit_prefix(&self, leaf: usize, mut visit: impl FnMut(f64)) -> usize {
+        let mut cnt = 0usize;
         let mut i = self.size + leaf;
         while i > 1 {
             self.step();
             if i & 1 == 1 {
-                sum += self.nodes[i - 1].sum;
+                visit(self.nodes[i - 1].sum);
                 cnt += self.nodes[i - 1].cnt as usize;
             }
             i >>= 1;
         }
-        (sum, cnt)
+        cnt
     }
 
     /// The leaf holding row `row` and the rows before that leaf. `row` must
@@ -284,6 +296,7 @@ mod tests {
         Node {
             sum,
             tallest: f32::from(sum > 0.0),
+            min_exponent: u8::MAX,
             failed: false,
             vis: cnt,
             cnt,
