@@ -769,13 +769,14 @@ impl View {
                 100. * total as f64 / summary.inclusive(Scope::Frame).max(1) as f64
             )),
         );
-        canvas.text(
+        canvas.fit(
             x,
             y + 31.,
+            row.w,
             Normal,
             MUTED,
             if root == Scope::Frame {
-                "Click area scope to inspect it. Width shows mean inclusive time."
+                "Click a scope to inspect it. Width shows mean inclusive time."
             } else {
                 "Click the root bar to return to the full frame."
             },
