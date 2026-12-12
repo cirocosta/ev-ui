@@ -6,15 +6,19 @@ use crate::compare::{Env, Outcome, percent_change};
 use crate::stats::Stats;
 
 /// Column titles; `ROW` cells follow the same order.
-const HEADER: [&str; 16] = [
-    "case", "p50", "p95", "p99", "max", "n", ">8ms", ">16ms", "base p95", "chg", "allocs", "d",
-    "kinstr", "chg", "notes", "result",
+const HEADER: [&str; 17] = [
+    "case", "p50", "p95", "p99", "max", "n_best", "n_pool", ">8ms", ">16ms", "base p95", "chg",
+    "allocs", "d", "kinstr", "chg", "notes", "result",
 ];
-/// Printed under the table: which rounds each column comes from.
-pub(crate) const LEGEND: &str = "p50, p95, n: best round. p99, max, >8ms, >16ms: every timed round (a TAIL result: p99 over 4x the budget).";
+/// printed under the table to identify each sample population.
+pub(crate) const LEGEND: &str = "p50 and p95 use the best round (n_best). \
+    p99, max and both threshold counts use all timed samples (n_pool). \
+    TAIL means p99 exceeds 4x the budget.";
 
-/// Columns that read better left-aligned.
-const LEFT: [usize; 3] = [0, 14, 15];
+const NOTES: usize = HEADER.len() - 2;
+const RESULT: usize = HEADER.len() - 1;
+/// columns that read better left-aligned.
+const LEFT: [usize; 3] = [0, NOTES, RESULT];
 
 #[allow(clippy::cast_precision_loss)] // nanosecond counts here are far below 2^52
 /// A duration with three significant digits in ns, us or ms.
@@ -89,6 +93,7 @@ pub(crate) fn row(
         duration(stats.p99_ns),
         duration(stats.max_ns),
         stats.samples.to_string(),
+        stats.pooled_samples.to_string(),
         stats.over_8ms.to_string(),
         stats.over_16ms.to_string(),
         base_p95,
@@ -115,8 +120,8 @@ fn allocs_text(stats: &Stats) -> String {
 pub(crate) fn error_row(name: &str, message: &str) -> Vec<String> {
     let mut cells = vec!["-".to_string(); HEADER.len()];
     cells[0] = name.to_string();
-    cells[14] = message.to_string();
-    cells[15] = "ERROR".into();
+    cells[NOTES] = message.to_string();
+    cells[RESULT] = "ERROR".into();
     cells
 }
 
@@ -202,11 +207,12 @@ mod tests {
         Stats {
             p50_ns: 1000,
             p95_ns: 2000,
-            p99_ns: 3000,
-            max_ns: 4000,
+            p99_ns: 20_000_000,
+            max_ns: 20_000_000,
             samples: 10,
-            over_8ms: 0,
-            over_16ms: 0,
+            pooled_samples: 50,
+            over_8ms: 4,
+            over_16ms: 2,
             allocs: 3,
             allocs_max: 3,
             allocs_total: 0,
@@ -229,14 +235,16 @@ mod tests {
         base.allocs = 3;
         base.instructions = 10_000;
         let cells = row("a", &stats(), Some(&base), &Outcome::default(), ENV);
-        assert_eq!(cells[8], "4.00us");
-        assert_eq!(cells[9], "-50.0%");
-        assert_eq!(cells[11], "+0");
-        assert_eq!(cells[12], "5");
-        assert_eq!(cells[13], "-50.0%");
-        assert_eq!(cells[14], "n=4 rate=12.500");
-        assert_eq!(cells[15], "ok");
-        assert_eq!(cells[10], "3");
+        assert_eq!(&HEADER[5..9], ["n_best", "n_pool", ">8ms", ">16ms"]);
+        assert_eq!(&cells[5..9], ["10", "50", "4", "2"]);
+        assert_eq!(cells[9], "4.00us");
+        assert_eq!(cells[10], "-50.0%");
+        assert_eq!(cells[11], "3");
+        assert_eq!(cells[12], "+0");
+        assert_eq!(cells[13], "5");
+        assert_eq!(cells[14], "-50.0%");
+        assert_eq!(cells[NOTES], "n=4 rate=12.500");
+        assert_eq!(cells[RESULT], "ok");
     }
 
     #[test]
@@ -249,8 +257,8 @@ mod tests {
             ..Outcome::default()
         };
         let cells = row("a", &s, None, &out, ENV);
-        assert_eq!(cells[10], "0 (max 3)");
-        assert!(cells[14].contains("1 of 9"));
+        assert_eq!(cells[11], "0 (max 3)");
+        assert!(cells[NOTES].contains("1 of 9"));
     }
 
     #[test]
@@ -261,13 +269,14 @@ mod tests {
             loaded: false,
         };
         let cells = row("a", &stats(), None, &Outcome::default(), env);
-        assert_eq!((cells[10].as_str(), cells[12].as_str()), ("-", "-"));
-        assert_eq!(cells[8], "-");
+        assert_eq!((cells[11].as_str(), cells[13].as_str()), ("-", "-"));
+        assert_eq!(cells[9], "-");
     }
 
     #[test]
     fn table_aligns_columns() {
         let rows = vec![
+            error_row("silent", "no samples"),
             row("short", &stats(), None, &Outcome::default(), ENV),
             row(
                 "a.much.longer.name",
@@ -279,7 +288,9 @@ mod tests {
         ];
         let text = table(&rows);
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 3);
+        assert_eq!(lines.len(), 4);
+        assert!(lines[1].contains("no samples"));
+        assert!(lines[1].ends_with("ERROR"));
         // the left-aligned result column starts at the same offset on every line.
         let offsets: Vec<usize> = lines.iter().map(|l| l.rfind("  ").unwrap() + 2).collect();
         assert!(offsets.windows(2).all(|w| w[0] == w[1]), "{text}");

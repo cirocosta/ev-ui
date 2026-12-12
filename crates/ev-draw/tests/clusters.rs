@@ -230,6 +230,45 @@ fn an_overwide_unit_stays_on_one_line() {
 }
 
 #[test]
+fn an_overwide_unit_preserves_breaks_on_both_sides() {
+    // the shaper gives this grapheme five 6 px glyphs. the first
+    // overflow takes the space, then the next must split after y.
+    let s = shaped("x y\u{1f469}\u{200d}\u{1f469}\u{200d}\u{1f467}ab cde");
+    let lines = wrap(&s, Some(24.0));
+    assert_eq!(bytes(&lines), [(0, 2), (2, 3), (3, 21), (21, 24), (24, 27)]);
+    assert_eq!(lines.lines[2].glyphs, 3..8);
+    assert_close(lines.lines[2].width, 30.0);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn wrapping_an_overwide_unit_costs_linear_work() {
+    fn instructions(glyphs: usize) -> u64 {
+        // the base already overflows, even before its zero-width marks.
+        let s = shaped(&format!("a{}", "\u{301}".repeat(glyphs - 1)));
+        let mut lines = wrap(&s, Some(1.0));
+        assert_eq!(s.glyphs().len(), glyphs);
+        assert_eq!(lines.lines.len(), 1);
+        let ((), sample) = ev_gauge::measure(|| {
+            for _ in 0..4096 / glyphs {
+                s.wrap(Some(1.0), &mut lines);
+            }
+        });
+        sample.instructions
+    }
+
+    // both samples wrap 4096 glyphs. walking back on every overflow
+    // costs about 16 times as much for the longer unit.
+    let short = instructions(256);
+    let long = instructions(4096);
+    if short == 0 || long == 0 {
+        eprintln!("per-thread instruction counts unavailable");
+        return;
+    }
+    assert!(long < short * 4, "{short} vs {long} instructions");
+}
+
+#[test]
 fn a_base_and_a_mark_sharing_a_cluster_stay_together() {
     // a + ring (0..3, two glyphs, one cluster) then b (3)
     let s = shaped("a\u{30a}b");
