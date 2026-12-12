@@ -89,7 +89,7 @@ pub use geometry::{GeoNode, Geometry};
 pub use guides::Guides;
 pub use id::Id;
 pub use input::{Drag, DropState, Input, KeyPress, Response, UiEvent};
-pub use latency::{Latency, SAMPLES as LATENCY_SAMPLES};
+pub use latency::{Latency, LatencyCounts, SAMPLES as LATENCY_SAMPLES};
 pub use logical_flow::{FlowAnchor, LogicalFlow, LogicalLayoutCx, SpanViewport};
 #[cfg(target_os = "macos")]
 pub use mac::{MetalPresenter, run, run_with_fonts};

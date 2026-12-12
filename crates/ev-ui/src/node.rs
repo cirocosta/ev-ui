@@ -220,7 +220,7 @@ pub(crate) struct Table {
     pub flows: crate::logical_flow::FrameFlows,
     pub text_claim: Option<crate::logical_flow::TextClaim>,
     pub flow_overlays: Vec<crate::text_field::FieldOverlay>,
-    pub flow_overlay_rects: Vec<Rect>,
+    pub flow_overlay_rects: Vec<crate::text_field::FieldRects>,
     pub hot: Vec<Hot>,
     pub decl: Vec<Decl>,
     /// Each distinct style of the frame once.
@@ -594,9 +594,19 @@ pub(crate) enum UnitKind {
     /// A clipping subtree: its own decoration is painted by the parent
     /// unit, its children into a chunk that a slot clips and offsets.
     Clip,
+    /// a clipping field viewport with independently retained text blocks.
+    Field,
+    /// a field of short paragraphs that can share a chunk when they fit.
+    FieldIfClipped,
 }
 
-/// A subtree painted into one retained chunk.
+impl UnitKind {
+    pub fn clips(self) -> bool {
+        matches!(self, Self::Clip | Self::Field | Self::FieldIfClipped)
+    }
+}
+
+/// a subtree sharing a paint origin and a clip.
 pub(crate) struct Unit {
     pub root: u32,
     pub id: Id,

@@ -125,7 +125,7 @@ pub(crate) struct Interaction {
     /// draw above and below their text (selection, caret), and the
     /// rectangles those refer to.
     pub overlays: Vec<FieldOverlay>,
-    pub overlay_rects: Vec<Rect>,
+    pub overlay_rects: Vec<crate::text_field::FieldRects>,
     /// The focused text field takes Tab as text, not as a focus step.
     pub tabs_in: Option<Id>,
     /// The open modals, bottom first, with the focus each one suspended.
