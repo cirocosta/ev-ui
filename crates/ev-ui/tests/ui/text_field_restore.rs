@@ -324,6 +324,30 @@ fn an_edit_then_a_jump_prepares_the_final_caret_page() {
 }
 
 #[test]
+fn revealing_a_cold_wrapped_paragraph_keeps_the_direction_of_the_jump() {
+    let wrapped = "x".repeat(2300);
+    for n in [32, 4096] {
+        for (before, after, y) in [(0, 30, 0.0), (0, 3, 0.0), (8, 0, 3.0 * LINE)] {
+            let text = format!("{}{wrapped}\n{}", "a\n".repeat(before), "a\n".repeat(n));
+            let from = if before == 0 { 2301 + 2 * after } else { 0 };
+            let mut f = restore(&text, from);
+            // the destination is row 80 of a previously unseen paragraph.
+            let at = before * 2 + 1841;
+            f.state.borrow_mut().select(at, at);
+            f.rig.send(Event::Visibility(true));
+            assert!(f.rig.frame());
+            assert_eq!(
+                f.state.borrow().multiline_caret().unwrap().y,
+                y,
+                "{n} lines"
+            );
+            assert_eq!(f.text_input().unwrap().rect.y, PAD + y);
+            assert!(f.rig.stats().texts_shaped < 150);
+        }
+    }
+}
+
+#[test]
 fn jumps_and_paging_into_unprepared_rows_resolve_the_selection_first() {
     let text = PARAGRAPH.repeat(4096);
     let mut f = restore(&text, 0);

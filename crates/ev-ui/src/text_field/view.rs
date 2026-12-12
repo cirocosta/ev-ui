@@ -855,12 +855,21 @@ impl Layout {
             anchor
         } else if reveal {
             let head = self.para_of(buf.head);
-            if self.paras.get(head).is_none() {
+            // a paragraph above the page can grow past the old scroll
+            // offset. check its position before replacing the estimate.
+            let cold = self.paras.get(head).is_none();
+            let above = cold
+                && *scroll > 0.0
+                && head + 1 < self.len()
+                && self.paras.entry(head + 1).top <= *scroll;
+            if cold {
                 work += self.rewrap(source, head..head + 1);
             }
             let (top, height) = self.line_metrics(buf.head, side);
             let last = (page - height).max(0.0);
-            let screen_y = if self.just_indexed && *scroll == 0.0 {
+            let screen_y = if above {
+                0.0
+            } else if self.just_indexed && *scroll == 0.0 {
                 // measure back to the start before deciding whether a
                 // restored head fits on the first page.
                 last
