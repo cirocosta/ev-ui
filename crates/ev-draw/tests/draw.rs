@@ -416,6 +416,24 @@ fn a_span_outside_the_arena_panics_in_debug() {
 
 #[cfg(debug_assertions)]
 #[test]
+#[should_panic(expected = "lies outside the arena")]
+fn a_span_past_the_end_of_an_open_block_panics_in_debug() {
+    let mut env = env();
+    let _local = chunk(&env, &[1.0], &[]);
+    let capacity = env.arena.block_capacity();
+    let other = Arena::new(Arc::new(HeapBlocks::new()), capacity + 1);
+    let _prefix = other.upload(&vec![tag(2.0); capacity as usize]);
+    let mut builder = ChunkBuilder::new();
+    builder.fore(tag(3.0));
+    let stray = builder.finish(Size::default(), &other);
+    let mut frame = Frame::new();
+    let slot = frame.slot(Slot::default());
+    frame.draw(&stray, slot);
+    env.renderer.render(&frame, &Palette::default());
+}
+
+#[cfg(debug_assertions)]
+#[test]
 #[should_panic(expected = "uses slot 3")]
 fn a_slot_out_of_range_panics_in_debug() {
     let mut env = env();

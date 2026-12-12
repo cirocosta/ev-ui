@@ -557,14 +557,10 @@ impl Table {
         }
     }
 
-    fn get(&self, id: u16) -> &dyn Block {
+    fn get(&self, id: u16) -> Option<&dyn Block> {
         let id = usize::from(id);
-        let segment = self.segments[id / SEGMENT]
-            .get()
-            .expect("a range names an open block");
-        &**segment[id % SEGMENT]
-            .get()
-            .expect("a range names an open block")
+        let segment = self.segments.get(id / SEGMENT)?.get()?;
+        segment[id % SEGMENT].get().map(AsRef::as_ref)
     }
 
     fn set(&self, id: u16, block: Box<dyn Block>) {
@@ -712,6 +708,11 @@ impl Arena {
         self.inner.capacity
     }
 
+    // published blocks stay open. submission separately checks range ownership.
+    pub(crate) fn has_block(&self, id: u16) -> bool {
+        self.inner.table.get(id).is_some()
+    }
+
     // an independent queue cannot attest that earlier submissions finished.
     // serialize construction across arena clones, never the frame path.
     pub(crate) fn claim_renderer(
@@ -782,7 +783,11 @@ impl Arena {
             start: range.start,
             len: range.len,
         };
-        inner.table.get(range.block).write(grant, data);
+        inner
+            .table
+            .get(range.block)
+            .expect("a range names an open block")
+            .write(grant, data);
         Lease {
             arena: self.clone(),
             range,
@@ -877,6 +882,11 @@ impl Arena {
     #[cfg(test)]
     pub(crate) fn hold_reclaimer(&self) -> MutexGuard<'_, ()> {
         self.inner.shared.gate.lock()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_state(&self) -> impl Drop + '_ {
+        self.inner.shared.state.lock()
     }
 
     /// tests and benchmark setup only. do not advance the renderer watermark.
