@@ -466,6 +466,8 @@ pub struct Driver<A: App, P: Presenter> {
     input_nanos: u64,
     oldest_input: Option<ev_host::Time>,
     pending: Option<PendingSubmission>,
+    /// an untracked presenter can accept frames even while hidden.
+    hidden: bool,
     /// One entry per frame attempt. Captures can advance the serial too.
     submissions: [Option<NonZeroU64>; 8],
     scene_guard: Option<Box<crate::scene_guard::SceneGuard>>,
@@ -514,6 +516,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             input_nanos: 0,
             oldest_input: None,
             pending: None,
+            hidden: false,
             submissions: [None; 8],
             scene_guard,
         }
@@ -1437,6 +1440,16 @@ impl<A: App, P: Presenter> Driver<A, P> {
         self.stats.presented = self.submissions.map(|s| presenter.presented_at(s?.get()));
         self.submissions.rotate_right(1);
         self.submissions[0] = submitted.and_then(NonZeroU64::new);
+        if disposition == Presentation::Failed {
+            self.core.semantics = None;
+        } else if !self.hidden
+            && disposition == Presentation::Submitted
+            && (submitted.is_some() || (previous == 0 && serial == 0))
+            && let Some(semantics) = self.core.semantics.take()
+            && let Some(w) = host.window(window)
+        {
+            w.set_semantics(semantics);
+        }
     }
 
     /// Reads the frame back for a capture the application asked for.
@@ -1461,11 +1474,6 @@ impl<A: App, P: Presenter> Driver<A, P> {
         }
         if let Some(menus) = core.menus.take() {
             host.set_menus(&menus);
-        }
-        if let Some(semantics) = core.semantics.take()
-            && let Some(w) = self.window.and_then(|id| host.window(id))
-        {
-            w.set_semantics(semantics);
         }
     }
 
@@ -1658,11 +1666,14 @@ impl<A: App, P: Presenter> Handler for Driver<A, P> {
                 self.queue(&event, None, false);
                 self.want(host, Cause::of("focus"));
             }
-            Event::Visibility(true) => {
-                self.pending = None;
-                self.want(host, Cause::of("visible"));
+            Event::Visibility(visible) => {
+                self.hidden = !visible;
+                if *visible {
+                    self.pending = None;
+                    self.want(host, Cause::of("visible"));
+                }
             }
-            Event::Focus(true) | Event::Visibility(false) => {}
+            Event::Focus(true) => {}
             Event::Browser(_) => {
                 self.with_cx(host, (window, "native browser"), false, |app, cx| {
                     app.event(cx, None, &event);

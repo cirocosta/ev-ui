@@ -1062,10 +1062,15 @@ impl Ui<'_> {
         self.core.text_input = Some((self.core.scoped(id), input));
     }
 
-    /// Replaces what a screen reader sees of the window with `semantics`
-    /// (`None`: the content alone). The driver hands it to the host after
-    /// the frame. Publish it when its meaning or focus changed, not every
-    /// frame; see [`ev_host::Window::set_semantics`].
+    /// stages a screen reader snapshot for this scene. `None` clears it.
+    /// the latest request, including its announcement, waits for a visible
+    /// submission. a skipped frame keeps the request and a terminal failure
+    /// drops it. submission does not establish when the pixels reach the screen.
+    ///
+    /// call when meaning, geometry or focus changes. omitting the call keeps
+    /// the previous request, including one awaiting retry. to report a change
+    /// to the already submitted scene without drawing, use
+    /// [`ev_host::Window::set_semantics`] directly.
     pub fn set_semantics(&mut self, semantics: Option<std::sync::Arc<ev_host::Semantics>>) {
         self.core.semantics = Some(semantics);
     }
