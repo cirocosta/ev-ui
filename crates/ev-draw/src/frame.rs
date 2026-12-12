@@ -158,6 +158,8 @@ pub struct Frame {
     // one immutable owner per pair of back and fore spans. the low bits
     // mark which sides exist. index lists only depend on span addresses.
     owners: Vec<u64>,
+    // owner tickets are local to an arena. zero with owners means mixed.
+    arena_id: u64,
     mid: Vec<(Instance, SlotId)>,
     over: Vec<(Instance, SlotId)>,
     images: Vec<(ImageDraw, SlotId)>,
@@ -202,6 +204,7 @@ impl Frame {
         self.back.clone_from(&src.back);
         self.fore.clone_from(&src.fore);
         self.owners.clone_from(&src.owners);
+        self.arena_id = src.arena_id;
         self.mid.clone_from(&src.mid);
         self.over.clone_from(&src.over);
         self.images.clone_from(&src.images);
@@ -221,6 +224,7 @@ impl Frame {
             back: Vec::new(),
             fore: Vec::new(),
             owners: Vec::new(),
+            arena_id: 0,
             mid: Vec::new(),
             over: Vec::new(),
             images: Vec::new(),
@@ -250,6 +254,7 @@ impl Frame {
         self.back.clear();
         self.fore.clear();
         self.owners.clear();
+        self.arena_id = 0;
         self.mid.clear();
         self.over.clear();
         self.images.clear();
@@ -331,6 +336,12 @@ impl Frame {
         let backs = chunk.back_ranges();
         let fores = chunk.fore_ranges();
         if chunk.instance_id != 0 {
+            let id = chunk.arena().id();
+            if self.owners.is_empty() {
+                self.arena_id = id;
+            } else if self.arena_id != id {
+                self.arena_id = 0;
+            }
             self.owners.push(chunk.instance_id);
             // a split sublayer can continue after its partner ends.
             for i in 1..backs.len().max(fores.len()) {
@@ -427,6 +438,8 @@ impl Frame {
             [dx, dy, left, top, width, height, opacity, pad].map(f32::to_bits)
         }
         self.signature == other.signature
+            && self.arena_id == other.arena_id
+            && (self.arena_id != 0 || self.owners.is_empty())
             && self.size == other.size
             && self.scale == other.scale
             && self.clear == other.clear
@@ -626,6 +639,29 @@ mod tests {
         let (a, b) = (a.instance_id & !3, b.instance_id & !3);
         assert_eq!(frame.owners, [a | 3, a | 3, a | 1, b | 3, b | 2, b | 2]);
         assert_eq!((frame.back().len(), frame.fore().len()), (4, 5));
+    }
+
+    #[test]
+    fn local_tickets_at_the_same_address_in_different_arenas_are_distinct() {
+        let make = |chunk: &Chunk| {
+            let mut frame = Frame::new();
+            let slot = frame.slot(Slot::default());
+            frame.draw(chunk, slot);
+            frame
+        };
+        let a = Arena::new(Arc::new(HeapBlocks::new()), 16);
+        let b = Arena::new(Arc::new(HeapBlocks::new()), 16);
+        let a = chunk(&a, 1, 1);
+        let b = chunk(&b, 1, 1);
+        let mut first = make(&a);
+        let second = make(&b);
+        assert_eq!(first.owners, second.owners);
+        assert_eq!(first.back(), second.back());
+        assert!(!first.same_draws(&second));
+        first.begin(Size::default(), Scale::default(), Rgba::TRANSPARENT);
+        let slot = first.slot(Slot::default());
+        first.draw(&b, slot);
+        assert!(first.same_draws(&second));
     }
 
     #[test]

@@ -82,6 +82,7 @@ use parking_lot::{Mutex, RwLock};
 
 use crate::instance::Instance;
 
+mod owners;
 #[cfg(target_os = "macos")]
 mod state_lock;
 
@@ -300,6 +301,7 @@ impl Range {
 pub struct Lease {
     arena: Arena,
     range: Range,
+    owner: u32,
 }
 
 impl Lease {
@@ -317,7 +319,7 @@ impl std::fmt::Debug for Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        self.arena.release(self.range);
+        self.arena.release(self.range, self.owner);
     }
 }
 
@@ -395,7 +397,8 @@ impl FrameReclaims {
 struct State {
     free: FreeList,
     /// In release order, so serials never decrease.
-    pending: VecDeque<(u64, Range)>,
+    pending: VecDeque<(u64, Range, u32)>,
+    owners: owners::Owners,
     serial: u64,
     live: u64,
     pending_len: u64,
@@ -413,24 +416,27 @@ impl State {
         // store a prefix length, never a reusable serial for a discard.
         // the next CPU frame can drop more leases with exactly that tag.
         if discarded && done.0 == self.serial
-            || self.pending.back().is_some_and(|&(tag, _)| tag <= done.0)
+            || self.pending.back().is_some_and(|&(tag, ..)| tag <= done.0)
         {
             self.reclaims.eligible = self.pending.len();
         } else if self
             .pending
             .get(self.reclaims.eligible)
-            .is_some_and(|&(tag, _)| tag <= done.0)
+            .is_some_and(|&(tag, ..)| tag <= done.0)
         {
             // at most 2^31 nonempty leases can be out. use binary search
             // for mixed tags so even a large serial advance needs no scan.
-            self.reclaims.eligible = self.pending.partition_point(|&(tag, _)| tag <= done.0);
+            self.reclaims.eligible = self.pending.partition_point(|&(tag, ..)| tag <= done.0);
         }
     }
 
     fn reclaim(&mut self, limit: usize, capacity: u32) -> usize {
         let count = limit.min(self.reclaims.eligible);
         for _ in 0..count {
-            let (_, range) = self.pending.pop_front().expect("eligible prefix");
+            let (_, range, owner) = self.pending.pop_front().expect("eligible prefix");
+            if owner != 0 {
+                self.owners.retire(owner);
+            }
             self.pending_len -= u64::from(range.len);
             self.free.insert_merged(range, capacity);
         }
@@ -516,6 +522,7 @@ impl Table {
 }
 
 struct Inner {
+    id: u64,
     provider: Arc<dyn Blocks>,
     capacity: u32,
     /// Block `id` is set here before the state counts it, so every range
@@ -612,6 +619,7 @@ impl Arena {
             .map(|worker| worker.thread().clone());
         Self {
             inner: Arc::new(Inner {
+                id: Self::next_id(),
                 provider: blocks,
                 capacity: block_capacity,
                 table: Table::new(max_blocks),
@@ -659,6 +667,7 @@ impl Arena {
             return Lease {
                 arena: self.clone(),
                 range: Range::EMPTY,
+                owner: 0,
             };
         }
         let inner = &*self.inner;
@@ -679,20 +688,21 @@ impl Arena {
         Lease {
             arena: self.clone(),
             range,
+            owner: 0,
         }
     }
 
     /// Queues `range` to be freed by a later `Arena::collect`; it stays
     /// intact until the frame that begins next, and every earlier one, have
     /// completed. Private: only a [`Lease`] knows its range is its own.
-    fn release(&self, range: Range) {
+    fn release(&self, range: Range, owner: u32) {
         if range.is_empty() {
             return;
         }
         let mut st = self.inner.shared.state.lock();
         // the next frame to begin may read it: it can already hold the chunk
         let serial = st.serial + 1;
-        st.pending.push_back((serial, range));
+        st.pending.push_back((serial, range, owner));
         st.live -= u64::from(range.len);
         st.pending_len += u64::from(range.len);
     }
