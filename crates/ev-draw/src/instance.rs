@@ -109,6 +109,7 @@ impl Instance {
 
     /// A glyph or image from the atlas, tinted by `color` (ignored for
     /// color bitmaps, see [`Instance::color_bitmap`]).
+    #[inline]
     pub fn glyph(rect: Rect, slot: GlyphSlot, color: Paint) -> Self {
         Self {
             glyph: slot.0.saturating_add(1),

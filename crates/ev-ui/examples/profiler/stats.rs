@@ -1,7 +1,55 @@
 //! The timeline is chronological. Flame widths sum the same frames by
 //! scope, preserving the uninstrumented part of each parent.
 
-use crate::record::{Outcome, Sample, Scope};
+use crate::record::{Heap, History, Interaction, Outcome, Sample, Scope};
+use std::collections::BTreeMap;
+
+pub struct Action {
+    pub kind: Interaction,
+    pub count: usize,
+    pub input_us: [f64; 2],
+    pub callback_us: [f64; 2],
+    pub input_heap: Option<Heap>,
+}
+
+impl Action {
+    pub fn heap_columns(&self) -> [String; 2] {
+        match self.input_heap {
+            Some(heap) => [heap.requests.to_string(), heap.bytes.to_string()],
+            None => ["—".into(), "—".into()],
+        }
+    }
+}
+
+/// Keep this aggregation off the frame path. Heap totals require a
+/// measurement for every occurrence, including allocation-free events.
+pub fn actions(history: &History) -> impl Iterator<Item = Action> {
+    let mut groups = BTreeMap::<_, Vec<&Sample>>::new();
+    for sample in &history.samples {
+        if let Some(kind) = sample.interaction {
+            groups.entry(kind).or_default().push(sample);
+        }
+    }
+    groups.into_iter().map(|(kind, mut samples)| {
+        let count = samples.len();
+        let mut ranks = |get: fn(&Sample) -> u64| {
+            samples.sort_unstable_by_key(|s| get(s));
+            [50, 95].map(|p| get(samples[(count * p).div_ceil(100) - 1]) as f64 / 1000.)
+        };
+        Action {
+            kind,
+            count,
+            input_us: ranks(|s| s.input_ns),
+            callback_us: ranks(Sample::elapsed),
+            input_heap: samples.iter().try_fold(Heap::default(), |mut sum, sample| {
+                let measured = sample.input_heap?;
+                sum.requests += measured.requests;
+                sum.bytes += measured.bytes;
+                Some(sum)
+            }),
+        }
+    })
+}
 
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Summary {
@@ -78,6 +126,37 @@ impl Summary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn measured_input_heap_distinguishes_zero_from_missing() {
+        let mut history = History::new(4);
+        for requests in [0, 1, 3] {
+            history.push(Sample {
+                interaction: Some(Interaction::Hover),
+                input_heap: Some(Heap {
+                    requests,
+                    bytes: requests * 16,
+                }),
+                ..Sample::default()
+            });
+        }
+        let group = actions(&history).next().unwrap();
+        assert_eq!(group.heap_columns(), ["4", "64"]);
+        history.push(Sample {
+            interaction: Some(Interaction::Hover),
+            ..Sample::default()
+        });
+        assert_eq!(actions(&history).next().unwrap().input_heap, None);
+        assert_eq!(Heap::during(|| {}), Heap::default());
+        let cost = Heap::during(|| drop(std::hint::black_box(Box::new(0u64))));
+        assert_eq!(
+            cost,
+            Heap {
+                requests: 1,
+                bytes: 8
+            }
+        );
+    }
 
     #[test]
     fn ranks_and_residuals_use_only_the_selected_samples() {

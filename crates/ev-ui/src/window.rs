@@ -20,7 +20,8 @@ pub struct WindowConfig {
     /// [help reclaim](ev_draw::arena::Arena::with_worker_uploads) up to 65,536 proven ranges
     /// per upload. a longer backlog can still require another block.
     pub arena_block_instances: NonZeroU32,
-    /// Background workers for preparing surface rows in this window.
+    /// workers shared by surface rows and large text fields. the window
+    /// driver retains the pool, even if the app has no surfaces.
     pub prepare_threads: NonZeroUsize,
 }
 

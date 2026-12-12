@@ -46,7 +46,7 @@ pub use cache::{CacheStats, DEFAULT_CACHE_BYTES, ShapeCache};
 #[cfg(target_os = "macos")]
 pub use coretext::CoreTextShaper;
 pub use fixed::FixedShaper;
-pub use lines::{Affinity, Align, Line, Lines};
+pub use lines::{Affinity, Align, IndexedLines, IndexedWrapCursor, Line, Lines, WrapCursor};
 pub use shaped::{Shaped, shape};
 
 /// A font a [`Shaper`] knows, by an id it chose.

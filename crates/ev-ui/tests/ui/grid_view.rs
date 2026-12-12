@@ -624,15 +624,40 @@ fn a_newer_host_copy_does_not_change_an_earlier_grid_paste() {
 }
 
 #[test]
+fn repeated_line_ids_draw_each_revision_at_its_own_row() {
+    let mut lines = Lines::texts(&["a", "bc", "a", "def"]);
+    // rows 0 and 2 share a cached chunk. the last row replaces it.
+    lines.lines[2].id = 1;
+    lines.lines[3].id = 1;
+    lines.lines[3].rev = 2;
+    let mut g = Grid::new(lines);
+    for _ in 0..4 {
+        g.lines.borrow().ids.set(0);
+        g.refresh();
+        let drawn = g.drawn();
+        let rows: Vec<_> = drawn.glyphs.iter().map(|r| (r[1] / LINE).floor()).collect();
+        assert_eq!(rows, [0.0, 1.0, 1.0, 2.0, 3.0, 3.0, 3.0]);
+        assert_eq!(g.view.borrow().stats().built_last_frame, 2);
+        assert_eq!(g.lines.borrow().ids.get(), 4);
+        assert_eq!(
+            g.rig.script.handler().last_presentation(),
+            Some(ev_ui::Presentation::Submitted)
+        );
+    }
+}
+
+#[test]
 fn a_steady_frame_builds_nothing_and_a_changed_line_builds_one_chunk() {
     let mut g = Grid::new(Lines::numbered(30));
     let fills = g.lines.borrow().fills.get();
     let built = g.built();
     assert_eq!(built, 14, "the lines in view");
+    g.lines.borrow().ids.set(0);
     for _ in 0..5 {
         g.refresh();
     }
     assert_eq!(g.built(), built);
+    assert_eq!(g.lines.borrow().ids.get(), 14 * 5);
     assert_eq!(
         g.lines.borrow().fills.get(),
         fills,

@@ -15,6 +15,7 @@ use ev_ui::{MetalPresenter, Theme, WindowConfig};
 #[allow(clippy::large_enum_variant)]
 pub enum Launch {
     Live(Option<Destination>),
+    Explore(Box<crate::Explorer>),
     Replay {
         history: History,
         baseline: Option<Summary>,
@@ -70,6 +71,11 @@ impl Handler for Window {
                     Launch::Live(save) => {
                         self.save = save;
                         create(crate::HISTORY)
+                    }
+                    Launch::Explore(explorer) => {
+                        let mut app = create(1);
+                        app.explorer = Some(explorer);
+                        app
                     }
                     Launch::Replay { history, baseline } => {
                         let mut app = create(1);

@@ -41,18 +41,39 @@ pub struct Metrics {
 
 /// One drawn glyph of a cluster: the atlas slot and the rectangle of its
 /// bitmap relative to the cell's top-left corner.
-#[derive(Copy, Clone)]
 struct Placed {
     slot: GlyphSlot,
     rect: [f32; 4],
     color: bool,
 }
 
+const MAX_GLYPHS_PER_CLUSTER: usize = 4;
+
 enum Entry {
     /// Draws nothing (a space).
     Blank,
     One(Placed),
     Many(Box<[Placed]>),
+}
+
+impl Entry {
+    #[inline]
+    fn emit(&self, builder: &mut ChunkBuilder, x: f32, color: Rgba) {
+        let mut draw = |p: &Placed| {
+            let r = Rect::new(x + p.rect[0], p.rect[1], p.rect[2], p.rect[3]);
+            let i = Instance::glyph(r, p.slot, Paint::Literal(color));
+            builder.fore(if p.color { i.color_bitmap() } else { i });
+        };
+        match self {
+            Self::Blank => {}
+            Self::One(p) => draw(p),
+            Self::Many(many) => {
+                for p in many {
+                    draw(p);
+                }
+            }
+        }
+    }
 }
 
 struct Face {
@@ -184,6 +205,7 @@ impl Faces {
     }
 
     /// Shapes `cluster` in face `face` and finds its atlas slots.
+    #[cold]
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // clamped
     fn entry(&mut self, backend: &Backend, face: usize, cluster: &str) -> Entry {
         self.stats.shaped += 1;
@@ -204,8 +226,7 @@ impl Faces {
         let shaped = backend.shapes.shape(&*backend.shaper, cluster, &runs);
         let s = m.scale;
         let size_q = (self.size * s * 4.0).round().clamp(0.0, 65535.0) as u16;
-        let mut placed = Vec::new();
-        for g in shaped.glyphs() {
+        let mut placed = shaped.glyphs().iter().filter_map(|g| {
             let key = GlyphKey {
                 font: g.font,
                 glyph: g.glyph,
@@ -216,10 +237,10 @@ impl Faces {
                 backend.shaper.rasterize(key, bitmap);
             });
             if e.w == 0 || e.h == 0 {
-                continue;
+                return None;
             }
             let pen_y = ((m.baseline + g.y_offset) * s).round();
-            placed.push(Placed {
+            Some(Placed {
                 slot,
                 rect: [
                     g.x_offset + f32::from(e.left) / s,
@@ -228,33 +249,48 @@ impl Faces {
                     f32::from(e.h) / s,
                 ],
                 color: e.kind == 1,
-            });
+            })
+        });
+        let Some(first) = placed.next() else {
+            return Entry::Blank;
+        };
+        let Some(second) = placed.next() else {
+            return Entry::One(first);
+        };
+        // resolve every slot even past the drawing limit. a lookup can
+        // start a new atlas epoch and invalidate this chunk.
+        let mut many = Vec::with_capacity(MAX_GLYPHS_PER_CLUSTER);
+        many.extend([first, second]);
+        for p in placed {
+            if many.len() < MAX_GLYPHS_PER_CLUSTER {
+                many.push(p);
+            }
         }
-        match placed.len() {
-            0 => Entry::Blank,
-            1 => Entry::One(placed[0]),
-            _ => Entry::Many(placed.into()),
-        }
+        Entry::Many(many.into())
     }
 
-    /// The glyphs of `cluster`, from the table or shaped now.
-    fn glyphs(&mut self, backend: &Backend, face: usize, cluster: &str) -> GlyphsOf {
-        let bytes = cluster.as_bytes();
-        if bytes.len() == 1 && bytes[0] < 128 {
-            let at = usize::from(bytes[0]);
-            if self.by_face[face].ascii[at].is_none() {
-                let e = self.entry(backend, face, cluster);
-                self.by_face[face].ascii[at] = Some(e);
-            }
-            return entry_glyphs(self.by_face[face].ascii[at].as_ref());
+    fn ascii(&mut self, backend: &Backend, face: usize, byte: u8, x: f32, color: Rgba) {
+        let at = usize::from(byte);
+        let entry = if let Some(entry) = &self.by_face[face].ascii[at] {
+            entry
+        } else {
+            // only a miss needs the byte as a string.
+            let entry = self.entry(backend, face, char::from(byte).encode_utf8(&mut [0; 4]));
+            self.by_face[face].ascii[at].insert(entry)
+        };
+        entry.emit(&mut self.builder, x, color);
+    }
+
+    fn cluster(&mut self, backend: &Backend, face: usize, cluster: &str, x: f32, color: Rgba) {
+        if let &[byte] = cluster.as_bytes() {
+            self.ascii(backend, face, byte, x, color);
+        } else if let Some(entry) = self.by_face[face].other.get(cluster) {
+            entry.emit(&mut self.builder, x, color);
+        } else {
+            let entry = self.entry(backend, face, cluster);
+            entry.emit(&mut self.builder, x, color);
+            self.by_face[face].other.insert(cluster.into(), entry);
         }
-        if let Some(entry) = self.by_face[face].other.get(cluster) {
-            return entry_glyphs(Some(entry));
-        }
-        let entry = self.entry(backend, face, cluster);
-        let glyphs = entry_glyphs(Some(&entry));
-        self.by_face[face].other.insert(cluster.into(), entry);
-        glyphs
     }
 
     /// Builds the chunk of one line: backgrounds, glyphs, decorations.
@@ -298,7 +334,7 @@ impl Faces {
                 Paint::Literal(rgba(bg)),
             ));
         }
-        let paint = Paint::Literal(rgba(fg));
+        let color = rgba(fg);
         let face = face_index(run.attrs);
         if run.clusters.is_empty() {
             for (i, &byte) in text.as_bytes().iter().enumerate() {
@@ -306,20 +342,18 @@ impl Faces {
                     continue;
                 }
                 let x = x0 + i as f32 * m.cell_w;
-                let cluster = &text[i..=i];
-                let g = self.glyphs(backend, face, cluster);
-                self.emit(&g, x, paint);
+                self.ascii(backend, face, byte, x, color);
             }
         } else {
             let mut x = x0;
             for (_, width, cluster, _) in clusters_of_run(line, run, text) {
                 if cluster != " " && !self.cell_drawing(cluster, x, fg) {
-                    let g = self.glyphs(backend, face, cluster);
-                    self.emit(&g, x, paint);
+                    self.cluster(backend, face, cluster, x, color);
                 }
                 x += f32::from(width) * m.cell_w;
             }
         }
+        let paint = Paint::Literal(color);
         let thick = |t: f32| ((t * m.scale).round().max(1.0)) / m.scale;
         if run.attrs & attr::UNDERLINE != 0 {
             let top = ((m.baseline + self.underline[0]) * m.scale).round() / m.scale;
@@ -456,41 +490,6 @@ impl Faces {
         }
         true
     }
-
-    fn emit(&mut self, glyphs: &GlyphsOf, x: f32, paint: Paint) {
-        for p in glyphs.iter() {
-            let r = Rect::new(x + p.rect[0], p.rect[1], p.rect[2], p.rect[3]);
-            let i = Instance::glyph(r, p.slot, paint);
-            self.builder
-                .fore(if p.color { i.color_bitmap() } else { i });
-        }
-    }
-}
-
-/// A cluster's glyphs, copied out of the table (they are `Copy`, and at
-/// most a couple), so the builder can keep borrowing itself.
-struct GlyphsOf {
-    items: [Option<Placed>; 4],
-}
-
-impl GlyphsOf {
-    fn iter(&self) -> impl Iterator<Item = &Placed> {
-        self.items.iter().flatten()
-    }
-}
-
-fn entry_glyphs(entry: Option<&Entry>) -> GlyphsOf {
-    let mut items = [None; 4];
-    match entry {
-        Some(Entry::One(p)) => items[0] = Some(*p),
-        Some(Entry::Many(many)) => {
-            for (slot, p) in items.iter_mut().zip(many.iter()) {
-                *slot = Some(*p);
-            }
-        }
-        _ => {}
-    }
-    GlyphsOf { items }
 }
 
 /// The arms of a box-drawing character: left, right, up, down, each 0
@@ -551,4 +550,54 @@ fn clusters_of_run<'a>(
         col += u16::from(c.width);
         Some((at, c.width, piece, run))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ev_draw::arena::HeapBlocks;
+    use ev_draw::text::FixedShaper;
+
+    #[test]
+    fn a_cached_cluster_keeps_the_first_four_visible_glyphs_until_an_epoch_change() {
+        let heap = Arc::new(HeapBlocks::new());
+        let backend = Backend {
+            shaper: Arc::new(FixedShaper),
+            shapes: Arc::new(ShapeCache::default()),
+            atlas: Atlas::with_page_limit(64, 1),
+            arena: Arena::new(heap.clone(), 64),
+        };
+        let mut faces = Faces::new(&backend, &GridStyle::default(), 1.0);
+        let mut line = LineBuf::default();
+        // a source cluster with six shaped glyphs, including an empty bitmap
+        let text = "e\u{301} \u{1f600}abc";
+        let end = u32::try_from(text.len()).unwrap();
+        line.push_clusters(1, text, 0x12_34_56, 0, 0, std::iter::once((end, 2)));
+        let cold = faces.build(&backend, &line, &GridColors::default(), 3);
+        let warm = faces.build(&backend, &line, &GridColors::default(), 3);
+        assert_eq!(faces.stats.shaped, 1);
+        assert_eq!(faces.stats.chunks, 2);
+        assert_eq!(backend.atlas.stats().misses, 6);
+        let glyphs = heap.read(cold.fore_ranges().next().unwrap());
+        assert_eq!(glyphs, heap.read(warm.fore_ranges().next().unwrap()));
+        assert_eq!(glyphs.len(), 4);
+        // drawing the first four visible glyphs separately must give
+        // the same atlas slots in the same order.
+        line.clear();
+        line.push_text(1, "e\u{301}\u{1f600}ab", 0x12_34_56, 0, 0, |_| 1);
+        let separate = faces.build(&backend, &line, &GridColors::default(), 5);
+        let expected = heap.read(separate.fore_ranges().next().unwrap());
+        assert_eq!(expected.len(), glyphs.len());
+        for (index, instance) in glyphs.iter().enumerate() {
+            assert!(instance.glyph_slot().is_some());
+            assert_eq!(instance.glyph_slot(), expected[index].glyph_slot());
+            assert_eq!(instance.is_color_bitmap(), index == 1);
+            assert_eq!(instance.rect[0], faces.metrics.cell_w);
+        }
+        assert!(!faces.stale(&backend.atlas));
+        assert!(!warm.is_stale(&backend.atlas));
+        backend.atlas.image(64, 64, &[0; 64 * 64 * 4]);
+        assert!(faces.stale(&backend.atlas));
+        assert!(warm.is_stale(&backend.atlas));
+    }
 }

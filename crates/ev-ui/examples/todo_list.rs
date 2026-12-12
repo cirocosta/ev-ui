@@ -132,7 +132,17 @@ fn main() -> Result<(), String> {
     let mut window = WindowConfig::default();
     window.options.title = "To-do".into();
     window.options.size = (420.0, 300.0);
-    window.run(|_| app::Todo::default(), Context::system_theme)
+    #[cfg(target_os = "macos")]
+    {
+        window.run(|_| app::Todo::default(), Context::system_theme)
+    }
+    #[cfg(target_os = "linux")]
+    #[allow(unsafe_code)]
+    // SAFETY: main runs on the initial thread. this example leaves all
+    // Xlib, SDL video and GL access to the launcher from process startup.
+    unsafe {
+        window.run(|_| app::Todo::default(), Context::system_theme)
+    }
 }
 
 #[cfg(all(

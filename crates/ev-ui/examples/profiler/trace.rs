@@ -3,7 +3,7 @@
 //! No file access occurs while a frame is being measured.
 
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufWriter, Read, Write};
 use std::path::Path;
 
 use crate::VISIBLE;
@@ -19,6 +19,14 @@ pub enum Backend {
     Null,
     Metal,
     AppKit,
+    ExplorerNull,
+    ExplorerMetal,
+}
+
+impl Backend {
+    pub fn explorer(self) -> bool {
+        matches!(self, Self::ExplorerNull | Self::ExplorerMetal)
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
@@ -58,11 +66,18 @@ pub struct Trace {
 
 impl Trace {
     pub fn open(path: &Path) -> Result<Self, String> {
-        let read = || Self::read(BufReader::new(File::open(path)?));
-        read().map_err(|e| format!("{}: {e}", path.display()))
+        match crate::import::Recording::open(path)? {
+            crate::import::Recording::Frames(trace) => Ok(trace),
+            crate::import::Recording::Stacks(_) => {
+                Err("cannot compare a frame log with a stack profile".into())
+            }
+        }
     }
 
     pub fn baseline(&self, backend: Backend, recording: &History) -> Result<(), String> {
+        if self.backend.explorer() || backend.explorer() {
+            return Err("cannot compare explorer logs without a profile identity".into());
+        }
         let size = self.history.samples[0].viewport.map(f32::to_bits);
         if self.backend != backend
             || self
@@ -77,7 +92,7 @@ impl Trace {
         Ok(())
     }
 
-    fn read(mut input: impl BufRead) -> io::Result<Self> {
+    pub(crate) fn read(mut input: impl BufRead) -> io::Result<Self> {
         let mut bytes = Vec::with_capacity(RECORD_BYTES);
         let header: Header = read_one(&mut input, &mut bytes)?;
         if !(1..=MAX_FRAMES).contains(&header.frames)
@@ -115,6 +130,14 @@ fn read_one<T: DeserializeOwned>(input: &mut impl BufRead, bytes: &mut Vec<u8>) 
 }
 
 fn validate(sample: &Sample, prev: Option<&Sample>, backend: Backend) -> io::Result<()> {
+    if backend.explorer() != sample.interaction.is_some()
+        || (!backend.explorer() && sample.input_heap.is_some())
+        || (backend == Backend::ExplorerMetal && sample.gpu_ns.unwrap_or(0) == 0)
+        || (backend == Backend::ExplorerNull && sample.gpu_ns.is_some())
+        || (backend.explorer() && sample.ns[Scope::Analyze as usize..].iter().any(|&n| n != 0))
+    {
+        return Err(invalid("invalid explorer interaction or scope"));
+    }
     if sample.number <= prev.map_or(0, |s| s.number)
         || sample.viewport.iter().any(|v| !v.is_finite() || *v <= 0.)
         || (backend != Backend::AppKit
@@ -133,6 +156,8 @@ fn validate(sample: &Sample, prev: Option<&Sample>, backend: Backend) -> io::Res
         sample.bytes,
         sample.instructions,
         sample.input_ns,
+        sample.input_heap.unwrap_or_default().requests,
+        sample.input_heap.unwrap_or_default().bytes,
     ]
     .iter()
     .any(|&n| n > limit)
@@ -274,6 +299,38 @@ mod tests {
         sample.bytes = 0;
         sample.viewport[0] = f32::NAN;
         assert!(validate(&sample, None, Backend::AppKit).is_err());
+    }
+
+    #[test]
+    fn optional_input_costs_only_belong_to_scripted_interactions() {
+        use crate::record::{Heap, Interaction};
+        let mut sample = fixture().samples[0];
+        sample.input_heap = Some(Heap::default());
+        assert!(validate(&sample, None, Backend::Metal).is_err());
+        sample.interaction = Some(Interaction::Pan);
+        assert!(validate(&sample, None, Backend::ExplorerMetal).is_ok());
+        sample.input_heap.as_mut().unwrap().requests = u64::MAX;
+        assert!(validate(&sample, None, Backend::ExplorerMetal).is_err());
+        sample.input_heap = Some(Heap {
+            requests: 1,
+            bytes: u64::MAX,
+        });
+        assert!(validate(&sample, None, Backend::ExplorerMetal).is_err());
+    }
+
+    #[test]
+    fn explorer_samples_require_a_tag_and_matching_gpu_data() {
+        let mut sample = fixture().samples[0];
+        assert!(validate(&sample, None, Backend::ExplorerMetal).is_err());
+        sample.interaction = Some(crate::record::Interaction::Hover);
+        assert!(validate(&sample, None, Backend::Metal).is_err());
+        assert!(validate(&sample, None, Backend::ExplorerMetal).is_ok());
+        assert!(validate(&sample, None, Backend::ExplorerNull).is_err());
+        sample.gpu_ns = None;
+        assert!(validate(&sample, None, Backend::ExplorerMetal).is_err());
+        assert!(validate(&sample, None, Backend::ExplorerNull).is_ok());
+        sample.ns[Scope::Analyze as usize] = 1;
+        assert!(validate(&sample, None, Backend::ExplorerNull).is_err());
     }
 
     #[test]

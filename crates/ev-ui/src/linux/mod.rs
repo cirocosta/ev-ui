@@ -33,6 +33,7 @@ use input::Input;
 
 const FRAME_NS: u64 = 1_000_000_000 / 60;
 const FRAME_INTERVAL: Duration = Duration::from_nanos(FRAME_NS);
+const INPUT_BATCH: usize = 64;
 
 struct OpenGl {
     graphics: Graphics,
@@ -90,18 +91,32 @@ pub(super) fn pixel_size((w, h): (f32, f32)) -> Option<(i32, i32)> {
 impl WindowConfig {
     /// Run one experimental SDL2/X11 window on Linux. Use the same app
     /// and theme factories as macOS. Requires `SDL_VIDEODRIVER=x11` and
-    /// a modern thread-enabled libX11 with its thread initializer enabled.
+    /// a thread-enabled libX11.
     ///
-    /// Call on the initial thread as the process's only window system.
     /// Committed text, pointer, keyboard, scroll, resize and close are
-    /// supported. The preview does not implement native IME preedit,
-    /// system clipboard, accessibility, browser, menus or multi-window.
-    /// It uses a software redraw cadence, not a display presentation clock.
+    /// supported. Secret fields mask text by default, but the preview
+    /// does not enable OS-level secure keyboard input. It also lacks native
+    /// IME preedit, system clipboard, accessibility, browser, menus and
+    /// multi-window support.
+    ///
+    /// The launcher ignores `transparent_titlebar`, `frame_lead`,
+    /// `drawable_count` and requests to change display sync. Input events
+    /// carry SDL queue timestamps at millisecond resolution. A software
+    /// timer paces redraws without display presentation feedback.
+    ///
+    /// # Safety
+    ///
+    /// Call on the process's initial thread before any use of SDL video
+    /// or Xlib. Until this returns, no other code (including app callbacks
+    /// and other threads) may use SDL video, pump SDL events or access the
+    /// native window or its GL context. Startup checks cannot detect prior
+    /// Xlib calls or concurrent SDL users.
     #[allow(
+        unsafe_code,
         clippy::too_many_lines,
         reason = "keep native startup and its ownership handoff together"
     )]
-    pub fn run<A: App + 'static>(
+    pub unsafe fn run<A: App + 'static>(
         self,
         app: impl FnOnce(&Context) -> A + 'static,
         theme: impl FnOnce(&Context) -> Theme + 'static,
@@ -124,11 +139,10 @@ impl WindowConfig {
         let images = ImageStore::process();
         let signal = Arc::new(std::sync::OnceLock::<ev_draw::linux_egl::SdlWake>::new());
         let notify = signal.clone();
-        // SAFETY: the initial-thread check above precedes window creation.
-        // This preview owns its SDL video lifetime and is the only window
-        // system in the process. The supported libX11 initializes threading
-        // in its loader constructor. Raw handles never leave the worker.
-        #[allow(unsafe_code)]
+        // establish the host epoch before SDL can enqueue window input.
+        let started = Instant::now();
+        // SAFETY: the caller guarantees initial-thread startup before Xlib
+        // or SDL video use and exclusive ownership until the worker drops.
         let mut graphics = unsafe {
             GraphicsWorker::start_x11_with_options(
                 GraphicsConfig {
@@ -177,7 +191,7 @@ impl WindowConfig {
             },
             quit: false,
             timers: Vec::new(),
-            started: Instant::now(),
+            started,
             waker,
         };
         let actual = graphics.borrow().native_dimensions();
@@ -209,6 +223,7 @@ impl WindowConfig {
             options,
             theme(&context),
         );
+        driver.draft_pool = Some(context.pool);
         driver.adopt_window(WINDOW);
         sized(&mut driver, &mut host);
         images.set_waker(Arc::new(move || image_wake.wake()));
@@ -239,6 +254,33 @@ fn sized<A: App>(driver: &mut Driver<A, OpenGl>, host: &mut Desktop) {
     driver.event(host, WINDOW, Event::Resized { size, scale });
 }
 
+// count raw events, including text paired with a key. poll once per
+// event, before delivering a press so even the last press of the batch
+// can see its text. a drained queue never delays dispatch.
+fn input_batch<T>(
+    next: &mut Option<T>,
+    mut poll: impl FnMut() -> Result<Option<T>, String>,
+    is_press: impl Fn(&T) -> bool,
+    mut deliver: impl FnMut(T, Option<&mut T>) -> Result<bool, String>,
+) -> Result<(), String> {
+    for _ in 0..INPUT_BATCH {
+        let Some(event) = next.take() else {
+            break;
+        };
+        let peek = is_press(&event);
+        if peek {
+            *next = poll()?;
+        }
+        if !deliver(event, next.as_mut())? {
+            break;
+        }
+        if !peek {
+            *next = poll()?;
+        }
+    }
+    Ok(())
+}
+
 fn desktop_loop<A: App>(
     driver: &mut Driver<A, OpenGl>,
     host: &mut Desktop,
@@ -247,18 +289,19 @@ fn desktop_loop<A: App>(
 ) -> Result<(), String> {
     let mut input = Input::default();
     let mut next_frame = None;
-    let mut event = None;
+    let mut event: Option<SdlStamped> = None;
     while !host.quit {
-        // Drain at most one bounded group so a busy pointer cannot starve frames.
-        for _ in 0..64 {
-            let Some(sdl) = event.take() else {
-                break;
-            };
-            dispatch(sdl, &mut input, driver, host, graphics)?;
-            if host.quit {
-                return Ok(());
-            }
-            event = graphics.borrow().window_event(0)?;
+        input_batch(
+            &mut event,
+            || graphics.borrow().window_event(0),
+            |sdl| matches!(sdl.event, SdlEvent::Key { down: true, .. }),
+            |sdl, next| {
+                dispatch(sdl, next, &mut input, driver, host, graphics)?;
+                Ok(!host.quit)
+            },
+        )?;
+        if host.quit {
+            return Ok(());
         }
         reap(driver, host, graphics)?;
         if pending.swap(false, Ordering::AcqRel) {
@@ -328,8 +371,8 @@ fn desktop_loop<A: App>(
     Ok(())
 }
 
-// A discarded stale scene is not upload progress. Retry one redraw for
-// the current request, then wait for actual new input or a resource wake.
+// retry one stale scene per request. a successful redraw ends that
+// sequence even if no input or resource wake arrives between frames.
 #[derive(Default)]
 struct AtlasRetry {
     spent: bool,
@@ -346,10 +389,16 @@ impl AtlasRetry {
         if newest != returned {
             return false;
         }
-        if discard == Some(DiscardCause::Atlas) {
-            return !std::mem::replace(&mut self.spent, true);
+        match discard {
+            Some(DiscardCause::Atlas) => {
+                upload_pending || !std::mem::replace(&mut self.spent, true)
+            }
+            Some(DiscardCause::Surface) => false,
+            None => {
+                self.reset();
+                upload_pending
+            }
         }
-        upload_pending
     }
 
     fn reset(&mut self) {
@@ -390,6 +439,7 @@ fn reap<A: App>(
 
 fn dispatch<A: App>(
     sdl: SdlStamped,
+    next: Option<&mut SdlStamped>,
     input: &mut Input,
     driver: &mut Driver<A, OpenGl>,
     host: &mut Desktop,
@@ -424,7 +474,18 @@ fn dispatch<A: App>(
         presenter.stalled = false;
         presenter.atlas_retry.reset();
     }
-    if let Some(event) = input.event(sdl, host.now()) {
+    let text_focus =
+        matches!(sdl.event, SdlEvent::Key { down: true, .. }) && input::text_focus(driver);
+    let time = Time::default() + sdl.time.saturating_duration_since(host.started);
+    if let Some(mut event) = input.event(sdl, time, text_focus) {
+        if let Event::Key(key) = &mut event
+            && let Some(next) = next
+            && let SdlEvent::Text(text) = next.event
+            && input::pair_text(key, text.as_str(), text.shift_symbol())
+        {
+            // the paired text still counts against the raw event budget.
+            next.event = SdlEvent::Other;
+        }
         driver.presenter_mut().atlas_retry.reset();
         driver.event(host, WINDOW, event);
     }
@@ -469,7 +530,25 @@ mod tests {
             policy.allows(4, 4, None, true),
             "actual partial uploads must continue"
         );
-        policy.reset();
         assert!(policy.allows(5, 5, Some(DiscardCause::Atlas), false));
+        assert!(!policy.allows(6, 6, Some(DiscardCause::Atlas), false));
+        policy.reset();
+        assert!(policy.allows(7, 7, Some(DiscardCause::Atlas), false));
+    }
+
+    #[test]
+    fn only_a_current_success_restores_the_stale_atlas_retry() {
+        let mut policy = AtlasRetry::default();
+        assert!(policy.allows(1, 1, Some(DiscardCause::Atlas), false));
+        assert!(!policy.allows(3, 2, None, true));
+        assert!(!policy.allows(3, 3, Some(DiscardCause::Atlas), false));
+        assert!(!policy.allows(4, 4, Some(DiscardCause::Surface), false));
+        assert!(policy.allows(5, 5, Some(DiscardCause::Atlas), true));
+        assert!(policy.allows(6, 6, Some(DiscardCause::Atlas), true));
+        assert!(!policy.allows(7, 7, Some(DiscardCause::Atlas), false));
+
+        assert!(!policy.allows(8, 8, None, false));
+        assert!(policy.allows(9, 9, Some(DiscardCause::Atlas), false));
+        assert!(!policy.allows(10, 10, Some(DiscardCause::Atlas), false));
     }
 }

@@ -120,10 +120,10 @@ impl StateStore {
     }
 }
 
-/// The retained scroll offset of a scroll container.
+/// keep increments smaller than an f32 step even far down the content.
 #[derive(Default)]
 pub(crate) struct ScrollState {
-    pub offset: f32,
+    pub offset: f64,
 }
 
 #[cfg(test)]

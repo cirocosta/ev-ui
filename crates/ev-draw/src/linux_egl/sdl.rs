@@ -1,11 +1,13 @@
 //! SDL owns the X11 window and lends its GL context to the graphics worker.
-//! ABI definitions are from SDL2's `SDL_video.h`, `SDL_mouse.h` and `SDL_error.h`.
+//! ABI definitions follow SDL2's video, mouse, event, timer and error headers
+//! and X11's `XKBlib.h`.
 
-use core::ffi::{c_char, c_void};
-use std::cell::Cell;
+use core::ffi::{c_char, c_ulong, c_void};
+use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, CString};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 type Handle = *mut c_void;
 
@@ -29,6 +31,7 @@ unsafe extern "C" {
     fn SDL_InitSubSystem(flags: u32) -> i32;
     fn SDL_QuitSubSystem(flags: u32);
     fn SDL_GetVersion(v: *mut u8);
+    fn SDL_GetTicks() -> u32;
     fn SDL_WasInit(flags: u32) -> u32;
     fn SDL_GetError() -> *const c_char;
     fn SDL_ClearError();
@@ -67,6 +70,84 @@ unsafe extern "C" {
 #[link(name = "libX11.so.6", kind = "dylib", modifiers = "+verbatim")]
 unsafe extern "C" {
     fn XInitThreads() -> i32;
+    fn XKeysymToKeycode(display: Handle, symbol: c_ulong) -> u8;
+    fn XkbKeycodeToKeysym(display: Handle, key: u8, group: i32, level: i32) -> c_ulong;
+    fn XkbGetState(display: Handle, device: u32, state: *mut XkbState) -> i32;
+}
+
+// XkbStateRec in X11/extensions/XKBstr.h.
+#[repr(C)]
+#[derive(Default)]
+struct XkbState {
+    group: u8,
+    locked_group: u8,
+    base_group: u16,
+    latched_group: u16,
+    modifiers: [u8; 9],
+    ptr_buttons: u16,
+}
+
+// SDL2 reports both Alt_R and ISO_Level3_Shift as right Alt. even a
+// plain US keymap can have a separate virtual ISO_Level3_Shift key.
+unsafe fn right_alt_is_mode(display: Handle) -> bool {
+    const ALT_R: c_ulong = 0xffea;
+    const ISO_LEVEL3_SHIFT: c_ulong = 0xfe03;
+    const MODE_SWITCH: c_ulong = 0xff7e;
+    const CORE_KEYBOARD: u32 = 0x100;
+    // SAFETY: SDL keeps the X display alive. Xlib tracks mapping
+    // changes even when the SDL keycodes stay the same.
+    unsafe {
+        let alt = XKeysymToKeycode(display, ALT_R);
+        if alt == 0 {
+            return XKeysymToKeycode(display, ISO_LEVEL3_SHIFT) != 0
+                || XKeysymToKeycode(display, MODE_SWITCH) != 0;
+        }
+        let mode = |group| {
+            matches!(
+                XkbKeycodeToKeysym(display, alt, group, 0),
+                ISO_LEVEL3_SHIFT | MODE_SWITCH
+            )
+        };
+        // only ask the server for the active group if the same key
+        // actually switches roles across layouts.
+        if !(0..4).any(mode) {
+            return false;
+        }
+        let mut state = XkbState::default();
+        XkbGetState(display, CORE_KEYBOARD, &raw mut state) == 0 && mode(i32::from(state.group))
+    }
+}
+
+// X11 encodes Latin-1 directly and Unicode with bit 24 set. do not
+// mistake legacy keysyms or dead keys for Unicode characters.
+fn keysym_char(symbol: c_ulong) -> Option<char> {
+    let code = match u32::try_from(symbol).ok()? {
+        c @ (0x20..=0x7e | 0xa0..=0xff) => c,
+        c @ 0x0100_0100..=0x0110_ffff => c & 0x00ff_ffff,
+        _ => return None,
+    };
+    char::from_u32(code)
+}
+
+// SDL reports the base symbol, without the X keycode or group. cache
+// possible Shift pairs on the same key in the same group at startup
+// and on keyboard layout changes. matching text needs no X requests.
+unsafe fn shift_pairs(display: Handle) -> Vec<(char, char)> {
+    let mut pairs = Vec::new();
+    // core X11 keycodes start at 8. XKB allows up to four groups.
+    for key in 8..=u8::MAX {
+        for group in 0..4 {
+            // SAFETY: SDL owns this display. XKB returns NoSymbol for
+            // absent keycodes, groups and levels.
+            let at = |level| unsafe { keysym_char(XkbKeycodeToKeysym(display, key, group, level)) };
+            if let Some(base) = at(0)
+                && let Some(shifted) = at(1)
+            {
+                pairs.push((base, shifted));
+            }
+        }
+    }
+    pairs
 }
 
 // An exclusive GL checkout. Not an owner of either handle. It cannot be
@@ -284,7 +365,9 @@ impl Sdl {
         if id == 0 {
             return Err(error());
         }
-        let (wait, signal) = unsafe { super::x11_wait::Wait::new(self.window)? };
+        // SAFETY: the SDL window owner retains the display through the loop.
+        let display = unsafe { super::x11_wait::display(self.window)? };
+        let (wait, signal) = unsafe { super::x11_wait::Wait::new(display)? };
         let wake = SdlWake(signal);
         // Keep committed text separate from physical key events. SDL
         // collects XKB/dead-key text on the video owner, not the GL thread.
@@ -296,6 +379,9 @@ impl Sdl {
         }
         self.events = Some(Events {
             id,
+            display,
+            clock: EventClock::default(),
+            shifted: RefCell::new(unsafe { shift_pairs(display) }),
             wait,
             wake: wake.clone(),
         });
@@ -371,6 +457,17 @@ impl Sdl {
                 return Ok(None);
             }
             let kind = raw.u32(0);
+            // SDL_CommonEvent.timestamp is in wrapping SDL_GetTicks milliseconds.
+            let time = events
+                .clock
+                .stamp(raw.u32(4), Instant::now(), || SDL_GetTicks());
+            let plain = |event| {
+                Ok(Some(SdlStamped {
+                    event,
+                    modifiers: 0,
+                    time,
+                }))
+            };
             if matches!(kind, 0x305 | 0x1000 | 0x1001) {
                 // Extended text preedit and file drops transfer a heap
                 // string to the event consumer, even if we ignore it.
@@ -385,16 +482,22 @@ impl Sdl {
                 if address != 0 {
                     SDL_free(address as Handle);
                 }
-                return Ok(Some(SdlStamped::plain(SdlEvent::Other)));
+                return plain(SdlEvent::Other);
             }
             if kind == 0x100 {
-                return Ok(Some(SdlStamped::plain(SdlEvent::Close)));
+                return plain(SdlEvent::Close);
+            }
+            if kind == 0x304 {
+                // SDL_KEYMAPCHANGED is global and carries no window id.
+                events.shifted.replace(shift_pairs(events.display));
+                return plain(SdlEvent::Other);
             }
             if raw.u32(8) != events.id {
-                return Ok(Some(SdlStamped::plain(SdlEvent::Other)));
+                return plain(SdlEvent::Other);
             }
             let mut input = self.input.get();
             if input.observe(&raw) {
+                input.resolve_right_alt(|| right_alt_is_mode(events.display));
                 self.input.set(input);
             }
             let on = match kind {
@@ -414,7 +517,12 @@ impl Sdl {
                     modifiers: input.modifiers,
                     repeat: raw.bytes[13] != 0,
                 },
-                0x303 => parse_text(&raw.bytes[12..44]).map_or(SdlEvent::Other, SdlEvent::Text),
+                0x303 => parse_text(
+                    &raw.bytes[12..44],
+                    input.modifiers,
+                    &events.shifted.borrow(),
+                )
+                .map_or(SdlEvent::Other, SdlEvent::Text),
                 0x400 => SdlEvent::Motion(raw.i32(20), raw.i32(24)),
                 0x401 | 0x402 => SdlEvent::Button {
                     down: kind == 0x401,
@@ -428,6 +536,7 @@ impl Sdl {
             Ok(Some(SdlStamped {
                 event: on,
                 modifiers: input.modifiers,
+                time,
             }))
         }
     }
@@ -584,6 +693,7 @@ pub enum SdlEvent {
 pub struct SdlText {
     bytes: [u8; 32],
     len: u8,
+    symbol: Option<char>,
 }
 
 impl SdlText {
@@ -592,33 +702,84 @@ impl SdlText {
         std::str::from_utf8(&self.bytes[..usize::from(self.len)])
             .expect("text validated during SDL decoding")
     }
+
+    /// A matching SDL key symbol when Shift changes the character and
+    /// the installed X11 layouts agree on the key.
+    pub fn shift_symbol(&self) -> Option<char> {
+        self.symbol
+    }
 }
 
-fn parse_text(input: &[u8]) -> Option<SdlText> {
+fn shift_symbol(text: &str, modifiers: u16, pairs: &[(char, char)]) -> Option<char> {
+    let mut chars = text.chars();
+    let (Some(c), None) = (chars.next(), chars.next()) else {
+        return None;
+    };
+    let shift = modifiers & 0x0003 != 0;
+    let mut symbols = pairs.iter().filter_map(|&(base, shifted)| {
+        if shift {
+            (shifted == c).then_some(base)
+        } else {
+            // SDL normalizes AZERTY number keys to their shifted digit.
+            (base == c && shifted.is_ascii_digit()).then_some(shifted)
+        }
+    });
+    let symbol = symbols.next()?;
+    symbols.all(|other| other == symbol).then_some(symbol)
+}
+
+fn parse_text(input: &[u8], modifiers: u16, pairs: &[(char, char)]) -> Option<SdlText> {
     let len = input.iter().position(|&b| b == 0)?;
-    if len == 0 || len >= 32 || std::str::from_utf8(&input[..len]).is_err() {
+    if len == 0 || len >= 32 {
         return None;
     }
+    let text = std::str::from_utf8(&input[..len]).ok()?;
     let mut bytes = [0; 32];
     bytes[..len].copy_from_slice(&input[..len]);
     Some(SdlText {
         bytes,
         len: u8::try_from(len).ok()?,
+        symbol: shift_symbol(text, modifiers, pairs),
     })
 }
 
-/// A decoded event and its modifiers in SDL dequeue order.
+/// A decoded event and its modifiers in SDL dequeue order. Right Alt
+/// also carries `KMOD_MODE` when X11 maps it to a level switch.
 pub struct SdlStamped {
     pub event: SdlEvent,
     pub modifiers: u16,
+    /// SDL's enqueue time on the monotonic clock, at millisecond resolution.
+    pub time: Instant,
 }
 
-impl SdlStamped {
-    fn plain(event: SdlEvent) -> Self {
-        Self {
-            event,
-            modifiers: 0,
+#[derive(Default)]
+struct EventClock {
+    last: Cell<Option<(u32, Instant)>>,
+}
+
+impl EventClock {
+    fn stamp(&self, tick: u32, now: Instant, ticks: impl FnOnce() -> u32) -> Instant {
+        // a burst of motion can share a tick. preserve its time even
+        // when processing spans frames, and sample SDL just once.
+        const MAX_AGE: u32 = u32::MAX / 2;
+        if let Some((previous, time)) = self.last.get()
+            && tick == previous
+            && time <= now
+            && now.duration_since(time) <= Duration::from_millis(u64::from(MAX_AGE))
+        {
+            return time;
         }
+        // like SDL_TICKS_PASSED, comparisons are valid within half the
+        // counter range. clamp a future or ambiguous stamp to the sample.
+        let age = ticks().wrapping_sub(tick);
+        let time = if age <= MAX_AGE {
+            now.checked_sub(Duration::from_millis(u64::from(age)))
+                .unwrap_or(now)
+        } else {
+            now
+        };
+        self.last.set(Some((tick, time)));
+        time
     }
 }
 
@@ -638,9 +799,20 @@ pub(super) fn linked_version() -> [u8; 3] {
 struct QueuedInput {
     position: Option<(i32, i32)>,
     modifiers: u16,
+    right_alt_mode: Option<bool>,
 }
 
 impl QueuedInput {
+    fn resolve_right_alt(&mut self, lookup: impl FnOnce() -> bool) {
+        const KMOD_RALT: u16 = 0x0200;
+        const KMOD_MODE: u16 = 0x4000;
+        if self.modifiers & KMOD_RALT == 0 {
+            self.right_alt_mode = None;
+        } else if *self.right_alt_mode.get_or_insert_with(lookup) {
+            self.modifiers |= KMOD_MODE;
+        }
+    }
+
     fn observe(&mut self, raw: &RawEvent) -> bool {
         match raw.u32(0) {
             0x300 | 0x301 => {
@@ -707,7 +879,56 @@ fn decode_wheel(
 
 #[cfg(test)]
 mod tests {
-    use super::{QueuedInput, RawEvent, SdlEvent, WheelFields, decode_wheel, parse_text};
+    use std::time::{Duration, Instant};
+
+    use super::{
+        EventClock, QueuedInput, RawEvent, SdlEvent, WheelFields, decode_wheel, keysym_char,
+        parse_text,
+    };
+
+    #[test]
+    fn queued_input_keeps_its_age_across_tick_wrap_and_dispatch_delays() {
+        let clock = EventClock::default();
+        let event = Instant::now();
+        let now = event + Duration::from_millis(55);
+        let tick = u32::MAX - 49;
+        assert_eq!(clock.stamp(tick, now, || 5), event);
+        let later = now + Duration::from_millis(20);
+        assert_eq!(clock.stamp(tick, later, || panic!("same tick")), event);
+        assert_eq!(clock.stamp(5, later, || 25), now);
+        assert_eq!(clock.stamp(26, later, || 25), later);
+        let wrapped = later + Duration::from_millis(1 << 32);
+        assert_eq!(clock.stamp(26, wrapped, || 26), wrapped);
+    }
+
+    #[test]
+    fn right_alt_uses_the_mapping_at_the_start_of_each_hold() {
+        const RALT: u16 = 0x0200;
+        const MODE: u16 = 0x4000;
+        let mut input = QueuedInput::default();
+        let mut modifiers = |raw, mapping: Option<bool>| {
+            input.modifiers = raw;
+            input.resolve_right_alt(|| mapping.expect("unexpected keymap lookup"));
+            input.modifiers
+        };
+        assert_eq!(modifiers(RALT, Some(false)), RALT);
+        assert_eq!(modifiers(RALT | 0x40, None), RALT | 0x40);
+        assert_eq!(modifiers(MODE, None), MODE);
+        assert_eq!(modifiers(RALT, Some(true)), RALT | MODE);
+        assert_eq!(modifiers(RALT | 1, None), RALT | MODE | 1);
+        assert_eq!(modifiers(0, None), 0);
+        assert_eq!(modifiers(RALT, Some(false)), RALT);
+    }
+
+    #[test]
+    fn shift_pairs_use_printable_keysyms_only() {
+        assert_eq!(keysym_char(0x21), Some('!'));
+        assert_eq!(keysym_char(0xa3), Some('£'));
+        assert_eq!(keysym_char(0x0100_20ac), Some('€'));
+        for symbol in [0, 0xfe51, 0xffbe, 0x0100_d800] {
+            assert_eq!(keysym_char(symbol), None);
+        }
+    }
 
     fn wheel(version: [u8; 3], queued_position: Option<(i32, i32)>) {
         let mut raw = RawEvent::default();
@@ -804,13 +1025,28 @@ mod tests {
 
     #[test]
     fn text_events_preserve_multibyte_utf8_and_reject_invalid_input() {
+        let parse = |input| parse_text(input, 0, &[]);
         assert_eq!(
-            parse_text("naïve 🦊\0unused".as_bytes()).unwrap().as_str(),
+            parse("naïve 🦊\0unused".as_bytes()).unwrap().as_str(),
             "naïve 🦊"
         );
-        assert!(parse_text(&[b'a'; 32]).is_none());
-        assert!(parse_text(&[0]).is_none());
-        assert!(parse_text(&[0xf0, 0x9f, 0]).is_none());
+        assert!(parse(&[b'a'; 32]).is_none());
+        assert!(parse(&[0]).is_none());
+        assert!(parse(&[0xf0, 0x9f, 0]).is_none());
+    }
+
+    #[test]
+    fn shift_symbols_need_one_character_and_an_unambiguous_layout() {
+        let pairs = [('1', '!'), ('3', '£'), ('&', '1'), ('/', '?')];
+        let key = |text, mask| parse_text(text, mask, &pairs).unwrap().shift_symbol();
+        assert_eq!(key(b"!\0", 0x101), Some('1'));
+        assert_eq!(key("£\0".as_bytes(), 2), Some('3'));
+        assert_eq!(key(b"&\0", 0), Some('1'));
+        assert_eq!(key(b"?\0", 1), Some('/'));
+        assert_eq!(key(b"!?\0", 1), None);
+        assert_eq!(super::shift_symbol("!", 1, &[]), None);
+        let conflict = [('1', '!'), ('2', '!')];
+        assert_eq!(super::shift_symbol("!", 1, &conflict), None);
     }
 }
 
@@ -822,6 +1058,9 @@ pub struct SdlSize {
 
 struct Events {
     id: u32,
+    display: Handle,
+    clock: EventClock,
+    shifted: RefCell<Vec<(char, char)>>,
     wait: super::x11_wait::Wait,
     wake: SdlWake,
 }
