@@ -163,7 +163,11 @@ impl Default for Budgets {
 pub struct ImageStats {
     pub entries: usize,
     pub ready: usize,
+    /// entries with queued or running work in either loader class.
+    /// [`ImageState::Pending`] also covers idle and evicted keys, including
+    /// demand deferred by a full normal queue. those keys do not count here.
     pub pending: usize,
+    /// entries in [`ImageState::Failed`], including rejected requests
     pub failed: usize,
     /// Bytes of images the store holds.
     pub texture_bytes: usize,
@@ -859,10 +863,12 @@ impl ImageStore {
     /// declares `key` and starts a normal load, using the registered loader
     /// if the key is idle. other existing keys stay unchanged.
     ///
-    /// up to 1024 normal jobs can wait per store, newest first. a full
-    /// queue or unavailable worker records [`ImageState::Failed`] and wakes
-    /// the application. remove the key before requesting it again. for
-    /// retryable frame demand, use [`Self::register`] and [`Self::demand`].
+    /// up to 1024 normal jobs can wait per store, newest first. if the queue
+    /// is full or no worker can start, this one-shot request records
+    /// [`ImageState::Failed`] and wakes the application. the failure persists
+    /// after space opens. call [`Self::remove`] before requesting that key
+    /// again. for visible images that should retry, use [`Self::register`]
+    /// and let the next draw or [`Self::demand`] start the load.
     pub fn request(
         &self,
         key: ImageKey,
@@ -1015,8 +1021,11 @@ impl ImageStore {
     }
 
     /// marks `key` as wanted and starts a registered or evicted key when
-    /// possible. if the normal queue is full, the next draw can retry.
-    /// the store wakes the application once when a slot opens.
+    /// possible. a full normal queue leaves the key eligible for retry.
+    /// when a slot opens the store coalesces these demands into one wake
+    /// and advances [`Self::generation`]. space alone does not put a key in
+    /// [`Self::drain_changed`]. redraw visible images on that wake or call
+    /// `demand` or [`Self::get`] again to retry admission.
     pub fn demand(&self, key: ImageKey) {
         let s = self.shared();
         {
@@ -1137,7 +1146,9 @@ impl ImageStore {
     /// waits until no worker load, retirement or eviction is queued or
     /// running, or until `limit` passes. a concurrent [`Self::set_budgets`]
     /// caller can still be releasing handles. protected images may remain
-    /// over budget.
+    /// over budget. an idle store can still have [`ImageState::Pending`]
+    /// keys awaiting a draw or another [`Self::demand`], including deferred
+    /// demand that has yet to retry after a capacity wake.
     ///
     /// returns whether the workers went idle. for tests, reports and
     /// capture runs, never for the UI thread.

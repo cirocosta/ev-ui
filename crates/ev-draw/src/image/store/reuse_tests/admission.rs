@@ -170,6 +170,87 @@ fn visible_demand_retries_on_pop_before_the_next_loader_finishes() {
 }
 
 #[test]
+fn a_cancelled_normal_slot_wakes_the_next_visible_draw() {
+    use crate::color::Rgba;
+    use crate::frame::{Frame, Slot};
+    use crate::geom::{Point, Rect, Scale, Size};
+    use crate::image::{FrameImages, ImageDraw};
+
+    let store = ImageStore::with_threads(Budgets::default(), 1);
+    let (normal_load, mut release_normal, normal_entered) = Pause::new();
+    let (isolated_load, mut release_isolated, isolated_entered) = Pause::new();
+    store.request(ImageKey(1), move |cx| {
+        normal_load.wait();
+        replacement(cx)
+    });
+    store
+        .request_isolated(ImageKey(2), move |cx| {
+            isolated_load.wait();
+            replacement(cx)
+        })
+        .unwrap();
+    normal_entered.recv_timeout(WAIT).unwrap();
+    isolated_entered.recv_timeout(WAIT).unwrap();
+    let (sent, order) = mpsc::channel();
+    for key in [ImageKey(3), ImageKey(4)] {
+        let sent = sent.clone();
+        store
+            .request_isolated(key, move |cx| {
+                sent.send(cx.key()).unwrap();
+                replacement(cx)
+            })
+            .unwrap();
+    }
+    for n in 0..normal::PENDING {
+        store.request(ImageKey(10 + n as u64), replacement);
+    }
+    let (once, visible, deferred) = (ImageKey(5), ImageKey(6), ImageKey(7));
+    store.request(once, replacement);
+    assert!(matches!(store.peek(once), ImageState::Failed(reason) if &*reason == isolated::BUSY));
+    store.register(visible, Some(SIZE), replacement);
+    store.watch(visible);
+    store.register(deferred, None, replacement);
+    let (wake, wakes) = mpsc::sync_channel(1);
+    store.set_waker(Arc::new(move || {
+        let _ = wake.try_send(());
+    }));
+    let mut frame = Frame::new();
+    frame.begin(Size::new(8.0, 8.0), Scale(1.0), Rgba::TRANSPARENT);
+    let slot = frame.slot(Slot::new(Point::default(), Rect::default(), 1.0));
+    frame.image(ImageDraw::new(Rect::new(0.0, 0.0, 3.0, 5.0), visible), slot);
+    let mut images = FrameImages::new();
+    let mut draw = || {
+        images.resolve(Some(&store), &frame);
+        images.counts()
+    };
+    assert_eq!(draw(), (0, 1));
+    store.demand(deferred);
+    assert!(wakes.try_recv().is_err());
+    // two running, two isolated waiters, and a full normal queue
+    assert_eq!(store.stats().pending, normal::PENDING + 4);
+    let generation = store.generation();
+    store.remove(ImageKey(10));
+    wakes.recv_timeout(WAIT).unwrap();
+    assert_eq!(store.generation(), generation + 1);
+    assert_eq!(store.drain_changed(&mut Vec::new()), 0);
+    assert_eq!(store.stats().pending, normal::PENDING + 3);
+    store.request(once, replacement);
+    assert_eq!(draw(), (0, 1));
+    assert_eq!(store.stats().pending, normal::PENDING + 4);
+    release_normal.open();
+    release_isolated.open();
+    assert!(store.wait_idle(WAIT));
+    assert_eq!(draw(), (1, 0));
+    assert_eq!(
+        order.try_iter().collect::<Vec<_>>(),
+        [ImageKey(3), ImageKey(4)]
+    );
+    assert!(matches!(store.get(once), ImageState::Failed(_)));
+    assert!(matches!(store.peek(deferred), ImageState::Pending { .. }));
+    assert_eq!(store.stats().pending, 0);
+}
+
+#[test]
 fn a_full_queue_rejects_a_one_shot_request_and_releases_its_inputs() {
     let store = stepped();
     for n in 1..=normal::PENDING {
