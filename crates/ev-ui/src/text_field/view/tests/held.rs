@@ -9,13 +9,15 @@ use ev_draw::atlas::{Atlas, Bitmap, GlyphKey};
 use ev_draw::render::NullRenderer;
 use ev_draw::text::{FontMetrics, ShapedGlyph};
 use ev_host::{
-    Button, Event, Modifiers, Pointer, PointerKind, Script, TextEvent, Time, WindowOptions,
+    Button, Event, Modifiers, Pointer, PointerKind, Script, Scroll, ScrollPhase, ScrollUnit,
+    TextEvent, Time, WindowOptions,
 };
 
 use super::*;
 use crate::{App, Driver, Edges, Id, NullPresenter, PaintCx, TextFieldState, Theme, Ui};
 
 const FIELD: Id = Id::new("draft");
+const OTHER: Id = Id::new("other");
 const LINE: &str = "abcdefghijklmnopqrstuvwxyz0123456789\n";
 const MIDDLE: usize = 1500 * LINE.len();
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -51,6 +53,7 @@ impl Shaper for Gated {
 
 struct Draft {
     state: TextFieldState,
+    other: Option<TextFieldState>,
     style: TextFieldStyle,
     viewport: Rect,
 }
@@ -59,6 +62,11 @@ impl App for Draft {
     fn build(&mut self, ui: &mut Ui) {
         ui.focus(FIELD);
         ui.text_field(FIELD, &mut self.state, "", &self.style);
+        if let Some(other) = &mut self.other {
+            ui.cached(Id::new("sibling"), 0, |ui| {
+                ui.text_field(OTHER, other, "", &self.style);
+            });
+        }
     }
 
     fn paint(&mut self, cx: &mut PaintCx) {
@@ -69,6 +77,10 @@ impl App for Draft {
 type Window = Script<Driver<Draft, NullPresenter>>;
 
 fn window(gate: impl FnOnce() + Send + 'static) -> Window {
+    restore(None, gate)
+}
+
+fn restore(other: Option<TextFieldState>, gate: impl FnOnce() + Send + 'static) -> Window {
     let shaper: Arc<dyn Shaper> = Arc::new(Gated {
         ui: thread::current().id(),
         gate: Mutex::new(Some(Box::new(gate))),
@@ -83,6 +95,7 @@ fn window(gate: impl FnOnce() + Send + 'static) -> Window {
     field.focus_border = None;
     let app = Draft {
         state,
+        other,
         style: field,
         viewport: Rect::default(),
     };
@@ -256,6 +269,129 @@ fn a_blocked_worker_does_not_delay_input_or_revive_a_stale_wrap() {
     compare(&script);
     resume.send(()).unwrap();
     settle(&mut script);
+}
+
+#[test]
+fn two_restored_drafts_discard_pending_wraps_and_settle_on_worker_wakes() {
+    let mut other = TextFieldState::new();
+    other.set_text(&LINE.repeat(2304));
+    let saved = 1200 * LINE.len() + 25;
+    other.select(saved, saved);
+    let (send, started) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let mut script = restore(Some(other), move || {
+        send.send(()).unwrap();
+        wait.recv_timeout(TIMEOUT).unwrap();
+    });
+    let id = script.windows()[0];
+    started.recv_timeout(TIMEOUT).unwrap();
+    assert!(script.frame_now(id)); // focus
+    assert!(!script.frame_now(id));
+    assert!(!script.wake_pending());
+    let app = script.handler().app();
+    assert!(app.state.layout.batch.is_some());
+    assert!(app.other.as_ref().unwrap().layout.batch.is_some());
+    assert_eq!(app.viewport.w, 142.0);
+    let previous = script.window(id).unwrap().text_input().unwrap();
+    let end = previous.selection.1;
+    assert_eq!(&previous.text[end - 1..end], "y");
+
+    // wait until a result is ready, then change the viewport and the
+    // focused draft before the UI gets a chance to adopt the old wrap.
+    resume.send(()).unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    while !script.wake_pending() {
+        assert!(Instant::now() < deadline, "old result never arrived");
+        thread::yield_now();
+    }
+    script.send(
+        id,
+        Event::Resized {
+            size: (104.0, 400.0),
+            scale: 1.0,
+        },
+    );
+    script.send(
+        id,
+        Event::Text(
+            TextEvent::CommitReplacing {
+                text: "Y!".into(),
+                range: (end - 1, end),
+            },
+            Time::default(),
+        ),
+    );
+    script.send(
+        id,
+        Event::Scroll(Scroll {
+            delta: (0.0, -14.0),
+            unit: ScrollUnit::Pixels,
+            phase: ScrollPhase::None,
+            position: (20.0, 20.0),
+            modifiers: Modifiers::NONE,
+            inverted: false,
+            time: Time::default(),
+        }),
+    );
+    assert!(script.frame_now(id));
+    let app = script.handler().app();
+    let other = app.other.as_ref().unwrap();
+    assert_eq!(app.viewport.w, 96.0);
+    assert_eq!(&app.state.text()[MIDDLE + 24..MIDDLE + 26], "Y!");
+    assert_eq!(app.state.selection(), (MIDDLE + 26, MIDDLE + 26));
+    assert_eq!(other.selection(), (saved, saved));
+    for state in [&app.state, other] {
+        assert!(state.layout.pending());
+        assert!(
+            state.layout.paras.get(0).is_none(),
+            "adopted a stale result"
+        );
+    }
+    compare(&script);
+    settle_both(&mut script);
+    compare(&script);
+}
+
+fn settle_both(script: &mut Window) {
+    let id = script.windows()[0];
+    let input = script.window(id).unwrap().text_input().unwrap().clone();
+    let app = script.handler().app();
+    let other = app.other.as_ref().unwrap();
+    let top = |state: &TextFieldState| state.layout.index_at(Point::new(0.0, state.scroll));
+    let anchors = [top(&app.state), top(other)];
+    let offsets = [app.state.scroll, other.scroll];
+    let caret = app.state.multiline_caret().unwrap();
+    let sibling = other.multiline_caret().unwrap();
+    assert_eq!((caret.x, caret.y), (60.0, 28.0));
+    assert_eq!((sibling.x, sibling.y), (54.0, 42.0));
+
+    // no more input, resize, clock ticks or explicit frame requests.
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let app = script.handler().app();
+        let other = app.other.as_ref().unwrap();
+        assert_eq!(app.state.multiline_caret(), Some(caret));
+        assert_eq!(other.multiline_caret(), Some(sibling));
+        assert_eq!([top(&app.state), top(other)], anchors);
+        assert_eq!(script.window(id).unwrap().text_input(), Some(&input));
+        if !app.state.layout.pending() && !other.layout.pending() {
+            assert!(app.state.scroll > offsets[0]);
+            assert!(other.scroll > offsets[1]);
+            for state in [&app.state, other] {
+                for k in 0..state.layout.len() {
+                    assert_eq!(state.layout.para(k).wrapped_to, Some(96.0));
+                }
+            }
+            break;
+        }
+        assert!(Instant::now() < deadline, "a draft stopped making progress");
+        script.wake_pending();
+        if !script.frame_now(id) {
+            thread::yield_now();
+        }
+    }
+    script.wake_pending();
+    assert!(!script.frame_now(id));
 }
 
 #[test]
