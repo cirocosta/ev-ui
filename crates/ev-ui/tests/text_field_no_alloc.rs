@@ -197,3 +197,40 @@ fn a_warm_tall_selection_with_marks_allocates_nothing() {
         }
     }
 }
+
+#[test]
+fn painting_a_selection_and_marks_skips_hanging_spaces() {
+    fn instructions(spaces: usize, marked: bool) -> u64 {
+        // eleven rows defer the overlays until paint. the last row holds
+        // 32 letters and the entire tail, even beyond the right clip.
+        let mut f = Field::new();
+        let text = "x".repeat(512) + &" ".repeat(spaces);
+        if marked {
+            f.state
+                .borrow_mut()
+                .set_marks(&[(0..text.len(), style().selection)], 3.0);
+        }
+        f.set(&text, 0, text.len());
+        assert_eq!(f.state.borrow().scroll_offset(), 7.0 * LINE);
+        for _ in 0..4 {
+            f.send(Event::Visibility(true));
+        }
+        f.rig.send(Event::Visibility(true));
+        let (drawn, sample) = ev_gauge::measure(|| f.rig.frame());
+        assert!(drawn);
+        assert_eq!(sample.allocs, 0);
+        let rows = &f.drawn.borrow().selection;
+        let width = (32 + spaces) as f32 * CHAR;
+        assert!(rows.contains(&[PAD, PAD + 3.0 * LINE, width, LINE]));
+        assert_eq!(rows.iter().any(|r| r[3] < LINE && r[2] > width), marked);
+        sample.instructions
+    }
+
+    for marked in [false, true] {
+        let short = instructions(4096, marked);
+        let long = instructions(1 << 20, marked);
+        if short != 0 && long != 0 {
+            assert!(long < short * 4, "{short} vs {long} instructions");
+        }
+    }
+}
