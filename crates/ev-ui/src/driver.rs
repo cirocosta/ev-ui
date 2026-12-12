@@ -438,7 +438,6 @@ enum PendingSubmission {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Revision {
     serial: u64,
-    uploads: u64,
     epoch: u64,
 }
 
@@ -1456,15 +1455,14 @@ impl<A: App, P: Presenter> Driver<A, P> {
         });
         let palette = &self.core.theme.palette;
         let previous = self.presenter.serial();
-        // sample before the backend can release ranges or take uploads.
-        // a worker publishing during presentation invalidates the next match.
+        // sample before the backend can take uploads. an atlas reset
+        // during presentation invalidates the next match.
         let mut revision = self
             .last
             .as_ref()
             .filter(|_| self.core.capture.is_none())
             .map(|_| Revision {
                 serial: previous,
-                uploads: self.arena.uploads(),
                 epoch: self.atlas.epoch(),
             });
         let mut elided = false;

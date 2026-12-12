@@ -20,6 +20,7 @@
 
 use std::any::Any;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arena::{Arena, Lease, Range};
 use crate::atlas::{Atlas, GlyphKey};
@@ -104,6 +105,9 @@ pub struct Chunk {
     // each lease releases its range when the chunk drops
     back: Lease,
     fore: Lease,
+    // the arena can recycle both ranges. only this immutable chunk
+    // can draw them with this identity.
+    pub(crate) instance_id: u64,
     size: Size,
     hits: Box<[Hit]>,
     texts: Box<[PlacedText]>,
@@ -551,6 +555,16 @@ impl ChunkBuilder {
         };
         let back = arena.upload(&self.back);
         let fore = arena.upload(&self.fore);
+        let instance_id = if self.back.is_empty() && self.fore.is_empty() {
+            0
+        } else {
+            // the low bits say which lists the draw contributes to.
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let base = NEXT
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(4))
+                .expect("chunk identities exhausted");
+            base | u64::from(!self.back.is_empty()) | (u64::from(!self.fore.is_empty()) << 1)
+        };
         self.back.clear();
         self.fore.clear();
         let hits = Box::from(self.hits.as_slice());
@@ -564,6 +578,7 @@ impl ChunkBuilder {
         Chunk {
             back,
             fore,
+            instance_id,
             size,
             hits,
             texts,

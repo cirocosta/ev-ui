@@ -111,6 +111,26 @@ fn an_elided_frame_releases_ranges_and_replacement_pixels_reach_the_target() {
 }
 
 #[test]
+fn unrelated_worker_uploads_do_not_redraw_the_visible_chunk() {
+    let Some((mut script, arena, _)) = setup() else {
+        return;
+    };
+    let chunk = |arena: &Arena| {
+        let mut builder = ChunkBuilder::new();
+        let quad = Instance::quad(Rect::new(0.0, 0.0, 1.0, 1.0), Paint::indexed(1));
+        builder.back(quad);
+        builder.fore(quad);
+        builder.finish(Size::new(1.0, 1.0), arena)
+    };
+    script.handler_mut().app_mut().chunk = Some(chunk(&arena));
+    assert_eq!(tick(&mut script), 1);
+    let prefetched = std::thread::spawn(move || chunk(&arena)).join().unwrap();
+    assert_eq!(tick(&mut script), 1);
+    script.handler_mut().app_mut().chunk = Some(prefetched);
+    assert_eq!(tick(&mut script), 2);
+}
+
+#[test]
 fn fallback_resolution_replacement_and_renderer_changes_redraw() {
     let Some((mut script, _, store)) = setup() else {
         return;
