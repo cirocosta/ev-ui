@@ -378,8 +378,13 @@ impl MacWindow {
         window.makeKeyAndOrderFront(None);
         window.makeFirstResponder(Some(&view));
         shared.clock.set_lead(options.frame_lead);
-        shared.install_clock(mtm, &view);
         view.sync_layer();
+        // attachment can report a size before the link exists. keep that
+        // event in order, but let the first tick draw the final geometry.
+        shared.install_clock(mtm, &view);
+        if !shared.defer_resize_frame(shared.is_visible() && view.display_link_can_tick()) {
+            shared.post_resize_frame();
+        }
         Self {
             shared,
             window,
