@@ -8,7 +8,9 @@
 //! prepare pool woken through the host's `Waker`, the renderer and the
 //! [`Driver`], then runs the host loop.
 
+use std::cell::Cell;
 use std::num::{NonZeroU32, NonZeroUsize};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -290,6 +292,7 @@ fn register_fonts(shaper: &dyn Shaper, fonts: &[&'static [u8]]) {
 /// Builds the stack when the host starts, then forwards to the driver.
 struct Launcher<A: App, F, T> {
     setup: Option<Setup<F, T>>,
+    startup: Rc<Cell<Option<Result<(), String>>>>,
     driver: Option<Driver<A, MetalPresenter>>,
 }
 
@@ -315,12 +318,19 @@ where
 impl WindowConfig {
     /// Run a single window on the main thread until the application quits.
     /// Use [`Context::system_theme`] for the built-in light or dark theme.
+    /// The host loop returns on an ordinary close. Accepting a system quit
+    /// can terminate inside `AppKit`, so save state before accepting it.
+    ///
+    /// # Errors
+    /// Returns the startup error if the host or window could not start.
     pub fn run<A: App + 'static>(
         self,
         app: impl FnOnce(&Context) -> A + 'static,
         theme: impl FnOnce(&Context) -> Theme + 'static,
-    ) -> ! {
+    ) -> Result<(), String> {
+        let startup = Rc::new(Cell::new(None));
         let launcher = Launcher {
+            startup: Rc::clone(&startup),
             setup: Some(Setup {
                 app,
                 theme,
@@ -329,14 +339,16 @@ impl WindowConfig {
             driver: None,
         };
         ev_host::mac::run(launcher);
-        std::process::exit(0)
+        startup
+            .take()
+            .unwrap_or_else(|| Err("the host did not start. run on the main thread".into()))
     }
 
     /// Create a window inside an existing host loop on the main thread.
     /// Route events by the returned id and timers by [`Driver::frame_timer`].
     /// Intercept `CloseRequested` in a multi-window handler. A driver quits
-    /// the application on an unhandled close. Cancel its frame timer before
-    /// closing the window and dropping the driver.
+    /// the application on an unhandled close. Call [`Driver::cancel_frame_timer`]
+    /// before parking the driver or closing the window.
     /// Each factory runs once, after font registration and scale discovery.
     pub fn open<A: App>(
         self,
@@ -404,10 +416,11 @@ where
     T: FnOnce(&Context) -> Theme,
 {
     fn start(&mut self, host: &mut dyn Host) {
-        if let Err(message) = self.build(host) {
-            eprintln!("ev-ui: cannot start: {message}");
+        let result = self.build(host);
+        if result.is_err() {
             host.quit();
         }
+        self.startup.set(Some(result));
     }
 
     fn event(&mut self, host: &mut dyn Host, window: WindowId, event: Event) {
@@ -430,7 +443,8 @@ where
 }
 
 /// Opens the window and runs the application until it quits, then exits
-/// the process with status 0.
+/// the process with status 0 on success or 1 on startup failure.
+/// Use [`WindowConfig::run`] to handle startup errors in the caller.
 ///
 /// `app` builds the application and `theme` the theme once the stack is
 /// up, each with the [`Context`] (the theme needs the shaper that draws it,
@@ -463,12 +477,16 @@ pub fn run_with_fonts<A: App + 'static>(
     options: WindowOptions,
     theme: impl FnOnce(&Context) -> Theme + 'static,
 ) -> ! {
-    WindowConfig {
+    let config = WindowConfig {
         options,
         fonts,
         ..WindowConfig::default()
+    };
+    if let Err(message) = config.run(app, theme) {
+        eprintln!("ev-ui: cannot start: {message}");
+        std::process::exit(1);
     }
-    .run(app, theme)
+    std::process::exit(0)
 }
 
 #[cfg(test)]
@@ -476,6 +494,20 @@ mod tests {
     use ev_draw::text::FixedShaper;
 
     use super::{WindowConfig, register_fonts};
+
+    #[test]
+    fn off_main_thread_startup_returns_an_error() {
+        struct Empty;
+        impl crate::App for Empty {
+            fn build(&mut self, _: &mut crate::Ui) {}
+        }
+        let result = std::thread::spawn(|| {
+            WindowConfig::default().run(|_| Empty, crate::Context::system_theme)
+        })
+        .join()
+        .unwrap();
+        assert!(result.unwrap_err().contains("main thread"));
+    }
 
     #[test]
     fn defaults_preserve_frame_pacing_and_block_size() {

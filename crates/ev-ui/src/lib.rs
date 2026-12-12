@@ -71,11 +71,6 @@ mod trace;
 mod ui;
 mod view;
 
-/// Node flag for `Ui::reserve_with`: the node draws no focus ring. A whole
-/// content surface (a feed, an editor) shows where the keyboard is by its
-/// caret, cursor row or selection, never by a ring around the column.
-pub const NO_RING: u16 = node::flag::NO_RING;
-
 pub use context::Context;
 pub use driver::{App, Cause, Driver, EventCx, FRAME_TIMER, FrameStats, PhaseTimes};
 /// Drawing primitives for custom content in [`App::paint`].
@@ -97,6 +92,6 @@ pub use text_field::{
     ClipboardRequest, Submit, TextFieldHook, TextFieldResponse, TextFieldState, TextFieldStyle,
 };
 pub use theme::{FocusRing, Theme, slot};
-pub use ui::Ui;
+pub use ui::{FocusIndicator, Ui};
 pub use view::{Click, FrameRequest, SurfaceView, ViewResponse, inline_budget};
 pub use view::{DEFAULT_BUDGET, DEFAULT_LINE, DEFAULT_MARGIN, LINK};

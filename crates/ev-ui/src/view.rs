@@ -264,8 +264,14 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
         label: &str,
     ) -> ViewResponse {
         self.full = ui.scoped(self.id);
-        let response =
-            ui.reserve_labeled(self.id, Role::List, width, height, crate::NO_RING, label);
+        let response = ui.reserve_labeled(
+            self.id,
+            Role::List,
+            width,
+            height,
+            crate::FocusIndicator::Custom,
+            label,
+        );
         self.read_input(ui, response, true)
     }
 
@@ -292,7 +298,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
             self.id,
             self.surface.content_extent(),
             Role::List,
-            crate::NO_RING | crate::node::flag::TRACK_POINTER,
+            crate::node::flag::NO_RING | crate::node::flag::TRACK_POINTER,
         )
     }
 

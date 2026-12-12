@@ -1,7 +1,7 @@
 //! A complete window using only the ev-ui dependency.
 #[cfg(target_os = "macos")]
-fn main() {
-    use ev_ui::{App, Context, EventCx, Id, Style, Ui, WindowConfig, host::Command};
+fn main() -> Result<(), String> {
+    use ev_ui::{App, Context, Id, Style, Ui, WindowConfig};
 
     struct Toggle(bool);
 
@@ -10,17 +10,11 @@ fn main() {
             let page = Style::column().grow().pad(16.0).fill(ui.theme().background);
             ui.container(Id::new("page"), &page, |ui| {
                 let text = if self.0 { "On" } else { "Off" };
-                if ui.button(Id::new("switch"), text).clicked() {
+                if ui.button(Id::new("switch"), text).clicks() % 2 == 1 {
                     self.0 = !self.0;
                     ui.request_frame();
                 }
             });
-        }
-
-        fn command(&mut self, cx: &mut EventCx, command: Command) {
-            if command == Command::QuitRequested {
-                cx.host().quit();
-            }
         }
     }
 

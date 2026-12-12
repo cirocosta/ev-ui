@@ -420,7 +420,7 @@ impl Drop for Lifeline {
     }
 }
 
-/// Worker threads shared by every surface of the process.
+/// Worker threads shared by surfaces. Each native window starts its own pool.
 pub struct Pool {
     shared: Arc<Shared>,
     life: Arc<Lifeline>,

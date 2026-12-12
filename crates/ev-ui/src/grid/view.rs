@@ -539,7 +539,7 @@ impl GridView {
             Role::TextField,
             Sizing::GROW,
             Sizing::GROW,
-            crate::node::flag::NO_RING,
+            crate::FocusIndicator::Custom,
         );
         let scale = ui.input().scale.0;
         let now = ui.now();

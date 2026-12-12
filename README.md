@@ -21,7 +21,7 @@ cargo add ev-ui --git https://github.com/cirocosta/ev-ui.git
 Put this in `src/main.rs` and run `cargo run --release` on macOS.
 
 ```rust
-use ev_ui::{App, Context, EventCx, Id, Style, Ui, WindowConfig, host::Command};
+use ev_ui::{App, Context, Id, Style, Ui, WindowConfig};
 
 struct Toggle(bool);
 
@@ -30,21 +30,15 @@ impl App for Toggle {
         let page = Style::column().grow().pad(16.0).fill(ui.theme().background);
         ui.container(Id::new("page"), &page, |ui| {
             let text = if self.0 { "On" } else { "Off" };
-            if ui.button(Id::new("switch"), text).clicked() {
+            if ui.button(Id::new("switch"), text).clicks() % 2 == 1 {
                 self.0 = !self.0;
                 ui.request_frame();
             }
         });
     }
-
-    fn command(&mut self, cx: &mut EventCx, command: Command) {
-        if command == Command::QuitRequested {
-            cx.host().quit();
-        }
-    }
 }
 
-fn main() {
+fn main() -> Result<(), String> {
     let mut window = WindowConfig::default();
     window.options.title = "Toggle".into();
     window.run(|_| Toggle(false), Context::system_theme)
@@ -78,11 +72,19 @@ Use `WindowConfig::run` on the main thread for a single window. For an
 existing host loop, call `WindowConfig::open` for each window and retain
 the returned driver. Route events by window id and timers by
 `Driver::frame_timer()`. Intercept `CloseRequested` in the outer handler.
-The single-window driver quits the process on an unhandled close. Flush
-pending input before checking for unsaved edits. When closing, cancel the
-timer, close the host window and drop its driver. Decide when to quit
-in the outer handler. Wakes
-are process-wide. Return true from `App::wake` only for a changed window.
+The single-window driver ends the host loop on an unhandled close. Flush
+pending input before checking for unsaved edits. Call
+`driver.cancel_frame_timer(host)` before parking a window or closing it.
+Wakes are process-wide. Return true from `App::wake` only for a changed window.
+
+By default, `App::command` accepts a system quit request. An override
+owns that decision. Save state before calling `cx.host().quit()` because
+AppKit can end the process without returning from the loop.
+
+For custom painting, keep the id from `ui.reserve(...).id()` during build.
+It includes the enclosing scopes. In `App::paint`, use `cx.rect(id)` for
+placement and `cx.visible_rect(id)` for clipping. Skip drawing when the
+visible rectangle is absent. An empty draw slot clip means no clipping.
 
 Build controls from one snapshot. Keep IDs stable across insertions and
 moves. Input uses the geometry of the previously committed frame. A

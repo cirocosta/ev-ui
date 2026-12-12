@@ -100,3 +100,25 @@ fn windows_have_distinct_frame_timers_even_with_measurement_enabled() {
         assert!(token < ev_ui::FRAME_TIMER - 1);
     }
 }
+
+#[test]
+fn a_parked_driver_can_arm_a_later_deadline_when_reused() {
+    let later = Rc::default();
+    let mut rig = asking(&Rc::default(), &later, &Rc::default());
+    later.set(true);
+    rig.send(Event::Visibility(true));
+    rig.settle();
+    assert!(rig.script.next_timer_delay().is_some());
+    let (driver, host) = rig.script.split_mut();
+    driver.cancel_frame_timer(host);
+    driver.cancel_frame_timer(host);
+    assert!(rig.script.next_timer_delay().is_none());
+    rig.script.advance(Duration::from_millis(60));
+    assert_eq!(rig.settle(), 0);
+    later.set(true);
+    rig.send(Event::Visibility(true));
+    rig.settle();
+    rig.script.advance(Duration::from_millis(60));
+    assert_eq!(rig.settle(), 1);
+    assert!(named(&rig).starts_with("timer "));
+}

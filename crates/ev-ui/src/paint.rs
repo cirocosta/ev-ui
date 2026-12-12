@@ -533,11 +533,20 @@ impl PaintCx<'_> {
         crate::Geometry::new(self.table)
     }
 
-    /// The rectangle of a node of this frame, by the id it was declared
-    /// with at the top level (ids inside scopes are scoped; use
-    /// [`Response::rect`](crate::Response) or `Ui::scoped` for those).
+    /// This frame's full layout rectangle. Pass the scoped id returned by
+    /// [`Response::id`](crate::Response::id) during build. The rectangle
+    /// on that response describes the previous frame.
     pub fn rect(&self, id: Id) -> Option<Rect> {
         self.table.rect_of(id)
+    }
+
+    /// The part of this frame's rectangle inside its inherited clip, in
+    /// window coordinates. Returns `None` for a missing or fully clipped
+    /// node. Use this for clipping and [`Self::rect`] for content placement.
+    pub fn visible_rect(&self, id: Id) -> Option<Rect> {
+        let i = self.table.find(id)?;
+        let visible = self.table.rect(i).intersect(self.table.clip[i]);
+        (!visible.is_empty()).then_some(visible)
     }
 
     /// The node's effective inherited clip, in window coordinates. Its full

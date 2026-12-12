@@ -152,11 +152,12 @@ pub trait App {
         false
     }
 
-    /// Process a wake with access to the host, even with no visible window.
+    /// Whether to resolve pending input before processing a wake.
     fn drain_input_before_wake(&self) -> bool {
         false
     }
 
+    /// Process a wake with access to the host, even with no visible window.
     fn host_wake(&mut self, _host: &mut dyn Host) -> bool {
         self.wake()
     }
@@ -167,11 +168,15 @@ pub trait App {
     fn start(&mut self, _cx: &mut EventCx) {}
 
     /// A menu item (`Command::Menu(id)`), a timer, or a system request
-    /// (`QuitRequested`, `Reopen`, `OpenUrls`). The context reaches the
-    /// host, so a quit request can flush state and then call
-    /// `cx.host().quit()`. A command asks for a frame unless the handler
-    /// leaves it be; the driver's own frame timer is not delivered.
-    fn command(&mut self, _cx: &mut EventCx, _command: Command) {}
+    /// (`QuitRequested`, `Reopen`, `OpenUrls`). By default a quit request
+    /// is accepted. An override owns that decision. Save outstanding work
+    /// before calling `cx.host().quit()`, or omit the call to veto quitting.
+    /// The driver's own frame timer is not delivered here.
+    fn command(&mut self, cx: &mut EventCx, command: Command) {
+        if command == Command::QuitRequested {
+            cx.host().quit();
+        }
+    }
 
     /// The pixels of a frame that `Ui::capture` or `PaintCx::capture`
     /// asked for, with the tag given there. Called after the frame was
@@ -630,6 +635,15 @@ impl<A: App, P: Presenter> Driver<A, P> {
         // Keep the selection measurement timer at FRAME_TIMER - 1 separate.
         self.window
             .map_or(FRAME_TIMER, |window| FRAME_TIMER - 2 - window.0)
+    }
+
+    /// Cancel a deferred frame before parking or closing this window.
+    /// This clears the driver's deadline as well as the host timer. Calling
+    /// it more than once is harmless. It does not cancel an immediate frame.
+    pub fn cancel_frame_timer(&mut self, host: &mut dyn Host) {
+        if self.timer.take().is_some() {
+            host.cancel_timer(self.frame_timer());
+        }
     }
 
     /// Wakes a frame at `at`, which `from` asked for: now when it is not

@@ -35,6 +35,16 @@ use crate::style::{Anchor, Edges, Role, Sizing, Style, Truncate};
 use crate::theme::Theme;
 use ev_draw::geom::Rect;
 
+/// Who draws the focus indicator for a reserved region.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FocusIndicator {
+    /// Follow the theme's focus ring policy.
+    #[default]
+    Theme,
+    /// The application indicates focus, for example with a caret.
+    Custom,
+}
+
 /// The declaration surface of one frame.
 pub struct Ui<'f> {
     pub(crate) core: &'f mut Core,
@@ -609,20 +619,19 @@ impl Ui<'_> {
     /// An empty rectangle for the application to paint in `paint`: a
     /// surface or an editor. It is a pointer target and wants the wheel.
     pub fn reserve(&mut self, id: Id, role: Role, width: Sizing, height: Sizing) -> Response {
-        self.reserve_with(id, role, width, height, 0)
+        self.reserve_with(id, role, width, height, FocusIndicator::Theme)
     }
 
-    /// Like [`Ui::reserve`], with more node flags (`flag::NO_RING`, for a
-    /// node that shows its own focus).
+    /// Like [`Ui::reserve`], with a choice of focus indicator.
     pub fn reserve_with(
         &mut self,
         id: Id,
         role: Role,
         width: Sizing,
         height: Sizing,
-        extra: u16,
+        focus: FocusIndicator,
     ) -> Response {
-        self.reserve_labeled(id, role, width, height, extra, "")
+        self.reserve_labeled(id, role, width, height, focus, "")
     }
 
     /// Like [`Ui::reserve_with`], with a semantic label for the painted content.
@@ -632,10 +641,13 @@ impl Ui<'_> {
         role: Role,
         width: Sizing,
         height: Sizing,
-        extra: u16,
+        focus: FocusIndicator,
         label: &str,
     ) -> Response {
-        let mut flags = flag::HIT | flag::WHEEL | extra;
+        let mut flags = flag::HIT | flag::WHEEL;
+        if focus == FocusIndicator::Custom {
+            flags |= flag::NO_RING;
+        }
         if role.focusable() {
             flags |= flag::FOCUS;
         }

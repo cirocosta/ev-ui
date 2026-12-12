@@ -687,6 +687,11 @@ impl<H: Handler> Script<H> {
         &mut self.host
     }
 
+    /// Borrow both halves for handler operations that need the host.
+    pub fn split_mut(&mut self) -> (&mut H, &mut ScriptHost) {
+        (&mut self.handler, &mut self.host)
+    }
+
     /// The open windows, by id.
     pub fn windows(&self) -> Vec<WindowId> {
         self.host.windows.keys().copied().collect()

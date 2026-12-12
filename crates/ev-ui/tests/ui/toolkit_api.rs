@@ -612,3 +612,47 @@ fn the_wheel_event_is_in_the_queue_consumed_by_a_scroll_container() {
     rig.settle();
     assert_eq!(*consumed.borrow(), [true]);
 }
+
+#[test]
+fn an_app_without_a_command_override_accepts_quit() {
+    use ev_host::Command;
+    use ev_ui::App;
+
+    struct Minimal;
+    impl App for Minimal {
+        fn build(&mut self, _: &mut Ui) {}
+    }
+
+    let mut rig = Rig::new(400.0, 300.0, 1.0, |_| {});
+    rig.app().on_command = Some(Box::new(|cx, cmd| Minimal.command(cx, cmd.clone())));
+    rig.script.command(Command::Reopen);
+    assert!(!rig.script.host().quit_called);
+    rig.script.command(Command::QuitRequested);
+    assert!(rig.script.host().quit_called);
+}
+
+#[test]
+fn scoped_paint_uses_current_layout_and_skips_fully_clipped_content() {
+    use ev_draw::geom::Rect;
+
+    let width = Rc::new(Cell::new(75.0));
+    let next = Rc::clone(&width);
+    let mut rig = Rig::new(400.0, 300.0, 1.0, move |ui| {
+        ui.container(A, &size(next.get(), 30.0).clip(), |ui| {
+            for id in [B, C] {
+                let child = ui.reserve(id, Role::None, Sizing::Fixed(100.0), Sizing::Fixed(20.0));
+                assert_eq!(child.id(), Id::within(A, id));
+            }
+        });
+    });
+    width.set(50.0);
+    rig.app().paint = Some(Box::new(|cx| {
+        let id = Id::within(A, B);
+        assert_eq!(cx.rect(id), Some(Rect::new(0.0, 0.0, 100.0, 20.0)));
+        assert_eq!(cx.visible_rect(id), Some(Rect::new(0.0, 0.0, 50.0, 20.0)));
+        assert_eq!(cx.visible_rect(Id::within(A, C)), None);
+        assert_eq!(cx.visible_rect(B), None);
+    }));
+    rig.send(Event::Visibility(true));
+    assert_eq!(rig.settle(), 1);
+}
