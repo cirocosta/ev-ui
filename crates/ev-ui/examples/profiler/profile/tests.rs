@@ -2,6 +2,34 @@ use super::analysis::{Analysis, Cost};
 use super::*;
 
 #[test]
+fn short_symbols_do_not_retain_long_probe_buffers() {
+    let mut b = Builder::new("test");
+    let detail = "a".repeat(8192);
+    let long = b.symbol("paint", &detail).unwrap();
+    assert_eq!(b.symbol("paint", &detail).unwrap(), long);
+    let short = b.symbol("x", "").unwrap();
+    let stack = b.stack(&[short]).unwrap();
+    let t = b.track("work", Kind::Points, Unit::Samples).unwrap();
+    b.point(t, 0, 1, stack).unwrap();
+    let p = b.finish().unwrap();
+    let name = p.symbol(short);
+    assert_eq!(name.detail.capacity(), 0);
+    assert_eq!(name.name.capacity(), name.name.len());
+}
+
+#[test]
+fn last_representable_tick_is_a_valid_origin() {
+    let mut b = Builder::new("test");
+    let a = b.symbol("a", "").unwrap();
+    let s = b.stack(&[a]).unwrap();
+    let t = b.track("work", Kind::Points, Unit::Samples).unwrap();
+    b.point(t, u64::MAX, 1, s).unwrap();
+    let p = b.finish().unwrap();
+    assert_eq!(p.origin, i128::from(u64::MAX));
+    assert_eq!(p.domain(&p.tracks[0]), 0..1);
+}
+
+#[test]
 fn self_and_inclusive_weights_handle_recursion_and_partial_selection() {
     let mut b = Builder::new("test");
     let a = b.symbol("a", "").unwrap();

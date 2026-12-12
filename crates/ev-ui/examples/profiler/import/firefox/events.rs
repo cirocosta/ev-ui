@@ -161,10 +161,13 @@ impl Samples<'_> {
                     && end > at
                 {
                     reader.builder.span(track, at..end, path)?;
-                } else if path.is_some() && weight != 0 {
-                    reader.rounded += 1;
-                }
-                if end == at {
+                } else {
+                    reader.builder.gap(at);
+                    if end > at {
+                        reader.builder.gap(end - 1);
+                    } else if path.is_some() && weight != 0 {
+                        reader.rounded += 1;
+                    }
                     indices[i] = None;
                 }
             } else {
@@ -177,6 +180,7 @@ impl Samples<'_> {
                 {
                     reader.builder.point(track, at, weight, path)?;
                 } else {
+                    reader.builder.gap(at);
                     indices[i] = None;
                 }
             }

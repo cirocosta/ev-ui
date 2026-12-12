@@ -125,6 +125,44 @@ fn per_thread_tables_and_shared_strings_keep_source_locations_separate() {
 }
 
 #[test]
+fn missing_samples_still_define_the_shared_clock() {
+    let mut input = samply();
+    input["threads"] = json!([{"name":"app","samples":{
+        "length":4, "time":[0,100,120,130], "stack":[null,0,0,0], "weight":[1,1,1,0]
+    }}]);
+    let p = load(&input).unwrap();
+    assert_eq!(p.origin, 0);
+    let t = &p.tracks[0];
+    assert_eq!(p.domain(t), 0..130_000_001);
+    assert!(t.inside(&(0..10_000_000)).is_empty());
+    assert_eq!(t.inside(&(100_000_000..121_000_000)), 0..2);
+    input["threads"][0]["samples"]["weightType"] = json!("tracing-ms");
+    input["threads"][0]["samples"]["weight"] = json!([20, 10, 1, 4]);
+    input["threads"][0]["samples"]["stack"][3] = Value::Null;
+    let p = load(&input).unwrap();
+    assert_eq!(p.origin, 0);
+    assert_eq!(p.domain(&p.tracks[0]), 0..134_000_000);
+    assert_eq!(p.tracks[0].total, 11_000_000);
+}
+
+#[test]
+fn sourced_functions_in_different_resources_stay_distinct() {
+    let mut input = samply();
+    input["shared"]["stringArray"] = json!(["draw", "libA", "libB", "frame.rs"]);
+    input["shared"]["resourceTable"] = json!({"length":2,"name":[1,2]});
+    input["shared"]["sources"] = json!({"length":1,"filename":[3]});
+    input["shared"]["funcTable"] = json!({
+        "length":2,"name":[0,0],"resource":[0,1],"source":[0,0],"lineNumber":[8,8],"flags":[28,28]
+    });
+    input["threads"] = json!([{"name":"app","samples":{"length":1,"time":[0],"stack":[1]}}]);
+    let p = load(&input).unwrap();
+    let path = p.path(p.tracks[0].records[0].stack);
+    assert_ne!(path[0], path[1]);
+    assert_eq!(p.symbol(path[0]).detail, "libA · frame.rs:8");
+    assert_eq!(p.symbol(path[1]).detail, "libB · frame.rs:8");
+}
+
+#[test]
 fn byte_weights_keep_the_clock_and_fractional_deltas_accumulate() {
     let mut p = samply();
     p["threads"] = json!([{"name":"memory","samples":{

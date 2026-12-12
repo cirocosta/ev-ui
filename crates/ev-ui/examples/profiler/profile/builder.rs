@@ -19,6 +19,7 @@ pub struct Builder {
     paths: HashMap<(StackId, SymbolId), StackId>,
     remaining: usize,
     text_left: usize,
+    gap_ticks: Option<(u64, u64)>,
 }
 
 impl Builder {
@@ -38,6 +39,7 @@ impl Builder {
             paths: HashMap::new(),
             remaining: MAX_RECORDS,
             text_left: MAX_TEXT,
+            gap_ticks: None,
         }
     }
 
@@ -61,7 +63,15 @@ impl Builder {
             .checked_sub(name.len() + detail.len())
             .ok_or("profile labels exceed 64 MiB")?;
         let id = SymbolId(u32::try_from(self.symbols.len()).unwrap());
-        self.symbols.insert(std::mem::take(key), id);
+        // a long cache hit can leave a large spare buffer in the probe.
+        // keep that buffer for lookups and charge only the interned text.
+        self.symbols.insert(
+            Symbol {
+                name: name.into(),
+                detail: detail.into(),
+            },
+            id,
+        );
         Ok(id)
     }
 
@@ -216,6 +226,13 @@ impl Builder {
         Ok(())
     }
 
+    /// preserve the shared clock for observations with no attributable cost.
+    pub fn gap(&mut self, tick: u64) {
+        let (first, last) = self.gap_ticks.get_or_insert((tick, tick));
+        *first = (*first).min(tick);
+        *last = (*last).max(tick);
+    }
+
     pub fn note(&mut self, message: String) {
         if self.profile.notes.len() < 32 && message.len() <= 4096 {
             self.profile.notes.push(message);
@@ -228,6 +245,7 @@ impl Builder {
             symbols,
             paths,
             mut text_left,
+            gap_ticks,
             ..
         } = self;
         drop(paths);
@@ -237,12 +255,21 @@ impl Builder {
         if profile.tracks.is_empty() {
             return Err("no supported samples, intervals or markers in this profile".into());
         }
-        profile.origin = i128::from(normalize(&mut profile.tracks)?);
+        let origin = normalize(&mut profile.tracks, gap_ticks.map(|(first, _)| first))?;
+        profile.origin = i128::from(origin);
+        let gap_end = gap_ticks
+            .map(|(_, last)| {
+                (last - origin)
+                    .checked_add(1)
+                    .ok_or("sample clock range overflow")
+            })
+            .transpose()?;
         profile.duration = profile
             .tracks
             .iter()
             .filter(|t| t.kind != Kind::Aggregate)
             .map(|t| t.extent().end)
+            .chain(gap_end)
             .max()
             .unwrap_or_default();
         profile.symbols.resize_with(symbols.len(), Symbol::default);
@@ -292,18 +319,20 @@ fn sort_records(t: &mut Track) -> Result<(), String> {
     Ok(())
 }
 
-fn normalize(tracks: &mut [Track]) -> Result<u64, String> {
-    let mut base = u64::MAX;
+fn normalize(tracks: &mut [Track], mut earliest: Option<u64>) -> Result<u64, String> {
     for t in tracks.iter_mut().filter(|t| t.kind != Kind::Aggregate) {
         sort_records(t)?;
         t.marks.sort_by_key(|m| m.at);
-        if let Some(r) = t.records.first() {
-            base = base.min(r.at);
-        }
-        if let Some(m) = t.marks.first() {
-            base = base.min(m.at);
-        }
+        earliest = [
+            earliest,
+            t.records.first().map(|r| r.at),
+            t.marks.first().map(|m| m.at),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
     }
+    let base = earliest.unwrap_or_default();
     for t in tracks.iter_mut().filter(|t| t.kind != Kind::Aggregate) {
         let mut end = 0;
         for r in &mut t.records {
@@ -324,5 +353,5 @@ fn normalize(tracks: &mut [Track]) -> Result<u64, String> {
             }
         }
     }
-    Ok(if base == u64::MAX { 0 } else { base })
+    Ok(base)
 }

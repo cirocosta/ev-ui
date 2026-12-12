@@ -141,7 +141,13 @@ impl Functions<'_> {
                 field(&files, 1 << 3)
             };
             detail.clear();
+            if let Some(resource) = resource {
+                detail.push_str(resource);
+            }
             if let Some(file) = file {
+                if !detail.is_empty() {
+                    detail.push_str(" · ");
+                }
                 detail.push_str(strings.get(file)?);
                 if let Some(line) = field(&lines, 1 << 4) {
                     write!(detail, ":{line}").unwrap();
@@ -149,8 +155,6 @@ impl Functions<'_> {
                         write!(detail, ":{col}").unwrap();
                     }
                 }
-            } else if let Some(resource) = resource {
-                detail.push_str(resource);
             }
             symbols.push(reader.symbol(name, "", &detail)?);
             Ok(())
