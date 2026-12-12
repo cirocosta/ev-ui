@@ -7,6 +7,7 @@
 //! chunk (if any) is still drawn until a ready one replaces it.
 
 use std::num::NonZeroU64;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -45,6 +46,14 @@ impl Held {
             scale,
             preparation: AtomicU64::new(0),
         })
+    }
+
+    pub fn measurement(&self, rev: u32) -> (u32, u32) {
+        if self.rev == rev {
+            (self.width, self.scale)
+        } else {
+            (0, 0)
+        }
     }
 
     pub fn preparation(&self) -> Option<NonZeroU64> {
@@ -140,14 +149,43 @@ pub(super) struct Planned {
     pub replaces: Option<u32>,
 }
 
-/// The rows in view after the last layout.
+#[derive(Clone, Copy)]
+pub(super) struct Pick {
+    pub cursor: Cursor,
+    pub top: f64,
+}
+
+/// one selection shared by inline work, readiness, scheduling and paint.
 #[derive(Default)]
 pub(super) struct View {
     pub scroll: f64,
-    /// The top of the first row in view, in content coordinates.
-    pub top: f64,
-    pub end: usize,
-    pub cursor: Option<Cursor>,
+    pub rows: Vec<Pick>,
+    pub sampled: bool,
+    /// the interval where skipped estimates may still grow into view.
+    pub measure: Range<usize>,
+}
+
+impl View {
+    pub fn clear(&mut self) {
+        self.rows.clear();
+        self.sampled = false;
+        self.measure = 0..0;
+    }
+
+    pub fn range(&self) -> Range<usize> {
+        match (self.rows.first(), self.rows.last()) {
+            (Some(first), Some(last)) => first.cursor.index()..last.cursor.index() + 1,
+            _ => 0..0,
+        }
+    }
+}
+
+/// a sampled presentation may answer subpixel queries through its exact
+/// height index only for as long as the same geometry and chunks remain.
+pub(super) struct Sampled {
+    pub revision: u64,
+    pub scroll: f64,
+    pub keys: (u32, u32),
 }
 
 /// A row as the last layout presented it: where it was drawn and the chunk
@@ -203,6 +241,9 @@ pub struct Surface<L: RowList, P: Prepare<Row = L::Row>> {
     /// viewport they were laid out in.
     pub(super) shown: Vec<Shown>,
     pub(super) shown_view: Rect,
+    pub(super) sampled: Option<Sampled>,
+    pub(super) measuring: bool,
+    pub(super) replan: bool,
     /// The table of the layout before, while a new one is built.
     pub(super) shown_spare: Vec<Shown>,
     /// How long the last layout spent in the scheduler phase, for the
@@ -266,6 +307,9 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             view: View::default(),
             shown: Vec::new(),
             shown_view: Rect::default(),
+            sampled: None,
+            measuring: false,
+            replan: false,
             shown_spare: Vec::new(),
             #[cfg(feature = "perf")]
             schedule_time: Duration::ZERO,
@@ -448,7 +492,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             }
         }
         self.bounds = bounds;
-        // `view.cursor` is of the old shape now, and only a layout reads
+        // `view.rows` is of the old shape now, and only a layout reads
         // it after picking it again; input and paint use the presented
         // table, which holds what the reader saw
         self.resume_sweep(sweep_row, changes);
@@ -587,8 +631,11 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         }
         let mut cursor = self.index.cursor(start);
         for k in 0..count {
-            if self.index.row(&cursor).data.held.is_some() {
-                self.index.edit(&cursor, None, Some(true));
+            let entry = self.index.row(&cursor).data;
+            if let Some(held) = &entry.held {
+                let measured = held.measurement(entry.rev);
+                self.index
+                    .edit_measured(&cursor, None, Some(true), measured);
             }
             if k + 1 < count {
                 self.index.step(&mut cursor);

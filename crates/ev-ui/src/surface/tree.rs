@@ -17,6 +17,9 @@ pub(super) struct Node {
     pub vis: u32,
     pub cnt: u32,
     pub mind: u8,
+    /// width and scale shared by all unhidden measurements, or zero
+    /// for a mixture of widths, scales or unmeasured estimates.
+    pub measured: (u32, u32),
 }
 
 pub(super) const EMPTY: Node = Node {
@@ -24,6 +27,7 @@ pub(super) const EMPTY: Node = Node {
     vis: 0,
     cnt: 0,
     mind: u8::MAX,
+    measured: (0, 0),
 };
 
 fn combine(a: Node, b: Node) -> Node {
@@ -32,6 +36,13 @@ fn combine(a: Node, b: Node) -> Node {
         vis: a.vis + b.vis,
         cnt: a.cnt + b.cnt,
         mind: a.mind.min(b.mind),
+        measured: if a.vis == 0 {
+            b.measured
+        } else if b.vis == 0 || a.measured == b.measured {
+            a.measured
+        } else {
+            (0, 0)
+        },
     }
 }
 
@@ -231,6 +242,7 @@ mod tests {
             vis: cnt,
             cnt,
             mind,
+            measured: (0, 0),
         }
     }
 

@@ -12,6 +12,19 @@
 //!   application supplies it as a pure function ([`Prepare`]); it runs on
 //!   the worker threads of a [`Pool`], nearest rows first, and on the UI
 //!   thread only for rows in view, within the budget of one `layout`.
+//! - **Height**. a zero estimate has no rectangle but can still grow.
+//!   workers measure skipped estimates in bounded batches. a measured
+//!   zero stays invisible until the revision, width or scale changes.
+//! - **Selection**. each round walks at most 512 positive rows. denser
+//!   views keep both edges and seek by device pixel center, with at most
+//!   4,096 interior samples. rows retain their exact indexed rectangles.
+//!   subpixel hits between samples require an unchanged presentation.
+//! - **Work limits**. one pass attempts at most 512 inline preparations
+//!   across all rounds, plans at most 512 jobs and adopts up to 256
+//!   completions. the view gets slots first, then up to 128 missing
+//!   measurements, then up to 512 rows within the pixel reach. queued,
+//!   running and completed jobs together use at most 1,024 slots per
+//!   surface. a result keeps its slot until a later pass consumes it.
 //! - **Anchoring**: the scroll position is derived from the [`Anchor`] on
 //!   every layout and never stored as an absolute offset, so heights that
 //!   change above the view, rows that come or go, and resizes do not move
@@ -26,15 +39,16 @@
 //!   the view and dropped beyond it, a few chunks per frame. Heights are
 //!   kept for every row.
 //!
-//! Cost, with n rows, v rows in view, w rows in the schedule window and m
-//! = n / 64 index chunks (see [`index`] for the table):
+//! costs below use n rows, v selected rows, w scheduling candidates
+//! and m index chunks. a seek or a skip across chunks costs O(log m).
+//! each queued or cancelled job also repairs one shared heap path.
 //!
 //! | call | cost |
 //! | --- | --- |
 //! | `layout`, nothing changed | O(1) |
-//! | `layout`, scrolled | O(log m + v + w), plus prepares within the budget |
+//! | `layout`, scrolled | O((v + w + 1) log m) worst case, plus prepares |
 //! | `warm`, nothing changed | O(1) |
-//! | `warm`, changed | O(log m + w) |
+//! | `warm`, changed | O((v + w + 1) log m) worst case |
 //! | `paint`, `hit` | O(v), `hit` also O(log m) |
 //! | `set_rows` | O(rows in the changes, each with log m) |
 //! | `fill` (on a worker) | O(n log m) |
@@ -166,7 +180,8 @@ pub trait Prepare: Send + Sync + 'static {
     type Row: Row;
 
     /// A cheap guess of a row's height at a width, used until the row is
-    /// prepared. Must not shape text.
+    /// prepared. Must not shape text. a zero estimate defers preparation
+    /// to the pool. it can still become a positive measured height.
     fn estimate(&self, row: &Self::Row, width: f32) -> f32;
 
     /// Whether an unprepared row may use the UI thread's inline budget.
@@ -193,18 +208,18 @@ pub enum Anchor {
 /// What a frame needs to know after [`Surface::layout`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct SurfaceLayout {
-    /// Rows in view are placeholders or wait for a prepare: ask for
-    /// another frame.
+    /// request another frame for visible preparation, skipped estimates
+    /// that can change the view, or a remaining batch of results.
     pub needs_frame: bool,
     /// The height of all visible rows; lossy past 2^24 px, use it for
     /// scroll bars only.
     pub content_height: f32,
     pub scroll: f32,
-    /// The indices of the first and one past the last row in view; folded
-    /// rows inside the range are not drawn.
+    /// the range from the first to one past the last selected row. it may
+    /// contain folded, zero-height or unsampled subpixel rows.
     pub rows_in_view: Range<usize>,
-    /// How many rows that range draws: its length less the folded rows
-    /// inside it, which a folded group of thousands of rows makes large.
+    /// the count of selected rows, including placeholders. use
+    /// [`Surface::shown_rows`] for their individual rectangles.
     pub visible_rows: u32,
     /// Rows in view that draw a placeholder: those without any chunk.
     pub placeholders: u32,

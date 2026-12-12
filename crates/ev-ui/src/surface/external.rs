@@ -121,8 +121,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         if area.visible {
             self.prepare_visible(scroll, budget);
         } else {
-            self.view.cursor = None;
-            self.view.end = 0;
+            self.view.clear();
         }
         self.schedule(0);
         self.plan_sweep();
@@ -163,10 +162,10 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         let placeholders = self.shown.iter().filter(|row| row.held.is_none()).count();
         #[allow(clippy::cast_possible_truncation)] // SurfaceLayout's floats are diagnostic
         let layout = SurfaceLayout {
-            needs_frame: unready > 0 || self.has_local_work(),
+            needs_frame: unready > 0 || self.measuring || self.has_local_work(),
             content_height: self.content_extent() as f32,
             scroll: scroll as f32,
-            rows_in_view: self.view.cursor.map_or(0..0, |c| c.index()..self.view.end),
+            rows_in_view: self.view.range(),
             visible_rows: visible,
             placeholders: u32::try_from(placeholders).expect("visible row count"),
         };

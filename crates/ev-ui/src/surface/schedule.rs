@@ -1,18 +1,12 @@
 //! Scheduling prepares on the pool, receiving their results, and dropping
 //! chunks far from the view.
 //!
-//! Each layout that changed something walks the rows around the view (the
-//! reach: several view heights, more in the direction of travel) and gives
-//! every row that is not ready a job, at a priority of its distance from
-//! the view: rows in view first, then rows alternating above and below,
-//! the direction of travel first. A job is identified by a [`JobKey`] (row
-//! id, revision, width, scale). A job that the walk does not meet again is
-//! stale (the row left the reach, its revision rose, the width changed) and
-//! is cancelled if it still waits; one that already runs finishes and its
-//! result is discarded. No key is ever submitted twice while its job
-//! lives, whether it queues or runs. A row that comes into view while its
-//! job waits at a lower priority gets a new job that replaces the old one
-//! in the same batch, and only if the old one could be cancelled.
+//! a pass plans a bounded batch, visible rows first, then estimates
+//! skipped by the picker, then neighbors alternating in the pixel reach.
+//! a job is identified by its [`JobKey`] (id, revision, width and scale).
+//! queued jobs that leave the window are cancelled. running jobs keep
+//! their slots until a later pass consumes their results. moving between
+//! priority tiers replaces a queued job only if its cancellation succeeds.
 //!
 //! The retention sweep visits at most [`SWEEP_CHUNKS`] index chunks per
 //! frame and drops the retained chunks of those entirely outside the
@@ -32,8 +26,16 @@ use ev_draw::geom::Scale;
 
 use super::index::{Cursor, HeightIndex};
 use super::pool::{Batch, NO_HANDLE, Submission, Target, Worker};
-use super::state::{Entry, Held, HeldBox, JobKey, Out, Planned, Surface};
+use super::state::{Entry, Held, HeldBox, JobKey, Out, Planned, Surface, View};
 use super::{Prepare, PrepareCx, Row, RowList};
+
+/// per-surface limits. room for a second batch lets a full resize replace
+/// the previous queued jobs even before the cancellation results arrive.
+/// completed jobs keep their slots until the UI adopts their results.
+const JOBS: usize = 512;
+const OUTSTANDING: usize = 2 * JOBS;
+const OVERSCAN_ROWS: u32 = 512;
+const MEASURE_ROWS: usize = 128;
 
 /// Index chunks the retention sweep visits per frame.
 pub(super) const SWEEP_CHUNKS: usize = 16;
@@ -208,12 +210,16 @@ struct Planner<'a, L: RowList, P: Prepare<Row = L::Row>> {
     width: u32,
     scale: u32,
     epoch: u64,
+    wanted: usize,
+    blocked: bool,
 }
 
 impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
-    fn consider(&mut self, at: &Cursor, id: u64, entry: &Entry, prio: u32) {
+    fn consider(&mut self, at: &Cursor, prio: u32) {
         let index = at.index();
-        if entry.ready(self.width, self.scale, self.epoch) {
+        let row = self.index.row(at);
+        let (id, entry) = (row.id, row.data);
+        if self.wanted >= JOBS || entry.ready(self.width, self.scale, self.epoch) {
             return;
         }
         let key = JobKey {
@@ -224,14 +230,24 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
         };
         let mut moving = None;
         if let Some(out) = self.outstanding.get_mut(&key) {
+            if out.seen == self.pass {
+                return;
+            }
+            self.wanted += 1;
             out.seen = self.pass;
-            // a row that came into view, or a surface that came to the
-            // front, moves up the queue
-            let urgent = (prio == 0 && out.prio > 0) || (prio < WARM_PRIO && out.prio >= WARM_PRIO);
-            if !urgent {
+            // demote a former visible job too. retaining its priority
+            // would put old overscan ahead of newly visible rows.
+            let tier = |p: u32| (p >= WARM_PRIO, (p % WARM_PRIO).min(2));
+            if tier(prio) == tier(out.prio) {
                 return;
             }
             moving = Some(out.handle);
+        } else {
+            self.wanted += 1;
+            if self.outstanding.len() >= OUTSTANDING {
+                self.blocked = true;
+                return;
+            }
         }
         let above = if L::READS_ABOVE {
             self.index.above_of(at)
@@ -273,6 +289,68 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
             replaces,
         });
     }
+
+    /// the index is the cursor. each adopted height advances the first
+    /// missing measurement. a parked pool revisits the same bounded batch
+    /// without rotating its jobs or admitting the entire run.
+    fn measure(&mut self, view: &View, base: u32) -> bool {
+        let key = (self.width, self.scale);
+        let span = &view.measure;
+        if span.is_empty() {
+            return false;
+        }
+        let Some(mut at) = self.index.unmeasured(span.start, key) else {
+            return false;
+        };
+        if at.index() >= span.end {
+            return false;
+        }
+        for _ in 0..MEASURE_ROWS {
+            self.consider(&at, base + 1);
+            if self.wanted >= JOBS
+                || !self.index.next_unmeasured(&mut at, key)
+                || at.index() >= span.end
+            {
+                break;
+            }
+        }
+        true
+    }
+
+    fn overscan(&mut self, view: &View, base: u32, down: bool, lo: f64, hi: f64) {
+        let (Some(first), Some(last)) = (view.rows.first(), view.rows.last()) else {
+            return;
+        };
+        let (mut above, mut below) = (first.cursor, last.cursor);
+        let mut top = first.top;
+        let mut bottom = last.top + f64::from(self.index.row(&below).height);
+        let (mut up, mut dn) = (true, true);
+        let mut remaining = OVERSCAN_ROWS;
+        for k in 1..=OVERSCAN_ROWS {
+            for favored in [true, false] {
+                if remaining == 0 || self.wanted >= JOBS || !(up || dn) {
+                    return;
+                }
+                let at = if favored == down {
+                    dn = dn && bottom < hi && self.index.next_positive(&mut below);
+                    if !dn {
+                        continue;
+                    }
+                    bottom += f64::from(self.index.row(&below).height);
+                    &below
+                } else {
+                    up = up && top > lo && self.index.previous_positive(&mut above);
+                    if !up {
+                        continue;
+                    }
+                    top -= f64::from(self.index.row(&above).height);
+                    &above
+                };
+                self.consider(at, base + 1 + ring(k, favored));
+                remaining -= 1;
+            }
+        }
+    }
 }
 
 /// The priority of the `k`th row (from 1) away from the view.
@@ -281,13 +359,15 @@ fn ring(k: u32, favored: bool) -> u32 {
 }
 
 impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
-    /// Gives every row around the view that is not ready a job, and
-    /// cancels the jobs the walk did not meet.
+    /// reserve slots for the view, then missing measurements, then
+    /// overscan. cancel queued jobs outside the resulting window.
     pub(super) fn schedule(&mut self, base: u32) {
         self.pass = self.pass.wrapping_add(1);
         let (width, scale) = self.keys();
         let epoch = self.atlas_epoch();
-        if let (Some(first), Some(rows)) = (self.view.cursor, self.rows.as_ref()) {
+        self.measuring = false;
+        self.replan = false;
+        if let Some(rows) = self.rows.as_ref() {
             let mut planner = Planner {
                 rows,
                 index: &self.index,
@@ -301,47 +381,28 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
                 width,
                 scale,
                 epoch,
+                wanted: 0,
+                blocked: false,
             };
             let view_h = f64::from(self.viewport.h);
             let (down, reach) = (self.moving_down, &self.reach);
             let up_px = f64::from(reach.above + if down { 0.0 } else { reach.bonus }) * view_h;
             let down_px = f64::from(reach.below + if down { reach.bonus } else { 0.0 }) * view_h;
-            let index = &self.index;
-
-            // rows in view, first priority
-            let mut cursor = first;
-            let mut bottom = self.view.top - self.view.scroll;
-            let mut last;
-            loop {
-                let row = index.row(&cursor);
-                planner.consider(&cursor, row.id, row.data, base);
-                bottom += f64::from(row.height);
-                last = cursor;
-                if !index.skip(&mut cursor) || cursor.index() >= self.view.end {
+            for pick in &self.view.rows {
+                if planner.wanted >= JOBS {
                     break;
                 }
+                planner.consider(&pick.cursor, base);
             }
-            // rows below, then above, alternating by distance
-            let (mut below, mut above) = (last, first);
-            let mut above_edge = self.view.top - self.view.scroll;
-            let (mut k_below, mut k_above) = (0u32, 0u32);
-            let (mut more_below, mut more_above) = (true, true);
-            while more_below || more_above {
-                more_below = more_below && bottom < view_h + down_px && index.skip(&mut below);
-                if more_below {
-                    k_below += 1;
-                    let row = index.row(&below);
-                    planner.consider(&below, row.id, row.data, base + ring(k_below, down));
-                    bottom += f64::from(row.height);
-                }
-                more_above = more_above && above_edge > -up_px && index.skip_back(&mut above);
-                if more_above {
-                    k_above += 1;
-                    let row = index.row(&above);
-                    planner.consider(&above, row.id, row.data, base + ring(k_above, !down));
-                    above_edge -= f64::from(row.height);
-                }
-            }
+            self.measuring = planner.measure(&self.view, base);
+            planner.overscan(
+                &self.view,
+                base,
+                down,
+                self.view.scroll - up_px,
+                self.view.scroll + view_h + down_px,
+            );
+            self.replan = planner.blocked;
         }
         // jobs the walk did not meet are stale
         for (key, out) in &self.outstanding {
@@ -351,6 +412,9 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             }
         }
         self.submit_jobs();
+        // a successful cancellation makes room now. a full set of
+        // running or completed jobs instead needs a worker receipt.
+        self.replan &= self.outstanding.len() < OUTSTANDING;
     }
 
     /// Hands the pool the cancels, the planned jobs and the spent chunks

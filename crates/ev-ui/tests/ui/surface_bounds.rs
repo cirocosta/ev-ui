@@ -1,0 +1,390 @@
+//! The pixel extent of a view does not bound the number of rows it crosses.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use ev_draw::geom::{Point, Rect, Scale, Size};
+use ev_ui::surface::{Change, Prepare, PrepareCx, Prepared, RowList, Surface};
+
+use crate::surface_support::{R, Rig, TestList, grow, row};
+
+const VIEW: Rect = Rect::new(0.0, 0.0, 800.0, 96.0);
+const BUDGET: Duration = Duration::from_micros(500);
+const TINY: f32 = 1.0 / 4096.0;
+
+#[derive(Clone)]
+struct Counted(TestList, Arc<AtomicUsize>);
+
+impl RowList for Counted {
+    type Row = R;
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn get(&self, index: usize) -> Option<R> {
+        self.1.fetch_add(1, Ordering::Relaxed);
+        self.0.get(index)
+    }
+}
+
+struct Painter {
+    middle: f32,
+    inline: bool,
+}
+
+impl Prepare for Painter {
+    type Row = R;
+
+    fn estimate(&self, row: &R, _: f32) -> f32 {
+        if row.depth == 0 { 32.0 } else { self.middle }
+    }
+
+    fn allow_inline(&self, _: &R) -> bool {
+        self.inline
+    }
+
+    fn prepare(&self, row: &R, cx: &mut PrepareCx<'_>) -> Prepared {
+        let height = if row.rev > 0 || (row.id == 1000 && cx.width < 800.0) {
+            8.0
+        } else {
+            self.estimate(row, cx.width)
+        };
+        cx.builder
+            .hit(Rect::new(0.0, 0.0, cx.width, height), row.id);
+        let chunk = cx.builder.finish(Size::new(cx.width, height), cx.arena);
+        Prepared { height, chunk }
+    }
+}
+
+type List = Surface<Counted, Painter>;
+
+fn fixture(count: usize, middle: f32, books: bool) -> (ev_ui::surface::Pool, List, Counted) {
+    let pool = Rig::new().inline_pool();
+    let mut surface = Surface::new(
+        Arc::new(Painter {
+            middle,
+            inline: false,
+        }),
+        &pool,
+    );
+    let len = count + 2 * usize::from(books);
+    let rows = (0..len)
+        .map(|i| row(i as u64 + 1, u8::from(!books || (i > 0 && i + 1 < len))))
+        .collect();
+    let list = Counted(TestList(Arc::new(rows)), Arc::default());
+    surface.set_rows(
+        list.clone(),
+        &[Change {
+            old: 0..0,
+            new: 0..len,
+        }],
+    );
+    (pool, surface, list)
+}
+
+fn assert_hit(surface: &List, y: f32, id: u64) {
+    let hit = surface.hit(Point::new(4.0, y)).unwrap();
+    assert_eq!((hit.id, hit.hit), (id, Some(id)));
+    assert!(surface.hit_is_current(&hit));
+}
+
+#[test]
+fn a_zero_height_run_costs_a_bounded_pass_and_neither_bookend_waits_for_it() {
+    for n in [0, 5000, 50_000] {
+        let (pool, mut surface, list) = fixture(n, 0.0, true);
+        for pass in 0..=30 {
+            list.1.store(0, Ordering::Relaxed);
+            surface.reset_index_steps();
+            let layout = surface.layout(VIEW, Scale(1.0), BUDGET);
+            let reads = list.1.load(Ordering::Relaxed);
+            let steps = surface.index_steps();
+            if pass == 0 {
+                eprintln!(
+                    "n={n} visible={} queued={} reads={reads} steps={steps}",
+                    layout.visible_rows,
+                    pool.queued()
+                );
+            }
+            assert_eq!(layout.visible_rows, 2);
+            assert_eq!(layout.rows_in_view, 0..n + 2);
+            assert!(
+                reads <= 512 && steps < 2_000,
+                "n={n} reads={reads} steps={steps}"
+            );
+            assert!(pool.queued() <= 512, "n={n} queued={}", pool.queued());
+        }
+        assert_eq!(pool.run_pending(2), 2);
+        surface.layout(VIEW, Scale(1.0), BUDGET);
+        assert_hit(&surface, 16.0, 1);
+        assert_hit(&surface, 48.0, n as u64 + 2);
+    }
+}
+
+#[test]
+fn tiny_positive_heights_do_not_hide_the_far_bookend_or_move_its_hits() {
+    let (pool, mut surface, list) = fixture(50_000, TINY, true);
+    list.1.store(0, Ordering::Relaxed);
+    surface.reset_index_steps();
+    let layout = surface.layout(VIEW, Scale(1.0), BUDGET);
+    let reads = list.1.load(Ordering::Relaxed);
+    let steps = surface.index_steps();
+    eprintln!(
+        "tiny visible={} queued={} reads={reads} steps={steps}",
+        layout.visible_rows,
+        pool.queued()
+    );
+    assert!(layout.visible_rows <= 512 && reads <= 1024 && steps < 20_000);
+    assert!(pool.queued() <= 512);
+    assert_eq!(layout.rows_in_view, 0..50_002);
+    pool.run_pending(layout.visible_rows as usize);
+    for _ in 0..2 {
+        surface.layout(VIEW, Scale(1.0), BUDGET);
+    }
+    assert_hit(&surface, 16.0, 1);
+    let top = 32.0 + 50_000.0 * TINY;
+    assert_hit(&surface, top, 50_002);
+    assert_ne!(
+        surface.hit(Point::new(4.0, top - TINY)).map(|h| h.id),
+        Some(50_002)
+    );
+}
+
+#[test]
+fn a_folded_run_never_uses_a_worker_slot() {
+    let (pool, mut surface, _) = fixture(50_000, TINY, true);
+    surface.set_folded(1, true);
+    surface.reset_index_steps();
+    let layout = surface.layout(VIEW, Scale(1.0), BUDGET);
+    assert_eq!((layout.visible_rows, pool.queued()), (2, 2));
+    assert!(surface.index_steps() < 2_000);
+    pool.run_pending(2);
+    surface.layout(VIEW, Scale(1.0), BUDGET);
+    assert_hit(&surface, 48.0, 50_002);
+}
+
+#[test]
+fn a_mixed_burst_retains_a_receipt_for_results_beyond_the_pass_limit() {
+    let (pool, mut surface, list) = fixture(500, 0.0625, true);
+    surface.layout(VIEW, Scale(1.0), BUDGET);
+    let ran = pool.run_pending(usize::MAX) as u64;
+    assert!(ran > 256, "need a burst, got {ran}");
+    let (next, changes) = grow(&list.0, 1, 1);
+    surface.set_rows(Counted(next, list.1), &changes);
+    let layout = surface.layout(VIEW, Scale(1.0), BUDGET);
+    let stats = surface.stats();
+    let adopted = stats.prepares_pool + stats.stale_results;
+    assert!(adopted <= 256, "adopted {adopted} of {ran} ready results");
+    assert!(layout.needs_frame);
+    for _ in 0..5 {
+        pool.run_pending(usize::MAX);
+        surface.layout(VIEW, Scale(1.0), BUDGET);
+    }
+    assert_eq!(surface.stats().stale_results, 1);
+    assert_eq!(surface.stats().prepares_pool, ran);
+}
+
+fn drain(pool: &ev_ui::surface::Pool, surface: &mut List, viewport: Rect) {
+    for _ in 0..512 {
+        let layout = surface.layout(viewport, Scale(1.0), BUDGET);
+        assert!(pool.queued() <= 512);
+        if !layout.needs_frame {
+            assert_eq!(pool.queued(), 0);
+            return;
+        }
+        pool.run_pending(usize::MAX);
+    }
+    panic!("measurements did not settle");
+}
+
+#[test]
+fn an_all_zero_estimate_can_grow_after_measurement_revision_or_resize() {
+    let (pool, mut surface, list) = fixture(5000, 0.0, false);
+    drain(&pool, &mut surface, VIEW);
+    assert_eq!(surface.stats().prepares_pool, 5000);
+    assert_eq!(surface.stats().chunks_retained, 0);
+    assert_eq!(surface.shown_rows().count(), 0);
+    assert!(surface.hit(Point::new(4.0, 1.0)).is_none());
+    // a changed revision at the end must be found without scanning the run.
+    let (next, changes) = grow(&list.0, 4999, 1);
+    surface.set_rows(Counted(next, list.1), &changes);
+    surface.reset_index_steps();
+    drain(&pool, &mut surface, VIEW);
+    assert!(surface.index_steps() < 2000);
+    assert_eq!(surface.stats().prepares_pool, 5001);
+    assert_hit(&surface, 4.0, 5000);
+    drain(&pool, &mut surface, Rect { w: 799.0, ..VIEW });
+    assert_hit(&surface, 4.0, 1000);
+    assert_hit(&surface, 12.0, 5000);
+}
+
+#[test]
+fn a_subpixel_hit_resolves_exactly_and_cannot_cross_a_frozen_gap() {
+    let (pool, mut surface, _) = fixture(5000, TINY, true);
+    drain(&pool, &mut surface, VIEW);
+    let y = 32.0 + 222.5 * TINY;
+    assert_hit(&surface, y, 224);
+    surface.set_folded(1, true);
+    assert!(surface.hit(Point::new(4.0, y)).is_none());
+    assert_hit(&surface, 48.0, 5002);
+    surface.layout(VIEW, Scale(1.0), BUDGET);
+    assert_hit(&surface, y, 5002);
+}
+
+#[test]
+fn superseded_visible_jobs_cannot_run_ahead_of_the_new_view() {
+    let (pool, mut surface, _) = fixture(300, 32.0, false);
+    surface.scroll_to_top();
+    surface.layout(VIEW, Scale(1.0), BUDGET);
+    surface.scroll_by(96.0);
+    surface.layout(VIEW, Scale(1.0), BUDGET);
+    assert_eq!(pool.run_pending(3), 3);
+    surface.layout(VIEW, Scale(1.0), BUDGET);
+    assert_hit(&surface, 16.0, 4);
+    assert_hit(&surface, 48.0, 5);
+    assert_hit(&surface, 80.0, 6);
+}
+
+#[test]
+fn bounded_snapshot_carry_reaches_the_far_bookend() {
+    let (pool, mut surface, list) = fixture(5000, 0.0, true);
+    drain(&pool, &mut surface, VIEW);
+    let mut built = Surface::new(
+        Arc::new(Painter {
+            middle: 0.0,
+            inline: false,
+        }),
+        &pool,
+    );
+    built.fill(list, [], VIEW.w);
+    let anchor = surface.anchor();
+    surface.adopt(&mut built, &[]);
+    let layout = surface.layout(VIEW, Scale(1.0), BUDGET);
+    assert_eq!(surface.anchor(), anchor);
+    assert_eq!(layout.placeholders, 0);
+    assert_hit(&surface, 48.0, 5002);
+}
+
+#[test]
+fn a_stopped_budget_clock_cannot_admit_an_unbounded_inline_round() {
+    let (pool, _, list) = fixture(5000, 1.0, false);
+    let mut surface = Surface::new(
+        Arc::new(Painter {
+            middle: 1.0,
+            inline: true,
+        }),
+        &pool,
+    );
+    surface.set_rows(
+        list,
+        &[Change {
+            old: 0..0,
+            new: 0..5000,
+        }],
+    );
+    surface.set_clock(Arc::new(|| Duration::ZERO));
+    let layout = surface.layout(Rect { h: 3000.0, ..VIEW }, Scale(1.0), BUDGET);
+    assert_eq!(layout.visible_rows, 3000);
+    assert!(surface.stats().prepares_inline <= 512);
+    assert!(pool.queued() <= 512);
+    assert!(layout.needs_frame);
+}
+
+#[test]
+fn parked_resize_bursts_bound_all_jobs_including_unconsumed_results() {
+    let (pool, mut surface, _) = fixture(50_000, 1.0, false);
+    let mut ran = 0;
+    let mut consumed = 0;
+    let mut peak = 0;
+    for i in 0..32u16 {
+        let view = Rect {
+            w: VIEW.w + f32::from(i),
+            h: 1024.0,
+            ..VIEW
+        };
+        let layout = surface.layout(view, Scale(1.0), BUDGET);
+        let stats = surface.stats();
+        let total = stats.prepares_pool + stats.stale_results;
+        assert!(total - consumed <= 256);
+        consumed = total;
+        assert!(pool.queued() <= 512);
+        let outstanding = ran + pool.queued() as u64 - consumed;
+        peak = peak.max(outstanding);
+        assert!(outstanding <= 1024);
+        assert!(layout.needs_frame);
+        ran += pool.run_pending(usize::MAX) as u64;
+    }
+    assert!(peak > 512);
+    assert!(surface.stats().stale_results > 0);
+    drain(&pool, &mut surface, VIEW);
+    assert_eq!(
+        surface.shown_rows().filter(|r| r.chunk.is_some()).count(),
+        96
+    );
+}
+
+/// run this test alone in release with `-- --ignored --nocapture`.
+/// wall time of the UI work on a paced thread, excluding fixtures,
+/// sleeping, worker execution, rendering and presentation.
+#[test]
+#[ignore = "paced native CPU measurement"]
+fn paced_surface_layout() {
+    use std::time::Instant;
+
+    const SAMPLES: u32 = 240;
+    for hz in [60, 120] {
+        let mut cases = Vec::new();
+        for (n, height) in [(0, 0.0), (5000, 0.0), (50_000, 0.0), (50_000, TINY)] {
+            for motion in ["held", "resize", "scroll"] {
+                let (pool, mut surface, _) = fixture(n, height, true);
+                surface.scroll_to_top();
+                let start = Instant::now();
+                let layout = surface.layout(VIEW, Scale(1.0), BUDGET);
+                let first = start.elapsed();
+                cases.push((
+                    n,
+                    height,
+                    motion,
+                    pool,
+                    surface,
+                    first,
+                    layout.visible_rows,
+                    Vec::with_capacity(SAMPLES as usize),
+                ));
+            }
+        }
+        let epoch = Instant::now();
+        for frame in 0..SAMPLES {
+            let deadline = epoch + Duration::from_secs_f64(f64::from(frame) / f64::from(hz));
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            for (_, _, motion, pool, surface, _, _, samples) in &mut cases {
+                let mut view = VIEW;
+                if *motion == "resize" {
+                    view.w += f32::from(u16::try_from(frame % 32).unwrap());
+                } else if *motion == "scroll" {
+                    view.h = 48.0; // the 64 px list needs a real scroll range
+                }
+                let start = Instant::now();
+                if *motion == "scroll" {
+                    surface.scroll_by(if frame % 32 < 16 { 1.0 } else { -1.0 });
+                }
+                std::hint::black_box(surface.layout(view, Scale(1.0), BUDGET));
+                samples.push(start.elapsed());
+                assert!(pool.queued() <= 512);
+            }
+        }
+        for (n, height, motion, pool, _, first, visible, mut samples) in cases {
+            samples.sort_unstable();
+            let pct = |p: usize| samples[(samples.len() * p).div_ceil(100) - 1];
+            eprintln!(
+                "{hz} Hz n={n} h={height} {motion} visible={visible} queued={} first={first:?} min={:?} p95={:?} p99={:?} worst={:?}",
+                pool.queued(),
+                samples[0],
+                pct(95),
+                pct(99),
+                pct(100)
+            );
+        }
+    }
+}

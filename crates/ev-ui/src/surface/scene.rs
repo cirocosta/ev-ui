@@ -114,7 +114,7 @@ impl SelectionScene {
         };
         let mut cursor = surface.index.cursor(first.index);
         for (i, row) in std::iter::once(first).chain(rows).enumerate() {
-            if i != 0 && !surface.index.skip(&mut cursor) {
+            if i != 0 && !surface.index.next_positive(&mut cursor) {
                 return false;
             }
             let current = surface.index.row(&cursor);

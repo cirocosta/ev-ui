@@ -25,6 +25,7 @@ impl<T> HeightIndex<T> {
                 cover: 0,
                 depth: row.depth,
                 held: false,
+                measured: (0, 0),
             });
             self.scratch_data.push(row.data);
         }
@@ -94,6 +95,7 @@ impl<T> HeightIndex<T> {
             vis0: 0,
             mind: u8::MAX,
             held: 0,
+            measured: (0, 0),
             uid,
         };
         chunk.refresh();
