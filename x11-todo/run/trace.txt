@@ -1,0 +1,54 @@
+00-initial.png 420x300 colors=59 hash=8fd59335ef90f6beff7af3aeacff8838f3dd5b43713cf213ca77f7509d3b20dd
+01-requested-size.png 420x300 colors=59 hash=8fd59335ef90f6beff7af3aeacff8838f3dd5b43713cf213ca77f7509d3b20dd
+xdotool mousemove --window <window> 72 72 click 1
+xdotool mousemove 30 30
+xdotool key Return
+02-empty.png 420x300 colors=65 hash=52ab19ca76c62099fe3e8ea56e5544c75b453cda02a3b8d7da8ed3644bdc21a0
+xdotool type --delay 24 '  Try EV UI  '
+03-typed.png 420x300 colors=61 hash=b694045f35a6d5c9a4125196f4d3f08a56f8bb5595a66322e3dee70ddc216237
+xdotool key Return
+04-enter.png 420x300 colors=94 hash=c7225ed9b87eb1a8d88b64f47cc9ef135f699c30c3447c14b697a302963e1e75
+xdotool mousemove --window <window> 40 116 click 1
+xdotool mousemove 30 30
+05-click.png 420x300 colors=104 hash=8c595256ed1c93927d23f764052de105d17bf4f2f4a5fe546c0bad72c140cef5
+xdotool key space
+06-space.png 420x300 colors=96 hash=cfedb048bf5b289d2d80ea0b10d786ebce00d6cc52e1c38d08f0cef935ac88f6
+xdotool key space
+07-space-again.png 420x300 colors=104 hash=8c595256ed1c93927d23f764052de105d17bf4f2f4a5fe546c0bad72c140cef5
+xdotool mousemove --window <window> 72 72 click 1
+xdotool mousemove 30 30
+xdotool type --delay 10 Pack\ lunch
+xdotool key Return
+xdotool type --delay 10 Water\ the\ plants
+xdotool key Return
+xdotool type --delay 10 Return\ library\ books
+xdotool key Return
+xdotool type --delay 10 Call\ the\ vet
+xdotool key Return
+xdotool type --delay 10 Check\ the\ weather
+xdotool key Return
+xdotool type --delay 10 Buy\ fresh\ bread
+xdotool key Return
+xdotool type --delay 10 Fix\ the\ bike\ light
+xdotool key Return
+xdotool type --delay 10 Clear\ the\ desk
+xdotool key Return
+xdotool type --delay 10 Charge\ the\ camera
+xdotool key Return
+xdotool type --delay 10 Set\ the\ alarm
+xdotool key Return
+08-many.png 420x300 colors=132 hash=3c7fcd4dc605cd072f9d66206d984e6f2eea4b38dfd2341f0fda3eb2f6646b5a
+xdotool mousemove --window <window> 90 160 click --repeat 12 --delay 70 5
+xdotool mousemove 30 30
+09-scroll-down.png 420x300 colors=98 hash=4c24d6d84723cb78ab713d99612762d92e7924f92e312353ef53968e75f3a7be
+xdotool mousemove --window <window> 90 160 click --repeat 12 --delay 70 4
+xdotool mousemove 30 30
+10-scroll-up.png 420x300 colors=132 hash=3c7fcd4dc605cd072f9d66206d984e6f2eea4b38dfd2341f0fda3eb2f6646b5a
+xdotool windowsize --sync 6291462 530 550
+11-resize.png 530x550 colors=133 hash=ff00315029b869374fa0d901e552356b070678ea6aad99b70ec9710876cbfb8f
+xdotool mousemove --window <window> 95 155 click 1
+xdotool mousemove 30 30
+12-second-checked.png 530x550 colors=140 hash=f643a55a13b3fa507e7f1e573f4eb5e00d59440da7488917937da5c186cf416e
+xdotool key space
+13-second-cleared.png 530x550 colors=137 hash=4c5727d4c2ff93ccfdf1bc5fbd4cc57ba8847ee247ac75c49c9d8e0a18a6f7de
+Alt+F4 closed the app with exit code 0
