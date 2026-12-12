@@ -426,8 +426,14 @@ impl Layout {
             if Arc::get_mut(&mut p.lines).is_none() {
                 p.lines = Arc::default();
             }
-            p.shaped
-                .wrap(width, Arc::get_mut(&mut p.lines).expect("unique lines"));
+            let lines = Arc::get_mut(&mut p.lines).expect("unique lines");
+            p.shaped.wrap(width, lines);
+            // release a narrow window's high-water mark, with enough
+            // slack that nearby widths continue to reuse the buffer.
+            let used = lines.lines.len();
+            if lines.lines.capacity() > used.saturating_mul(8).max(16) {
+                lines.lines.shrink_to((2 * used).max(4));
+            }
             p.wrapped_to = width;
             self.next_generation += 1;
             p.generation = self.next_generation;
@@ -944,6 +950,26 @@ mod tests {
             }
             assert!(!field.layout.pending());
             check_against_fresh(&mut field, mask);
+        }
+    }
+
+    #[test]
+    fn a_narrow_resize_does_not_keep_a_line_per_glyph() {
+        let paragraph = "alpha beta gamma delta epsilon ".repeat(2);
+        let mut text = buf(&format!("{paragraph}\n").repeat(64));
+        let mut layout = Layout::default();
+        for (width, limit) in [(560.0, 8), (1.0, paragraph.len()), (560.0, 8)] {
+            layout.ensure(
+                &mut text,
+                1,
+                &style(),
+                Some(width),
+                &FixedShaper,
+                Mask::Plain,
+            );
+            assert!(!layout.pending());
+            let capacity: usize = (0..64).map(|k| layout.para(k).lines.lines.capacity()).sum();
+            assert!(capacity <= 64 * limit, "capacity {capacity} at {width}px");
         }
     }
 

@@ -120,8 +120,11 @@ impl Shaped {
         }
         let total: f32 = self.glyphs.iter().map(|g| g.advance).sum();
         let lines = (total / limit.max(1.0)).ceil().clamp(0.0, 65536.0) as usize;
-        // lines break early at words, so they hold less than the limit
-        paragraphs + lines + lines / 3 + 1
+        // lines break early at words, so they hold less than the limit.
+        // each paragraph gets one line, even when empty. every extra
+        // line needs another glyph after the first in that paragraph.
+        let extra = (lines + lines / 3 + 1).min(self.glyphs.len().saturating_sub(1));
+        paragraphs + extra
     }
 
     fn wrap_paragraph(&self, p: &Paragraph, limit: f32, top: &mut f32, out: &mut Vec<Line>) {
