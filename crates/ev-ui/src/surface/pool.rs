@@ -27,6 +27,8 @@
 //! with fewer workers.
 
 use std::collections::BinaryHeap;
+use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use ev_draw::arena::Arena;
@@ -432,6 +434,53 @@ impl Drop for Lifeline {
     }
 }
 
+// reserve before spawning. a closed window's blocked callbacks must still
+// count against later opens, even when every pool has only one worker.
+const WORKER_LIMIT: usize = 256;
+
+struct WorkerSlots {
+    available: &'static AtomicUsize,
+    count: usize,
+}
+
+impl WorkerSlots {
+    fn reserve(available: &'static AtomicUsize, count: usize) -> io::Result<Self> {
+        if count > WORKER_LIMIT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("requested {count} prepare workers, process limit is {WORKER_LIMIT}"),
+            ));
+        }
+        if count != 0 {
+            available
+                .try_update(Relaxed, Relaxed, |free| free.checked_sub(count))
+                .map_err(|free| {
+                    io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        format!("prepare worker capacity exhausted ({count} requested, {free} of {WORKER_LIMIT} available)"),
+                    )
+                })?;
+        }
+        Ok(Self { available, count })
+    }
+
+    fn take_one(&mut self) -> Option<Self> {
+        self.count = self.count.checked_sub(1)?;
+        Some(Self {
+            available: self.available,
+            count: 1,
+        })
+    }
+}
+
+impl Drop for WorkerSlots {
+    fn drop(&mut self) {
+        if self.count != 0 {
+            self.available.fetch_add(self.count, Relaxed);
+        }
+    }
+}
+
 /// Worker threads shared by surfaces. Each native window starts its own pool.
 ///
 /// Surfaces keep the pool running after its handle is dropped. Dropping a
@@ -440,9 +489,10 @@ impl Drop for Lifeline {
 ///
 /// Dropping the last owner signals shutdown without joining workers or
 /// queuing the pool for cleanup. Each worker can finish one in-flight job,
-/// then exits on its own. This bound is per pool. A blocked prepare keeps
-/// its worker and the pool's drawing resources alive until it returns,
-/// even if other windows have opened since.
+/// then exits on its own. A blocked prepare keeps its worker and drawing
+/// resources alive until it returns. The process limit of 256 background
+/// workers includes workers of closed pools until they exit. Inline pools
+/// consume no worker slots.
 pub struct Pool {
     shared: Arc<Shared>,
     life: Arc<Lifeline>,
@@ -452,6 +502,10 @@ impl Pool {
     /// Starts `threads` workers. `wake` tells the UI thread that results
     /// are ready; it is called only when a surface's result queue was empty,
     /// so a burst of results wakes once.
+    ///
+    /// # Panics
+    /// Panics if the pool cannot start. Use [`Self::try_new`] to handle
+    /// worker exhaustion or a thread creation error.
     pub fn new(
         threads: usize,
         shaper: Arc<dyn Shaper>,
@@ -459,10 +513,41 @@ impl Pool {
         arena: Arena,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
+        Self::try_new(threads, shaper, atlas, arena, wake)
+            .expect("could not start surface preparation workers")
+    }
+
+    /// Starts a pool like [`Self::new`] without waiting for worker capacity.
+    ///
+    /// # Errors
+    /// Returns [`io::ErrorKind::InvalidInput`] above the process limit and
+    /// [`io::ErrorKind::WouldBlock`] when other pools occupy required slots.
+    /// Each worker returns its slot after cleanup. If a thread fails to
+    /// start, returns the OS error, releases unused slots immediately and
+    /// signals the workers already started to exit.
+    pub fn try_new(
+        threads: usize,
+        shaper: Arc<dyn Shaper>,
+        atlas: Atlas,
+        arena: Arena,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> io::Result<Self> {
+        static AVAILABLE: AtomicUsize = AtomicUsize::new(WORKER_LIMIT);
+        let slots = WorkerSlots::reserve(&AVAILABLE, threads)?;
+        Self::start(slots, shaper, atlas, arena, wake)
+    }
+
+    fn start(
+        mut slots: WorkerSlots,
+        shaper: Arc<dyn Shaper>,
+        atlas: Atlas,
+        arena: Arena,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> io::Result<Self> {
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue::new()),
             wake_workers: Condvar::new(),
-            threaded: threads != 0,
+            threaded: slots.count != 0,
             shaper,
             atlas,
             arena,
@@ -475,11 +560,18 @@ impl Pool {
         let life = Arc::new(Lifeline {
             shared: Arc::clone(&shared),
         });
-        for _ in 0..threads {
-            let shared = Arc::clone(&shared);
-            drop(std::thread::spawn(move || shared.work()));
+        while let Some(slot) = slots.take_one() {
+            let state = Arc::clone(&shared);
+            let worker = std::thread::Builder::new().spawn(move || {
+                // release the worker's state before returning the slot,
+                // including when a prepare panics
+                let _slot = slot;
+                let shared = state;
+                shared.work();
+            })?;
+            drop(worker);
         }
-        Self { shared, life }
+        Ok(Self { shared, life })
     }
 
     /// A pool without threads: queued jobs run when the caller calls
@@ -732,6 +824,75 @@ mod tests {
             (w.wake)();
             self.0.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    #[test]
+    fn a_retiring_worker_keeps_its_slot_until_cleanup() {
+        use std::sync::mpsc;
+
+        // two slots left in an isolated budget so unrelated tests can run
+        static AVAILABLE: AtomicUsize = AtomicUsize::new(2);
+        let reserve = |count| WorkerSlots::reserve(&AVAILABLE, count);
+        let wait_for = |free| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while AVAILABLE.load(Relaxed) != free {
+                assert!(Instant::now() < deadline, "workers did not exit");
+                std::thread::yield_now();
+            }
+        };
+        let (start, started) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let wait = Mutex::new(wait);
+        let wake = Arc::new(move || {
+            start.send(()).unwrap();
+            locked(&wait).recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        let (s, a, r) = parts();
+        let pool = Pool::start(reserve(2).unwrap(), s, a, r, wake).unwrap();
+        assert_eq!(reserve(1).err().unwrap().kind(), io::ErrorKind::WouldBlock);
+        drop(reserve(0).unwrap());
+        submit(
+            &pool,
+            vec![Submission {
+                prio: 0,
+                target: Arc::new(Count(Arc::default())),
+                token: 1,
+                replaces: None,
+            }],
+        );
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(pool);
+        wait_for(1);
+        // the idle worker returned its slot. a larger request cannot take
+        // that slot away from a replacement that fits.
+        assert_eq!(reserve(2).err().unwrap().kind(), io::ErrorKind::WouldBlock);
+        let replacement = reserve(1).unwrap();
+        assert_eq!(reserve(1).err().unwrap().kind(), io::ErrorKind::WouldBlock);
+        release.send(()).unwrap();
+        wait_for(1);
+        drop(replacement);
+        assert_eq!(AVAILABLE.load(Relaxed), 2);
+    }
+
+    #[test]
+    fn failed_startup_and_unwind_return_their_worker_slots() {
+        static AVAILABLE: AtomicUsize = AtomicUsize::new(3);
+        let mut slots = WorkerSlots::reserve(&AVAILABLE, 3).unwrap();
+        let started = slots.take_one().unwrap();
+        let failed = slots.take_one().unwrap();
+        drop(failed);
+        drop(slots);
+        assert_eq!(AVAILABLE.load(Relaxed), 2);
+        let result = std::panic::catch_unwind(move || {
+            let _slot = started;
+            panic!("prepare failed");
+        });
+        assert!(result.is_err());
+        assert_eq!(AVAILABLE.load(Relaxed), 3);
+
+        let (s, a, r) = parts();
+        let oversized = Pool::try_new(WORKER_LIMIT + 1, s, a, r, Arc::new(|| {}));
+        assert_eq!(oversized.err().unwrap().kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]
