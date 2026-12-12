@@ -205,17 +205,31 @@ fn mix(hash: u64, a: u64, b: u64) -> u64 {
 }
 
 impl Frame {
-    // Copies only submission metadata, not the instances in the Arena.
-    // Caller must reserve their lifetime before it hands this away.
-    #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+    // copies only metadata. treat the old ranges as comparison keys unless
+    // the caller has reserved their lifetime for a later submission.
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", feature = "linux-preview")
+    ))]
     pub(crate) fn copy_submission_from(&mut self, src: &Self) {
+        self.back.clone_from(&src.back);
+        self.fore.clone_from(&src.fore);
+        self.copy_except_spans(src);
+    }
+
+    // Metal can keep the old spans when it has already compared them.
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", feature = "linux-preview")
+    ))]
+    pub(crate) fn copy_except_spans(&mut self, src: &Self) {
+        debug_assert_eq!(self.back, src.back);
+        debug_assert_eq!(self.fore, src.fore);
         self.reclaims = FrameReclaims::default();
         self.size = src.size;
         self.scale = src.scale;
         self.clear = src.clear;
         self.slots.clone_from(&src.slots);
-        self.back.clone_from(&src.back);
-        self.fore.clone_from(&src.fore);
         self.owners.clone_from(&src.owners);
         self.arena_id = src.arena_id;
         self.arena_epoch = src.arena_epoch;
@@ -226,7 +240,14 @@ impl Frame {
         self.starts.clone_from(&src.starts);
         self.signature = src.signature;
         self.slot_limit = src.slot_limit;
-        self.slot_min = src.slot_min;
+        #[cfg(target_os = "macos")]
+        {
+            self.opaque_candidate = src.opaque_candidate;
+        }
+        #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+        {
+            self.slot_min = src.slot_min;
+        }
     }
 
     pub fn new() -> Self {
@@ -504,6 +525,13 @@ impl Frame {
 
     pub fn slots(&self) -> &[Slot] {
         &self.slots
+    }
+
+    // split chunks can end one side early. filtering on its side bit
+    // yields exactly one owner ticket per span, in paint order.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn span_owners(&self) -> [impl Iterator<Item = u64> + '_; 2] {
+        [1, 2].map(|side| self.owners.iter().copied().filter(move |id| id & side != 0))
     }
 
     /// The `back` spans of every layer, bottom layer first.

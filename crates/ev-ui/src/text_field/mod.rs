@@ -125,7 +125,7 @@ use crate::ui::Ui;
 use buffer::Buffer;
 use edit::History;
 pub(crate) use ime::{ImeBatch, ime_binding, opens_mark};
-pub(crate) use view::{FieldOverlay, FieldRects};
+pub(crate) use view::{Caret, FieldOverlay, FieldRects};
 use view::{Layout, Mask, Source};
 
 /// the lines retained together when a field needs more than one chunk.
@@ -1252,26 +1252,27 @@ impl Ui<'_> {
         let changed = state.revision != revision;
         let wants_tabs = hook.wants_tabs(state, style.wants_tabs);
         let active = focused && !self.core.input_suppressed;
-        if self.core.presentation_visible {
-            self.overlay(state, style, viewport, wrap_to, active, height);
-        }
+        let mut caret = None;
         if ended_composition && state.composition.is_none() {
             self.core.text_input_end = Some(full);
         }
         if focused || state.composition.is_some() {
             // placement can move the field even when the local caret
             // stays put. project through the same slot as the painter.
-            let caret = state.caret_rect();
             let claim = crate::logical_flow::TextClaim {
                 owner: full,
                 viewport,
-                caret,
+                caret: state.caret_rect(),
                 secret: state.secret,
                 collapsed: state.buf.anchor == state.buf.head,
                 epoch: state.epoch,
                 wants_tabs,
                 presentation_visible: self.core.presentation_visible,
             };
+            if active && let Some((current, next)) = claim.blink(now) {
+                caret = Some(current);
+                self.request_frame_at(next);
+            }
             // response suppression does not hand the actual input-method owner away.
             if focused {
                 self.core.table.text_claim = Some(claim);
@@ -1280,7 +1281,7 @@ impl Ui<'_> {
                     self.core.inter.tabs_in = Some(full);
                 }
             }
-            match state.publish(caret, generation.filter(|_| focused)) {
+            match state.publish(claim.caret, generation.filter(|_| focused)) {
                 ime::Publish::Keep => self.core.text_input_keep = Some(full),
                 ime::Publish::New(input, snapshot) if !focused => {
                     self.core.pending_input = Some(crate::core::PendingInput {
@@ -1295,6 +1296,9 @@ impl Ui<'_> {
             }
         } else {
             state.published = None;
+        }
+        if self.core.presentation_visible {
+            self.overlay(state, style, viewport, wrap_to, caret, height);
         }
         self.core.texts.shaped += state.work.shaped;
         self.core.texts.wrapped += state.work.wrapped;
@@ -1466,15 +1470,14 @@ impl Ui<'_> {
         lines.len()
     }
 
-    /// Records the selection and the caret for the painter, and asks for
-    /// the frame at which the caret blinks next.
+    /// records the selection and the caret for the painter.
     fn overlay(
         &mut self,
         state: &mut TextFieldState,
         style: &TextFieldStyle,
         viewport: Id,
         wrapped_to: Option<f32>,
-        focused: bool,
+        caret: Option<Caret>,
         height: f32,
     ) {
         let single = style.single_line;
@@ -1529,19 +1532,6 @@ impl Ui<'_> {
                 .selection(range, visible, style.text.size * 0.3, rects);
         }
         let to = u32::try_from(rects.len()).unwrap_or(u32::MAX);
-        let mut caret = None;
-        if focused && state.buf.anchor == state.buf.head {
-            let n = self.core.input.time.since(state.epoch).as_nanos() / BLINK.as_nanos();
-            if n.is_multiple_of(2) {
-                let r = state.caret_rect();
-                caret = Some(r);
-            }
-            let next = state.epoch + BLINK * u32::try_from(n + 1).unwrap_or(u32::MAX);
-            let at = &mut self.core.wake_at;
-            if at.is_none_or(|(t, _)| next < t) {
-                *at = Some((next, std::panic::Location::caller()));
-            }
-        }
         self.push_overlay(FieldOverlay {
             viewport,
             rects: from..to,

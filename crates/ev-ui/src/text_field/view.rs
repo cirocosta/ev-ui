@@ -288,6 +288,14 @@ impl Drop for Layout {
     }
 }
 
+/// keep the insertion point through both halves of a blink so the
+/// painter can keep the same slot and padding clip.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Caret {
+    pub rect: Rect,
+    pub visible: bool,
+}
+
 /// What a field gives the painter: where the selection and the caret go,
 /// in the viewport's content coordinates.
 #[derive(Clone, Debug)]
@@ -296,7 +304,7 @@ pub(crate) struct FieldOverlay {
     pub viewport: crate::Id,
     /// A range of the interaction's rectangle buffer.
     pub rects: Range<u32>,
-    pub caret: Option<Rect>,
+    pub caret: Option<Caret>,
     pub selection: ev_draw::color::Paint,
     pub caret_paint: ev_draw::color::Paint,
     /// The width the lines were wrapped to; `None` for a field that does

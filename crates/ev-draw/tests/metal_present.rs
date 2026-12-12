@@ -77,6 +77,27 @@ fn a_held_drawable_draws_and_presents_in_both_modes() {
 }
 
 #[test]
+fn changing_the_drawable_count_keeps_layer_redraws_full() {
+    let Some(mut env) = env(64, 64) else { return };
+    let layer = layer(&env, 100.0, 60.0);
+    for (step, count) in (0_u16..).zip([2, 2, 3, 3, 2, 2]) {
+        layer.setMaximumDrawableCount(count);
+        assert_eq!(layer.maximumDrawableCount(), count);
+        env.begin(100.0, 60.0, 1.0, WHITE);
+        let slot = env.slot(f32::from(step), 0.0);
+        env.frame.over(support::quad(1.0, 3.0, 2.0, 8.0, RED), slot);
+        let stats = env.renderer.render_to(
+            &env.frame,
+            &Palette::default(),
+            Target::Layer(&layer),
+            Present::Now,
+        );
+        assert_eq!(stats.draw_calls, 1, "no scissored clear on pooled textures");
+        wait_for(&env, "layer frame");
+    }
+}
+
+#[test]
 fn a_layer_target_gets_its_drawable_late_and_skips_when_it_has_none() {
     let Some(mut env) = env(1 << 10, 64) else {
         return;
