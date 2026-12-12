@@ -38,7 +38,7 @@ struct Tracking {
     lookups: Cell<usize>,
     drop_signal: Cell<Option<Weak<dyn Fn() + Send + Sync>>>,
     drop_at: Option<DropAt>,
-    image_ready: Cell<bool>,
+    image_ready: std::rc::Rc<Cell<bool>>,
 }
 
 impl Tracking {
@@ -158,7 +158,7 @@ fn script_with(retains: bool, atlas: Atlas) -> Script<Driver<TestApp, Tracking>>
         lookups: Cell::new(0),
         drop_signal: Cell::default(),
         drop_at: None,
-        image_ready: Cell::new(false),
+        image_ready: std::rc::Rc::default(),
     };
     let shaper = Arc::new(FixedShaper);
     let theme = Theme::dark(&*shaper);

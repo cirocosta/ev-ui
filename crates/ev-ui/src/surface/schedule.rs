@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use ev_draw::geom::Scale;
 use rustc_hash::FxHashSet;
 
-use crate::frame_wake::FrameWake;
+use crate::frame_wake::{FrameWait, FrameWake};
 
 use super::index::{Cursor, HeightIndex};
 use super::pool::{Batch, NO_HANDLE, PoolWake, Submission, Target, Worker};
@@ -53,6 +53,7 @@ pub(super) const WARM_PRIO: u32 = 1 << 24;
 /// worker boxes the chunk, so installing it allocates nothing.
 pub(super) struct Done {
     pub key: JobKey,
+    pub wait: Option<FrameWait>,
     /// absent if the prepare unwound
     pub prepared: Option<(f32, HeldBox)>,
 }
@@ -79,7 +80,7 @@ impl Results {
     /// a stale or offscreen job can arrive first. the pool callback still
     /// sees each empty-to-nonempty transition, but the view's wake belongs
     /// to the first *matching* job, even if that queue is already nonempty.
-    pub fn push(&self, done: Done, wake: &PoolWake) {
+    pub fn push(&self, mut done: Done, wake: &PoolWake) {
         let (first, frame) = {
             let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
             if self.closed.load(Ordering::Relaxed) {
@@ -90,6 +91,7 @@ impl Results {
             } else {
                 None
             };
+            done.wait = frame.as_ref().map(FrameWake::wait);
             q.done.push_back(done);
             self.ready.store(true, Ordering::Release);
             (q.done.len() == 1, frame)
@@ -223,7 +225,14 @@ impl<R: Row, P: Prepare<Row = R>> Target for Exchange<R, P> {
                 Held::wrap(row.chunk, key.rev, key.width, key.scale),
             )
         });
-        self.results.push(Done { key, prepared }, w.wake);
+        self.results.push(
+            Done {
+                key,
+                prepared,
+                wait: None,
+            },
+            w.wake,
+        );
     }
 }
 
@@ -763,6 +772,7 @@ mod tests {
         };
         let done = || Done {
             key,
+            wait: None,
             prepared: None,
         };
         let driver = FrameWakes::default();
@@ -797,6 +807,7 @@ mod tests {
             count.fetch_add(1, Ordering::SeqCst);
         }));
         let done = |id| Done {
+            wait: None,
             key: JobKey {
                 id,
                 rev: 0,

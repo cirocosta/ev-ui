@@ -119,87 +119,137 @@ fn a_coalesced_app_change_keeps_its_missing_drawable_retry() {
     assert!(!script.frame(window));
 }
 
+// get past the extra allowance for a drop during startup.
+fn after_startup(script: &mut Script<Driver<TestApp, Tracking>>) -> ev_host::WindowId {
+    let window = script.windows()[0];
+    assert!(script.frame(window));
+    script.handler_mut().force_present();
+    script.command(Command::Menu(1));
+    window
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Arrival {
+    BeforeWake,
+    BeforeFrame,
+    DuringFrame,
+}
+
 #[test]
 fn a_coalesced_row_completion_arms_the_new_submission() {
-    row_completion(false);
+    row_completion(Arrival::BeforeWake);
 }
 
 #[test]
 fn a_completed_row_consumed_before_its_wake_arms_the_new_submission() {
-    row_completion(true);
+    row_completion(Arrival::BeforeFrame);
 }
 
-fn row_completion(wake_first: bool) {
+#[test]
+fn a_row_completed_during_paint_arms_the_new_submission() {
+    row_completion(Arrival::DuringFrame);
+}
+
+fn row_completion(arrival: Arrival) {
     use crate::surface_support::{Rig, VIEW, everything, rows};
 
     let mut script = script();
-    let window = script.windows()[0];
+    let window = after_startup(&mut script);
     let rig = Rig::new();
-    let pool = rig.inline_pool();
+    let pool = std::rc::Rc::new(rig.inline_pool());
     let mut surface = rig.surface(&pool);
     let list = rows(1);
     surface.set_rows(list.clone(), &everything(&list));
+    let worker = pool.clone();
+    let mut paints = 0;
     script.handler_mut().app_mut().paint = Some(Box::new(move |cx| {
-        surface.layout_in(cx, VIEW, Duration::ZERO);
+        paints += 1;
+        if paints == 2 && arrival == Arrival::DuringFrame {
+            assert_eq!(worker.run_pending(1), 1);
+        }
+        let layout = surface.layout_in(cx, VIEW, Duration::ZERO);
+        if paints == 1 {
+            assert_eq!(layout.placeholders, 1);
+        } else {
+            assert_eq!(surface.stats().prepares_pool, 1);
+            assert_eq!(layout.placeholders, 0);
+            assert!(!layout.needs_frame);
+        }
     }));
     assert!(script.frame(window));
-    if !wake_first {
+    if arrival == Arrival::BeforeWake {
         assert_eq!(pool.run_pending(1), 1);
     }
-    script.handler().presenter().report_drop(1);
+    script.handler().presenter().report_drop(2);
     assert!(script.wake_pending());
-    if wake_first {
+    if arrival == Arrival::BeforeFrame {
         assert_eq!(pool.run_pending(1), 1);
     } else {
         assert!(!script.wake_pending());
     }
     assert!(script.frame(window));
     // the frame may consume the completed row before its wake runs.
-    assert_eq!(script.wake_pending(), wake_first);
+    assert_eq!(script.wake_pending(), arrival == Arrival::BeforeFrame);
     assert!(!script.frame(window));
-    script.handler().presenter().report_drop(2);
+    script.handler().presenter().report_drop(3);
     assert!(
         script.wake_pending(),
         "the prepared row lost its drop watch"
     );
     assert!(script.frame(window));
-    assert_eq!(script.handler().presenter().serial(), 3);
-    script.handler().presenter().report_drop(3);
+    assert_eq!(script.handler().presenter().serial(), 4);
+    script.handler().presenter().report_drop(4);
     assert!(!script.wake_pending());
     assert!(!script.frame(window));
 }
 
 #[test]
 fn a_coalesced_image_retry_arms_the_new_submission() {
-    image_retry(false);
+    image_retry(Arrival::BeforeWake);
 }
 
 #[test]
 fn an_image_consumed_before_its_wake_arms_the_new_submission() {
-    image_retry(true);
+    image_retry(Arrival::BeforeFrame);
 }
 
-fn image_retry(wake_first: bool) {
+#[test]
+fn an_image_slot_released_during_build_arms_the_new_submission() {
+    image_retry(Arrival::DuringFrame);
+}
+
+fn image_retry(arrival: Arrival) {
     let mut script = script();
-    let window = script.windows()[0];
+    let window = after_startup(&mut script);
     assert!(script.frame(window));
-    script.handler().presenter().report_drop(1);
-    if wake_first {
-        assert!(script.wake_pending());
-    }
-    script.handler().presenter().image_ready.set(true);
-    script.host().waker().wake();
-    if !wake_first {
-        assert!(script.wake_pending());
-    }
-    assert!(script.frame(window));
-    assert_eq!(script.wake_pending(), wake_first);
-    assert!(!script.frame(window));
     script.handler().presenter().report_drop(2);
+    if arrival != Arrival::BeforeWake {
+        assert!(script.wake_pending());
+    }
+    let ready = script.handler().presenter().image_ready.clone();
+    let waker = script.host().waker();
+    let release = move || {
+        ready.set(true);
+        waker.wake();
+    };
+    if arrival == Arrival::DuringFrame {
+        script.handler_mut().app_mut().after_build = Some(Box::new(move |_| release()));
+    } else {
+        release();
+    }
+    if arrival == Arrival::BeforeWake {
+        assert!(script.wake_pending());
+    }
+    assert!(script.frame(window));
+    script.handler_mut().app_mut().after_build = None;
+    assert!(!script.handler().presenter().image_ready.get());
+    assert_eq!(script.wake_pending(), arrival != Arrival::BeforeWake);
+    assert!(!script.frame(window));
+    script.handler().presenter().report_drop(3);
     assert!(script.wake_pending(), "the image lost its drop watch");
     assert!(script.frame(window));
-    assert_eq!(script.handler().presenter().serial(), 3);
-    script.handler().presenter().report_drop(3);
+    assert_eq!(script.handler().presenter().serial(), 4);
+    script.handler().presenter().report_drop(4);
     assert!(!script.wake_pending());
     assert!(!script.frame(window));
 }
@@ -310,9 +360,9 @@ fn a_direct_window_request_arms_the_new_submission() {
 fn independent_request(owner: bool) {
     for wake_first in [false, true] {
         let mut script = script_with(true, Atlas::default());
-        let window = script.windows()[0];
+        let window = after_startup(&mut script);
         assert!(script.frame(window));
-        script.handler().presenter().report_drop(1);
+        script.handler().presenter().report_drop(2);
         if wake_first {
             assert!(script.wake_pending());
         }
@@ -326,16 +376,16 @@ fn independent_request(owner: bool) {
             assert!(script.wake_pending());
         }
         assert!(script.frame(window));
-        assert_eq!(script.handler().presenter().serial(), 2);
+        assert_eq!(script.handler().presenter().serial(), 3);
         if owner {
             assert_eq!(script.window(window).unwrap().announcements(), ["fresh"]);
         }
         assert!(!script.frame(window));
-        script.handler().presenter().report_drop(2);
+        script.handler().presenter().report_drop(3);
         assert!(script.wake_pending());
         assert!(script.frame(window));
-        assert_eq!(script.handler().presenter().serial(), 3);
-        script.handler().presenter().report_drop(3);
+        assert_eq!(script.handler().presenter().serial(), 4);
+        script.handler().presenter().report_drop(4);
         assert!(!script.wake_pending());
         assert!(!script.frame(window));
     }

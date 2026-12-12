@@ -1537,12 +1537,14 @@ impl<A: App, P: Presenter> Driver<A, P> {
         );
         let mut paint_request = None;
         let mut paint_at = None;
+        let mut worker_progress = false;
         core.trace.surfaces.clear();
         if let Some(guard) = &mut self.scene_guard {
             guard.begin_paint();
         }
         self.app.paint(&mut PaintCx {
             frame_wake: &frame_wake,
+            worker_progress: &mut worker_progress,
             table: &core.table,
             frame: &mut self.frame,
             scale: self.scale,
@@ -1566,6 +1568,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             self.app.paint_float(
                 &mut PaintCx {
                     frame_wake: &frame_wake,
+                    worker_progress: &mut worker_progress,
                     table: &core.table,
                     frame: &mut self.frame,
                     scale: self.scale,
@@ -1608,6 +1611,15 @@ impl<A: App, P: Presenter> Driver<A, P> {
         core.commit();
         phases.paint = nanos(t);
 
+        // progress during build or paint belongs to this submission.
+        // image resolution in the presenter clears the previous wait.
+        if matches!(
+            self.pending,
+            Some(PendingSubmission::Retry | PendingSubmission::DropRetry)
+        ) && (worker_progress || self.presenter.images_need_retry())
+        {
+            self.supersede_retry();
+        }
         let t = Instant::now();
         self.present(
             host,

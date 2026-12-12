@@ -135,6 +135,13 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     /// run the inline pool manually before laying out again.
     #[track_caller]
     pub fn request_progress(&self, cx: &mut crate::PaintCx<'_>) {
+        if self
+            .adopted
+            .as_ref()
+            .is_some_and(|wait| cx.frame_wake.follows(wait))
+        {
+            *cx.worker_progress = true;
+        }
         if self.last.awaiting_worker {
             self.exchange.results.watch(&self.waiting, cx.frame_wake);
         } else if self.last.needs_frame {
@@ -416,6 +423,9 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             match (current, result.prepared) {
                 (Some(cursor), Some((height, held))) => {
                     self.stats.prepares_pool += 1;
+                    if result.wait.is_some() {
+                        self.adopted = result.wait;
+                    }
                     self.install(&cursor, height, held);
                 }
                 (Some(cursor), None) => self.record_failure(&cursor, key),
