@@ -480,3 +480,20 @@ fn stepped_wrap_charges_for_long_lines_and_empty_paragraphs() {
     assert!(cursor.advance(1).is_none(), "first empty paragraph");
     assert_eq!(cursor.advance(1).unwrap().lines.len(), 3);
 }
+
+#[test]
+fn stepped_wrap_caps_the_last_growth_at_the_remaining_lines() {
+    use ev_draw::text::WrapCursor;
+    use std::sync::Arc;
+
+    // enough lines to outgrow the allocation hint. trailing empty
+    // paragraphs also need one line each without any glyphs.
+    for suffix in ["", "\n\n"] {
+        let text = format!("{}{suffix}", "a".repeat(100_000));
+        let s = Arc::new(shaped(&text));
+        let mut cursor = WrapCursor::new(s, Some(1.0));
+        let lines = cursor.advance(usize::MAX).unwrap();
+        assert_eq!(lines.lines.len(), 100_000 + suffix.len());
+        assert_eq!(lines.lines.capacity(), lines.lines.len());
+    }
+}

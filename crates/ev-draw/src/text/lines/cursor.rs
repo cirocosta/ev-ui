@@ -107,7 +107,17 @@ impl WrapCursor {
             let next = line.glyphs.end as usize;
             self.lines.size.w = self.lines.size.w.max(line.width);
             self.lines.size.h += line.height;
-            self.lines.lines.push(line);
+            let lines = &mut self.lines.lines;
+            if lines.len() == lines.capacity() {
+                // cap the last doubling. allow this line, one per
+                // remaining glyph and one per later empty paragraph.
+                let remaining =
+                    shaped.glyphs.len() - next + (shaped.paragraphs.len() - self.paragraph);
+                if remaining < lines.len() {
+                    lines.reserve_exact(remaining);
+                }
+            }
+            lines.push(line);
             if next == end {
                 self.paragraph += 1;
                 if self.paragraph == shaped.paragraphs.len() {
