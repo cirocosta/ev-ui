@@ -676,3 +676,32 @@ fn fallback_line_height_applies_to_layout_and_resize_work() {
         assert_eq!(f.selection(), (8, 8));
     }
 }
+
+#[test]
+fn a_click_near_the_bottom_during_reflow_uses_the_clamped_viewport() {
+    let paragraph = "abcdefghijklmnopqrstuvwxyz0123456789\n";
+    let mut f = field(&paragraph.repeat(4096), 0, 0);
+    f.send(resized(150.0, 400.0, 1.0));
+    f.send(scroll(50.0, 20.0, 0.0, -1_000_000.0));
+    let bottom = (4096.0 * 2.0 + 1.0 - 4.0) * LINE;
+    assert_eq!(f.state.borrow().scroll_offset(), bottom);
+
+    for reverse in [true, false] {
+        f.rig.send(resized(300.0, 400.0, 1.0));
+        assert!(f.rig.frame());
+        assert!(f.rig.frame());
+        assert!(f.rig.wants_frame());
+        if reverse {
+            f.send(resized(150.0, 400.0, 1.0));
+            assert_eq!(f.state.borrow().scroll_offset(), bottom);
+        }
+    }
+
+    // the old top line was the second row of paragraph 4094.
+    // at one row per paragraph, the four visible rows start at 4093.
+    f.rig
+        .send(pointer_down_n(Field::x_of(1), Field::y_of(0), 1));
+    assert!(f.rig.frame());
+    let at = 4093 * paragraph.len() + 1;
+    assert_eq!(f.selection(), (at, at));
+}

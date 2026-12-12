@@ -562,6 +562,12 @@ impl Layout {
         wrapped + self.cover(anchor, scroll, page)
     }
 
+    // clamp the viewport for input just as for paint. retain the original
+    // anchor offset so reversing a width change restores the same line.
+    fn clamp_scroll(&self, y: f32, page: f32) -> f32 {
+        y.clamp(0.0, (self.height() - page).max(0.0))
+    }
+
     fn cover(&mut self, anchor: ResizeAnchor, scroll: &mut f32, page: f32) -> u32 {
         let mut first = self.para_of(anchor.at);
         let mut end = first + 1;
@@ -585,7 +591,7 @@ impl Layout {
                 break;
             }
         }
-        *scroll = (self.caret(anchor.at, anchor.side).y - anchor.screen_y).max(0.0);
+        *scroll = self.clamp_scroll(self.caret(anchor.at, anchor.side).y - anchor.screen_y, page);
         wrapped
     }
 
@@ -598,6 +604,7 @@ impl Layout {
         down: bool,
         rows: usize,
         scroll: &mut f32,
+        page: f32,
     ) -> u32 {
         if !self.pending() {
             return 0;
@@ -618,7 +625,8 @@ impl Layout {
         if wrapped > 0
             && let Some(anchor) = self.anchor
         {
-            *scroll = (self.caret(anchor.at, anchor.side).y - anchor.screen_y).max(0.0);
+            *scroll =
+                self.clamp_scroll(self.caret(anchor.at, anchor.side).y - anchor.screen_y, page);
         }
         wrapped
     }
@@ -677,7 +685,7 @@ impl Layout {
             end += 1;
         }
         let mut wrapped = self.rewrap(start..end);
-        *scroll = (self.para(first).top - offset).max(0.0);
+        *scroll = self.clamp_scroll(self.para(first).top - offset, page);
         if self.advance_long(width) {
             wrapped += 1;
             if let Some(anchor) = self.anchor {
@@ -1217,7 +1225,9 @@ mod tests {
         assert!(!layout.pending());
         assert!(layout.para(1).generation < layout.para(0).generation);
         assert_eq!(layout.para(0).lines.lines, layout.para(1).lines.lines);
-        assert_eq!(layout.caret(text.head, side).y - scroll, 14.0);
+        // the caret is on the last row. clamp to the end of the draft.
+        assert_eq!(scroll, layout.height() - 56.0);
+        assert_eq!(layout.caret(text.head, side).y - scroll, 42.0);
     }
 
     #[test]
@@ -1282,7 +1292,8 @@ mod tests {
         let side = Affinity::Downstream;
         for len in [65536, 65537] {
             let mut text = buf(&"a".repeat(len));
-            text.head = len - 2;
+            // leave room below the anchor at both widths.
+            text.head = len - 200;
             text.anchor = text.head;
             let mut layout = Layout::default();
             resize(&mut layout, &mut text, 1, Some(480.0));

@@ -351,9 +351,14 @@ impl TextFieldState {
                 } else {
                     page_lines(cx)
                 };
-                self.work.wrapped +=
-                    self.layout
-                        .prepare_motion(head, side, forward, lines, &mut self.scroll);
+                self.work.wrapped += self.layout.prepare_motion(
+                    head,
+                    side,
+                    forward,
+                    lines,
+                    &mut self.scroll,
+                    cx.page,
+                );
                 for _ in 0..lines {
                     if let Some((h, s)) = self.layout.vertical(head, side, forward, x) {
                         (head, side) = (h, s);
