@@ -184,7 +184,10 @@ pub enum Target<'a> {
     /// nothing is presented. The renderer records the frame's command
     /// buffer in the target, which `OffscreenTarget::read` waits for. The
     /// exclusive borrow lasts for the call, so the frame cannot start
-    /// while a read is running.
+    /// while a read is running. the same queue may submit several frames
+    /// in flight. a different renderer on the same device can take over
+    /// once the last write finishes. earlier attempts return empty stats
+    /// and report a pending writer via [`MetalRenderer::take_error`].
     Offscreen(&'a mut OffscreenTarget),
 }
 
@@ -780,6 +783,7 @@ impl MetalRenderer {
         present: Present,
         #[cfg(feature = "perf")] mut timing: Option<&mut RenderTiming>,
     ) -> Result<(RenderStats, Option<CommandBuffer>), MetalError> {
+        self.check_writer(target)?;
         let completed = self.completion.serial.load(Ordering::Acquire);
         self.sync_blocks();
 
