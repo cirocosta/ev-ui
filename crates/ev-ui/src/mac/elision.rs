@@ -6,7 +6,7 @@ use ev_draw::chunk::{Chunk, ChunkBuilder};
 use ev_draw::color::{Paint, Rgba};
 use ev_draw::frame::Slot;
 use ev_draw::geom::{Point, Rect, Size};
-use ev_draw::image::{ImageDraw, ImageKey};
+use ev_draw::image::{Budgets, ImageDraw, ImageKey, Pixels};
 use ev_draw::instance::Instance;
 use ev_draw::text::FixedShaper;
 use ev_host::Script;
@@ -143,4 +143,48 @@ fn fallback_resolution_replacement_and_renderer_changes_redraw() {
     store.remove(primary);
     assert_eq!(tick(&mut script), 6);
     assert_eq!(first_pixel(&mut script), [255, 0, 0, 255]);
+    // each of the eight ticks advances the clock once, including a reuse
+    // miss that falls through to a regular draw.
+    assert_eq!(store.advance_frame(), 9);
+}
+
+#[test]
+fn reused_frames_keep_visible_images_and_age_unused_images() {
+    let Some((mut script, _, store)) = setup() else {
+        return;
+    };
+    let key = ImageKey(1);
+    store.request(key, |_| Pixels::from_straight(1, 1, vec![255; 4]));
+    assert!(store.wait_idle(CAPTURE_WAIT));
+    script.handler_mut().app_mut().image = Some(ImageDraw::new(Rect::new(0.0, 0.0, 8.0, 8.0), key));
+    assert_eq!(tick(&mut script), 1);
+    let image = store.resolve(key).unwrap();
+    let submitted = image.handles();
+    store.set_budgets(Budgets {
+        decoded: 0,
+        textures: 0,
+    });
+    for _ in 0..3 {
+        assert_eq!(tick(&mut script), 1);
+        assert!(store.wait_idle(CAPTURE_WAIT));
+        assert_eq!(store.stats().ready, 1);
+    }
+    // keep the previous resolution but retire the completed submission.
+    assert_eq!(image.handles(), submitted - 1);
+    drop(image);
+
+    script.handler_mut().app_mut().image = None;
+    assert_eq!(tick(&mut script), 2);
+    assert!(store.wait_idle(CAPTURE_WAIT));
+    assert_eq!(store.stats().ready, 1, "protected through the next frame");
+    for _ in 0..3 {
+        assert_eq!(tick(&mut script), 2);
+    }
+    assert!(store.wait_idle(CAPTURE_WAIT));
+    let stats = store.stats();
+    assert!(store.contains(key));
+    assert_eq!(stats.texture_bytes, 0);
+    assert_eq!(stats.decoded_bytes, 0);
+    assert_eq!(stats.live_bytes, 0);
+    assert_eq!(store.advance_frame(), 9);
 }

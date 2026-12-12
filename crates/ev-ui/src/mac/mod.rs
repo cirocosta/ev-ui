@@ -181,11 +181,7 @@ impl Presenter for MetalPresenter {
         {
             return false;
         }
-        if !self.renderer.images_unchanged(frame) {
-            return false;
-        }
-        self.renderer.discard_frame(frame);
-        true
+        self.renderer.reuse_frame(frame)
     }
 
     fn disposition(&self, _stats: &RenderStats) -> Presentation {

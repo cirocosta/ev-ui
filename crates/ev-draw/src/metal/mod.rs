@@ -419,26 +419,32 @@ impl MetalRenderer {
         self.store = Some(store.clone());
     }
 
-    /// For a repeat of the last successful draw with no intervening render
-    /// attempts, check that every image still resolves to the same primary
-    /// texture. Missing or prefetched draws, fallbacks and deferred loads
-    /// need another ordinary resolve pass.
-    pub fn images_unchanged(&self, frame: &Frame) -> bool {
+    /// reuse the last successful draw with identical commands and no
+    /// intervening render attempts. on success, advance the image clock
+    /// and discard the frame. missing or prefetched draws, fallbacks and
+    /// new textures leave the frame intact for an ordinary render.
+    pub fn reuse_frame(&mut self, frame: &mut Frame) -> bool {
         let draws = frame.image_draws();
         if draws.is_empty() {
-            return true;
+            if let Some(store) = &self.store {
+                store.advance_frame();
+            }
+        } else {
+            let Some(store) = &self.store else {
+                return false;
+            };
+            let resolved = self.images.all();
+            if resolved.len() != draws.len()
+                || resolved
+                    .iter()
+                    .any(|last| last.image.gpu::<MetalTexture>().is_none())
+                || !store.reuse_images(resolved)
+            {
+                return false;
+            }
         }
-        let Some(store) = &self.store else {
-            return false;
-        };
-        let resolved = self.images.all();
-        resolved.len() == draws.len()
-            && resolved.iter().zip(draws).all(|(last, (draw, _))| {
-                last.image.gpu::<MetalTexture>().is_some()
-                    && store
-                        .resolve(draw.key)
-                        .is_some_and(|now| last.image.same(&now))
-            })
+        self.discard_frame(frame);
+        true
     }
 
     /// The system's default device, or `None` without a Metal GPU.
@@ -547,7 +553,8 @@ impl MetalRenderer {
     /// Clears a frame after its last CPU reader, including offscreen capture.
     pub fn discard_frame(&mut self, frame: &mut Frame) {
         frame.begin(frame.size(), frame.scale(), frame.clear());
-        let completed = self.completion.serial.load(Ordering::Acquire);
+        let completed = self.completed_serial();
+        self.images.collect(completed);
         self.arena.collect_after_discard(Completed::new(completed));
     }
 

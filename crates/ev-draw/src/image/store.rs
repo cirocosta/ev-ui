@@ -389,6 +389,10 @@ impl Shared {
         self.clock.load(Ordering::Relaxed)
     }
 
+    fn tick(&self) -> u64 {
+        self.clock.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
     fn make_image(
         &self,
         key: ImageKey,
@@ -1131,9 +1135,32 @@ impl ImageStore {
     /// number, starting at 1, without waiting for reclamation.
     pub fn advance_frame(&self) -> u64 {
         let s = self.shared();
-        let now = s.clock.fetch_add(1, Ordering::SeqCst) + 1;
+        let now = s.tick();
         s.request_maintenance(now);
         now
+    }
+
+    // only advance once every primary still matches. keep replacement and
+    // eviction out until all the visible images have the new timestamp.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn reuse_images(&self, resolved: &[super::ResolvedImage]) -> bool {
+        let s = self.shared();
+        let table = s.table.read();
+        for last in resolved {
+            let current = table.map.get(&last.draw.key).and_then(|e| e.image.as_ref());
+            if !current.is_some_and(|image| image.same(&last.image)) {
+                return false;
+            }
+        }
+        let now = s.tick();
+        for last in resolved {
+            table.map[&last.draw.key]
+                .used
+                .fetch_max(now, Ordering::Relaxed);
+        }
+        drop(table);
+        s.request_maintenance(now);
+        true
     }
 
     /// Counts and bytes, for reports and tests.
