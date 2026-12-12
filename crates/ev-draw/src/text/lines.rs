@@ -76,9 +76,10 @@ impl Line {
     /// selection need the character hit, even in the last half of its glyph.
     #[allow(clippy::cast_precision_loss)] // a ligature covers a handful of graphemes
     pub fn grapheme_at(&self, shaped: &Shaped, x: f32) -> u32 {
-        let mut pen = self.left;
+        let (units, start) = Units::near(shaped, self, |pen, _| pen <= x);
+        let mut pen = self.left + start;
         let mut last = self.bytes.start;
-        for unit in Units::new(shaped, self) {
+        for unit in units {
             let right = pen + unit.advance;
             let bounds = unit.bounds(shaped);
             if x < right {
@@ -292,10 +293,11 @@ impl Lines {
             .partition_point(|l| l.top + l.height <= point.y)
             .min(last);
         let line = &self.lines[at];
-        let mut x = line.left;
+        let (units, start) = Units::near(shaped, line, |pen, _| pen <= point.x);
+        let mut x = line.left + start;
         // where the run of spaces that ends the line starts
         let mut hanging = None;
-        for unit in Units::new(shaped, line) {
+        for unit in units {
             // a ligature has a stop at each grapheme cluster it covers,
             // spaced evenly; stop `k` owns the points up to the midpoint
             // to stop `k + 1`
@@ -417,13 +419,17 @@ struct Units<'a> {
 }
 
 impl<'a> Units<'a> {
-    fn new(shaped: &'a Shaped, line: &Line) -> Self {
-        Self {
+    fn near(shaped: &'a Shaped, line: &Line, before: impl Fn(f32, u32) -> bool) -> (Self, f32) {
+        let (next, x) = line
+            .seek(shaped, before)
+            .unwrap_or((line.glyphs.start as usize, 0.0));
+        let units = Self {
             shaped,
-            next: line.glyphs.start as usize,
+            next,
             end: line.glyphs.end as usize,
             bytes_end: line.bytes.end,
-        }
+        };
+        (units, x)
     }
 }
 
@@ -465,8 +471,8 @@ impl Iterator for Units<'_> {
 /// to the unit's start.
 #[allow(clippy::cast_precision_loss)] // a ligature covers a handful of graphemes
 fn x_at(shaped: &Shaped, line: &Line, index: u32) -> f32 {
-    let mut x = 0.0;
-    for unit in Units::new(shaped, line) {
+    let (units, mut x) = Units::near(shaped, line, |_, byte| byte <= index);
+    for unit in units {
         if unit.end <= index {
             x += unit.advance;
             continue;

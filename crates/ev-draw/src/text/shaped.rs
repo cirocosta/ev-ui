@@ -1,10 +1,12 @@
 //! Shaping a whole text: the width-independent half of layout.
 
 use std::ops::Range;
+use std::sync::OnceLock;
 
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::chars::is_cjk;
+use super::positions::Positions;
 use super::{ShapedGlyph, Shaper, StyleRun, TextStyle};
 
 /// A line may break after this glyph.
@@ -56,6 +58,7 @@ pub struct Shaped {
     pub(super) paragraphs: Vec<Paragraph>,
     pub(super) runs: Vec<RunInfo>,
     pub(super) source: Option<Box<str>>,
+    pub(super) positions: OnceLock<Positions>,
     width: f32,
     y_offsets: (f32, f32),
     len: u32,
@@ -99,6 +102,7 @@ impl Shaped {
         self.source().map_or(0, str::len)
             + self.glyphs.capacity() * size_of::<ShapedGlyph>()
             + self.flags.capacity()
+            + self.positions.get().map_or(0, |_| self.position_bytes())
             + self.splits.capacity() * size_of::<Split>()
             + self
                 .splits
@@ -197,6 +201,7 @@ pub fn shape(shaper: &dyn Shaper, text: &str, runs: &[StyleRun]) -> Shaped {
         paragraphs,
         runs: infos,
         source: None,
+        positions: OnceLock::new(),
         width,
         y_offsets,
         len: text.len() as u32,

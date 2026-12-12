@@ -33,6 +33,7 @@ mod fixed;
 mod lines;
 #[cfg(all(target_os = "linux", feature = "linux-preview"))]
 mod linux;
+mod positions;
 #[cfg(all(target_os = "linux", feature = "linux-preview"))]
 pub use linux::LinuxShaper;
 mod shaped;
