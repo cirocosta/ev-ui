@@ -29,7 +29,7 @@ pub(super) struct Recovery {
     app_resets: u8,
     progress: Progress,
     yield_left: u8,
-    displaced: bool,
+    displaced_at: Option<u64>,
     quiet: u8,
     burst: u8,
 }
@@ -61,30 +61,44 @@ impl Recovery {
         let epoch = atlas.epoch();
         let submitted = atlas.submissions();
         let changed = epoch != self.epoch;
-        let quiet = submitted.0 == self.submitted.0 && !changed;
+        let previous = self.submitted.0;
+        let incoming = submitted.0.wrapping_sub(previous);
         if submitted.1 != self.submitted.1 {
             self.other_images = true;
             self.incoming_images = true;
         }
         self.submitted = submitted;
-        if quiet {
+        if incoming != 0 || changed {
+            self.order = Order::Unknown;
+            self.renew();
+            self.epoch = epoch;
+        }
+        // unfinished windows spend a full budget. smaller submissions
+        // can spoil a fit test but needn't delay a foreground attempt.
+        let peers = incoming / COLD_GLYPHS as u64;
+        if peers != 0 {
+            self.burst = self.burst.max(self.quiet).max(1);
+            self.quiet = 0;
+        } else {
             self.quiet = self.quiet.saturating_add(1);
-            self.yield_left = self.yield_left.saturating_sub(1);
-            return;
         }
-        // fresh demand arrived independently of this callback.
-        self.order = Order::Unknown;
-        self.renew();
-        self.epoch = epoch;
-        // after two losses to another window, let it keep packing.
-        // the host may deliver several callbacks to one window in a row.
-        // wait for a longer quiet stretch than we saw between producers.
-        self.burst = self.burst.max(self.quiet).max(1);
-        self.quiet = 0;
-        if self.yield_left != 0 || (changed && self.displaced) {
-            self.yield_left = self.burst.saturating_add(1);
+        // only losing our own attempt can grant a peer another turn.
+        // end it early if we've seen a longer run of callbacks to this
+        // window than we saw between previous bursts of peer work.
+        if self.yield_left != 0 {
+            self.yield_left -= 1;
+            if self.quiet > self.burst {
+                self.yield_left = 0;
+            }
+        } else if changed
+            && peers != 0
+            && let Some(start) = self.displaced_at.replace(submitted.0)
+        {
+            // estimate one turn per active window from the work done
+            // between displacements. don't include this latest burst.
+            let budgets = previous.wrapping_sub(start).div_ceil(COLD_GLYPHS as u64);
+            self.yield_left = u8::try_from(budgets.saturating_mul(peers + 1)).unwrap_or(u8::MAX);
         }
-        self.displaced |= changed;
     }
 
     pub(super) fn budget(&mut self, env: &PaintEnv) -> usize {
@@ -92,6 +106,7 @@ impl Recovery {
         if self.demand.replace(demand).is_some_and(|d| d != demand) {
             self.order = Order::Unknown;
             self.yield_left = 0;
+            self.displaced_at = None;
         }
         if self.yield_left == 0 { COLD_GLYPHS } else { 0 }
     }

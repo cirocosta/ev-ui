@@ -731,6 +731,44 @@ fn several_callbacks_in_a_row_do_not_end_a_competing_windows_turn() {
 }
 
 #[test]
+fn a_competing_windows_turn_ends_even_if_more_glyphs_arrive() {
+    for per_frame in [1, 128] {
+        let atlas = Atlas::with_page_limit(256, 1);
+        let mut rig = cold_text(atlas.clone());
+        let upload = |frame: u32| {
+            for glyph in frame * per_frame..(frame + 1) * per_frame {
+                let key = GlyphKey {
+                    font: FontId(9),
+                    glyph,
+                    size_q: 40,
+                    subpixel: 0,
+                };
+                atlas.glyph(key, &mut |_| {});
+            }
+        };
+        // lose two attempts to another window. a new stream of
+        // empty glyphs can't keep us waiting for a quiet callback.
+        let pixels = vec![0; 256 * 256 * 4];
+        assert!(rig.frame());
+        atlas.image(256, 256, &pixels);
+        atlas.image(256, 256, &pixels);
+        upload(0);
+        assert!(rig.frame());
+        atlas.image(256, 256, &pixels);
+        for frame in 1..=12 {
+            upload(frame);
+            assert!(rig.frame());
+            if !rig.wants_frame() {
+                break;
+            }
+        }
+        assert_eq!(atlas.epoch(), 2);
+        assert_eq!(drawn(&rig).len(), 321, "uploads per frame = {per_frame}");
+        assert!(!rig.wants_frame());
+    }
+}
+
+#[test]
 fn resets_between_frames_do_not_strand_a_cold_label() {
     let atlas = Atlas::with_page_limit(256, 1);
     let mut rig = cold_text(atlas.clone());
