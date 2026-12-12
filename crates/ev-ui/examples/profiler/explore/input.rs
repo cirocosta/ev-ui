@@ -59,7 +59,7 @@ impl Explorer {
     }
 
     fn tick_at(&self, x: f32) -> u64 {
-        tick(&self.active().extent(), ratio(x, self.layout.overview))
+        tick(&self.domain(), ratio(x, self.layout.overview))
     }
 
     fn scroll(&mut self, e: &Scroll) {
@@ -138,7 +138,7 @@ impl Explorer {
 
     fn action(&mut self, cx: &mut EventCx, action: Action, zoom: bool) {
         match action {
-            Action::All => self.select_range(self.active().extent()),
+            Action::All => self.select_range(self.domain()),
             Action::Fit => {
                 self.history.clear();
                 let s = &mut self.selection;

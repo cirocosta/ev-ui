@@ -81,7 +81,7 @@ impl Overview {
     pub fn new(profile: &super::Profile, track: &super::Track, columns: usize) -> Self {
         assert!(columns > 0);
         let mut bins = vec![0; columns];
-        let range = track.extent();
+        let range = profile.domain(track);
         let col = |at| ((fraction(&range, at) * columns as f64) as usize).min(columns - 1);
         for r in &track.records {
             let left = col(r.at);

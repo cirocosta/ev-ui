@@ -35,7 +35,7 @@ impl Profile {
             .map_or(0, |(i, _)| i)
     }
 
-    pub fn summary(&self, current: usize) -> String {
+    pub fn summary(&self, current: usize, range: &std::ops::Range<u64>) -> String {
         let mut out = String::new();
         writeln!(
             out,
@@ -61,7 +61,28 @@ impl Profile {
             .unwrap();
         }
         let t = &self.tracks[current];
-        let report = Analysis::new(self, t, &t.extent());
+        let report = Analysis::new(self, t, range);
+        if t.kind != Kind::Aggregate {
+            writeln!(
+                out,
+                "\nClock origin   {} ns    Recording   {} ns",
+                self.origin, self.duration
+            )
+            .unwrap();
+            writeln!(
+                out,
+                "Track {}   [{}..{}) ns   {} {}   marks {}   weight {} {}",
+                current + 1,
+                range.start,
+                range.end,
+                t.kind.label(),
+                report.records.len(),
+                t.marks_inside(range).len(),
+                report.total(),
+                t.unit.label()
+            )
+            .unwrap();
+        }
         let scale = 100. / report.total().max(1) as f64;
         if t.kind == Kind::Points && t.unit == Unit::Time {
             writeln!(out, "Time is statistical sample weight.").unwrap();

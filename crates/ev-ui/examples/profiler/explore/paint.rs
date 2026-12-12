@@ -82,7 +82,7 @@ impl Explorer {
 
     fn activity(&mut self, canvas: &mut Canvas) {
         let area = self.layout.overview;
-        let full = self.active().extent();
+        let full = self.domain();
         let preview = self.brush.as_ref().map(Brush::range);
         let range = preview
             .as_ref()
@@ -146,7 +146,7 @@ impl Explorer {
     }
 
     fn histogram(&self, canvas: &mut Canvas, area: Rect, range: &std::ops::Range<u64>) {
-        let full = self.active().extent();
+        let full = self.domain();
         let project = |at| area.x + area.w * fraction(&full, at) as f32;
         let left = project(range.start);
         let right = project(range.end);

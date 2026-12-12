@@ -184,13 +184,14 @@ fn main() -> Result<(), String> {
         Task::Open {
             path,
             track,
+            range,
             baseline,
             screenshot,
             summary,
         } => {
             let trace = match import::Recording::open(&path)? {
-                import::Recording::Frames(_) if track.is_some() => {
-                    return Err("--track needs a stack profile".into());
+                import::Recording::Frames(_) if track.is_some() || range.is_some() => {
+                    return Err("--track and --range-ms need a stack profile".into());
                 }
                 import::Recording::Frames(trace) => trace,
                 import::Recording::Stacks(profile) => {
@@ -201,8 +202,9 @@ fn main() -> Result<(), String> {
                     if current >= profile.tracks.len() {
                         return Err(format!("--track must be in 1..={}", profile.tracks.len()));
                     }
+                    let range = profile.window(&profile.tracks[current], range)?;
                     if summary || !cfg!(target_os = "macos") {
-                        print!("{}", profile.summary(current));
+                        print!("{}", profile.summary(current, &range));
                         if screenshot.is_some() {
                             return Err("--screenshot requires Metal".into());
                         }
@@ -213,7 +215,7 @@ fn main() -> Result<(), String> {
                         .unwrap_or_default()
                         .to_string_lossy()
                         .into_owned();
-                    let explorer = Box::new(Explorer::new(profile, file, current));
+                    let explorer = Box::new(Explorer::new(profile, file, current, range));
                     #[cfg(target_os = "macos")]
                     if let Some(out) = screenshot {
                         return bench::stack_screenshot(explorer, out);

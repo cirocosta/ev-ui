@@ -5,6 +5,37 @@
 use super::{Kind, Profile, Record, StackId, SymbolId, Track};
 use std::ops::Range;
 
+impl Profile {
+    /// All timed tracks share a clock, even if one starts late or ends
+    /// early. An aggregate has its own axis in units of weight.
+    pub fn domain(&self, track: &Track) -> Range<u64> {
+        if track.kind == Kind::Aggregate {
+            0..track.total
+        } else {
+            0..self.duration
+        }
+    }
+
+    pub fn window(
+        &self,
+        track: &Track,
+        requested: Option<Range<u64>>,
+    ) -> Result<Range<u64>, String> {
+        let full = self.domain(track);
+        let Some(r) = requested else { return Ok(full) };
+        if track.kind == Kind::Aggregate {
+            return Err(
+                "--range-ms requires timestamps. This track has only aggregate weights.".into(),
+            );
+        }
+        let clipped = r.start..r.end.min(full.end);
+        if clipped.is_empty() {
+            return Err("--range-ms is outside the recording".into());
+        }
+        Ok(clipped)
+    }
+}
+
 impl Track {
     /// Content extent on the common nanosecond clock, or in units of weight
     /// for a profile without a clock. Every observation has a selectable tick.
@@ -37,6 +68,11 @@ impl Track {
             Kind::Intervals | Kind::Aggregate => r.at + r.weight <= range.start,
         };
         self.records[..end].partition_point(before)..end
+    }
+
+    pub fn marks_inside(&self, range: &Range<u64>) -> Range<usize> {
+        self.marks.partition_point(|m| m.at < range.start)
+            ..self.marks.partition_point(|m| m.at < range.end)
     }
 
     pub fn weight(&self, r: Record, range: &Range<u64>) -> u64 {

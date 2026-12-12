@@ -1,4 +1,4 @@
-//! Inspect a static profile. The overview always spans the track. Its brush
+//! Inspect a static profile. Timed tracks share the overview clock. Its brush
 //! selects the observations that feed every aggregate. Zooming a flame graph
 //! changes only the camera, so comparisons keep the same denominator.
 
@@ -166,10 +166,10 @@ pub struct Explorer {
 }
 
 impl Explorer {
-    pub fn new(profile: Profile, file: String, track: usize) -> Self {
+    pub fn new(profile: Profile, file: String, track: usize, range: Range<u64>) -> Self {
         let active = &profile.tracks[track];
         let overview = Overview::new(&profile, active, 660);
-        let selection = Selection::new(&profile, active, active.extent());
+        let selection = Selection::new(&profile, active, range);
         Self {
             profile: Arc::new(profile),
             file,
@@ -189,14 +189,24 @@ impl Explorer {
         &self.profile.tracks[self.track]
     }
 
+    fn domain(&self) -> Range<u64> {
+        self.profile.domain(self.active())
+    }
+
     fn choose_track(&mut self, index: usize) {
         self.tracks = None;
         if self.track == index {
             return;
         }
+        let shared_clock = self.active().kind != Kind::Aggregate
+            && self.profile.tracks[index].kind != Kind::Aggregate;
         self.track = index;
         self.overview = Overview::new(&self.profile, self.active(), 660);
-        self.select_range(self.active().extent());
+        self.select_range(if shared_clock {
+            self.selection.range.clone()
+        } else {
+            self.domain()
+        });
     }
 
     fn select_range(&mut self, range: Range<u64>) {

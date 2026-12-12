@@ -56,6 +56,43 @@ fn self_and_inclusive_weights_handle_recursion_and_partial_selection() {
 }
 
 #[test]
+fn ranges_use_one_clock_and_never_infer_a_timestamp_from_a_weight() {
+    let mut b = Builder::new("fixture");
+    let f = b.symbol("leaf", "").unwrap();
+    let call = b.stack(&[f]).unwrap();
+    let t = b.track("cpu", Kind::Points, Unit::Time).unwrap();
+    let u = b.track("wall", Kind::Intervals, Unit::Time).unwrap();
+    let v = b
+        .track("uncounted gaps", Kind::Aggregate, Unit::Time)
+        .unwrap();
+    b.point(t, 112, 92, call).unwrap();
+    b.span(u, 100..110, call).unwrap();
+    b.mark(u, 110, f).unwrap();
+    b.mark(u, 120, f).unwrap();
+    b.add(v, 100_000, call).unwrap();
+    let p = b.finish().unwrap();
+    assert_eq!(p.origin, 100);
+    assert_eq!(p.domain(&p.tracks[0]), 0..21);
+    assert_eq!(p.domain(&p.tracks[1]), 0..21);
+    assert_eq!(p.domain(&p.tracks[2]), 0..100_000);
+    assert_eq!(p.window(&p.tracks[0], Some(11..100)).unwrap(), 11..21);
+    assert!(p.window(&p.tracks[1], Some(21..30)).is_err());
+    assert!(p.window(&p.tracks[2], Some(0..1)).is_err());
+    assert!(
+        p.summary(0, &(5..12))
+            .contains("[5..12) ns   observations 0   marks 0   weight 0 ns")
+    );
+    assert!(
+        p.summary(1, &(5..12))
+            .contains("[5..12) ns   intervals 1   marks 1   weight 5 ns")
+    );
+    assert!(
+        p.summary(0, &(12..13))
+            .contains("[12..13) ns   observations 1   marks 0   weight 92 ns")
+    );
+}
+
+#[test]
 fn simultaneous_point_observations_count_once_at_the_boundary() {
     let mut b = Builder::new("test");
     let symbol = b.symbol("frame", "").unwrap();

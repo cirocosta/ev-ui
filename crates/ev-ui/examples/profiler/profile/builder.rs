@@ -28,6 +28,8 @@ impl Builder {
                 source,
                 tracks: Vec::new(),
                 notes: Vec::new(),
+                origin: 0,
+                duration: 0,
                 nodes: Vec::new(),
                 symbols: Vec::new(),
             },
@@ -221,7 +223,14 @@ impl Builder {
         if profile.tracks.is_empty() {
             return Err("no supported samples, intervals or markers in this profile".into());
         }
-        normalize(&mut profile.tracks)?;
+        profile.origin = normalize(&mut profile.tracks)?;
+        profile.duration = profile
+            .tracks
+            .iter()
+            .filter(|t| t.kind != Kind::Aggregate)
+            .map(|t| t.extent().end)
+            .max()
+            .unwrap_or_default();
         profile.symbols.resize_with(symbols.len(), Symbol::default);
         for (mut symbol, id) in symbols {
             // Mangled Rust hashes remain part of identity. Hide them in labels.
@@ -239,7 +248,7 @@ impl Builder {
     }
 }
 
-fn normalize(tracks: &mut [Track]) -> Result<(), String> {
+fn normalize(tracks: &mut [Track]) -> Result<u64, String> {
     let mut base = u64::MAX;
     for t in tracks.iter_mut().filter(|t| t.kind != Kind::Aggregate) {
         t.records.sort_by_key(|r| r.at);
@@ -271,5 +280,5 @@ fn normalize(tracks: &mut [Track]) -> Result<(), String> {
             }
         }
     }
-    Ok(())
+    Ok(if base == u64::MAX { 0 } else { base })
 }

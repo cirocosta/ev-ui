@@ -26,7 +26,7 @@ fn inspect() -> (Rig, WindowId) {
     let mut script = bench::headless(2);
     let window = script.windows()[0];
     script.handler_mut().0.app_mut().explorer =
-        Some(Box::new(Explorer::new(profile, "sample".into(), 0)));
+        Some(Box::new(Explorer::new(profile, "sample".into(), 0, 0..100)));
     draw(&mut script, window);
     (script, window)
 }
@@ -86,6 +86,22 @@ fn brush_selects_time_and_graph_zoom_preserves_the_denominator() {
     rig.send(w, key(Key::Escape));
     draw(&mut rig, w);
     assert_eq!(inspect_view(&rig).selection.axis.shown, 0..9);
+}
+
+#[test]
+fn track_switch_preserves_the_clock_window_even_when_no_samples_overlap() {
+    let (mut rig, w) = inspect();
+    let explorer = rig.handler_mut().0.app_mut().explorer.as_mut().unwrap();
+    explorer.select_range(30..42);
+    assert_eq!(explorer.selection.costs.total(), 2);
+    rig.send(w, key(Key::char(']')));
+    draw(&mut rig, w);
+    let explorer = inspect_view(&rig);
+    assert_eq!(explorer.selection.range, 30..42);
+    assert_eq!(explorer.selection.costs.total(), 0);
+    rig.send(w, key(Key::char('[')));
+    draw(&mut rig, w);
+    assert_eq!(inspect_view(&rig).selection.costs.total(), 2);
 }
 
 #[test]

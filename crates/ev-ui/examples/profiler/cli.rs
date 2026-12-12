@@ -1,20 +1,22 @@
 //! choose a recording source before allocating a renderer or opening files.
-use std::path::PathBuf;
+use std::{ops::Range, path::PathBuf};
 
 use crate::trace;
 
 pub const HELP: &str = "\
 profiler [--live [--save FILE]]
 profiler --benchmark [--frames N | --stress] [--null | --screenshot FILE.png] [--save FILE] [--compare BASE]
-profiler --open FILE [--track N] [--compare BASE] [--summary | --screenshot FILE.png]
+profiler --open FILE [--track N] [--range-ms START..END] [--compare BASE] [--summary | --screenshot FILE.png]
 
 With no arguments, open the live inspector on macOS or run the CPU benchmark elsewhere.
 --live saves up to the last 16384 frames on close. Use new paths for all outputs.
 --stress collects 81920 measured callbacks. --frames accepts 1 through 131072.
 --open shows a read-only recording on macOS. --summary prints it without a window.
 --track selects a thread or event lane by its 1-based number in the stack report.
+--range-ms starts at the first timestamp across all tracks. END is exclusive.
+Use decimal milliseconds with up to six fractional digits. The end clips to the recording.
 Stack reports accept Instruments .trace or Time Profiler XML, macOS sample,
-perf script, folded stacks, V8 .cpuprofile and Chrome Trace Event JSON, including gzip.
+perf script, folded stacks, speedscope, V8 .cpuprofile and Chrome Trace Event JSON, including gzip.
 Screenshots require Metal. Comparisons require the same backend, size and scale.";
 
 #[derive(Default)]
@@ -34,6 +36,7 @@ pub enum Task {
     Open {
         path: PathBuf,
         track: Option<usize>,
+        range: Option<Range<u64>>,
         baseline: Option<PathBuf>,
         screenshot: Option<PathBuf>,
         summary: bool,
@@ -53,6 +56,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Task, String> {
     let mut frames = None;
     let mut source = None;
     let mut track = None;
+    let mut range = None;
     let mut null = false;
     let mut summary = false;
     while let Some(arg) = args.next() {
@@ -72,6 +76,17 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Task, String> {
                     "--open" => Source::Open(file()?),
                     _ => Source::Benchmark,
                 });
+            }
+            "--range-ms" => {
+                if range.is_some() {
+                    return Err("choose --range-ms once".into());
+                }
+                range = Some(
+                    args.next()
+                        .as_deref()
+                        .and_then(time_range)
+                        .ok_or("--range-ms needs increasing START..END in decimal milliseconds")?,
+                );
             }
             "--track" => {
                 if track.is_some() {
@@ -113,7 +128,38 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Task, String> {
             _ => return Err(format!("unknown argument {arg}")),
         }
     }
-    task(source, output, frames, track, null, summary)
+    task(source, output, frames, track, range, null, summary)
+}
+
+// avoid a floating-point round trip at a selection boundary.
+fn time_range(s: &str) -> Option<Range<u64>> {
+    fn ns(s: &str) -> Option<u64> {
+        let (whole, fraction) = match s.split_once('.') {
+            Some((whole, fraction)) if (1..=6).contains(&fraction.len()) => (whole, fraction),
+            Some(_) => return None,
+            None => (s, ""),
+        };
+        if !whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|c| c.is_ascii_digit())
+        {
+            return None;
+        }
+        let suffix = fraction
+            .bytes()
+            .chain(std::iter::repeat(b'0'))
+            .take(6)
+            .fold(0, |n, digit| n * 10 + u64::from(digit - b'0'));
+        whole
+            .parse::<u64>()
+            .ok()?
+            .checked_mul(1_000_000)?
+            .checked_add(suffix)
+    }
+    let (start, end) = s.split_once("..")?;
+    let window = ns(start)?..ns(end)?;
+    (!window.is_empty()).then_some(window)
 }
 
 fn task(
@@ -121,6 +167,7 @@ fn task(
     output: Output,
     frames: Option<usize>,
     track: Option<usize>,
+    range: Option<Range<u64>>,
     null: bool,
     summary: bool,
 ) -> Result<Task, String> {
@@ -134,13 +181,14 @@ fn task(
         return Ok(Task::Open {
             path,
             track,
+            range,
             baseline: output.compare,
             screenshot: output.screenshot,
             summary,
         });
     }
-    if track.is_some() {
-        return Err("--track requires --open".into());
+    if track.is_some() || range.is_some() {
+        return Err("--track and --range-ms require --open".into());
     }
     let measuring =
         null || frames.is_some() || output.screenshot.is_some() || output.compare.is_some();
@@ -169,6 +217,33 @@ mod tests {
 
     fn args(s: &str) -> Result<Task, String> {
         parse(s.split_whitespace().map(str::to_owned))
+    }
+
+    #[test]
+    fn decimal_windows_preserve_single_nanoseconds() {
+        assert_eq!(time_range("12.1..12.100001"), Some(12_100_000..12_100_001));
+        assert_eq!(
+            time_range("18446744073709.551614..18446744073709.551615"),
+            Some(u64::MAX - 1..u64::MAX)
+        );
+        for bad in [
+            "0..0",
+            "2..1",
+            "..1",
+            "0..",
+            "1...2",
+            "0..1.2.3",
+            "0..1.0000001",
+            "1e9..2e9",
+            "-1..1",
+            "0..18446744073709.551616",
+        ] {
+            assert!(time_range(bad).is_none(), "{bad}");
+        }
+        assert!(matches!(args("--range-ms 0..1 --open trace --summary"),
+            Ok(Task::Open { range: Some(r), .. }) if r == (0..1_000_000)));
+        assert!(args("--range-ms 0..1 --live").is_err());
+        assert!(args("--open trace --range-ms 0..1 --range-ms 1..2").is_err());
     }
 
     #[test]
