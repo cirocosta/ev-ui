@@ -18,8 +18,8 @@ use super::{Demand, Image, ImageDraw, ImageStore};
 use crate::frame::{Frame, Slot};
 use crate::geom::Size;
 
-/// How far past the window a draw still asks for its image, in logical
-/// pixels.
+/// prefetch distance in logical pixels. both the draw and any explicit
+/// clip must come within this distance of the window.
 pub const NEAR: f32 = 256.0;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -32,20 +32,26 @@ enum Reach {
 fn reach(draw: &ImageDraw, slot: &Slot, view: Size) -> Reach {
     let (x0, y0) = (draw.rect.x + slot.offset[0], draw.rect.y + slot.offset[1]);
     let (x1, y1) = (x0 + draw.rect.w, y0 + draw.rect.h);
-    let mut area = [0.0, 0.0, view.w, view.h];
-    if slot.clip[2] > 0.0 && slot.clip[3] > 0.0 {
-        area = [
-            area[0].max(slot.clip[0]),
-            area[1].max(slot.clip[1]),
-            area[2].min(slot.clip[0] + slot.clip[2]),
-            area[3].min(slot.clip[1] + slot.clip[3]),
-        ];
-    }
+    let [x, y, w, h] = slot.clip;
+    let clipped = w > 0.0 && h > 0.0;
+    let (left, top, right, bottom) = if clipped {
+        (
+            x.max(0.0),
+            y.max(0.0),
+            (x + w).min(view.w),
+            (y + h).min(view.h),
+        )
+    } else {
+        (0.0, 0.0, view.w, view.h)
+    };
     let meets = |margin: f32| {
-        x0 < area[2] + margin
-            && x1 > area[0] - margin
-            && y0 < area[3] + margin
-            && y1 > area[1] - margin
+        // a wide draw can span a gap between the clip and the window.
+        // allow just one margin for that gap.
+        (!clipped || (left < right + margin && top < bottom + margin))
+            && x0 < right + margin
+            && x1 > left - margin
+            && y0 < bottom + margin
+            && y1 > top - margin
     };
     if meets(0.0) {
         Reach::Visible
@@ -232,6 +238,12 @@ mod tests {
         assert_eq!(reach(&draw, &at(0.0, 600.0, none), view), Reach::Near);
         assert_eq!(reach(&draw, &at(0.0, 2000.0, none), view), Reach::Off);
         assert_eq!(reach(&draw, &at(-150.0, 0.0, none), view), Reach::Near);
+        for clip in [
+            Rect::new(1000.0, 0.0, 0.0, 5.0),
+            Rect::new(0.0, 1000.0, 5.0, -1.0),
+        ] {
+            assert_eq!(reach(&draw, &at(0.0, 0.0, clip), view), Reach::Visible);
+        }
         // the clip cuts the window: this rectangle is outside it
         let clip = Rect::new(0.0, 300.0, 500.0, 200.0);
         assert_eq!(reach(&draw, &at(0.0, 0.0, clip), view), Reach::Near);
