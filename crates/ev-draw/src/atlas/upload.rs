@@ -2,7 +2,7 @@
 //! the drain for an atlas. only that renderer can have a batch detached.
 
 use super::{Atlas, DirtyRect, UploadBatch, bytes_per_pixel};
-use crate::arena::{Arena, Range};
+use crate::arena::Range;
 use crate::frame::Frame;
 #[cfg(target_os = "macos")]
 use std::time::{Duration, Instant};
@@ -26,12 +26,12 @@ pub(crate) struct Demand {
     pub(crate) sorts: usize,
 }
 
-/// one completed sparse frame. before the arena reclaims a range, that
-/// range always names the same immutable instances. atlas ids never repeat.
+/// one completed sparse frame. owner tickets identify immutable chunks
+/// across range reuse. tickets are arena-local and atlas ids never repeat.
 #[derive(Default)]
 struct SparseFrame {
-    generation: u64,
-    ranges: Vec<Range>,
+    arena_id: u64,
+    owners: Vec<u64>,
     transient: Vec<u32>,
 }
 
@@ -52,16 +52,15 @@ fn transient(frame: &Frame) -> impl Iterator<Item = u32> {
 }
 
 impl SparseFrame {
-    fn matches(&self, frame: &Frame, generation: u64) -> bool {
-        self.generation == generation
-            && ranges(frame).eq(self.ranges.iter().copied())
+    fn matches(&self, frame: &Frame) -> bool {
+        self.arena_id == frame.arena_id
+            && self.owners == frame.owners
             && transient(frame).eq(self.transient.iter().copied())
     }
 
-    fn remember(&mut self, frame: &Frame, generation: u64) {
-        self.generation = generation;
-        self.ranges.clear();
-        self.ranges.extend(ranges(frame));
+    fn remember(&mut self, frame: &Frame) {
+        self.arena_id = frame.arena_id;
+        self.owners.clone_from(&frame.owners);
         self.transient.clear();
         self.transient.extend(transient(frame));
     }
@@ -117,19 +116,10 @@ impl Budget {
 impl Demand {
     /// scan retained instances only for a cold frame. never hold the atlas
     /// mutex while reading arena storage or sorting the dependencies.
-    fn gather(
-        &mut self,
-        arena: &Arena,
-        frame: &Frame,
-        mut read: impl FnMut(Range, &mut Vec<u32>),
-    ) -> Option<u64> {
+    fn gather(&mut self, frame: &Frame, mut read: impl FnMut(Range, &mut Vec<u32>)) -> bool {
         self.slots.clear();
-        if frame.atlas_slot_limit() <= self.ready {
-            return None;
-        }
-        let generation = arena.reclaim_generation();
-        if self.sparse.matches(frame, generation) {
-            return None;
+        if frame.atlas_slot_limit() <= self.ready || self.sparse.matches(frame) {
+            return false;
         }
         for range in ranges(frame) {
             #[cfg(test)]
@@ -146,20 +136,19 @@ impl Demand {
         }
         self.slots.sort_unstable();
         self.slots.dedup();
-        Some(generation)
+        true
     }
 
     pub fn take(
         &mut self,
         atlas: &Atlas,
-        arena: &Arena,
         frame: &Frame,
         read: impl FnMut(Range, &mut Vec<u32>),
         mut budget: Budget,
         batches: &mut Vec<UploadBatch>,
     ) -> Checkout {
         debug_assert!(batches.is_empty());
-        let scanned = self.gather(arena, frame, read);
+        let scanned = self.gather(frame, read);
         #[cfg(target_os = "macos")]
         let waiting = Instant::now();
         let mut core = atlas.inner.core.lock();
@@ -254,12 +243,8 @@ impl Demand {
         // like the prefix, this is usable only on the next checkout,
         // after applying the batches (including any allocation retries).
         // an unknown id may become real in a later frame.
-        if let Some(generation) = scanned
-            && !checkout.pending
-            && limit > self.ready
-            && limit <= end
-        {
-            self.sparse.remember(frame, generation);
+        if scanned && !checkout.pending && limit > self.ready && limit <= end {
+            self.sparse.remember(frame);
         }
         checkout
     }
@@ -314,7 +299,7 @@ fn row_bytes(rect: &DirtyRect) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arena::{Completed, HeapBlocks};
+    use crate::arena::{Arena, Completed, HeapBlocks};
     use crate::atlas::GlyphSlot;
     use crate::chunk::ChunkBuilder;
     use crate::color::Paint;
@@ -342,7 +327,6 @@ mod tests {
         }
         let checkout = demand.take(
             atlas,
-            &Arena::new(Arc::new(HeapBlocks::new()), 64),
             &frame,
             |_, _| unreachable!(),
             Budget::new(background),
@@ -424,15 +408,14 @@ mod tests {
                 builder.fore(Instance::glyph(Rect::default(), glyph, Paint::indexed(1)));
             }
             let chunk = builder.finish(Size::default(), &arena);
-            if let Some(range) = previous {
-                assert_eq!(chunk.fore(), range);
+            let range = chunk.fore_ranges().next().unwrap();
+            if let Some(old) = previous.replace(range) {
+                assert_eq!(range, old);
             }
-            previous = Some(chunk.fore());
             let mut frame = Frame::new();
             frame.draw(&chunk, SlotId(0));
             let result = demand.take(
                 &atlas,
-                &arena,
                 &frame,
                 |range, slots| {
                     slots.extend(heap.read(range).iter().map(|item| item.glyph - 1));
@@ -445,7 +428,7 @@ mod tests {
             assert_eq!(out[0].entries[0].0, first);
             atlas.recycle(&mut out);
             drop(chunk);
-            arena.collect_after_discard(Completed::new(0));
+            arena.collect_after_discard(Completed::new(0), &frame.reclaims);
         }
     }
 

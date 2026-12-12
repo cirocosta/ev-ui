@@ -189,13 +189,19 @@ fn a_held_hole_does_not_make_retained_glyphs_cold_forever() {
     let earlier = scene.glyph(0);
     scene.glyph(1);
     let later = scene.glyph(2);
-    scene.set_glyphs(&[later; 128]);
+    // split the glyphs over two blocks. neither the split nor an unrelated
+    // reclamation changes the identity of the retained glyphs.
+    scene.set_glyphs(&[later; 257]);
     let expected = scene.render().unwrap();
     assert!(ink(&expected) > 0);
     assert_eq!(scene.renderer.last_atlas_cost().uploaded_bytes, 192 * 160);
+    assert_eq!(scene.frame.fore().len(), 2);
+    drop(scene.arena.upload(&[Instance::default()]));
+    scene.renderer.discard_frame(&mut Frame::new());
+    assert_eq!(scene.arena.stats().pending, 0);
     let before = &scene.renderer.demand;
     let (visits, sorts) = (before.visits, before.sorts);
-    assert_eq!((visits, sorts), (128, 1));
+    assert_eq!((visits, sorts), (257, 1));
     let start = ev_gauge::alloc::thread_counts().0;
     for _ in 0..16 {
         assert!(!scene.renderer.upload_atlas(&scene.frame).unwrap());
@@ -397,7 +403,9 @@ fn epoch_advance_during_replay(fail_reset: bool) {
 
     let producer = scene.atlas.clone();
     scene.renderer.before_retry_take = Some(Box::new(move || {
-        producer.glyph(key(2), &mut |bitmap| {
+        // the solid mask needs a different key from the patterned
+        // glyph compared against the control after this reset.
+        producer.glyph(key(3), &mut |bitmap| {
             bitmap.width = 192;
             bitmap.height = 160;
             bitmap.data.resize(192 * 160, 255);

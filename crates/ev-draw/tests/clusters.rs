@@ -77,11 +77,15 @@ impl Shaper for LigatureShaper {
 }
 
 fn shaped(text: &str) -> ev_draw::text::Shaped {
+    shaped_at(text, 10.0)
+}
+
+fn shaped_at(text: &str, size: f32) -> ev_draw::text::Shaped {
     let runs = [StyleRun {
         len: u32::try_from(text.len()).unwrap(),
         style: TextStyle {
             font: FontId(0),
-            size: 10.0,
+            size,
             line_height: 12.0,
             paint: Paint::Literal(Rgba::hex(0x0000_00ff)),
             underline: false,
@@ -117,6 +121,49 @@ fn bytes(lines: &Lines) -> Vec<(u32, u32)> {
         .iter()
         .map(|l| (l.bytes.start, l.bytes.end))
         .collect()
+}
+
+#[test]
+fn indexed_line_positions_match_sequential_units() {
+    // place a two-glyph unit across a checkpoint, then mix ligatures,
+    // shared and separate clusters, trailing spaces and reversed runs.
+    for text in [
+        format!(
+            "{}{}   ",
+            "x".repeat(127),
+            "ß ffi e\u{301}o\u{30a}".repeat(48)
+        ),
+        "abc\u{5d0}fi ".repeat(64),
+    ] {
+        let plain = shaped_at(&text, 13.7);
+        let indexed = shaped_at(&text, 13.7);
+        let lines = wrap(&plain, None);
+        let line = &lines.lines[0];
+        assert!(indexed.index_positions());
+        for offset in 0..=plain.len() {
+            let expected = lines.caret(&plain, offset, Affinity::Downstream);
+            assert_eq!(
+                lines.caret(&indexed, offset, Affinity::Downstream),
+                expected
+            );
+            assert_eq!(
+                line.selection(&indexed, offset..plain.len()),
+                line.selection(&plain, offset..plain.len())
+            );
+            for x in [
+                expected.x.next_down(),
+                expected.x,
+                expected.x.next_up(),
+                expected.x + 4.1,
+            ] {
+                assert_eq!(
+                    lines.index_at(&indexed, at(x)),
+                    lines.index_at(&plain, at(x))
+                );
+                assert_eq!(line.grapheme_at(&indexed, x), line.grapheme_at(&plain, x));
+            }
+        }
+    }
 }
 
 #[test]
@@ -227,6 +274,45 @@ fn an_overwide_unit_stays_on_one_line() {
     let lines = wrap(&s, Some(1.0));
     assert_eq!(bytes(&lines), vec![(0, 1), (1, 3), (3, 4)]);
     assert_eq!(lines.lines[1].glyphs, 1..3);
+}
+
+#[test]
+fn an_overwide_unit_preserves_breaks_on_both_sides() {
+    // the shaper gives this grapheme five 6 px glyphs. the first
+    // overflow takes the space, then the next must split after y.
+    let s = shaped("x y\u{1f469}\u{200d}\u{1f469}\u{200d}\u{1f467}ab cde");
+    let lines = wrap(&s, Some(24.0));
+    assert_eq!(bytes(&lines), [(0, 2), (2, 3), (3, 21), (21, 24), (24, 27)]);
+    assert_eq!(lines.lines[2].glyphs, 3..8);
+    assert_close(lines.lines[2].width, 30.0);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn wrapping_an_overwide_unit_costs_linear_work() {
+    fn instructions(glyphs: usize) -> u64 {
+        // the base already overflows, even before its zero-width marks.
+        let s = shaped(&format!("a{}", "\u{301}".repeat(glyphs - 1)));
+        let mut lines = wrap(&s, Some(1.0));
+        assert_eq!(s.glyphs().len(), glyphs);
+        assert_eq!(lines.lines.len(), 1);
+        let ((), sample) = ev_gauge::measure(|| {
+            for _ in 0..4096 / glyphs {
+                s.wrap(Some(1.0), &mut lines);
+            }
+        });
+        sample.instructions
+    }
+
+    // both samples wrap 4096 glyphs. walking back on every overflow
+    // costs about 16 times as much for the longer unit.
+    let short = instructions(256);
+    let long = instructions(4096);
+    if short == 0 || long == 0 {
+        eprintln!("per-thread instruction counts unavailable");
+        return;
+    }
+    assert!(long < short * 4, "{short} vs {long} instructions");
 }
 
 #[test]

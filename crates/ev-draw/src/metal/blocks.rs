@@ -6,6 +6,7 @@
 //! price is that the code, not the driver, must never write a range that an
 //! unfinished frame reads. Each user below states why it holds.
 
+use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -110,6 +111,39 @@ impl Mapped {
             std::slice::from_raw_parts_mut(self.ptr.as_ptr().add(offset).cast::<[u32; 2]>(), count)
         }
     }
+
+    /// the frame's two parallel arrays, with a possible alignment gap.
+    #[allow(clippy::cast_ptr_alignment)] // both addresses are checked before use
+    pub(super) fn transient_slices(
+        &mut self,
+        index: usize,
+        instances: usize,
+        count: usize,
+    ) -> (&mut [MaybeUninit<[u32; 2]>], &mut [MaybeUninit<Instance>]) {
+        let base = self.ptr.as_ptr();
+        let pairs = base.wrapping_add(index).cast::<MaybeUninit<[u32; 2]>>();
+        let data = base.wrapping_add(instances).cast::<MaybeUninit<Instance>>();
+        assert!(
+            isize::try_from(self.len).is_ok()
+                && index <= instances
+                && instances <= self.len
+                && count <= (instances - index) / size_of::<[u32; 2]>()
+                && count <= (self.len - instances) / size_of::<Instance>()
+                && pairs.addr().is_multiple_of(8) // Metal reads uint2
+                && data.is_aligned(),
+            "invalid transient buffer layout"
+        );
+        // SAFETY: both arrays are aligned, in bounds and disjoint. the
+        // counts above avoid overflow even for a malformed layout. the
+        // frame ring grants exclusive access until submission and &mut self
+        // excludes other Rust borrows. the storage may be uninitialized.
+        unsafe {
+            (
+                std::slice::from_raw_parts_mut(pairs, count),
+                std::slice::from_raw_parts_mut(data, count),
+            )
+        }
+    }
 }
 
 /// One arena block: a buffer of `capacity` instances.
@@ -153,6 +187,7 @@ impl Block for Arc<MetalBlock> {
 
 /// Where the arena gets GPU-visible blocks. Hand it to `Arena::new` and to
 /// `MetalRenderer::new`, which binds the buffers it creates.
+/// use a fresh provider for every arena. block ids are permanent.
 ///
 /// A large `block_capacity` is cheap: shared buffers map address space
 /// and commit pages when first written, so 1 << 22 instances (128 MiB)
@@ -160,7 +195,7 @@ impl Block for Arc<MetalBlock> {
 pub struct MetalBlocks {
     device: Shareable<Device>,
     // indexed by block id
-    buffers: Mutex<Vec<Option<Arc<MetalBlock>>>>,
+    buffers: Mutex<Vec<Arc<MetalBlock>>>,
     count: AtomicU32,
 }
 
@@ -194,19 +229,12 @@ impl MetalBlocks {
     pub(super) fn buffer(&self, id: u32) -> Option<Buffer> {
         self.buffers
             .lock()
-            .get(id as usize)?
-            .as_ref()
+            .get(id as usize)
             .map(|b| b.mapped.buffer.clone())
     }
 
     pub(super) fn glyphs(&self, range: Range, slots: &mut Vec<u32>) {
-        let Some(block) = self
-            .buffers
-            .lock()
-            .get(usize::from(range.block))
-            .cloned()
-            .flatten()
-        else {
+        let Some(block) = self.buffers.lock().get(usize::from(range.block)).cloned() else {
             return;
         };
         if range.start.saturating_add(range.len) > block.capacity {
@@ -234,24 +262,21 @@ impl MetalBlocks {
 }
 
 impl Blocks for MetalBlocks {
-    /// Panics when the system cannot allocate the buffer: the trait has no
-    /// way to report it, and an arena without memory cannot go on.
+    /// panics if the system cannot allocate the buffer or the id is
+    /// not the next one in the arena.
     fn new_block(&self, id: u16, capacity: u32) -> Box<dyn Block> {
         let bytes = capacity as usize * size_of::<Instance>();
         let mapped = Mapped::new(&self.device.0, bytes, "an arena block")
             .unwrap_or_else(|error| panic!("metal arena: {error}"));
         let mut buffers = self.buffers.lock();
-        let at = usize::from(id);
-        if buffers.len() <= at {
-            buffers.resize_with(at + 1, || None);
-        }
+        assert_eq!(buffers.len(), usize::from(id), "blocks open in order");
         let block = Arc::new(MetalBlock {
             id,
             mapped,
             capacity,
             access: RwLock::new(()),
         });
-        buffers[at] = Some(Arc::clone(&block));
+        buffers.push(Arc::clone(&block));
         self.count.store(
             u32::try_from(buffers.len()).unwrap_or(u32::MAX),
             Ordering::Release,
@@ -274,6 +299,42 @@ mod tests {
             return None;
         };
         Some(Arc::new(MetalBlocks::new(device)))
+    }
+
+    #[test]
+    fn invalid_transient_ranges_never_yield_slices() {
+        let Some(blocks) = blocks() else { return };
+        let mut mapped = Mapped::new(&blocks.device.0, 128, "test").unwrap();
+        for (index, instances, count) in [
+            (8, 0, 1),
+            (0, 8, 2),
+            (1, 16, 1),
+            (4, 16, 1),
+            (0, 17, 1),
+            (0, 104, 1),
+            (0, usize::MAX, 1),
+            (0, 16, usize::MAX),
+        ] {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                mapped.transient_slices(index, instances, count);
+            }));
+            assert!(result.is_err(), "accepted {index}, {instances}, {count}");
+        }
+    }
+
+    #[test]
+    fn a_second_arena_cannot_replace_a_metal_block() {
+        let Some(blocks) = blocks() else { return };
+        let first = Arena::new(blocks.clone(), 16);
+        let _lease = first.upload(&[Instance::default()]);
+        let original = blocks.buffer(0).unwrap();
+        let second = Arena::new(blocks.clone(), 16);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            second.upload(&[Instance::default()])
+        }));
+        assert!(result.is_err());
+        let current = blocks.buffer(0).unwrap();
+        assert_eq!(Retained::as_ptr(&original), Retained::as_ptr(&current));
     }
 
     #[test]

@@ -18,6 +18,9 @@
 //!   the anchored row.
 //! - **Revisions and resizes** keep drawing the previous chunk until the
 //!   new one arrives; a row is never blank when it had a chunk once.
+//! - use [`Surface::layout_in`] from a paint callback. the window requests
+//!   an immediate frame only when the UI can advance work. a matching
+//!   worker result wakes the window that last painted the surface.
 //! - **Warm surfaces**: [`Surface::warm`] prepares the rows around the
 //!   anchor of a surface that is not shown (a background tab) for a
 //!   given size, at a priority below every shown surface's, so showing it
@@ -45,8 +48,12 @@
 //! Limits: row ids are unique within a list; a row's depth is a `u8`;
 //! over-scroll is not modeled; text selection and keyboard navigation
 //! belong to the layers above and use [`Surface::hit`] and
-//! [`Surface::reveal`]. A `prepare` that panics takes its worker thread
-//! down.
+//! [`Surface::reveal`].
+//!
+//! if [`Prepare::prepare`] unwinds inline or on a worker, the previous
+//! chunk or placeholder stays visible. [`SurfaceStats::failed_prepares`]
+//! counts current failures. the surface skips this key until the revision,
+//! width or scale changes or the row leaves the scheduling window.
 
 mod adopt;
 mod anchor;
@@ -62,6 +69,7 @@ mod state;
 mod tree;
 
 use std::ops::Range;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use ev_draw::arena::Arena;
 use ev_draw::atlas::Atlas;
@@ -155,6 +163,18 @@ pub struct PrepareCx<'a> {
     pub width: f32,
 }
 
+impl PrepareCx<'_> {
+    fn run<P: Prepare>(&mut self, painter: &P, row: &P::Row) -> Option<Prepared> {
+        if let Ok(prepared) = catch_unwind(AssertUnwindSafe(|| painter.prepare(row, self))) {
+            Some(prepared)
+        } else {
+            // the next row must never inherit a partial chunk.
+            *self.builder = ChunkBuilder::new();
+            None
+        }
+    }
+}
+
 /// A prepared row.
 pub struct Prepared {
     pub height: f32,
@@ -193,9 +213,15 @@ pub enum Anchor {
 /// What a frame needs to know after [`Surface::layout`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct SurfaceLayout {
-    /// Rows in view are placeholders or wait for a prepare: ask for
-    /// another frame.
+    /// visible work needs a future frame, including when a worker owns it.
+    /// `false` means settled. a failed row can still show a placeholder.
+    /// use [`Surface::layout_in`] or [`Surface::request_progress`] to
+    /// schedule that frame without polling.
     pub needs_frame: bool,
+    /// when true, `needs_frame` is true but only a worker result or new
+    /// input can make progress. when false and `needs_frame` is true,
+    /// request a frame immediately. [`crate::SurfaceView`] handles both.
+    pub awaiting_worker: bool,
     /// The height of all visible rows; lossy past 2^24 px, use it for
     /// scroll bars only.
     pub content_height: f32,
@@ -229,10 +255,12 @@ pub struct SurfaceHit {
 /// Counters, as of the last `layout`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SurfaceStats {
-    /// Prepares that ran on the UI thread.
+    /// successful prepares on the UI thread.
     pub prepares_inline: u64,
     /// Results from the pool that were installed.
     pub prepares_pool: u64,
+    /// inline or pool prepares that unwound while their key was still current.
+    pub failed_prepares: u64,
     /// Results discarded because the row's revision or the width changed.
     pub stale_results: u64,
     /// Queued jobs dropped before they ran.

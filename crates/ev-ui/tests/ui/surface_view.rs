@@ -30,6 +30,8 @@ use ev_ui::surface::{
 };
 use ev_ui::{FrameRequest, Id, LINK, Sizing, Style, SurfaceView, Ui, ViewResponse};
 
+mod waits;
+
 const ROW: f32 = 40.0;
 const VIEW: Id = Id::new("feed");
 
@@ -511,30 +513,26 @@ fn the_cursor_is_the_pointing_hand_over_a_link_hit_and_only_there() {
 }
 
 #[test]
-fn the_view_asks_for_frames_while_rows_in_view_wait_for_a_prepare() {
-    // nothing runs the pool and the budget is zero: rows stay placeholders
-    let mut env = env(1000, |atlas, arena| {
+fn a_zero_budget_view_parks_until_the_inline_pool_delivers() {
+    let mut env = env(1, |atlas, arena| {
         Pool::inline(Arc::new(FixedShaper), atlas.clone(), arena.clone())
     });
     env.view
         .borrow_mut()
         .set_budget(Duration::ZERO, Duration::ZERO);
-    for _ in 0..5 {
-        assert!(
-            env.rig.frame(),
-            "a frame is requested while placeholders show"
-        );
+    assert!(env.rig.frame());
+    assert_eq!(env.view.borrow().layout().unwrap().placeholders, 1);
+    let frames = env.rig.frames();
+    for _ in 0..120 {
+        env.rig.script.advance(Duration::from_nanos(8_333_333));
+        env.rig.frame();
     }
-    assert!(
-        env.view
-            .borrow()
-            .layout()
-            .is_some_and(|l| l.placeholders > 0)
-    );
-    // once the pool delivers, the view stops asking
-    settle(&mut env);
+    assert_eq!(env.rig.frames() - frames, 0, "unchanged placeholder frames");
+    assert_eq!(env.pool.run_pending(1), 1);
+    assert!(env.rig.script.wake_pending());
+    assert!(env.rig.frame());
+    assert_eq!(env.view.borrow().layout().unwrap().placeholders, 0);
     assert!(!env.rig.wants_frame());
-    assert_eq!(env.view.borrow().layout().map(|l| l.placeholders), Some(0));
 }
 
 #[test]
@@ -646,10 +644,8 @@ fn inherited_clip_surface_slots_preserve_full_rows_and_reject_hidden_hits() {
     let (anchor, retained) = {
         let view = env.view.borrow();
         let surface = view.surface();
-        (
-            surface.anchor(),
-            surface.shown_rows().next().unwrap().chunk.unwrap().fore(),
-        )
+        let chunk = surface.shown_rows().next().unwrap().chunk.unwrap();
+        (surface.anchor(), chunk.back_ranges().collect::<Vec<_>>())
     };
     width.set(0.0);
     env.rig.send(Event::Visibility(true));
@@ -680,16 +676,8 @@ fn inherited_clip_surface_slots_preserve_full_rows_and_reject_hidden_hits() {
     assert!(slots(&env.rig).iter().all(|clip| clip[2] == 80.0));
     let view = env.view.borrow();
     assert_eq!(view.surface().anchor(), anchor);
-    assert_eq!(
-        view.surface()
-            .shown_rows()
-            .next()
-            .unwrap()
-            .chunk
-            .unwrap()
-            .fore(),
-        retained
-    );
+    let chunk = view.surface().shown_rows().next().unwrap().chunk.unwrap();
+    assert!(chunk.back_ranges().eq(retained));
 }
 
 #[test]

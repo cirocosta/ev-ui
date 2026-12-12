@@ -83,7 +83,11 @@ struct Snapshot {
 /// What became of a key or a scroll.
 pub(crate) enum Routed {
     /// The toolkit used it; `changed` says whether pixels may differ.
-    Consumed { changed: bool },
+    Consumed {
+        changed: bool,
+        /// only a built-in scroller with no offset or interaction change.
+        stationary: Option<Id>,
+    },
     /// Nobody here wanted it: offer it to the application.
     ToApp { target: Option<Id> },
 }
@@ -121,7 +125,7 @@ pub(crate) struct Interaction {
     /// draw above and below their text (selection, caret), and the
     /// rectangles those refer to.
     pub overlays: Vec<FieldOverlay>,
-    pub overlay_rects: Vec<Rect>,
+    pub overlay_rects: Vec<crate::text_field::FieldRects>,
     /// The focused text field takes Tab as text, not as a focus step.
     pub tabs_in: Option<Id>,
     /// The open modals, bottom first, with the focus each one suspended.
@@ -459,6 +463,7 @@ impl Interaction {
         }
         Routed::Consumed {
             changed: before != self.snapshot(),
+            stationary: None,
         }
     }
 
@@ -507,6 +512,7 @@ impl Interaction {
         input.pointer = Some(at);
         input.modifiers = s.modifiers;
         let before = self.snapshot();
+        let retargeted = self.under != under;
         self.retarget(under);
         let Some(i) = table.wheel_target(at) else {
             return Routed::ToApp { target: under };
@@ -520,6 +526,7 @@ impl Interaction {
             // a floating layer blocks the wheel for what lies below it
             return Routed::Consumed {
                 changed: before != self.snapshot(),
+                stationary: None,
             };
         }
         let axis = table.style(i).direction.axis();
@@ -533,14 +540,18 @@ impl Interaction {
         // a plain vertical wheel also drives a horizontal scroller
         let along = if along == 0.0 { dx + dy } else { along };
         let delta = if along.is_finite() { along * unit } else { 0.0 };
-        let content = table.scroll_of(i).map_or(0.0, |s| s.content);
-        let max = (content - table.size[i][axis]).max(0.0);
+        let scroll = table.scroll_of(i).expect("scroll container");
         let state = states.get::<ScrollState>(&[], table.id(i));
-        let next = (state.offset - delta).clamp(0.0, max);
-        let moved = (next - state.offset).abs() > 1e-3;
+        let next = scroll.clamp(state.offset - f64::from(delta));
+        let distance = (next - state.offset).abs();
         state.offset = next;
+        // tiny steps can cross a pixel even if no single step would wake a frame.
+        let changed = distance > 1e-3
+            || before != self.snapshot()
+            || (distance > 0.0 && !scroll.same_pixel(next, input.scale.0));
         Routed::Consumed {
-            changed: moved || before != self.snapshot(),
+            changed,
+            stationary: (distance == 0.0 && !changed && !retargeted).then(|| table.id(i)),
         }
     }
 

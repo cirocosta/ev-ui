@@ -215,6 +215,7 @@ fn eight_threads_upload_and_release_without_overlap() {
     drop(live);
     let frame = arena.begin_frame();
     arena.collect(Completed::new(frame));
+    arena.wait_for_reclaims();
     let stats = arena.stats();
     assert_eq!((stats.live, stats.pending), (0, 0));
     assert_eq!(stats.free, u64::from(stats.blocks) * 512);

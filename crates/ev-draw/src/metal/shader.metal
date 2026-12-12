@@ -1,5 +1,5 @@
-// ev-draw's one shader pair: every instance is a quad in a 4-vertex
-// triangle strip. Colors are sRGB values blended in gamma space (the usual
+// every instance is a quad in a 4-vertex triangle strip.
+// Colors are sRGB values blended in gamma space (the usual
 // UI convention); the target is BGRA8Unorm and nothing converts to linear.
 // Output is premultiplied alpha.
 //
@@ -62,6 +62,7 @@ constant uint MODE_ROUND = 1;  // signed distance: rounded corners and/or border
 constant uint MODE_MASK = 2;   // glyph coverage from an R8 page, tinted by fill
 constant uint MODE_COLOR = 3;  // premultiplied RGBA8 page, paint ignored
 constant uint MODE_SEGMENT = MODE_ROUND | (2u << 2);
+constant uint MODE_ROUND_FILL = MODE_ROUND | (4u << 2);
 constant uint MODE_IMAGE_GLYPH = 1u << 31;
 
 struct VertexOut {
@@ -69,7 +70,7 @@ struct VertexOut {
   float2 local;           // device pixels from the rectangle's center
   float4 fill [[flat]];   // premultiplied, opacity applied
   float4 border [[flat]]; // border paint, or the segment's device-space clip
-  float4 geometry [[flat]];  // half width, half height, radius, border width
+  float4 geometry [[flat]];  // half-size (inner for MODE_ROUND_FILL), radius, border width
   uint4 texels [[flat]];     // glyph x, y, w, h in its page
   uint mode [[flat]];        // mode, page layer, and image-glyph bit
 };
@@ -86,6 +87,81 @@ float4 paint(uint value, bool indexed, constant uint *palette) {
   return float4(c.rgb * c.a, c.a);
 }
 
+// opaque entry i writes depth i + 1. A blended draw tests GreaterEqual
+// at the number of retained entries preceding it. This excludes the
+// opaque fill itself and every earlier fragment under it. Above 2^24 the
+// renderer disables depth testing, but z must still stay in clip space.
+float paint_depth(uint preceding) {
+  return min(float(preceding) * (1.0 / 16777216.0), 1.0);
+}
+
+bool clip_quad(thread float2 &low, thread float2 &high, Slot slot, float scale) {
+  // a clip with zero width or height means no clip, see frame::Slot
+  if (slot.clip[2] > 0.0 && slot.clip[3] > 0.0) {
+    float2 clip_low = float2(slot.clip[0], slot.clip[1]) * scale;
+    float2 clip_high = clip_low + float2(slot.clip[2], slot.clip[3]) * scale;
+    low = max(low, clip_low);
+    high = min(high, clip_high);
+  }
+  return all(high > low);
+}
+
+struct OpaqueOut {
+  float4 position [[position]];
+  float4 fill [[flat]];
+};
+
+vertex OpaqueOut opaque_vertex(uint vertex_id [[vertex_id]],
+                               uint entry_id [[instance_id]],
+                               constant Instance *instances [[buffer(0)]],
+                               constant uint2 *index [[buffer(1)]],
+                               constant Slot *slots [[buffer(2)]],
+                               constant uint *palette [[buffer(3)]],
+                               constant Uniforms &u [[buffer(4)]]) {
+  OpaqueOut out;
+  out.position = float4(2.0, 2.0, 0.0, 1.0);
+  uint2 pair = index[entry_id];
+  Instance in = instances[pair.x];
+  // allow ordinary rounded cards in an already active depth pass.
+  if (in.glyph != 0 || (in.shape & (SOFT | SEGMENT | SQUARE_TOP | SQUARE_BOTTOM | 0xFF0000u)) != 0) {
+    return out;
+  }
+  Slot slot = slots[pair.y];
+  out.fill = paint(in.fill, (in.shape & FILL_INDEXED) != 0, palette) * slot.opacity;
+  float4 rect = float4(in.rect) * u.scale;
+  // keep half-pixel precision across the unclipped extent. At 2^23
+  // float spacing reaches one pixel. Even a tiny clip can then expose
+  // different edge coverage in the blended shader's local coordinates.
+  if (out.fill.a != 1.0 || any(rect.zw >= 8388608.0) || any(rect != floor(rect))) {
+    return out;
+  }
+  // no antialiasing outset here. Every covered pixel writes depth.
+  float2 low = rect.xy + floor(float2(slot.offset) * u.scale + 0.5);
+  float2 high = low + rect.zw;
+  if ((in.shape & 0xFFFFu) != 0) {
+    float radius = float(in.shape & 0xFFFFu) * (1.0 / 16.0) * u.scale;
+    if (!all(rect.zw > 4.0 * radius) || rect.z * rect.w < 6400.0) {
+      return out;
+    }
+    // leave the original blended geometry in charge of the full rim.
+    float inset = ceil(max(radius, 1.0)) + 1.0;
+    low += inset;
+    high -= inset;
+  }
+  if (!clip_quad(low, high, slot, u.scale)) {
+    return out;
+  }
+  float2 corner = float2(vertex_id & 1u, vertex_id >> 1);
+  float2 at = mix(low, high, corner);
+  out.position = float4(at.x / u.viewport.x * 2.0 - 1.0,
+                        1.0 - at.y / u.viewport.y * 2.0, paint_depth(entry_id + 1), 1.0);
+  return out;
+}
+
+fragment float4 opaque_fragment(OpaqueOut in [[stage_in]]) {
+  return in.fill;
+}
+
 vertex VertexOut quad_vertex(uint vertex_id [[vertex_id]],
                              uint entry_id [[instance_id]],
                              constant Instance *instances [[buffer(0)]],
@@ -99,7 +175,11 @@ vertex VertexOut quad_vertex(uint vertex_id [[vertex_id]],
   out.position = float4(2.0, 2.0, 0.0, 1.0);
 
   uint2 pair = index[entry_id];
-  Instance in = instances[pair.x];
+  // transient pairs carry the preceding entry count instead of an
+  // instance index. Their instance buffer is already in draw order.
+  bool transient = (pair.x & 0x80000000u) != 0;
+  float depth = paint_depth(transient ? (pair.x & 0x7FFFFFFFu) : entry_id);
+  Instance in = instances[transient ? entry_id : pair.x];
   Slot slot = slots[pair.y];
 
   float2 size = float2(in.rect.z, in.rect.w) * u.scale;
@@ -121,7 +201,7 @@ vertex VertexOut quad_vertex(uint vertex_id [[vertex_id]],
     out.local = (corner * 2.0 - 1.0) * (half_size + 1.0);
     float2 at = low + shift + size * 0.5 + axis * out.local.x + normal * out.local.y;
     out.position = float4(at.x / u.viewport.x * 2.0 - 1.0,
-                          1.0 - at.y / u.viewport.y * 2.0, 0.0, 1.0);
+                          1.0 - at.y / u.viewport.y * 2.0, depth, 1.0);
     out.fill = paint(in.fill, (in.shape & FILL_INDEXED) != 0, palette) * slot.opacity;
     out.border = float4(slot.clip) * u.scale;
     out.geometry = float4(half_size, radius, 0.0);
@@ -162,21 +242,14 @@ vertex VertexOut quad_vertex(uint vertex_id [[vertex_id]],
   float reach = soft ? blur + 1.0 : 1.0;
   float2 quad_low = is_glyph ? low : low - reach;
   float2 quad_high = is_glyph ? high : high + reach;
-  // a clip with zero width or height means no clip, see frame::Slot
-  if (slot.clip[2] > 0.0 && slot.clip[3] > 0.0) {
-    float2 clip_low = float2(slot.clip[0], slot.clip[1]) * u.scale;
-    float2 clip_high = clip_low + float2(slot.clip[2], slot.clip[3]) * u.scale;
-    quad_low = max(quad_low, clip_low);
-    quad_high = min(quad_high, clip_high);
-    if (!(quad_high.x > quad_low.x && quad_high.y > quad_low.y)) {
-      return out;
-    }
+  if (!clip_quad(quad_low, quad_high, slot, u.scale)) {
+    return out;
   }
 
   float2 corner = float2(vertex_id & 1u, vertex_id >> 1);
   float2 at = mix(quad_low, quad_high, corner);
   out.position = float4(at.x / u.viewport.x * 2.0 - 1.0,
-                        1.0 - at.y / u.viewport.y * 2.0, 0.0, 1.0);
+                        1.0 - at.y / u.viewport.y * 2.0, depth, 1.0);
   float2 half_size = size * 0.5;
   out.local = at - (low + half_size);
 
@@ -214,8 +287,15 @@ vertex VertexOut quad_vertex(uint vertex_id [[vertex_id]],
     out.geometry.w = blur;
     out.mode = MODE_ROUND | (1u << 2);
   } else if (radius > 0.0 || border_width > 0.0) {
-    out.border = paint(in.border, (in.shape & BORDER_INDEXED) != 0, palette) * slot.opacity;
     out.mode = MODE_ROUND | (in.shape & (SQUARE_TOP | SQUARE_BOTTOM));
+    // use the scaled, clamped radius. below half a pixel the inner
+    // rectangle still contains partially covered pixels.
+    if (out.mode == MODE_ROUND && border_width == 0.0 && radius >= 0.5) {
+      out.mode = MODE_ROUND_FILL;
+      out.geometry.xy = half_size - radius;
+    } else {
+      out.border = paint(in.border, (in.shape & BORDER_INDEXED) != 0, palette) * slot.opacity;
+    }
   } else {
     out.mode = MODE_PLAIN;
   }
@@ -238,6 +318,15 @@ fragment float4 quad_fragment(VertexOut in [[stage_in]],
     return in.fill * (reach.x * reach.y);
   }
   if (mode == MODE_ROUND) {
+    if (in.mode == MODE_ROUND_FILL) {
+      // the min term in round_distance is nonzero only inside the
+      // inner rectangle, where coverage already saturates to one.
+      float2 q = abs(in.local) - in.geometry.xy;
+      float d = length(max(q, 0.0)) - in.geometry.z;
+      // folding this test into saturate changes edge bytes at half opacity on M6.
+      if (d <= -0.5) return in.fill;
+      return in.fill * saturate(0.5 - d);
+    }
     float2 half_size = in.geometry.xy;
     uint square_end = in.local.y < 0.0 ? SQUARE_TOP : SQUARE_BOTTOM;
     float radius = (in.mode & square_end) != 0 ? 0.0 : in.geometry.z;
@@ -317,6 +406,7 @@ struct ImageOut {
 };
 
 vertex ImageOut image_vertex(uint vertex_id [[vertex_id]],
+                             uint preceding [[instance_id]],
                              constant ImageParams &p [[buffer(6)]]) {
   ImageOut out;
   out.position = float4(2.0, 2.0, 0.0, 1.0);  // off screen: draws nothing
@@ -335,7 +425,8 @@ vertex ImageOut image_vertex(uint vertex_id [[vertex_id]],
   }
   float2 corner = float2(vertex_id & 1u, vertex_id >> 1);
   float2 at = mix(quad_low, quad_high, corner);
-  out.position = float4(at.x / p.shape.z * 2.0 - 1.0, 1.0 - at.y / p.shape.w * 2.0, 0.0, 1.0);
+  out.position = float4(at.x / p.shape.z * 2.0 - 1.0, 1.0 - at.y / p.shape.w * 2.0,
+                        paint_depth(preceding), 1.0);
   out.uv = mix(p.uv.xy, p.uv.zw, (at - low) / size);
   float2 half_size = size * 0.5;
   out.local = at - (low + half_size);

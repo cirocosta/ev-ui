@@ -75,6 +75,17 @@ fn a_full_atlas_starts_an_epoch_and_stale_slots_are_empty() {
 }
 
 #[test]
+fn the_glyph_that_starts_an_epoch_stays_cached() {
+    let atlas = Atlas::with_page_limit(16, 1);
+    atlas.glyph(key(1), &mut big(1));
+    let slot = atlas.glyph(key(2), &mut big(2));
+    assert_eq!(atlas.epoch(), 1);
+    let again = atlas.glyph(key(2), &mut |_| panic!("a new copy would evict the first"));
+    assert_eq!(again, slot);
+    assert_eq!(atlas.entry(slot).w, 10);
+}
+
+#[test]
 fn updates_tell_a_renderer_to_reset_once_and_start_at_the_new_base() {
     let atlas = Atlas::with_page_limit(16, 1);
     let mut up = AtlasUpdates::default();
@@ -186,7 +197,7 @@ fn built(
 
 #[test]
 fn chunks_record_the_epoch_they_started_in() {
-    let arena = Arena::new(Arc::new(HeapBlocks::new()), 1 << 10);
+    let arena = Arena::new(Arc::new(HeapBlocks::new()), 8);
     // 64 px pages hold 36 glyphs of 6 by 10; one page per kind
     let atlas = Atlas::with_page_limit(64, 1);
     let mut builder = ChunkBuilder::new();
@@ -204,6 +215,7 @@ fn chunks_record_the_epoch_they_started_in() {
     assert_eq!(plain.atlas_epoch(), None);
 
     let a = built(&arena, &atlas, &mut builder, &letters(0x21, 30));
+    assert_eq!(a.fore_ranges().len(), 4);
     assert_eq!(a.atlas_epoch(), Some(0));
     assert!(!a.is_stale(&atlas));
     // 30 new glyphs do not fit beside A's: this chunk straddles the epoch
@@ -260,9 +272,9 @@ fn threads_building_chunks_never_lose_a_fresh_chunks_glyphs() {
                     if chunk.is_stale(&atlas) {
                         continue;
                     }
-                    let resolved = heap
-                        .read(chunk.fore())
-                        .iter()
+                    let resolved = chunk
+                        .fore_ranges()
+                        .flat_map(|r| heap.read(r))
                         .all(|i| i.glyph_slot().is_some_and(|s| atlas.entry(s).w > 0));
                     // no epoch started meanwhile: every glyph must resolve
                     if !chunk.is_stale(&atlas) {

@@ -173,6 +173,28 @@ impl MetalPresenter {
 }
 
 impl Presenter for MetalPresenter {
+    fn retains_output(&self) -> bool {
+        true
+    }
+
+    fn reuse_frame(&mut self, frame: &mut Frame, window: &mut dyn Window) -> bool {
+        if self.offscreen.is_none()
+            && metal_layer(window).map(|layer| std::ptr::from_ref(&*layer).addr()) != self.layer
+        {
+            return false;
+        }
+        self.renderer.reuse_frame(frame)
+    }
+
+    fn images_need_retry(&self) -> bool {
+        // image resolution precedes drawable acquisition. a missed
+        // drawable can leave a visible scene parked with a deferred key.
+        matches!(
+            self.disposition,
+            Presentation::Submitted | Presentation::Unavailable
+        ) && self.renderer.images_need_retry()
+    }
+
     fn disposition(&self, _stats: &RenderStats) -> Presentation {
         self.disposition
     }
@@ -222,6 +244,10 @@ impl Presenter for MetalPresenter {
         Some(Time::from_nanos(
             u64::try_from(at.as_nanos()).unwrap_or(u64::MAX),
         ))
+    }
+
+    fn was_dropped(&self, serial: u64) -> bool {
+        self.renderer.was_dropped(serial)
     }
 
     fn gpu_time(&self) -> Option<Duration> {
@@ -277,8 +303,11 @@ pub struct WindowConfig {
     /// TrueType or OpenType files registered in order before app creation.
     /// Registration failures fall back to system fonts.
     pub fonts: Vec<&'static [u8]>,
-    /// Instances per arena block. A retained chunk must fit in one block.
+    /// Instances per arena block. Large retained chunks span blocks.
     /// Each instance takes 32 bytes. More blocks are allocated on demand.
+    /// the default block holds 4,194,304 instances. preparation workers
+    /// [help reclaim](Arena::with_worker_uploads) up to 65,536 proven ranges
+    /// per upload. a longer backlog can still require another block.
     pub arena_block_instances: NonZeroU32,
     /// Background workers for preparing surface rows in this window.
     pub prepare_threads: NonZeroUsize,
@@ -367,6 +396,11 @@ impl WindowConfig {
     /// the application on an unhandled close. Call [`Driver::cancel_frame_timer`]
     /// before parking the driver or closing the window.
     /// Each factory runs once, after font registration and scale discovery.
+    ///
+    /// # Errors
+    /// Returns a startup error before opening the window or invoking either
+    /// factory if Metal or the [`Pool`] cannot start. Workers still finishing
+    /// jobs for closed windows count toward the process limit.
     pub fn open<A: App>(
         self,
         host: &mut dyn Host,
@@ -388,14 +422,16 @@ impl WindowConfig {
         register_fonts(&*shaper, &fonts);
         let cache = Arc::new(ShapeCache::new(DEFAULT_CACHE_BYTES));
         let waker = host.waker();
-        let wake = waker.clone();
-        let pool = Arc::new(Pool::new(
-            prepare_threads.get(),
-            Arc::clone(&shaper),
-            atlas.clone(),
-            arena.clone(),
-            Arc::new(move || wake.wake()),
-        ));
+        let pool = Arc::new(
+            Pool::try_for_window(
+                prepare_threads.get(),
+                Arc::clone(&shaper),
+                atlas.clone(),
+                arena.clone(),
+                waker.clone(),
+            )
+            .map_err(|e| format!("unable to start surface preparation workers ({e})"))?,
+        );
         let mut renderer = MetalRenderer::new(device.clone(), arena.clone(), blocks, atlas.clone())
             .map_err(|e| e.to_string())?;
         // images: the renderer draws and makes textures for the process's
@@ -505,6 +541,9 @@ pub fn run_with_fonts<A: App + 'static>(
     }
     std::process::exit(0)
 }
+
+#[cfg(test)]
+mod elision;
 
 #[cfg(test)]
 mod tests {

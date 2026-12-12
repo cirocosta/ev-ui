@@ -1,6 +1,8 @@
 //! Retained painting: units, chunks, hashes, transients.
 //!
-//! A **unit** is a subtree painted into one retained `ev_draw::Chunk`: the
+//! a **unit** shares one origin and clip. long paragraphs and tall clipped
+//! fields retain chunks by visible line block (see `field`). for other units
+//! the subtree paints into one retained `ev_draw::Chunk`. units are the
 //! root, every `floating` layer, every `Style::layer` container, and every
 //! clipping container (including scroll containers). After layout each
 //! unit gets a 64-bit hash of everything that determines its instances;
@@ -38,6 +40,10 @@
 //! `Frame::draw` calls, and a child unit's background lies under its
 //! parent unit's text.
 
+mod field;
+#[cfg(test)]
+mod field_test;
+
 use ev_draw::arena::Arena;
 use ev_draw::atlas::Atlas;
 use ev_draw::chunk::{Chunk, ChunkBuilder};
@@ -55,6 +61,10 @@ use crate::style::Role;
 use crate::text_cache::TextCache;
 use crate::text_field::CARET;
 use crate::theme::{FocusRing, Theme};
+
+#[cfg(test)]
+#[path = "layout_reuse_tests.rs"]
+mod layout_reuse;
 
 /// The slot of a unit that was not drawn.
 const SKIPPED: SlotId = SlotId(u32::MAX);
@@ -96,6 +106,7 @@ pub(crate) struct PaintEnv<'a> {
 /// The retained chunks, by unit id.
 pub(crate) struct Painter {
     chunks: FxHashMap<Id, ChunkEntry>,
+    paragraphs: FxHashMap<Id, field::Paragraph>,
     builder: ChunkBuilder,
     hashes: Vec<u64>,
     spare: Vec<u64>,
@@ -153,17 +164,104 @@ fn visit(table: &Table, u: usize, mut f: impl FnMut(usize, bool)) {
         let unit = table.decl[i].unit as usize;
         if unit == u {
             // a clipping root's own decoration is its parent's
-            if !(i == root && units[u].kind == UnitKind::Clip) {
+            if !(i == root && units[u].kind.clips()) {
                 f(i, false);
             }
             i += 1;
         } else {
-            if units[unit].kind == UnitKind::Clip {
+            if units[unit].kind.clips() {
                 f(i, true);
             }
             i = table.end(i);
         }
     }
+}
+
+/// even a whole-pixel move can change local edges when a half pixel
+/// crosses zero or a float clamps. compare exactly what the unit hashes,
+/// including a clipped child's decoration in the parent unit.
+fn same_geometry(table: &Table, prev: &Table, u: usize, source: usize) -> bool {
+    // at fractional scales, subtracting two snapped edges can introduce
+    // noise below the precision of the paint hash
+    let equal = |a: [f32; 2], b: [f32; 2]| {
+        a.map(f32::to_bits) == b.map(f32::to_bits) || pack(a[0], a[1]) == pack(b[0], b[1])
+    };
+    let unit = &table.units[u];
+    let old = &prev.units[source];
+    // a unit with no nested units paints a contiguous range. compare its
+    // snapped local edges directly before visiting individual decorations.
+    let root = unit.root as usize;
+    let end = table.end(root);
+    if table
+        .units
+        .get(u + 1)
+        .is_none_or(|next| next.root as usize >= end)
+    {
+        let skip = usize::from(unit.kind == UnitKind::Clip);
+        let current = root + skip..end;
+        let start = old.root as usize + skip;
+        let previous = start..start + current.len();
+        #[allow(
+            clippy::float_cmp,
+            clippy::needless_bitwise_bool,
+            reason = "only exact matches can skip the hash checks. independent comparisons vectorize"
+        )]
+        let matches = |a: &[[f32; 2]], b: &[[f32; 2]], p: Point, q: Point| {
+            a[current.clone()]
+                .iter()
+                .zip(&b[previous.clone()])
+                .fold(true, |same, (x, y)| {
+                    same & (x[0] - p.x == y[0] - q.x) & (x[1] - p.y == y[1] - q.y)
+                })
+        };
+        if matches(&table.size, &prev.size, Point::default(), Point::default())
+            && matches(&table.pos, &prev.pos, unit.origin, old.origin)
+        {
+            return true;
+        }
+    }
+    let mut same = true;
+    visit(table, u, |i, only_decoration| {
+        // a copied unit may have moved to a different node and unit index
+        let j = old.root as usize + (i - unit.root as usize);
+        let local = [
+            table.pos[i][0] - unit.origin.x,
+            table.pos[i][1] - unit.origin.y,
+        ];
+        let before = [prev.pos[j][0] - old.origin.x, prev.pos[j][1] - old.origin.y];
+        if (!equal(local, before) || !equal(table.size[i], prev.size[j]))
+            && (decorated(table, i) || (!only_decoration && table.has(i, flag::TEXT)))
+        {
+            same = false;
+        }
+    });
+    same
+}
+
+pub(crate) fn keep_cached_hashes(table: &mut Table, prev: &Table) {
+    let copied = table.cached.records.iter().filter(|r| r.copied);
+    for (span, range) in table.spans.iter().zip(copied) {
+        for u in range.start.unit as usize..range.end.unit as usize {
+            let source = table.units[u].reuse;
+            if !span.same || !same_geometry(table, prev, u, source as usize) {
+                table.units[u].reuse = NONE;
+            }
+        }
+    }
+}
+
+pub(crate) fn keep_scroll_hashes(table: &mut Table, prev: &Table) -> bool {
+    let mut all = true;
+    for u in 0..table.units.len() {
+        let same = same_geometry(table, prev, u, u);
+        table.units[u].reuse = if same {
+            u32::try_from(u).unwrap_or(NONE)
+        } else {
+            NONE
+        };
+        all &= same;
+    }
+    all
 }
 
 #[allow(clippy::many_single_char_names)] // the hash chain reads best with short names
@@ -207,6 +305,7 @@ impl Painter {
     pub fn new() -> Self {
         Self {
             chunks: FxHashMap::default(),
+            paragraphs: FxHashMap::default(),
             builder: ChunkBuilder::new(),
             hashes: Vec::new(),
             spare: Vec::new(),
@@ -238,7 +337,21 @@ impl Painter {
 
     /// Rebuilds the chunk of every unit whose hash changed or is new.
     pub fn build(&mut self, env: &PaintEnv) {
+        let epoch = env.atlas.epoch();
+        self.build_units(env);
+        if env.atlas.epoch() != epoch {
+            // a later chunk can evict glyphs in an earlier one. repair
+            // stale chunks once, even if the whole frame cannot fit.
+            self.build_units(env);
+        }
+    }
+
+    fn build_units(&mut self, env: &PaintEnv) {
         for (u, unit) in env.table.units.iter().enumerate() {
+            if field::uses_blocks(env.table, unit) {
+                self.build_field(env, unit);
+                continue;
+            }
             let hash = self.hashes[u];
             if let Some(entry) = self.chunks.get_mut(&unit.id) {
                 entry.seen = self.epoch;
@@ -314,6 +427,7 @@ impl Painter {
     pub fn sweep(&mut self) {
         let epoch = self.epoch;
         self.chunks.retain(|_, e| e.seen == epoch);
+        self.paragraphs.retain(|_, p| p.seen == epoch);
     }
 
     /// Says which float each unit belongs to: the innermost one whose
@@ -352,7 +466,9 @@ impl Painter {
             }
             let slot = frame.slot(Slot::new(unit.origin, unit.clip, 1.0));
             self.slots[u] = slot;
-            if let Some(entry) = self.chunks.get(&unit.id) {
+            if field::uses_blocks(env.table, unit) {
+                self.draw_field(env.table, unit, frame, slot);
+            } else if let Some(entry) = self.chunks.get(&unit.id) {
                 frame.draw(&entry.chunk, slot);
             }
         }
@@ -446,15 +562,48 @@ impl Painter {
                 continue;
             }
             let slot = self.slots[unit];
-            for r in &inter.overlay_rects[o.rects.start as usize..o.rects.end as usize] {
-                frame.mid(Instance::quad(*r, o.selection).radius(o.radius), slot);
-                self.emitted += 1;
+            let u = &table.units[unit];
+            // the renderer scales the local quad and snaps its slot
+            // separately. after a deep scroll the logical sum can lose
+            // a visible pixel. keep either intersection for clipping.
+            let scale = env.scale;
+            let device = |r: Rect| Rect::new(r.x * scale, r.y * scale, r.w * scale, r.h * scale);
+            let snap = |v: f32| (v * scale + 0.5).floor();
+            let shift = Point::new(snap(u.origin.x), snap(u.origin.y));
+            // a fractional edge can share a pixel with an antialiased
+            // rectangle just outside the clip.
+            let d = device(u.clip);
+            let clip = Rect::new(
+                d.x.floor(),
+                d.y.floor(),
+                d.max().x.ceil() - d.x.floor(),
+                d.max().y.ceil() - d.y.floor(),
+            );
+            let top = (u.clip.y - u.origin.y).min((clip.y - shift.y) / scale);
+            let bottom = (u.clip.max().y - u.origin.y).max((clip.max().y - shift.y) / scale);
+            for rects in &inter.overlay_rects[o.rects.start as usize..o.rects.end as usize] {
+                rects.visit(top..bottom, |mut r| {
+                    if o.marks {
+                        r = Rect::new(r.x - o.bleed, r.y + 1.0, r.w + 2.0 * o.bleed, r.h - 2.0);
+                    }
+                    if !r
+                        .translate(u.origin.x, u.origin.y)
+                        .intersect(u.clip)
+                        .is_empty()
+                        || !device(r)
+                            .translate(shift.x, shift.y)
+                            .intersect(clip)
+                            .is_empty()
+                    {
+                        frame.mid(Instance::quad(r, o.selection).radius(o.radius), slot);
+                        self.emitted += 1;
+                    }
+                });
             }
             if let Some(c) = o.caret {
                 // at a line's start the caret stands before its insertion
                 // point, in the field's padding: its slot is the viewport's
                 // with the clip widened to take it
-                let u = &table.units[unit];
                 let caret = snap_caret(c, u.origin, env.scale);
                 let clip = u.clip;
                 let left = (u.origin.x + caret.x).min(clip.x);
@@ -510,6 +659,7 @@ pub(crate) fn snap_caret(c: Rect, origin: Point, scale: f32) -> Rect {
 /// What the application's `paint` can use: this frame's rectangles and
 /// the frame to draw into.
 pub struct PaintCx<'f> {
+    pub(crate) frame_wake: &'f crate::frame_wake::FrameWake,
     pub(crate) table: &'f Table,
     pub(crate) frame: &'f mut Frame,
     pub(crate) scale: Scale,

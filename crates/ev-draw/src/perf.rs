@@ -39,10 +39,36 @@ pub const CASES: &[Case] = &[
     Case::new("draw.image.sweep.1k", 5, sweep_1k).zero_alloc(),
     Case::new("draw.image.sweep.10k", 5, sweep_10k).zero_alloc(),
     Case::new("draw.image.sweep.100k", 5, sweep_100k).zero_alloc(),
+    Case::new("draw.image.expire.1k", 10, expire::<1_000>).zero_alloc(),
+    Case::new("draw.image.expire.10k", 10, expire::<10_000>).zero_alloc(),
+    Case::new("draw.image.expire.50k", 10, expire::<50_000>).zero_alloc(),
     #[cfg(target_os = "macos")]
     Case::new("draw.metal.steady", 150, crate::perf_metal::steady).zero_alloc(),
     #[cfg(target_os = "macos")]
+    Case::new(
+        "draw.metal.stacked",
+        150,
+        crate::perf_metal::stacked::<255, false>,
+    )
+    .zero_alloc(),
+    #[cfg(target_os = "macos")]
+    Case::new(
+        "draw.metal.rounded",
+        150,
+        crate::perf_metal::stacked::<255, true>,
+    )
+    .zero_alloc(),
+    #[cfg(target_os = "macos")]
+    Case::new(
+        "draw.metal.translucent",
+        150,
+        crate::perf_metal::stacked::<128, false>,
+    )
+    .zero_alloc(),
+    #[cfg(target_os = "macos")]
     Case::new("draw.metal.layers", 150, crate::perf_metal::layers).zero_alloc(),
+    #[cfg(target_os = "macos")]
+    Case::new("draw.metal.transients", 150, crate::perf_metal::transients).zero_alloc(),
     #[cfg(target_os = "macos")]
     Case::new("draw.metal.scroll", 250, crate::perf_metal::scroll).zero_alloc(),
     #[cfg(target_os = "macos")]
@@ -78,6 +104,8 @@ pub const CASES: &[Case] = &[
     Case::new("draw.image.steady", 150, crate::perf_metal::images).zero_alloc(),
     #[cfg(target_os = "macos")]
     Case::new("draw.metal.upload", 300, crate::perf_metal::upload),
+    #[cfg(target_os = "macos")]
+    Case::new("draw.metal.cards", 150, crate::perf_metal::cards).zero_alloc(),
     #[cfg(target_os = "macos")]
     Case::new("draw.coretext.shape", 1500, coretext::shape).zero_alloc(),
     #[cfg(target_os = "macos")]
@@ -479,6 +507,7 @@ fn arena_churn(run: &mut Run) {
     drop(doomed);
     let serial = arena.begin_frame();
     arena.collect(Completed::new(serial));
+    arena.wait_for_reclaims();
     let holes = arena.stats().free_ranges;
     let mut step = 0;
     let mut churn = || {
@@ -665,9 +694,8 @@ mod coretext {
 
 /// `advance_frame` over budget: a visible set that alone exceeds both
 /// budgets (so nothing is reclaimable), and `offscreen` registered keys
-/// that hold no bytes. The sample is one `advance_frame`, the call that
-/// holds the table's write lock while it sweeps; the visible images are
-/// touched between samples, as a renderer's resolves would.
+/// that hold no bytes. sample only `advance_frame` and touch the visible
+/// images between samples, as a renderer's resolves would.
 fn sweep(run: &mut Run, offscreen: u64) {
     use crate::image::{Budgets, ImageKey, ImageStore, LoadCtx, Pixels};
     const VISIBLE: u64 = 32;
@@ -695,7 +723,7 @@ fn sweep(run: &mut Run, offscreen: u64) {
             std::hint::black_box(store.resolve(*key));
         }
     };
-    // warm the sweep's buffers outside the samples
+    // warm the worker wake path outside the samples
     for _ in 0..3 {
         store.advance_frame();
         touch(&store);
@@ -727,4 +755,48 @@ fn sweep_10k(run: &mut Run) {
 
 fn sweep_100k(run: &mut Run) {
     sweep(run, 100_000);
+}
+
+/// time just the frame where N protected images become eligible. each budget
+/// is one pixel short. the same key must lose both parts before the next run.
+fn expire<const N: usize>(run: &mut Run) {
+    use std::time::Duration;
+
+    use crate::image::{Budgets, ImageKey, ImageStore, Pixels};
+
+    const WAIT: Duration = Duration::from_secs(30);
+    let store = ImageStore::with_threads(Budgets::default(), 1);
+    store.advance_frame();
+    for n in 1..=N {
+        store.request(ImageKey(n as u64), |_| {
+            Pixels::from_premultiplied(1, 1, vec![9; 4])
+        });
+        if n.is_multiple_of(32) {
+            assert!(store.wait_idle(WAIT));
+        }
+    }
+    let bytes = (N - 1) * 4;
+    for round in 1..=20 {
+        assert!(store.wait_idle(WAIT));
+        for n in 1..=N {
+            assert!(store.resolve(ImageKey(n as u64)).is_some());
+        }
+        store.set_budgets(Budgets {
+            textures: bytes,
+            decoded: bytes,
+        });
+        store.advance_frame();
+        assert_eq!(store.stats().ready, N);
+        run.sample(|| store.advance_frame());
+        assert!(store.wait_idle(WAIT));
+        let stats = store.stats();
+        assert_eq!((stats.ready, stats.evictions), (N - 1, round * 2));
+        assert_eq!((stats.texture_bytes, stats.decoded_bytes), (bytes, bytes));
+        assert!(store.resolve(ImageKey(1)).is_none());
+        if round < 20 {
+            store.set_budgets(Budgets::default());
+            store.demand(ImageKey(1));
+        }
+    }
+    run.note("candidates", N as f64);
 }
