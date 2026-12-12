@@ -26,7 +26,7 @@ use crate::atlas::{Atlas, GlyphKey};
 use crate::geom::{Point, Rect, Scale, Size};
 use crate::image::{ImageDraw, ImageKey, ImageRegistration};
 use crate::instance::Instance;
-use crate::text::{Lines, Shaped, Shaper};
+use crate::text::{Line, Lines, Shaped, Shaper};
 
 /// A region that answers pointer input with an id.
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -387,7 +387,6 @@ impl ChunkBuilder {
     /// (`left`, `top`, `w`, `h` in device pixels) converted back to logical
     /// pixels. Glyphs with empty bitmaps (spaces) emit nothing. Atlas hits
     /// cost one shard read lock each and no allocation.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // pixel values, clamped
     pub fn text(
         &mut self,
         origin: Point,
@@ -397,11 +396,39 @@ impl ChunkBuilder {
         atlas: &Atlas,
         scale: Scale,
     ) {
+        self.text_lines(origin, shaped, &lines.lines, backend, atlas, scale);
+        self.texts.push(PlacedText {
+            origin: Point::new(origin.x, origin.y + self.dy),
+            shaped: Arc::clone(shaped),
+            lines: Arc::clone(lines),
+            selection_start: None,
+            selection_group: 0,
+            selection_bounds: None,
+        });
+    }
+
+    /// paints a slice of the lines of `shaped` with the glyphs and decorations
+    /// of [`Self::text`]. pass the origin of the full text. each line keeps
+    /// its original position and its glyph range must index `shaped`.
+    ///
+    /// the caller owns hit testing and selection. this adds no [`PlacedText`]
+    /// to the chunk, so [`Self::select_last_text`] still refers to the last
+    /// placement made by [`Self::text`].
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // pixel values, clamped
+    pub fn text_lines(
+        &mut self,
+        origin: Point,
+        shaped: &Shaped,
+        lines: &[Line],
+        backend: &dyn Shaper,
+        atlas: &Atlas,
+        scale: Scale,
+    ) {
         self.use_atlas(atlas);
         let origin = Point::new(origin.x, origin.y + self.dy);
         let s = scale.0;
         let inverse = 1.0 / s;
-        for line in &lines.lines {
+        for line in lines {
             let range = line.glyphs.start as usize..line.glyphs.end as usize;
             let mut x = origin.x + line.left;
             let place = LinePlace {
@@ -454,14 +481,6 @@ impl ChunkBuilder {
             }
             self.decorate(shaped, backend, run, (run_start, x), &place);
         }
-        self.texts.push(PlacedText {
-            origin,
-            shaped: Arc::clone(shaped),
-            lines: Arc::clone(lines),
-            selection_start: None,
-            selection_group: 0,
-            selection_bounds: None,
-        });
     }
 
     /// Gives the most recent text placement a position in the row's text.
