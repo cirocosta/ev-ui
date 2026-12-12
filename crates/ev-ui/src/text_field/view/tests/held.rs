@@ -1,0 +1,266 @@
+//! a real one-worker window pool with deterministic input while a
+//! background shape is still in progress.
+
+use std::sync::{Mutex, mpsc};
+use std::thread::{self, ThreadId};
+
+use ev_draw::arena::{Arena, HeapBlocks};
+use ev_draw::atlas::{Atlas, Bitmap, GlyphKey};
+use ev_draw::render::NullRenderer;
+use ev_draw::text::{FontMetrics, ShapedGlyph};
+use ev_host::{
+    Button, Event, Modifiers, Pointer, PointerKind, Script, TextEvent, Time, WindowOptions,
+};
+
+use super::*;
+use crate::{App, Driver, Edges, Id, NullPresenter, PaintCx, TextFieldState, Theme, Ui};
+
+const FIELD: Id = Id::new("draft");
+const LINE: &str = "abcdefghijklmnopqrstuvwxyz0123456789\n";
+const MIDDLE: usize = 1500 * LINE.len();
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+struct Gated {
+    ui: ThreadId,
+    gate: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Shaper for Gated {
+    fn font(&self, family: &str, weight: u16, italic: bool) -> FontId {
+        FixedShaper.font(family, weight, italic)
+    }
+
+    fn metrics(&self, font: FontId) -> FontMetrics {
+        FixedShaper.metrics(font)
+    }
+
+    fn rasterize(&self, key: GlyphKey, out: &mut Bitmap) {
+        FixedShaper.rasterize(key, out);
+    }
+
+    fn shape(&self, text: &str, runs: &[StyleRun], out: &mut Vec<ShapedGlyph>) {
+        if thread::current().id() != self.ui {
+            let gate = self.gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate();
+            }
+        }
+        FixedShaper.shape(text, runs, out);
+    }
+}
+
+struct Draft {
+    state: TextFieldState,
+    style: TextFieldStyle,
+    viewport: Rect,
+}
+
+impl App for Draft {
+    fn build(&mut self, ui: &mut Ui) {
+        ui.focus(FIELD);
+        ui.text_field(FIELD, &mut self.state, "", &self.style);
+    }
+
+    fn paint(&mut self, cx: &mut PaintCx) {
+        self.viewport = cx.rect(Id::within(FIELD, Id::new("v"))).unwrap();
+    }
+}
+
+type Window = Script<Driver<Draft, NullPresenter>>;
+
+fn window(gate: impl FnOnce() + Send + 'static) -> Window {
+    let shaper: Arc<dyn Shaper> = Arc::new(Gated {
+        ui: thread::current().id(),
+        gate: Mutex::new(Some(Box::new(gate))),
+    });
+    let mut state = TextFieldState::new();
+    state.set_text(&LINE.repeat(2048));
+    state.select(MIDDLE + 25, MIDDLE + 25);
+    let mut field = style();
+    field.max_lines = 4;
+    field.padding = Edges::all(4.0);
+    field.border = None;
+    field.focus_border = None;
+    let app = Draft {
+        state,
+        style: field,
+        viewport: Rect::default(),
+    };
+    let heap = Arc::new(HeapBlocks::new());
+    let arena = Arena::new(heap.clone(), 1 << 14);
+    let atlas = Atlas::default();
+    let presenter = NullPresenter(NullRenderer::new(arena.clone(), heap, atlas.clone()));
+    let options = WindowOptions {
+        size: (150.0, 400.0),
+        ..WindowOptions::default()
+    };
+    let theme = Theme::dark(&*shaper);
+    let pool = Pool::new(
+        1,
+        shaper.clone(),
+        atlas.clone(),
+        arena.clone(),
+        Arc::new(|| {}),
+    );
+    let mut driver = Driver::new(app, presenter, shaper, atlas, arena, options, theme);
+    driver.draft_pool = Some(Arc::new(pool));
+    let mut script = Script::new(driver);
+    let id = script.windows()[0];
+    script.send(id, Event::Visibility(true));
+    assert!(script.frame(id));
+    script
+}
+
+// only offscreen height may differ. hit targets, selection rectangles
+// and the host's IME caret must agree in viewport coordinates.
+fn compare(script: &Window) {
+    let app = script.handler().app();
+    let state = &app.state;
+    let page = app.viewport;
+    let mut exact = Layout::default();
+    let mut field = app.style;
+    field.max_lines = u32::MAX;
+    exact.ensure(
+        &mut state.buf.clone(),
+        state.revision,
+        &field,
+        Some(page.w),
+        &FixedShaper,
+        Mask::Plain,
+    );
+    let actual = &state.layout;
+    let at = state.buf.head;
+    let caret = actual.caret(at, state.affinity);
+    let target = exact.caret(at, state.affinity);
+    let scroll = state.scroll + (target.y - caret.y);
+    assert_eq!(caret.x, target.x);
+    let input = script
+        .window(script.windows()[0])
+        .unwrap()
+        .text_input()
+        .unwrap();
+    assert_eq!(
+        (input.rect.x, input.rect.y),
+        (page.x + target.x, page.y + target.y - scroll)
+    );
+    for y in [0.0, 19.0, page.h - 1.0] {
+        for x in [0.0, 13.0, page.w - 1.0] {
+            assert_eq!(
+                actual.index_at(Point::new(x, y + state.scroll)),
+                exact.index_at(Point::new(x, y + scroll))
+            );
+        }
+    }
+    let rects = |layout: &Layout, top: f32| {
+        let mut marks = Vec::new();
+        layout.selection(
+            state.buf.range(),
+            layout.visible(top, page.h),
+            6.0,
+            &mut marks,
+        );
+        let mut rects = Vec::new();
+        for mark in marks {
+            mark.visit(top..top + page.h, |mut rect| {
+                rect.y -= top;
+                rects.push(rect);
+            });
+        }
+        rects
+    };
+    assert_eq!(rects(actual, state.scroll), rects(&exact, scroll));
+}
+
+fn settle(script: &mut Window) {
+    let id = script.windows()[0];
+    let deadline = Instant::now() + TIMEOUT;
+    while script.handler().app().state.layout.pending() {
+        assert!(Instant::now() < deadline, "worker did not wake the window");
+        script.wake_pending();
+        if !script.frame(id) {
+            thread::yield_now();
+        }
+    }
+    script.wake_pending();
+    assert!(!script.frame(id));
+    compare(script);
+}
+
+#[test]
+fn a_blocked_worker_does_not_delay_input_or_revive_a_stale_wrap() {
+    let (send, started) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let mut script = window(move || {
+        send.send(()).unwrap();
+        wait.recv_timeout(TIMEOUT).unwrap();
+    });
+    let id = script.windows()[0];
+    started.recv_timeout(TIMEOUT).unwrap();
+    assert!(script.frame(id)); // focus
+    assert!(!script.frame(id)); // no polling
+    compare(&script);
+    let text = |event| Event::Text(event, Time::default());
+    let resize = |width| Event::Resized {
+        size: (width, 400.0),
+        scale: 1.0,
+    };
+    script.send(id, text(TextEvent::Commit("!".into())));
+    assert!(script.frame(id));
+    assert_eq!(
+        script.handler().app().state.selection(),
+        (MIDDLE + 26, MIDDLE + 26)
+    );
+    compare(&script);
+    script.send(id, resize(300.0));
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        script.send(
+            id,
+            Event::Pointer(Pointer {
+                kind,
+                position: (16.0, 51.0),
+                button: Some(Button::Left),
+                clicks: 1,
+                modifiers: Modifiers::NONE,
+                time: Time::default(),
+            }),
+        );
+    }
+    assert!(script.frame(id));
+    assert_eq!(
+        script.handler().app().state.selection(),
+        (MIDDLE + 25, MIDDLE + 25)
+    );
+    compare(&script);
+    script.send(
+        id,
+        text(TextEvent::Compose {
+            text: "界".into(),
+            selection: (1, 1),
+            replacement: None,
+        }),
+    );
+    assert!(script.frame(id));
+    assert_eq!(
+        script.handler().app().state.composition(),
+        Some((MIDDLE + 25, MIDDLE + 28))
+    );
+    compare(&script);
+    script.send(id, resize(150.0));
+    assert!(script.frame(id));
+    compare(&script);
+    script.send(id, text(TextEvent::Commit("ok".into())));
+    assert!(script.frame(id));
+    script.handler_mut().app_mut().state.select(0, MIDDLE + 25);
+    script.send(id, Event::Visibility(true));
+    assert!(script.frame(id));
+    compare(&script);
+    resume.send(()).unwrap();
+    settle(&mut script);
+}
+
+#[test]
+fn a_worker_unwind_falls_back_to_finite_foreground_passes() {
+    let mut script = window(|| panic!("injected worker failure"));
+    settle(&mut script);
+    assert!(script.handler().app().state.layout.failed);
+}

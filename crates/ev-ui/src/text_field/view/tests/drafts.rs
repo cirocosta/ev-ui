@@ -26,6 +26,33 @@ fn draft() -> TextFieldStyle {
     field
 }
 
+#[test]
+fn the_byte_budgets_limit_both_the_snapshot_and_each_step() {
+    let pool = lane();
+    let frames = FrameWakes::default();
+    let mut text = buf(&("a".repeat(1023) + "\n").repeat(300));
+    let mut layout = Layout::default();
+    let mut scroll = 0.0;
+    layout.ensure(
+        &mut text,
+        1,
+        &draft(),
+        Some(10000.0),
+        &FixedShaper,
+        Mask::Plain,
+    );
+    jump(&mut layout, &mut text, 299, &mut scroll);
+    let first = ticket(&frames);
+    layout.progress(source(&text), &mut scroll, 92.0, Some((&pool, &first)));
+    // two 1023-byte rows per step and 64 rows per snapshot.
+    assert_eq!(pool.run_pending(1000), 32);
+    assert!(frames.take());
+    let current = ticket(&frames);
+    layout.progress(source(&text), &mut scroll, 92.0, Some((&pool, &current)));
+    assert!(layout.paras.get(63).is_some());
+    assert!(layout.paras.get(64).is_none());
+}
+
 fn jump(layout: &mut Layout, text: &mut Buffer, k: usize, scroll: &mut f32) {
     text.head = layout.paras.entry(k).start;
     text.anchor = text.head;

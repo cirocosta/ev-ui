@@ -1170,6 +1170,7 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     mod drafts;
+    mod held;
 
     use ev_draw::color::Paint;
     use ev_draw::text::{FixedShaper, FontId, Lines};
