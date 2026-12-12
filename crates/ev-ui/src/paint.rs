@@ -846,13 +846,15 @@ impl Painter {
                 // at a line's start the caret stands before its insertion
                 // point, in the field's padding: its slot is the viewport's
                 // with the clip widened to take it
-                let caret = snap_caret(c, u.origin, env.scale);
+                let caret = snap_caret(c.rect, u.origin, env.scale);
                 let clip = u.clip;
                 let left = (u.origin.x + caret.x).min(clip.x);
                 let wide = Rect::new(left, clip.y, clip.x + clip.w - left, clip.h);
                 let own = frame.slot(Slot::new(u.origin, wide, 1.0));
-                frame.over(Instance::quad(caret, o.caret_paint), own);
-                self.emitted += 1;
+                if c.visible {
+                    frame.over(Instance::quad(caret, o.caret_paint), own);
+                    self.emitted += 1;
+                }
             }
         }
     }

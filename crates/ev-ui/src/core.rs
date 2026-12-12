@@ -747,7 +747,7 @@ impl Core {
                     && self.presentation_visible
                     && Some(claim.owner) == self.inter.focus
                 {
-                    claim.blink(self.input.time).0
+                    claim.blink(self.input.time).map(|(caret, _)| caret)
                 } else {
                     None
                 };
@@ -794,7 +794,7 @@ impl Core {
             }
             if !self.input_suppressed
                 && self.presentation_visible
-                && let (_, Some(next)) = claim.blink(self.input.time)
+                && let Some((_, next)) = claim.blink(self.input.time)
                 && self.wake_at.is_none_or(|(at, _)| next < at)
             {
                 self.wake_at = Some((next, std::panic::Location::caller()));

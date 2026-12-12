@@ -811,13 +811,18 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
             .pointer
             .filter(|point| clip.contains(*point))
             .and_then(|p| self.surface.hit(p));
-        if let (Some(paint), Some(hover)) = (self.highlight, &self.hover)
-            && let Some(row) = self.surface.presented_rect(hover.id)
-        {
-            let clip = row.intersect(clip);
+        if let Some(paint) = self.highlight {
+            let row = self
+                .hover
+                .as_ref()
+                .and_then(|hit| self.surface.presented_rect(hit.id));
+            // keep later surfaces' slots stable when the pointer leaves.
+            let clip = row.map_or(clip, |row| row.intersect(clip));
             if !clip.is_empty() {
                 let slot = cx.frame().slot(Slot::new(Point::default(), clip, 1.0));
-                cx.frame().mid(Instance::quad(row, paint), slot);
+                if let Some(row) = row {
+                    cx.frame().mid(Instance::quad(row, paint), slot);
+                }
             }
         }
     }
