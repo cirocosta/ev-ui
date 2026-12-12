@@ -1512,6 +1512,16 @@ impl<A: App, P: Presenter> Driver<A, P> {
             if revision.is_some() && !scene_visible(w) {
                 revision = None;
             }
+            // a draw trace needs the presenter's actual outcome and timing
+            // even when the window could keep showing the same pixels.
+            #[cfg(feature = "perf")]
+            if measure_begin.is_some() {
+                let (stats, timing) =
+                    self.presenter
+                        .present_measured(&self.frame, palette, w, time);
+                render_timing = timing;
+                return stats;
+            }
             if let (Some(last), Some(current)) = (&mut self.last, revision)
                 && last.revision == Some(current)
                 && time.kind != FrameKind::Resize
@@ -1528,14 +1538,6 @@ impl<A: App, P: Presenter> Driver<A, P> {
                     skipped: true,
                     ..RenderStats::default()
                 };
-            }
-            #[cfg(feature = "perf")]
-            if measure_begin.is_some() {
-                let (stats, timing) =
-                    self.presenter
-                        .present_measured(&self.frame, palette, w, time);
-                render_timing = timing;
-                return stats;
             }
             self.presenter.present(&self.frame, palette, w, time)
         });
