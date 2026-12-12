@@ -56,6 +56,9 @@ pub struct Draw {
     pub render_timing: Option<RenderTiming>,
     pub highlight: Option<Highlight>,
     pub presented: Option<Time>,
+    /// the display explicitly dropped this serial. missing feedback and
+    /// skipped draws leave this false.
+    pub dropped: bool,
     pub browser_placement_ns: Option<u64>,
     pub driver_ns: Option<u64>,
 }
@@ -280,7 +283,13 @@ pub(crate) fn draw(window: WindowId, mut draw: Draw) {
     });
 }
 
-pub(crate) fn frame_finished(window: WindowId, time: Time, placement: u64, driver: u64) {
+pub(crate) fn frame_finished(
+    window: WindowId,
+    time: Time,
+    render: u64,
+    placement: u64,
+    driver: u64,
+) {
     with_probe(window, |probe| {
         if let Some(draw) = probe
             .report
@@ -288,6 +297,8 @@ pub(crate) fn frame_finished(window: WindowId, time: Time, placement: u64, drive
             .last_mut()
             .filter(|draw| draw.time.now == time)
         {
+            // the draw was recorded before the present call returned.
+            draw.phases.render = render;
             draw.browser_placement_ns = Some(placement);
             draw.driver_ns = Some(driver);
         }
@@ -299,11 +310,12 @@ pub(crate) fn poll(window: WindowId, presenter: &impl Presenter) {
         for slot in &mut probe.pending {
             let Some(index) = *slot else { continue };
             let draw = &mut probe.report.draws[index];
-            if let Some(at) = draw
-                .serial
-                .and_then(|serial| presenter.presented_at(serial))
-            {
+            let serial = draw.serial.expect("only submissions await presentation");
+            if let Some(at) = presenter.presented_at(serial) {
                 draw.presented = Some(at);
+                *slot = None;
+            } else if presenter.was_dropped(serial) {
+                draw.dropped = true;
                 *slot = None;
             }
         }

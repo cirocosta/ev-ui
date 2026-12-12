@@ -424,10 +424,23 @@ fn a_warmed_surface_shows_its_rows_prepared_on_the_first_layout() {
 
 #[test]
 fn warm_jobs_run_after_the_jobs_of_a_surface_that_is_shown() {
+    check_warm_priority(false);
+    check_warm_priority(true);
+}
+
+fn check_warm_priority(was_shown: bool) {
     let mut rig = Rig::new();
     let list = rows(400);
     let (pool, mut hidden) = at_middle(&mut rig, &list);
-    hidden.warm(ev_draw::geom::Size::new(VIEW.w, VIEW.h), Scale(2.0));
+    if was_shown {
+        rig.frame(&mut hidden, VIEW, Duration::ZERO);
+    }
+    let size = ev_draw::geom::Size::new(VIEW.w, VIEW.h);
+    hidden.warm(size, Scale(2.0));
+    assert!(!hidden.needs_warm_pass());
+    hidden.reset_index_steps();
+    hidden.warm(size, Scale(2.0));
+    assert_eq!(hidden.index_steps(), 0);
     let mut shown = rig.surface(&pool);
     shown.set_rows(list.clone(), &everything(&list));
     shown.scroll_to(Anchor::Row {
@@ -447,9 +460,17 @@ fn warm_jobs_run_after_the_jobs_of_a_surface_that_is_shown() {
 
 #[test]
 fn showing_a_warm_surface_moves_its_queued_rows_to_the_front() {
+    check_foreground_priority(false);
+    check_foreground_priority(true);
+}
+
+fn check_foreground_priority(was_shown: bool) {
     let mut rig = Rig::new();
     let list = rows(400);
     let (pool, mut surface) = at_middle(&mut rig, &list);
+    if was_shown {
+        rig.frame(&mut surface, VIEW, Duration::ZERO);
+    }
     surface.warm(ev_draw::geom::Size::new(VIEW.w, VIEW.h), Scale(2.0));
     let mut other = rig.surface(&pool);
     other.set_rows(list.clone(), &everything(&list));

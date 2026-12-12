@@ -61,6 +61,7 @@ for one more frame. The driver coalesces requests.
 | Deterministic tests | [Script](crates/ev-host/src/script.rs), [NullPresenter](crates/ev-ui/src/present.rs) and the [test rig](crates/ev-ui/tests/ui/common/mod.rs) |
 | Bundled typefaces | [ev-fonts](crates/ev-fonts/src/lib.rs) supplies IBM Plex under the [SIL Open Font License](crates/ev-fonts/fonts/OFL.txt) |
 | Allocation and timing measurements | [ev-gauge](crates/ev-gauge/src/lib.rs) and the optional `perf` feature |
+| Inspect a recording or profile your app | [Profiler](crates/ev-ui/examples/profiler/README.md) records a command, explores stacks and exports comparisons |
 
 The `draw` and `host` re-exports use the exact crates linked by the toolkit.
 If you depend directly on more than one crate, use the same Git URL and

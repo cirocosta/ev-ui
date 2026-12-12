@@ -60,6 +60,26 @@ fn warm(f: &mut Field) {
 }
 
 #[test]
+fn editing_a_restored_draft_does_not_reallocate_the_document() {
+    let text = "a paragraph of draft text\n".repeat(40_000);
+    let note = "one more detail ".repeat(64);
+    for limit in [None, Some(text.len() + note.len())] {
+        let mut state =
+            limit.map_or_else(ev_ui::TextFieldState::new, ev_ui::TextFieldState::bounded);
+        let before = thread_counts().1;
+        state.set_text(&text);
+        let loaded = thread_counts().1;
+        assert!(loaded - before < text.len() as u64 + 16 * 1024);
+        let at = text.len() / 2;
+        state.select(at, at);
+        state.insert(&note);
+        let bytes = thread_counts().1 - loaded;
+        assert_eq!(&state.text()[at..at + note.len()], note);
+        assert!(bytes < 16 * 1024, "first edit requested {bytes} bytes");
+    }
+}
+
+#[test]
 fn a_steady_focused_frame_allocates_nothing() {
     let mut f = Field::new();
     warm(&mut f);
@@ -134,6 +154,29 @@ fn extending_the_selection_allocates_only_the_text_input() {
         most = most.max(n);
     }
     assert!(most <= 2, "{most}");
+}
+
+#[test]
+fn plain_commits_cost_no_more_than_typing_the_same_key() {
+    let mut input = Field::new();
+    let mut keys = Field::new();
+    warm(&mut input);
+    warm(&mut keys);
+    for _ in 0..20 {
+        let mut key = key_down_with(Key::char('x'), NONE);
+        if let Event::Key(k) = &mut key {
+            k.text = Some("x".into());
+        }
+        keys.rig.send(key);
+        input.rig.send(common::events::text_commit("x"));
+        let (a, _) = allocations(|| keys.rig.frame());
+        let (b, _) = allocations(|| input.rig.frame());
+        assert_eq!(input.text(), keys.text());
+        assert!(
+            b <= a,
+            "plain text allocated {b} times for {a} key allocations"
+        );
+    }
 }
 
 #[test]
@@ -215,6 +258,43 @@ fn a_warm_tall_selection_with_marks_allocates_nothing() {
         assert!(drawn);
         if round >= 16 {
             assert_eq!(count, 0, "round {round}");
+        }
+    }
+}
+
+#[test]
+fn painting_a_selection_and_marks_skips_hanging_spaces() {
+    fn instructions(spaces: usize, marked: bool) -> u64 {
+        // eleven rows defer the overlays until paint. the last row holds
+        // 32 letters and the entire tail, even beyond the right clip.
+        let mut f = Field::new();
+        let text = "x".repeat(512) + &" ".repeat(spaces);
+        if marked {
+            f.state
+                .borrow_mut()
+                .set_marks(&[(0..text.len(), style().selection)], 3.0);
+        }
+        f.set(&text, 0, text.len());
+        assert_eq!(f.state.borrow().scroll_offset(), 7.0 * LINE);
+        for _ in 0..4 {
+            f.send(Event::Visibility(true));
+        }
+        f.rig.send(Event::Visibility(true));
+        let (drawn, sample) = ev_gauge::measure(|| f.rig.frame());
+        assert!(drawn);
+        assert_eq!(sample.allocs, 0);
+        let rows = &f.drawn.borrow().selection;
+        let width = (32 + spaces) as f32 * CHAR;
+        assert!(rows.contains(&[PAD, PAD + 3.0 * LINE, width, LINE]));
+        assert_eq!(rows.iter().any(|r| r[3] < LINE && r[2] > width), marked);
+        sample.instructions
+    }
+
+    for marked in [false, true] {
+        let short = instructions(4096, marked);
+        let long = instructions(1 << 20, marked);
+        if short != 0 && long != 0 {
+            assert!(long < short * 4, "{short} vs {long} instructions");
         }
     }
 }

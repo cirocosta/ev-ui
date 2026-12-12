@@ -40,6 +40,10 @@ impl FrameWakes {
         self.invalidate();
     }
 
+    pub(crate) fn visible(&self) -> bool {
+        !self.hidden
+    }
+
     fn invalidate(&self) -> u64 {
         let next = (self.owner.load(Ordering::Relaxed) & !1).wrapping_add(2);
         self.owner.store(next, Ordering::Release);
@@ -57,6 +61,13 @@ impl FrameWakes {
 }
 
 impl FrameWake {
+    /// a later build can rearm work still visible in that frame.
+    pub(crate) fn current(&self) -> bool {
+        self.owner
+            .upgrade()
+            .is_some_and(|owner| owner.load(Ordering::Acquire) & !1 == self.generation)
+    }
+
     pub(crate) fn wake(&self) {
         if let Some(owner) = self.owner.upgrade()
             && owner
@@ -86,12 +97,16 @@ mod tests {
         let driver = FrameWakes::default();
         let old = driver.begin(host.clone());
         let current = driver.begin(host.clone());
+        assert!(!old.current());
+        assert!(current.current());
         old.wake();
         assert!(!pending.load(Ordering::Acquire));
         current.wake();
+        assert!(current.current());
         assert!(pending.swap(false, Ordering::AcqRel));
         current.wake();
         assert!(driver.take());
+        assert!(!current.current());
         current.wake();
         assert!(!driver.take());
         assert!(!pending.load(Ordering::Acquire));

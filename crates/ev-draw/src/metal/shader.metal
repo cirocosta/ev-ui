@@ -111,6 +111,13 @@ struct OpaqueOut {
   float4 fill [[flat]];
 };
 
+// overwrite the scissor before replaying any blended draws over it
+vertex OpaqueOut clear_vertex(uint id [[vertex_id]], constant uint &rgba [[buffer(0)]]) {
+  float2 corner = float2((id << 1) & 2, id & 2);
+  float4 color = unpack_unorm4x8_to_float(rgba);
+  return {float4(corner * 2.0 - 1.0, 0.0, 1.0), float4(color.rgb * color.a, color.a)};
+}
+
 vertex OpaqueOut opaque_vertex(uint vertex_id [[vertex_id]],
                                uint entry_id [[instance_id]],
                                constant Instance *instances [[buffer(0)]],

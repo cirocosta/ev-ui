@@ -223,6 +223,7 @@ impl WindowConfig {
             options,
             theme(&context),
         );
+        driver.draft_pool = Some(context.pool);
         driver.adopt_window(WINDOW);
         sized(&mut driver, &mut host);
         images.set_waker(Arc::new(move || image_wake.wake()));

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::layout::Env;
 use crate::node::{NONE, Table, flag};
+use crate::text_field::Caret;
 use crate::{Id, Response, Role, Style, Ui};
 
 #[derive(Clone, Copy)]
@@ -26,13 +27,17 @@ pub(crate) struct TextClaim {
 }
 
 impl TextClaim {
-    pub fn blink(&self, now: Time) -> (Option<Rect>, Option<Time>) {
+    pub fn blink(&self, now: Time) -> Option<(Caret, Time)> {
         if !self.collapsed || !self.presentation_visible {
-            return (None, None);
+            return None;
         }
         let n = now.since(self.epoch).as_nanos() / crate::text_field::BLINK.as_nanos();
         let next = self.epoch + crate::text_field::BLINK * u32::try_from(n + 1).unwrap_or(u32::MAX);
-        (n.is_multiple_of(2).then_some(self.caret), Some(next))
+        let caret = Caret {
+            rect: self.caret,
+            visible: n.is_multiple_of(2),
+        };
+        Some((caret, next))
     }
 }
 
@@ -56,7 +61,16 @@ pub(crate) fn text_geometry(
     let at = table.find(claim.viewport)?;
     let unit = &table.units[table.decl[at].unit as usize];
     let mut origin = unit.origin;
-    let flow = table.flows.containing(table, at)?;
+    let Some(flow) = table.flows.containing(table, at) else {
+        // an ordinary field's slot already includes its final scroll.
+        let caret = crate::paint::snap_caret(claim.caret, origin, scale);
+        return Some(ev_host::Rect {
+            x: origin.x + caret.x,
+            y: origin.y + caret.y,
+            width: caret.w,
+            height: caret.h,
+        });
+    };
     let root = flow.root as usize;
     let viewport = table
         .rect(root)
@@ -106,9 +120,12 @@ pub struct FlowAnchor {
 pub struct SpanViewport {
     pub origin_x: f32,
     pub full_width: f32,
+    /// an on-page span shorter than a pixel can keep its horizontal
+    /// intersection with zero height. it has no paint or hit area.
     pub clip: Rect,
-    /// Exact content position at the top of a nonempty `clip`.
-    /// An empty intersection has no meaningful content position.
+    /// Exact content position at the top of the clip. a span snapped
+    /// to a horizontal line keeps its offset before snapping. a fully
+    /// hidden span has no meaningful content position.
     pub content_offset: f64,
 }
 
@@ -387,18 +404,42 @@ impl LogicalLayoutCx<'_> {
         let top = f64::from(root_rect.y) + top - offset;
         let clip = self.table.clip[root].intersect(root_rect);
         let rect = crate::layout::flow_span_rect(root_rect, clip, top, extent);
-        let clip = crate::layout::snap_rect(rect.intersect(clip), self.env.scale);
+        let (clip, offset) = self.span_clip(rect.intersect(clip), top, extent);
         Some(crate::surface::SurfaceWorkArea {
             width: crate::layout::snap_rect(root_rect, self.env.scale).w,
             scale: ev_draw::geom::Scale(self.env.scale),
+            y: clip.y,
             height: clip.h,
-            offset: if clip.is_empty() {
-                0.0
-            } else {
-                (f64::from(clip.y) - top).max(0.0)
-            },
-            visible: !clip.is_empty(),
+            offset,
+            visible: clip.w > 0.0,
         })
+    }
+
+    /// a subpixel intersection can be the tail of a long span. preserve
+    /// its document position through both work and final resolution.
+    fn span_clip(&self, rect: Rect, top: f64, extent: f64) -> (Rect, f64) {
+        let clip = crate::layout::snap_rect(rect, self.env.scale);
+        if !clip.is_empty() {
+            return (clip, (f64::from(clip.y) - top).max(0.0));
+        }
+        let root = self.flow().root as usize;
+        let page = self.table.clip[root].intersect(self.table.rect(root));
+        let start = top.max(f64::from(page.y));
+        if page.is_empty()
+            || start >= f64::from(page.y + page.h)
+            || (top < start && top + extent <= start)
+        {
+            return (Rect::default(), 0.0);
+        }
+        #[allow(clippy::cast_possible_truncation)] // the origin is within the page
+        let line = Rect::new(page.x, start as f32, page.w, 0.0);
+        let line = crate::layout::snap_rect(line, self.env.scale);
+        let page = crate::layout::snap_rect(page, self.env.scale);
+        if line.y < page.y + page.h {
+            (line, start - top)
+        } else {
+            (Rect::default(), 0.0)
+        }
     }
 
     /// Time left before this frame's target, with elapsed work subtracted.
@@ -497,15 +538,16 @@ impl LogicalLayoutCx<'_> {
         // Match the final scene's edge snapping without finishing sibling flows.
         let root =
             crate::layout::snap_rect(self.table.rect(self.flow().root as usize), self.env.scale);
-        let clip = crate::layout::snap_rect(
+        let (clip, content_offset) = self.span_clip(
             self.table.rect(at).intersect(self.table.clip[at]),
-            self.env.scale,
+            b.top,
+            b.virtual_extent?,
         );
         Some(SpanViewport {
             origin_x: root.x,
             full_width: root.w,
             clip,
-            content_offset: (f64::from(clip.y) - b.top).max(0.0),
+            content_offset,
         })
     }
 }

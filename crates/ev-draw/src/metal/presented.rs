@@ -1,5 +1,4 @@
-//! The presented times of the latest frames, written by a drawable's
-//! presented handler (a Metal thread) and read by the UI thread.
+//! Serial-tagged timings, written by Metal callbacks and read on the UI thread.
 
 use std::sync::atomic::{AtomicU64, Ordering, fence};
 
@@ -23,7 +22,8 @@ pub(super) enum Step {
     TimeStored,
 }
 
-/// One entry: a sequence number guarding a (serial, time) pair.
+/// A sequence number guarding a (serial, time) pair. The payload holds
+/// drawable timestamp bits or elapsed GPU nanoseconds.
 ///
 /// A seqlock. `seq` is even while the pair is stable and odd while a writer
 /// changes it; it only grows. Memory orderings, which carry the proof:
@@ -46,10 +46,15 @@ pub(super) enum Step {
 /// pair, and a reader that races a writer reports "not available" rather
 /// than a time of another frame.
 #[derive(Default)]
-struct Entry {
+pub(super) struct Stamp {
     seq: AtomicU64,
     serial: AtomicU64,
     bits: AtomicU64,
+}
+
+#[derive(Default)]
+struct Entry {
+    time: Stamp,
     // independent of the pair, so a drop never evicts a positive time.
     dropped: AtomicU64,
 }
@@ -76,7 +81,7 @@ impl Presented {
     }
 
     /// [`Presented::publish`], calling `pause` between its stores.
-    pub(super) fn publish_with(&self, serial: u64, seconds: f64, mut pause: impl FnMut(Step)) {
+    pub(super) fn publish_with(&self, serial: u64, seconds: f64, pause: impl FnMut(Step)) {
         if seconds < 0.0 || serial == 0 {
             return;
         }
@@ -85,12 +90,31 @@ impl Presented {
             entry.dropped.fetch_max(serial, Ordering::Release);
             return;
         }
-        // two presented handlers of frames 16 apart may meet here: the
-        // second waits for the first to unlock
+        entry.time.store(serial, seconds.to_bits(), pause);
+    }
+
+    /// When frame `serial` was presented, in seconds, if it is still
+    /// remembered and was presented. Never another frame's time.
+    pub(super) fn get(&self, serial: u64) -> Option<f64> {
+        self.entries[index(serial)]
+            .time
+            .get(serial)
+            .map(f64::from_bits)
+            .filter(|&s| s > 0.0)
+    }
+}
+
+impl Stamp {
+    pub(super) fn store(&self, serial: u64, bits: u64, mut pause: impl FnMut(Step)) {
+        // Reject stale callbacks before locking. A late write must not
+        // hide the result from a reader that already observed completion.
         let sequence = loop {
-            let current = entry.seq.load(Ordering::Relaxed);
+            let current = self.seq.load(Ordering::Acquire);
+            if serial <= self.serial.load(Ordering::Relaxed) {
+                return;
+            }
             if current.is_multiple_of(2)
-                && entry
+                && self
                     .seq
                     .compare_exchange_weak(
                         current,
@@ -104,39 +128,33 @@ impl Presented {
             }
             std::hint::spin_loop();
         };
-        // callbacks can arrive out of order, even a full ring apart.
-        if serial > entry.serial.load(Ordering::Relaxed) {
-            fence(Ordering::Release);
-            pause(Step::Locked);
-            entry.serial.store(serial, Ordering::Relaxed);
-            pause(Step::SerialStored);
-            entry.bits.store(seconds.to_bits(), Ordering::Relaxed);
-            pause(Step::TimeStored);
-        }
-        entry.seq.store(sequence + 2, Ordering::Release);
+        fence(Ordering::Release);
+        pause(Step::Locked);
+        self.serial.store(serial, Ordering::Relaxed);
+        pause(Step::SerialStored);
+        self.bits.store(bits, Ordering::Relaxed);
+        pause(Step::TimeStored);
+        self.seq.store(sequence + 2, Ordering::Release);
     }
 
-    /// When frame `serial` was presented, in seconds, if it is still
-    /// remembered and was presented. Never another frame's time.
-    pub(super) fn get(&self, serial: u64) -> Option<f64> {
+    pub(super) fn get(&self, serial: u64) -> Option<u64> {
         if serial == 0 {
             return None;
         }
-        let entry = &self.entries[index(serial)];
         for _ in 0..READ_ATTEMPTS {
-            let before = entry.seq.load(Ordering::Acquire);
+            let before = self.seq.load(Ordering::Acquire);
             if before % 2 == 1 {
                 std::hint::spin_loop();
                 continue;
             }
-            let found = entry.serial.load(Ordering::Relaxed);
-            let seconds = f64::from_bits(entry.bits.load(Ordering::Relaxed));
+            let found = self.serial.load(Ordering::Relaxed);
+            let bits = self.bits.load(Ordering::Relaxed);
             fence(Ordering::Acquire);
-            if entry.seq.load(Ordering::Relaxed) != before {
+            if self.seq.load(Ordering::Relaxed) != before {
                 continue;
             }
             // a stable pair: it is frame `serial`'s or another frame's
-            return (found == serial && seconds > 0.0).then_some(seconds);
+            return (found == serial).then_some(bits);
         }
         None
     }
@@ -145,6 +163,52 @@ impl Presented {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_work_retires_without_timing_or_reusing_a_previous_sample() {
+        use crate::arena::Arena;
+        use crate::atlas::Atlas;
+        use crate::metal::{MetalBlocks, MetalRenderer};
+        use objc2_metal::MTLCommandBufferStatus as Status;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let Some(device) = MetalRenderer::system_device() else {
+            eprintln!("skipped: no Metal device");
+            return;
+        };
+        let blocks = Arc::new(MetalBlocks::new(device.clone()));
+        let arena = Arena::new(blocks.clone(), 256);
+        let renderer = MetalRenderer::new(device, arena, blocks, Atlas::default()).unwrap();
+        let completion = &renderer.completion;
+        assert_eq!(renderer.last_gpu_time(), None);
+        completion.finish(1, Status::Completed, 2., 2.125);
+        assert_eq!(renderer.last_gpu_time(), Some(Duration::from_millis(125)));
+        completion.finish(2, Status::Error, 3., 3.25);
+        assert_eq!(renderer.completed_serial(), 2);
+        assert_eq!(renderer.last_gpu_time(), None);
+        for (i, (start, end)) in [
+            (0., 1.),
+            (1., 1.),
+            (2., 1.),
+            (f64::NAN, 3.),
+            (1., f64::INFINITY),
+            (1., 1.000_000_000_01),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            completion.finish(i as u64 + 3, Status::Completed, start, end);
+            assert_eq!(renderer.completed_serial(), i as u64 + 3);
+            assert_eq!(renderer.last_gpu_time(), None);
+        }
+        completion.finish(7, Status::Completed, 4., 4.75);
+        assert_eq!(renderer.last_gpu_time(), None);
+        completion.finish(10, Status::Completed, 5., 5.5);
+        completion.finish(9, Status::Completed, 4., 4.75);
+        assert_eq!(renderer.completed_serial(), 10);
+        assert_eq!(renderer.last_gpu_time(), Some(Duration::from_millis(500)));
+    }
 
     /// The writer of frame 17 reuses the slot of frame 1 and stops between
     /// its stores: a reader asking for frame 1 must not get frame 17's
@@ -212,7 +276,7 @@ mod tests {
     fn a_late_callback_cannot_displace_a_newer_time_in_the_same_slot() {
         let ring = Presented::default();
         ring.publish(17, 17.5);
-        ring.publish(1, 1.5);
+        ring.publish_with(1, 1.5, |_| panic!("a stale callback acquired the entry"));
         assert_eq!(ring.get(17), Some(17.5));
         assert_eq!(ring.get(1), None);
     }

@@ -105,14 +105,39 @@ pub(crate) struct Label {
 }
 
 /// A scroll container of the frame.
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub(crate) struct ScrollNode {
     pub node: u32,
-    /// The offset asked for, then the one applied (clamped and rounded
-    /// to device pixels).
+    /// requested offset, clamped by layout without losing fractional input.
+    pub logical: f64,
+    /// displacement used by both child positions and the paint unit.
     pub offset: f32,
+    /// scroll limit before the viewport edges are rounded.
+    pub max: f32,
     /// The content extent along the main axis.
     pub content: f32,
+}
+
+impl ScrollNode {
+    pub fn clamp(&self, logical: f64) -> f64 {
+        logical.max(0.0).min(f64::from(self.max))
+    }
+
+    #[allow(clippy::cast_possible_truncation)] // placement uses f32 coordinates
+    fn snapped(logical: f64, scale: f32) -> f32 {
+        (logical as f32 * scale).round() / scale
+    }
+
+    pub fn same_pixel(&self, logical: f64, scale: f32) -> bool {
+        self.logical.to_bits() == logical.to_bits()
+            || Self::snapped(self.clamp(logical), scale).to_bits() == self.offset.to_bits()
+    }
+
+    pub fn place(&mut self, max: f32, scale: f32) {
+        self.max = max;
+        self.logical = self.clamp(self.logical);
+        self.offset = Self::snapped(self.logical, scale);
+    }
 }
 
 /// An open-addressing map from id to node index. Clearing is one
@@ -316,12 +341,13 @@ impl Table {
         }
     }
 
-    /// the same tree has the same scrollers in declaration order
-    pub fn same_offsets(&self, other: &Table) -> bool {
+    /// the same tree has the same scrollers in declaration order. a new
+    /// fraction can reuse placement while it stays on the same pixel.
+    pub fn same_offsets(&self, other: &Table, scale: f32) -> bool {
         self.scrolls
             .iter()
             .zip(&other.scrolls)
-            .all(|(a, b)| a.offset.to_bits() == b.offset.to_bits())
+            .all(|(a, b)| b.same_pixel(a.logical, scale))
     }
 
     /// the tree, styles and anchors must match before comparing individual
@@ -376,7 +402,10 @@ impl Table {
         std::mem::swap(&mut self.pos, &mut other.pos);
         std::mem::swap(&mut self.clip, &mut other.clip);
         for (a, b) in self.scrolls.iter_mut().zip(&other.scrolls) {
-            a.content = b.content;
+            *a = ScrollNode {
+                logical: b.clamp(a.logical),
+                ..*b
+            };
         }
     }
 
@@ -637,6 +666,9 @@ pub(crate) struct CacheKey {
 pub(crate) struct CachedRanges {
     pub records: Vec<CachedRec>,
     pub duplicate_nodes: bool,
+    /// node indices of fields still wrapping or waiting for a measured
+    /// width. sorted after layout, before the next frame can copy a range.
+    pub pending_fields: Vec<usize>,
     first: IdMap,
     variants: FxHashMap<CacheKey, u32>,
 }
@@ -646,6 +678,7 @@ impl CachedRanges {
         Self {
             records: Vec::new(),
             duplicate_nodes: false,
+            pending_fields: Vec::new(),
             first: IdMap::new(),
             variants: FxHashMap::default(),
         }
@@ -654,6 +687,7 @@ impl CachedRanges {
     pub fn clear(&mut self) {
         self.records.clear();
         self.duplicate_nodes = false;
+        self.pending_fields.clear();
         self.first.clear();
         self.variants.clear();
     }
@@ -668,6 +702,23 @@ impl CachedRanges {
 
     pub fn first(&self, id: Id) -> Option<&CachedRec> {
         Some(&self.records[self.first.get(id.raw())? as usize])
+    }
+
+    pub fn finish_fields(&mut self) {
+        if self.pending_fields.is_empty() || self.records.is_empty() {
+            return;
+        }
+        // ranges are recorded as they close, in order of increasing end.
+        // only the last pending field before each end can matter.
+        self.pending_fields.sort_unstable();
+        let mut fields = self.pending_fields.iter().copied().peekable();
+        let mut last = None;
+        for rec in &mut self.records {
+            while let Some(i) = fields.next_if(|&i| i < rec.end.node as usize) {
+                last = Some(i);
+            }
+            rec.pending = last.is_some_and(|i| i >= rec.start.node as usize);
+        }
     }
 
     pub fn find(&self, key: CacheKey) -> Option<&CachedRec> {
@@ -698,6 +749,8 @@ pub(crate) struct CachedRec {
     pub key: CacheKey,
     pub start: CachePosition,
     pub end: CachePosition,
+    /// A field inside the range needs another declaration.
+    pub pending: bool,
     /// Copied from the frame on screen rather than declared.
     pub copied: bool,
     /// Where the range started in that frame.
