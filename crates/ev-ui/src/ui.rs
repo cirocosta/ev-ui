@@ -131,10 +131,13 @@ impl Ui<'_> {
         {
             self.core.cancel_press();
         }
+        // removing a shortcut or a claimed callback cannot remove the
+        // boundary before the next replayed edit or the batch end.
+        let mut claimed_mark = None;
         events.retain_mut(|event| {
+            claimed_mark = event.claimed_mark.or(claimed_mark);
             if replay_edits
                 && !suppressed
-                && !event.consumed()
                 && event.target.is_some_and(|id| {
                     event.forwarded
                         || self.core.prev.find(id).is_some_and(|at| {
@@ -150,10 +153,14 @@ impl Ui<'_> {
                     ev_host::Event::Text(..) => true,
                     _ => false,
                 };
-                if edit {
-                    event.forwarded = true;
+                if edit && event.replay() {
+                    event.claimed_mark = claimed_mark.take();
                     return true;
                 }
+            }
+            if event.ime.is_some() {
+                claimed_mark = Some(false);
+                self.core.ime.needs_resync = true;
             }
             !matches!(
                 event.event,
@@ -164,6 +171,7 @@ impl Ui<'_> {
                     | ev_host::Event::Text(..)
             )
         });
+        self.core.claimed_mark = self.core.claimed_mark.or(claimed_mark);
         // only these accepted edits reach the underlay, never the new overlay.
         if replay_edits && !suppressed {
             std::mem::swap(&mut self.core.events, &mut events);
@@ -678,8 +686,10 @@ impl Ui<'_> {
     /// changes (data, theme, anything of the application). The responses
     /// of widgets inside a skipped closure are not observed in that
     /// frame, so the owner folds [`Ui::interacted_within`] into the key
-    /// to rebuild the subtree when the user touches it. A cached subtree
-    /// should not depend on the window size except through layout.
+    /// to rebuild the subtree when the user touches it. A field with a
+    /// pending text callback or composition change must run even if
+    /// interception hid that input. A cached subtree should not depend
+    /// on the window size except through layout.
     pub fn cached(&mut self, id: Id, key: u64, children: impl FnOnce(&mut Ui)) {
         let Some(key) = self.core.cache_key(id, key) else {
             children(self);
@@ -811,7 +821,9 @@ impl Ui<'_> {
     /// Forwards keys and plain text commits to a field after a consumed
     /// key's index in [`Ui::events`]. When `through` names the last event to
     /// forward, focus stays with the current owner. Otherwise the field
-    /// also takes focus. The caller checks for unrelated focus changes.
+    /// also takes focus. A commit for an existing mark stays with its
+    /// owner or is discarded on focus loss. The caller checks for
+    /// unrelated focus changes.
     pub fn route_field_input(&mut self, id: Id, trigger: usize, through: Option<usize>) {
         if self.core.focus_requests_suppressed || self.core.input_suppressed {
             return;
@@ -836,6 +848,7 @@ impl Ui<'_> {
         for event in events.take(count) {
             if event.target == Some(from)
                 && !event.consumed()
+                && event.ime.is_none()
                 && matches!(
                     event.event,
                     Event::Key(_) | Event::Text(ev_host::TextEvent::Commit(_), _)
@@ -846,6 +859,15 @@ impl Ui<'_> {
             }
         }
         if through.is_none() {
+            if to != from {
+                // the mark still belongs to the old owner. its queued
+                // updates cannot follow a focus change made during build.
+                for event in &self.core.events {
+                    if event.ime.is_some() && event.target == Some(from) {
+                        event.consume();
+                    }
+                }
+            }
             self.core.inter.focus = Some(to);
             self.core.inter.pending_focus = Some((to, 1));
         }
@@ -1080,8 +1102,12 @@ impl Ui<'_> {
     /// surrounds it, for the node `id`, which must hold focus to count.
     /// The driver forwards it after the frame, and sends `None` when no
     /// focused node published one.
+    ///
+    /// a mark started here owns its updates and terminal callback. the
+    /// driver discards the queued transaction if a callback changes
+    /// targets. the application maps ranges within its own description.
     pub fn set_text_input(&mut self, id: Id, input: TextInput) {
-        self.core.text_input = Some((self.core.scoped(id), input));
+        self.core.text_input = Some((self.core.scoped(id), input, None));
     }
 
     /// stages a screen reader snapshot for this scene. `None` clears it.

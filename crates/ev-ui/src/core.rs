@@ -27,6 +27,21 @@ use crate::theme::Theme;
 /// The id of the implicit root node.
 const ROOT_NODE: Id = Id::new("ev-ui.root");
 
+/// the identity and accepted mark of a field's published text window.
+#[derive(Clone, Copy)]
+pub(crate) struct TextSnapshot {
+    pub generation: u64,
+    pub mark: Option<(usize, usize)>,
+}
+
+/// a forwarded mark can precede both focus resolution and the field's
+/// first layout. keep its description separate from the current owner's.
+pub(crate) struct PendingInput {
+    pub claim: crate::logical_flow::TextClaim,
+    pub input: TextInput,
+    pub snapshot: TextSnapshot,
+}
+
 /// What `Core::open` needs to know about a node.
 pub(crate) struct Spec<'a> {
     pub id: Id,
@@ -197,8 +212,22 @@ pub(crate) struct Core {
     /// The cursor the application set for this frame, over the one the
     /// hovered node's style gives.
     pub cursor: Option<Cursor>,
-    /// The input method description a node published this frame.
-    pub text_input: Option<(Id, TextInput)>,
+    /// the description published this frame and, for a field, its generation.
+    pub text_input: Option<(Id, TextInput, Option<TextSnapshot>)>,
+    /// the field description that owns all ranges queued since the last
+    /// frame. the driver drains the queue before accepting more input.
+    pub text_snapshot: Option<(Id, TextSnapshot)>,
+    pub ime: crate::text_field::ImeBatch,
+    pub pending_input: Option<PendingInput>,
+    /// when the queue lost field input, whether the evicted prefix left
+    /// a mark awaiting its terminal callback.
+    pub evicted_mark: Option<bool>,
+    /// the mark left by a callback taken by the host or `pre_input` since
+    /// the last queued edit. consumed by the next edit or at batch end.
+    pub claimed_mark: Option<bool>,
+    // the previous declaration that must observe a pending text edit
+    // even when its cache key has no visible input to track.
+    text_edit_node: Option<usize>,
     /// latest screen reader update awaiting submission. `Some(None)`
     /// clears the host's snapshot. a retry can leave this untouched.
     #[allow(
@@ -268,6 +297,12 @@ impl Core {
             wake_at: None,
             cursor: None,
             text_input: None,
+            text_snapshot: None,
+            ime: crate::text_field::ImeBatch::default(),
+            pending_input: None,
+            evicted_mark: None,
+            claimed_mark: None,
+            text_edit_node: None,
             semantics: None,
             text_input_keep: None,
             text_input_end: None,
@@ -322,7 +357,13 @@ impl Core {
         self.nodes_cached = 0;
         // the keys of the frame are the key presses nobody consumed yet
         self.input.keys.clear();
+        let mut text_edit = self.claimed_mark.is_some() || self.ime.needs_resync;
         for e in &self.events {
+            text_edit |= e.claimed_mark.is_some()
+                || matches!(e.event, Event::Text(..))
+                    && self
+                        .text_snapshot
+                        .is_some_and(|(owner, _)| e.target == Some(owner));
             if let Event::Key(k) = &e.event
                 && k.state == KeyState::Down
                 && !e.consumed()
@@ -334,6 +375,10 @@ impl Core {
                 });
             }
         }
+        self.text_edit_node = self
+            .text_snapshot
+            .filter(|_| text_edit)
+            .and_then(|(owner, _)| self.prev.find(owner));
         let style = Style {
             direction: Direction::Column,
             width: Sizing::Fixed(size.w),
@@ -569,15 +614,15 @@ impl Core {
             return false;
         };
         // keep the record for interaction queries, but let the field
-        // advance its wrap even when this is an enclosing range.
-        if rec.pending {
+        // advance its wrap or process pending input in an enclosing range.
+        let (ps, pe) = (rec.start.node as usize, rec.end.node as usize);
+        if rec.pending || self.text_edit_node.is_some_and(|at| (ps..pe).contains(&at)) {
             return false;
         }
         let base = self.table.cache_position();
         if !self.copy_flow_blocks(rec.start.node, rec.end.node, base.node) {
             return false;
         }
-        let (ps, pe) = (rec.start.node as usize, rec.end.node as usize);
         let parent_index = self.parent();
         let shift = |i: u32| i - rec.start.node + base.node;
         let prev = &self.prev;
@@ -954,10 +999,43 @@ impl Core {
             .offset = f64::from(offset.max(0.0));
     }
 
+    /// only the owner selected by the completed layout can publish a mark.
+    fn resolve_pending_input(&mut self) {
+        if let Some(owner) = self.ime.active.filter(|id| Some(*id) != self.inter.focus) {
+            // the target lost focus or was never declared. a field that
+            // staged a mark needs one build to observe the rejected owner.
+            self.request |= self.pending_input.take().is_some();
+            self.ime.needs_resync = true;
+            self.ime.active = None;
+            for event in &self.events {
+                if event.forwarded && event.ime.is_some() && event.target == Some(owner) {
+                    event.consume();
+                }
+            }
+            return;
+        }
+        let Some(pending) = self.pending_input.take() else {
+            return;
+        };
+        let claim = pending.claim;
+        if self.inter.focus != Some(claim.owner) || self.table.find(claim.viewport).is_none() {
+            self.ime.needs_resync = true;
+            self.ime.active = None;
+            return;
+        }
+        self.table.text_claim = Some(claim);
+        self.text_input_keep = None;
+        self.text_input = Some((claim.owner, pending.input, Some(pending.snapshot)));
+        self.secret_focus = claim.secret;
+        self.inter.tabs_in = claim.wants_tabs.then_some(claim.owner);
+    }
+
     /// Ends the frame's bookkeeping after layout and paint: writes back
     /// logical scroll offsets, drops what nothing used, and swaps the
     /// tables, so the frame just built is the one input resolves against.
     pub fn commit(&mut self) {
+        self.resolve_pending_input();
+        self.claimed_mark = None;
         for s in &self.table.scrolls {
             let id = self.table.decl[s.node as usize].id;
             self.states.get::<ScrollState>(&[], id).offset = s.logical;

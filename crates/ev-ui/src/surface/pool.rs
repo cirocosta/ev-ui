@@ -6,9 +6,8 @@
 //! - A worker holds the queue lock only to pop a job, never while running
 //!   it. Workers block on a condition variable when the queue is empty;
 //!   nothing spins.
-//! - A queued job can be cancelled; a cancelled job never runs. Cancelled
-//!   jobs leave the heap when they reach the top or when they outnumber
-//!   the live ones, so the heap stays within twice the live jobs.
+//! - cancel and pop remove one live entry in O(log n). no operation
+//!   scans the heap or leaves cancelled jobs for a worker to traverse.
 //! - Each worker owns one reusable [`ChunkBuilder`].
 //! - Queueing allocates nothing once the queue has grown to its working
 //!   size: a job is a slot (reused through a free list) naming a token the
@@ -26,7 +25,6 @@
 //! a row prepare that unwinds reports a failure to its surface. the worker
 //! starts its next job with a fresh builder.
 
-use std::collections::BinaryHeap;
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -86,11 +84,9 @@ pub(super) struct Submission {
     pub replaces: Option<u32>,
 }
 
-/// The most operations (cancels and submissions) one acquisition of the
-/// queue lock covers. A batch longer than this takes the lock again, so
-/// that the workers, which pop under the same lock, get in between and
-/// a hold stays short (a cancel flips a flag, a submission pushes on a
-/// heap: a few microseconds in all).
+/// each hold covers at most this many cancels, submissions and chunk
+/// transfers, counting a whole buffer swap as one. workers can pop
+/// between holds. each cancel or submission repairs one heap path.
 pub(super) const BATCH_OPS: usize = 256;
 
 /// What a surface asks of the pool in one layout: the jobs to cancel, the
@@ -122,40 +118,25 @@ fn handle(slot: u32, generation: u32) -> Handle {
     (u64::from(generation) << 32) | u64::from(slot)
 }
 
-/// A queue slot: free, queued or cancelled.
+/// a live slot points back at its entry, so cancel never searches the heap.
 struct Slot {
     generation: u32,
-    cancelled: bool,
+    at: usize,
     job: Option<(Arc<dyn Target>, u32)>,
 }
 
-/// A heap entry; the slot holds the job.
-#[derive(PartialEq, Eq)]
+/// the smallest priority wins, then the oldest submission.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Entry {
     prio: u32,
     seq: u64,
     slot: u32,
 }
 
-impl PartialOrd for Entry {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for Entry {
-    // the heap pops its greatest entry, so the order is reversed
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        (other.prio, other.seq).cmp(&(self.prio, self.seq))
-    }
-}
-
 struct Queue {
-    heap: BinaryHeap<Entry>,
+    heap: Vec<Entry>,
     slots: Vec<Slot>,
     free: Vec<u32>,
-    /// Cancelled jobs still in the heap.
-    dead: usize,
     seq: u64,
     shutdown: bool,
     /// Chunks the UI thread is done with: workers free them.
@@ -167,10 +148,9 @@ struct Queue {
 impl Queue {
     fn new() -> Self {
         Self {
-            heap: BinaryHeap::new(),
+            heap: Vec::new(),
             slots: Vec::new(),
             free: Vec::new(),
-            dead: 0,
             seq: 0,
             shutdown: false,
             // a sweep step retires about this many chunks: room for a few
@@ -179,12 +159,51 @@ impl Queue {
         }
     }
 
-    fn release(slots: &mut [Slot], free: &mut Vec<u32>, slot: u32) {
-        let s = &mut slots[slot as usize];
-        s.generation = s.generation.wrapping_add(1);
-        s.cancelled = false;
-        s.job = None;
-        free.push(slot);
+    fn swap(&mut self, a: usize, b: usize) {
+        self.heap.swap(a, b);
+        self.slots[self.heap[a].slot as usize].at = a;
+        self.slots[self.heap[b].slot as usize].at = b;
+    }
+
+    fn sift_up(&mut self, mut at: usize) {
+        while at > 0 {
+            let parent = (at - 1) / 2;
+            if self.heap[parent] <= self.heap[at] {
+                break;
+            }
+            self.swap(parent, at);
+            at = parent;
+        }
+    }
+
+    fn remove(&mut self, mut at: usize) -> Option<(Arc<dyn Target>, u32)> {
+        let removed = self.heap.swap_remove(at);
+        let slot = &mut self.slots[removed.slot as usize];
+        slot.generation = slot.generation.wrapping_add(1);
+        self.free.push(removed.slot);
+        let job = slot.job.take();
+
+        // the former last entry can violate its parent or its children,
+        // never both. repair just that path and its slot back-pointers.
+        if at < self.heap.len() {
+            self.slots[self.heap[at].slot as usize].at = at;
+            if at > 0 && self.heap[at] < self.heap[(at - 1) / 2] {
+                self.sift_up(at);
+            } else {
+                while 2 * at + 1 < self.heap.len() {
+                    let mut child = 2 * at + 1;
+                    if child + 1 < self.heap.len() && self.heap[child + 1] < self.heap[child] {
+                        child += 1;
+                    }
+                    if self.heap[at] <= self.heap[child] {
+                        break;
+                    }
+                    self.swap(at, child);
+                    at = child;
+                }
+            }
+        }
+        job
     }
 
     /// only a job still in the queue can give way to inline preparation.
@@ -195,7 +214,7 @@ impl Queue {
         #[allow(clippy::cast_possible_truncation)] // the halves of the handle
         let (slot, generation) = (handle as u32 as usize, (handle >> 32) as u32);
         let s = self.slots.get(slot)?;
-        (s.generation == generation && !s.cancelled && s.job.is_some()).then_some(slot)
+        (s.generation == generation && s.job.is_some()).then_some(slot)
     }
 
     /// Cancels a job that has not started.
@@ -203,11 +222,7 @@ impl Queue {
         let Some(slot) = self.queued_slot(handle) else {
             return false;
         };
-        let s = &mut self.slots[slot];
-        s.cancelled = true;
-        s.job = None;
-        self.dead += 1;
-        true
+        self.remove(self.slots[slot].at).is_some()
     }
 
     /// Queues a job and returns its handle.
@@ -217,12 +232,13 @@ impl Queue {
         let slot = self.free.pop().unwrap_or_else(|| {
             slots.push(Slot {
                 generation: 0,
-                cancelled: false,
+                at: 0,
                 job: None,
             });
             u32::try_from(slots.len() - 1).unwrap_or(u32::MAX)
         });
         let s = &mut self.slots[slot as usize];
+        s.at = self.heap.len();
         s.job = Some((job.target, job.token));
         let queued = handle(slot, s.generation);
         self.heap.push(Entry {
@@ -230,38 +246,13 @@ impl Queue {
             seq: self.seq,
             slot,
         });
+        self.sift_up(self.heap.len() - 1);
         queued
     }
 
     fn pop(&mut self) -> Option<(Arc<dyn Target>, u32)> {
-        while let Some(entry) = self.heap.pop() {
-            let slot = &mut self.slots[entry.slot as usize];
-            if slot.cancelled {
-                self.dead -= 1;
-                Self::release(&mut self.slots, &mut self.free, entry.slot);
-                continue;
-            }
-            let job = slot.job.take();
-            Self::release(&mut self.slots, &mut self.free, entry.slot);
-            return job;
-        }
-        None
-    }
-
-    /// Drops the cancelled entries from the heap.
-    fn compact(&mut self) {
-        let mut entries = std::mem::take(&mut self.heap).into_vec();
-        let (slots, free) = (&mut self.slots, &mut self.free);
-        entries.retain(|e| {
-            if slots[e.slot as usize].cancelled {
-                Self::release(slots, free, e.slot);
-                false
-            } else {
-                true
-            }
-        });
-        self.heap = BinaryHeap::from(entries);
-        self.dead = 0;
+        self.heap.first()?;
+        self.remove(0)
     }
 }
 
@@ -341,10 +332,6 @@ impl Shared {
             #[cfg(feature = "perf")]
             let held = std::time::Instant::now();
             let q = &mut *guard;
-            if q.dead > 64 && q.dead * 2 > q.heap.len() {
-                q.compact();
-            }
-            q.grave.append(&mut batch.spent);
             let mut budget = BATCH_OPS;
             while budget > 0
                 && let Some(handle) = cancels.next()
@@ -364,7 +351,19 @@ impl Shared {
                     .push(if skipped { NO_HANDLE } else { q.push(job) });
                 budget -= 1;
             }
-            let done = cancels.peek().is_none() && jobs.peek().is_none();
+            // a bulk removal hands off the whole buffer when possible.
+            // with a backlog, move only a bounded tail per hold. as with
+            // the job vectors, growth costs are amortized. publishing a
+            // bulk edit remains proportional to the edit, outside layout.
+            if budget > 0 && !batch.spent.is_empty() {
+                if q.grave.is_empty() && batch.spent.len() > BATCH_OPS {
+                    std::mem::swap(&mut q.grave, &mut batch.spent);
+                } else {
+                    let start = batch.spent.len().saturating_sub(budget);
+                    q.grave.extend(batch.spent.drain(start..));
+                }
+            }
+            let done = cancels.peek().is_none() && jobs.peek().is_none() && batch.spent.is_empty();
             #[cfg(feature = "perf")]
             self.ui_lock.note_hold(held.elapsed());
             drop(guard);
@@ -446,7 +445,9 @@ impl Shared {
                         drop(retired);
                         return;
                     }
-                    spent.append(&mut q.grave);
+                    if !q.grave.is_empty() {
+                        std::mem::swap(&mut spent, &mut q.grave);
+                    }
                     if let Some(job) = q.pop() {
                         break Some(job);
                     }
@@ -688,7 +689,7 @@ impl Pool {
     /// Jobs waiting to run, not counting cancelled ones.
     pub fn queued(&self) -> usize {
         let q = locked(&self.shared.queue);
-        q.heap.len() - q.dead
+        q.heap.len()
     }
 
     pub(super) fn shared(&self) -> &Arc<Shared> {
@@ -742,6 +743,31 @@ mod tests {
         pool.shared().apply(&mut batch);
         assert!(batch.jobs.is_empty());
         batch.handles
+    }
+
+    #[test]
+    fn retire_bulk_by_buffer_then_bound_backlogged_transfers() {
+        let (s, a, r) = parts();
+        let chunk = ChunkBuilder::new().finish(ev_draw::geom::Size::new(1., 1.), &r);
+        let held = super::super::state::Held::wrap(chunk, 0, 0, 0);
+        let pool = Pool::inline(s, a, r);
+        let mut batch = Batch {
+            spent: vec![Arc::clone(&held); BATCH_OPS * 32],
+            ..Batch::default()
+        };
+        let ptr = batch.spent.as_ptr();
+        pool.shared().apply(&mut batch);
+        assert!(batch.spent.is_empty());
+        assert_eq!(locked(&pool.shared().queue).grave.as_ptr(), ptr);
+
+        batch.spent.resize(BATCH_OPS + 1, Arc::clone(&held));
+        pool.shared().apply(&mut batch);
+        assert!(batch.spent.is_empty());
+        #[cfg(feature = "perf")]
+        assert_eq!(pool.ui_lock_counts().0, 3);
+        assert_eq!(Arc::strong_count(&held), BATCH_OPS * 33 + 2);
+        pool.run_pending(0);
+        assert_eq!(Arc::strong_count(&held), 1);
     }
 
     #[test]
@@ -867,6 +893,32 @@ mod tests {
         assert!(locked(&pool.shared().queue).heap.len() < 200);
         // the slots are reused: the table stays near the heap's size
         assert!(locked(&pool.shared().queue).slots.len() < 200);
+    }
+
+    #[test]
+    fn cancelling_interior_jobs_immediately_reuses_their_slots_and_preserves_order() {
+        let (s, a, r) = parts();
+        let pool = Pool::inline(s, a, r);
+        let log = Arc::new(Log::default());
+        let priority = |i: u32| i.wrapping_mul(47) % 113;
+        let handles = submit(
+            &pool,
+            (0..4096).map(|i| job(priority(i), &log, i)).collect(),
+        );
+        for i in (0..4096).filter(|i| i % 3 != 0) {
+            assert!(pool.shared().cancel(handles[i]));
+        }
+        let live = pool.queued();
+        assert_eq!(locked(&pool.shared().queue).heap.len(), live);
+        submit(
+            &pool,
+            (4096..6000).map(|i| job(priority(i), &log, i)).collect(),
+        );
+        assert_eq!(locked(&pool.shared().queue).slots.len(), 4096);
+        let mut expected: Vec<_> = (0..4096).step_by(3).chain(4096..6000).collect();
+        expected.sort_by_key(|&i| priority(i));
+        assert_eq!(pool.run_pending(usize::MAX), expected.len());
+        assert_eq!(*locked(&log.0), expected);
     }
 
     #[test]
