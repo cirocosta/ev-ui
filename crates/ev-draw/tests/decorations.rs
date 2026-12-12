@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use ev_draw::arena::{Arena, HeapBlocks};
-use ev_draw::atlas::Atlas;
+use ev_draw::atlas::{Atlas, GlyphMiss};
 use ev_draw::chunk::ChunkBuilder;
 use ev_draw::color::Paint;
 use ev_draw::geom::{Point, Rect, Scale, Size};
@@ -356,4 +356,44 @@ fn painting_line_slices_keeps_positions_and_decorations_without_retaining_text()
     }
     assert_eq!(back, heap.read(full.back()));
     assert_eq!(fore, heap.read(full.fore()));
+}
+
+#[test]
+fn a_deferred_slice_rolls_back_its_ink_decorations_and_epoch() {
+    let mut ink = style(LINK);
+    ink.background = Some(CODE);
+    ink.underline = true;
+    let shaped = shape(&FixedShaper, "ab", &[StyleRun { len: 2, style: ink }]);
+    let mut lines = Lines::default();
+    shaped.wrap(Some(12.0), &mut lines);
+    assert_eq!(lines.lines.len(), 2);
+    let heap = Arc::new(HeapBlocks::new());
+    let arena = Arena::new(heap.clone(), 256);
+    let atlas = Atlas::new(256);
+    let mut builder = ChunkBuilder::new();
+    let before = Instance::quad(Rect::new(1.0, 2.0, 3.0, 4.0), BODY);
+    builder.fore(before);
+    let paint = |builder: &mut ChunkBuilder| {
+        builder.try_text_lines(
+            Point::default(),
+            &shaped,
+            &lines.lines,
+            &FixedShaper,
+            &atlas,
+            Scale(1.0),
+            &mut 1,
+        )
+    };
+    assert!(matches!(paint(&mut builder), Err(GlyphMiss::Absent)));
+    let first = builder.finish(lines.size, &arena);
+    assert_eq!(first.atlas_epoch(), None);
+    assert!(heap.read(first.back()).is_empty());
+    assert_eq!(heap.read(first.fore()), [before]);
+
+    paint(&mut builder).unwrap();
+    let complete = builder.finish(lines.size, &arena);
+    assert_eq!(complete.atlas_epoch(), Some(0));
+    assert_eq!(heap.read(complete.back()).len(), 2);
+    assert_eq!(heap.read(complete.fore()).len(), 4);
+    assert_eq!(atlas.stats().misses, 2);
 }

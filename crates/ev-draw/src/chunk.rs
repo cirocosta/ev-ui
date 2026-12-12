@@ -22,7 +22,7 @@ use std::any::Any;
 use std::sync::Arc;
 
 use crate::arena::{Arena, Lease, Range};
-use crate::atlas::{Atlas, GlyphKey};
+use crate::atlas::{Atlas, GlyphKey, GlyphMiss, GlyphSlot, SlotEntry};
 use crate::geom::{Point, Rect, Scale, Size};
 use crate::image::{ImageDraw, ImageKey, ImageRegistration};
 use crate::instance::Instance;
@@ -414,7 +414,6 @@ impl ChunkBuilder {
     /// the caller owns hit testing and selection. this adds no [`PlacedText`]
     /// to the chunk, so [`Self::select_last_text`] still refers to the last
     /// placement made by [`Self::text`].
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // pixel values, clamped
     pub fn text_lines(
         &mut self,
         origin: Point,
@@ -425,6 +424,54 @@ impl ChunkBuilder {
         scale: Scale,
     ) {
         self.use_atlas(atlas);
+        let Ok(()) = self.place_lines(origin, shaped, lines, backend, scale, |key| {
+            Ok::<_, std::convert::Infallible>(
+                atlas.glyph_entry(key, &mut |bitmap| backend.rasterize(key, bitmap)),
+            )
+        });
+    }
+
+    /// foreground variant of [`Self::text_lines`]. each absent glyph spends
+    /// one unit of `remaining` on synchronous rasterization. if the budget
+    /// runs out or another producer owns a glyph, the builder keeps none
+    /// of this call's ink or decorations. retry the whole slice later.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "same placement inputs as text_lines plus the frame budget"
+    )]
+    pub fn try_text_lines(
+        &mut self,
+        origin: Point,
+        shaped: &Shaped,
+        lines: &[Line],
+        backend: &dyn Shaper,
+        atlas: &Atlas,
+        scale: Scale,
+        remaining: &mut usize,
+    ) -> Result<(), GlyphMiss> {
+        let (back, fore, epoch) = (self.back.len(), self.fore.len(), self.epoch);
+        self.use_atlas(atlas);
+        let result = self.place_lines(origin, shaped, lines, backend, scale, |key| {
+            atlas.try_glyph_entry(key, remaining, &mut |bitmap| backend.rasterize(key, bitmap))
+        });
+        if result.is_err() {
+            self.back.truncate(back);
+            self.fore.truncate(fore);
+            self.epoch = epoch;
+        }
+        result
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // pixel values, clamped
+    fn place_lines<E>(
+        &mut self,
+        origin: Point,
+        shaped: &Shaped,
+        lines: &[Line],
+        backend: &dyn Shaper,
+        scale: Scale,
+        mut lookup: impl FnMut(GlyphKey) -> Result<(GlyphSlot, SlotEntry), E>,
+    ) -> Result<(), E> {
         let origin = Point::new(origin.x, origin.y + self.dy);
         let s = scale.0;
         let inverse = 1.0 / s;
@@ -460,9 +507,7 @@ impl ChunkBuilder {
                     size_q,
                     subpixel: (((pen_x - whole) * 4.0) as u8).min(3),
                 };
-                let (slot, entry) = atlas.glyph_entry(key, &mut |bitmap| {
-                    backend.rasterize(key, bitmap);
-                });
+                let (slot, entry) = lookup(key)?;
                 if entry.w == 0 || entry.h == 0 {
                     continue;
                 }
@@ -481,6 +526,7 @@ impl ChunkBuilder {
             }
             self.decorate(shaped, backend, run, (run_start, x), &place);
         }
+        Ok(())
     }
 
     /// Gives the most recent text placement a position in the row's text.
