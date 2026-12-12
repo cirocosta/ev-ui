@@ -4,6 +4,7 @@
 pub mod browser;
 pub mod instruments;
 mod json;
+mod speedscope;
 pub mod stacks;
 
 use crate::{profile::Profile, trace::Trace};
