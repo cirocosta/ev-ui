@@ -77,7 +77,7 @@ impl Trace {
         Ok(())
     }
 
-    fn read(mut input: impl BufRead) -> io::Result<Self> {
+    pub(crate) fn read(mut input: impl BufRead) -> io::Result<Self> {
         let mut bytes = Vec::with_capacity(RECORD_BYTES);
         let header: Header = read_one(&mut input, &mut bytes)?;
         if !(1..=MAX_FRAMES).contains(&header.frames)

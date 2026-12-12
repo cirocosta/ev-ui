@@ -171,7 +171,20 @@ fn main() -> Result<(), String> {
             screenshot,
             summary,
         } => {
-            let trace = trace::Trace::open(&path)?;
+            let trace = match import::Recording::open(&path)? {
+                import::Recording::Frames(trace) => trace,
+                import::Recording::Stacks(profile) => {
+                    if baseline.is_some() {
+                        return Err("--compare needs two ev-ui frame recordings".into());
+                    }
+                    print!("{}", profile.summary(profile.primary()));
+                    return if summary {
+                        Ok(())
+                    } else {
+                        Err("use --summary for stack profiles".into())
+                    };
+                }
+            };
             let prior = bench::report(trace.backend, &trace.history, baseline.as_deref())?;
             if summary {
                 return Ok(());

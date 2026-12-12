@@ -1,0 +1,110 @@
+//! Plain-text view of the same selection used by the inspector.
+
+use super::{Kind, Profile, Unit, analysis::Analysis};
+use std::fmt::Write;
+
+impl Unit {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Time => "ns",
+            Self::Bytes => "bytes",
+            Self::Samples => "samples",
+            Self::Count => "count",
+        }
+    }
+}
+
+impl Kind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Points => "observations",
+            Self::Intervals => "intervals",
+            Self::Aggregate => "stacks",
+        }
+    }
+}
+
+impl Profile {
+    pub fn primary(&self) -> usize {
+        // Prefer a track with actual stacks. Keep the first of equally
+        // populated tracks, typically the main thread of a sample report.
+        self.tracks
+            .iter()
+            .enumerate()
+            .max_by_key(|(i, t)| (t.records.len(), t.marks.len(), std::cmp::Reverse(*i)))
+            .map_or(0, |(i, _)| i)
+    }
+
+    pub fn summary(&self, current: usize) -> String {
+        let mut out = String::new();
+        writeln!(
+            out,
+            "{}  |  {} tracks  |  {} symbols",
+            self.source,
+            self.tracks.len(),
+            self.symbols.len()
+        )
+        .unwrap();
+        for (index, track) in self.tracks.iter().enumerate() {
+            let prefix = if current == index { '>' } else { ' ' };
+            writeln!(
+                out,
+                "{prefix} {:3}   {}   {} {}   {} marks   {} {}",
+                index + 1,
+                plain(&track.name),
+                track.records.len(),
+                track.kind.label(),
+                track.marks.len(),
+                track.total,
+                track.unit.label()
+            )
+            .unwrap();
+        }
+        let t = &self.tracks[current];
+        let report = Analysis::new(self, t, &t.extent());
+        let scale = 100. / report.total().max(1) as f64;
+        if t.kind == Kind::Points && t.unit == Unit::Time {
+            writeln!(out, "Time is statistical sample weight.").unwrap();
+        }
+        if !report.hot.is_empty() {
+            writeln!(
+                out,
+                "\nTrack {}  |  Bottom-up ({})",
+                current + 1,
+                t.unit.label()
+            )
+            .unwrap();
+            writeln!(
+                out,
+                "{:>14}  {:>14}  {:>7}  Function",
+                "Self", "Total", "Self %"
+            )
+            .unwrap();
+            for &id in report.hot.iter().take(20) {
+                let c = report.symbol(id);
+                let s = self.symbol(id);
+                writeln!(
+                    out,
+                    "{:14}  {:14}  {:6.2}%  {}  {}",
+                    c.direct,
+                    c.total,
+                    c.direct as f64 * scale,
+                    plain(&s.name),
+                    plain(&s.detail)
+                )
+                .unwrap();
+            }
+        }
+        for note in &self.notes {
+            writeln!(out, "Note   {}", plain(note)).unwrap();
+        }
+        out
+    }
+}
+
+// A symbol, file path or thread label may contain terminal control characters.
+fn plain(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}

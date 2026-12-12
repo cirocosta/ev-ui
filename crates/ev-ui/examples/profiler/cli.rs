@@ -12,6 +12,8 @@ With no arguments, open the live inspector on macOS or run the CPU benchmark els
 --live saves up to the last 16384 frames on close. Use new paths for all outputs.
 --stress collects 81920 measured callbacks. --frames accepts 1 through 131072.
 --open shows a read-only recording on macOS. --summary prints it without a window.
+Stack reports accept Instruments .trace or Time Profiler XML, macOS sample,
+perf script, folded stacks, V8 .cpuprofile and Chrome Trace Event JSON, including gzip.
 Screenshots require Metal. Comparisons require the same backend, size and scale.";
 
 #[derive(Default)]

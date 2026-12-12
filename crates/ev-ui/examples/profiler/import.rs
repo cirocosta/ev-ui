@@ -5,8 +5,110 @@ pub mod browser;
 pub mod instruments;
 pub mod stacks;
 
+use crate::{profile::Profile, trace::Trace};
 use flate2::read::MultiGzDecoder;
-use std::io::{BufRead, Read};
+use std::{
+    fs::File,
+    io::{BufRead, BufReader, Read},
+    path::Path,
+};
+
+pub enum Recording {
+    Frames(Trace),
+    Stacks(Profile),
+}
+
+impl Recording {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        Self::load(path).map_err(|err| format!("{}: {err}", path.display()))
+    }
+
+    fn load(path: &Path) -> Result<Self, String> {
+        let meta = path.metadata().map_err(|e| e.to_string())?;
+        if meta.is_dir() {
+            return instruments::bundle(path).map(Self::Stacks);
+        }
+        if !meta.is_file() || meta.len() > MAX_BYTES as u64 {
+            return Err("choose a regular profile file up to 256 MiB".into());
+        }
+        let file = File::open(path).map_err(|e| e.to_string())?;
+        let mut reader = BufReader::new(file);
+        let prefix = reader.fill_buf().map_err(|e| e.to_string())?;
+        if frame_header(prefix) {
+            return Trace::read(reader)
+                .map(Self::Frames)
+                .map_err(|e| e.to_string());
+        }
+        let bytes = read(reader)?;
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        let name = name.strip_suffix(".gz").unwrap_or(&name);
+        Self::decode(name, &bytes)
+    }
+
+    fn decode(name: &str, bytes: &[u8]) -> Result<Self, String> {
+        let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+        if frame_header(bytes) {
+            return Trace::read(bytes)
+                .map(Self::Frames)
+                .map_err(|e| e.to_string());
+        }
+        external(name, bytes).map(Self::Stacks)
+    }
+}
+
+fn frame_header(prefix: &[u8]) -> bool {
+    let line = prefix[..prefix.len().min(2048)]
+        .split(|&b| b == b'\n')
+        .next()
+        .unwrap_or_default();
+    line.starts_with(b"{")
+        && line
+            .windows(b"ev-ui/self-profiler/".len())
+            .any(|w| w == b"ev-ui/self-profiler/")
+}
+
+fn external(name: &str, bytes: &[u8]) -> Result<Profile, String> {
+    let bytes = bytes.trim_ascii_start();
+    if bytes.starts_with(b"PERFILE2") || bytes.starts_with(b"2ELIFREP") || name == "perf.data" {
+        return Err(format!("export perf.data with {}", stacks::PERF_EXPORT));
+    }
+    if bytes.is_empty() {
+        return Err("empty recording".into());
+    }
+    if bytes.starts_with(b"<") {
+        return instruments::xml(bytes);
+    }
+    let text =
+        std::str::from_utf8(bytes).map_err(|_| "expected a UTF-8 recording or gzip export")?;
+    let extension = Path::new(name).extension().and_then(|s| s.to_str());
+    if matches!(extension, Some("folded" | "collapsed")) {
+        return stacks::folded(text);
+    }
+    if matches!(bytes[0], b'{' | b'[') {
+        return browser::parse(bytes);
+    }
+    if stacks::looks_like_sample(text) {
+        return stacks::sample(text);
+    }
+    if matches!(extension, Some("perf" | "perf-script")) || stacks::looks_like_perf(text) {
+        return stacks::perf(text);
+    }
+    if text
+        .lines()
+        .find(|s| !s.trim().is_empty() && !s.trim_start().starts_with('#'))
+        .is_some_and(|line| line.contains(';'))
+    {
+        return stacks::folded(text);
+    }
+    Err(format!(
+        "unrecognized profile. For Linux perf, export with {}",
+        stacks::PERF_EXPORT
+    ))
+}
 
 pub const MAX_BYTES: usize = 256 * 1024 * 1024;
 
@@ -41,6 +143,26 @@ fn limited(input: impl Read, limit: usize) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn dispatch_keeps_measurement_kinds_and_rejects_binary_input() {
+        use crate::profile::Kind;
+        for bytes in [&b"PERFILE2\0\0"[..], b"2ELIFREP"] {
+            let Err(e) = Recording::decode("capture", bytes) else {
+                panic!()
+            };
+            assert!(e.contains("perf script"));
+        }
+        for bytes in [&b""[..], b"plain text", b"{", b"\xff"] {
+            assert!(Recording::decode("capture", bytes).is_err());
+        }
+        let Recording::Stacks(profile) = Recording::decode("capture", b"foo;bar 5\n").unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(profile.tracks[0].kind, Kind::Aggregate);
+        assert_eq!(profile.tracks[0].total, 5);
+    }
 
     #[test]
     fn decodes_by_magic_and_rejects_truncated_or_oversized_input() {

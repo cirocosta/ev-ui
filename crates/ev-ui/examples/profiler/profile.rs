@@ -4,6 +4,7 @@
 
 pub mod analysis;
 mod builder;
+mod report;
 #[cfg(test)]
 mod tests;
 
