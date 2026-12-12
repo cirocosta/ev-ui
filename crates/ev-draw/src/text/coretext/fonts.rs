@@ -1,6 +1,7 @@
 //! The font table: requests resolved through CoreText, fonts that
 //! CoreText chose for fallback, and sized copies of both.
 
+use std::collections::VecDeque;
 use std::ptr::{self, NonNull};
 
 use objc2_core_foundation::{
@@ -22,7 +23,7 @@ const REF_SIZE: CGFloat = 16.0;
 /// Sized copies kept; the cache starts over when it is full, which is
 /// cheap because a copy takes microseconds and a UI uses a few sizes.
 const MAX_SIZED: usize = 1024;
-/// Run fonts remembered by address; same policy.
+/// run fonts remembered by address, oldest replaced first.
 const MAX_SEEN: usize = 2048;
 /// The key CoreText's private design trait uses (what `AppKit` sets for the
 /// monospaced system font), with its value for SF Mono.
@@ -72,9 +73,14 @@ struct Table {
     /// Fonts at `REF_SIZE` by CoreText's own equality, so two requests for
     /// one font, or a fallback seen twice, share an id.
     by_font: FxHashMap<CFRetained<CTFont>, FontId>,
-    /// Run fonts by address, to skip the comparison above. Each is
-    /// retained so its address stays unique.
-    seen: FxHashMap<usize, (FontId, CFRetained<CTFont>)>,
+}
+
+/// CoreText can return a new address for each fallback run. keep
+/// this shortcut separate from the table that assigns stable ids.
+#[derive(Default)]
+struct Seen {
+    fonts: FxHashMap<usize, (FontId, CFRetained<CTFont>)>,
+    order: VecDeque<usize>,
 }
 
 /// Every font a shaper knows. Not `Sync` by itself: see the impl on
@@ -82,6 +88,7 @@ struct Table {
 pub(super) struct Fonts {
     table: RwLock<Table>,
     sized: RwLock<FxHashMap<(u16, u32), Sized>>,
+    seen: RwLock<Seen>,
 }
 
 impl Fonts {
@@ -91,6 +98,7 @@ impl Fonts {
         let fonts = Self {
             table: RwLock::new(Table::default()),
             sized: RwLock::new(FxHashMap::default()),
+            seen: RwLock::new(Seen::default()),
         };
         let system = resolve("system-ui", 400, false);
         register(&mut fonts.table.write(), system);
@@ -248,8 +256,7 @@ impl Fonts {
             sized.insert(key, made.clone());
         }
         // let shaping recognize this font by address
-        let mut table = self.table.write();
-        remember(&mut table, id, &made.font);
+        self.remember(id, &made.font);
         made
     }
 
@@ -257,19 +264,43 @@ impl Fonts {
     /// register on first sight.
     pub fn identify(&self, font: &CTFont) -> FontId {
         let address = ptr::from_ref(font) as usize;
-        if let Some(&(id, _)) = self.table.read().seen.get(&address) {
+        if let Some(seen) = self.seen.try_read()
+            && let Some(&(id, _)) = seen.fonts.get(&address)
+        {
             return id;
         }
         // SAFETY: `font` is a live CTFont, and a null matrix and no
         // descriptor keep everything but the size.
         let normal = unsafe { font.copy_with_attributes(REF_SIZE, ptr::null(), None) };
-        let mut table = self.table.write();
-        let id = match table.by_font.get(&normal) {
-            Some(&id) => id,
-            None => register(&mut table, normal),
-        };
-        remember(&mut table, id, font);
+        let known = self.table.read().by_font.get(&normal).copied();
+        // register checks again under the write lock in case of a race.
+        let id = known.unwrap_or_else(|| register(&mut self.table.write(), normal));
+        self.remember(id, font);
         id
+    }
+
+    // never wait for address churn on another shaping thread. evict
+    // one retained font at a time and release it outside the lock.
+    fn remember(&self, id: FontId, font: &CTFont) {
+        let Some(mut seen) = self.seen.try_write() else {
+            return;
+        };
+        let address = ptr::from_ref(font) as usize;
+        if seen.fonts.contains_key(&address) {
+            return;
+        }
+        let retired = if seen.order.len() == MAX_SEEN {
+            let oldest = seen.order.pop_front().expect("full address cache");
+            seen.fonts.remove(&oldest)
+        } else {
+            None
+        };
+        // SAFETY: retain the live CTFont so its address stays unique.
+        let kept = unsafe { CFRetained::retain(NonNull::from(font)) };
+        seen.order.push_back(address);
+        seen.fonts.insert(address, (id, kept));
+        drop(seen);
+        drop(retired);
     }
 }
 
@@ -373,17 +404,6 @@ fn css_weight(trait_value: f64) -> u16 {
             da.total_cmp(&db)
         })
         .unwrap_or(400)
-}
-
-/// Keeps `font` retained and findable by address.
-fn remember(table: &mut Table, id: FontId, font: &CTFont) {
-    if table.seen.len() >= MAX_SEEN {
-        table.seen.clear();
-    }
-    let address = ptr::from_ref(font) as usize;
-    // SAFETY: `font` is a live CTFont borrowed from a retained reference.
-    let kept = unsafe { CFRetained::retain(NonNull::from(font)) };
-    table.seen.insert(address, (id, kept));
 }
 
 /// Adds a font at `REF_SIZE`, or finds it. A full table (65536 fonts)
@@ -554,6 +574,48 @@ fn named(family: &str, weight: u16, italic: bool) -> Option<CFRetained<CTFont>> 
 #[cfg(test)]
 mod tests {
     use super::{best_match, css_weight, weight_trait};
+    use crate::text::{CoreTextShaper, FontId};
+
+    #[test]
+    fn a_known_run_font_does_not_require_an_exclusive_font_table() {
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let shaper = CoreTextShaper::new();
+        let (send, done) = mpsc::channel();
+        let identified = thread::scope(|scope| {
+            // the face is registered, but the address cache is busy.
+            let held = shaper.fonts.table.read();
+            let busy = shaper.fonts.seen.write();
+            let shaper = &shaper;
+            scope.spawn(move || {
+                let font = shaper.fonts.table.read().entries[0].font.clone();
+                send.send(shaper.fonts.identify(&font)).unwrap();
+            });
+            let result = done.recv_timeout(Duration::from_secs(5));
+            drop(busy);
+            drop(held);
+            result
+        });
+        assert_eq!(identified, Ok(FontId(0)));
+    }
+
+    #[test]
+    fn address_churn_retires_one_font_without_changing_its_id() {
+        let fonts = super::Fonts::new();
+        let first = fonts.sized(FontId(0), 17.0);
+        let address = std::ptr::from_ref(&*first.font) as usize;
+        for n in 1..=u16::try_from(super::MAX_SEEN).unwrap() {
+            fonts.sized(FontId(0), 17.0 + f32::from(n));
+        }
+        {
+            let seen = fonts.seen.read();
+            assert_eq!(seen.order.len(), super::MAX_SEEN);
+            assert_eq!(seen.fonts.len(), super::MAX_SEEN);
+            assert!(!seen.fonts.contains_key(&address));
+        }
+        assert_eq!(fonts.identify(&first.font), FontId(0));
+        assert!(fonts.seen.read().fonts.contains_key(&address));
+    }
 
     #[test]
     fn weights_round_trip_through_the_trait() {

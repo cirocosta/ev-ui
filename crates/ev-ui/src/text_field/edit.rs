@@ -165,6 +165,14 @@ pub(crate) fn clean(text: &str, single_line: bool) -> Cow<'_, str> {
 }
 
 impl TextFieldState {
+    // one position is enough even if edits bracket the visible page.
+    // a wheel or drag earlier in the queue may already have moved it.
+    pub(super) fn before_edit(&mut self) {
+        if self.buf.unchanged.is_none() {
+            self.buf.visible = self.layout.edit_anchor(self.scroll);
+        }
+    }
+
     /// Marks the content as changed: the layout is stale, the caret
     /// restarts solid and shows.
     pub(super) fn bump(&mut self, now: Time) {
@@ -187,6 +195,7 @@ impl TextFieldState {
             self.end_composition(now);
         }
         let removed = self.buf.text[range.clone()].to_owned();
+        self.before_edit();
         self.buf.splice(range.clone(), with);
         let caret = range.start + with.len();
         self.buf.anchor = caret;
@@ -354,8 +363,8 @@ impl TextFieldState {
                 } else {
                     self.page_lines.max(1)
                 };
-                self.work.wrapped += self.layout.prepare_motion(
-                    head,
+                self.work += self.layout.prepare_motion(
+                    cx.source(&self.buf),
                     side,
                     forward,
                     lines,
@@ -409,6 +418,7 @@ impl TextFieldState {
     /// Undoes the newest step.
     pub(super) fn undo(&mut self, now: Time) {
         self.end_composition(now);
+        self.before_edit();
         let Some(e) = self.history.undo() else {
             return;
         };
@@ -421,6 +431,7 @@ impl TextFieldState {
     /// Does the step again that was undone last.
     pub(super) fn redo(&mut self, now: Time) {
         self.end_composition(now);
+        self.before_edit();
         let Some(e) = self.history.redo() else {
             return;
         };

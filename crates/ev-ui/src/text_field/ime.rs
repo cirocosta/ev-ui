@@ -377,6 +377,7 @@ impl TextFieldState {
                 before: (self.buf.anchor, self.buf.head),
             });
         }
+        self.before_edit();
         self.buf.splice(range.clone(), text);
         let start = range.start;
         self.buf.comp = Some(start..start + text.len());
@@ -403,6 +404,7 @@ impl TextFieldState {
             return false;
         };
         let text = super::edit::clean(text, cx.style.single_line);
+        self.before_edit();
         self.buf.splice(range.clone(), &text);
         let caret = range.start + text.len();
         self.buf.anchor = caret;
@@ -425,6 +427,7 @@ impl TextFieldState {
     fn reject_composition(&mut self, now: ev_host::Time) -> bool {
         // the rejected transaction never replaces the original selection.
         if let (Some(range), Some(origin)) = (self.buf.comp.take(), self.composition.take()) {
+            self.before_edit();
             self.buf.splice(range, &origin.removed);
             self.restore(origin.before, now);
         }
@@ -438,6 +441,7 @@ impl TextFieldState {
         let (Some(range), Some(origin)) = (self.buf.comp.take(), self.composition.take()) else {
             return;
         };
+        self.before_edit();
         self.buf.splice(range.clone(), "");
         self.buf.anchor = range.start;
         self.buf.head = range.start;
@@ -491,8 +495,9 @@ impl TextFieldState {
         })
     }
 
-    /// `rect` is the caret in text coordinates. the driver supplies its
-    /// window rectangle after layout, even when the text stays the same.
+    /// measuring offscreen paragraphs can move `rect` in text coordinates
+    /// without moving the caret on screen. the driver compares the projected
+    /// rectangle after layout, even for `Publish::Keep`.
     pub(super) fn publish(&mut self, rect: Rect, generation: Option<u64>) -> Publish {
         let len = self.buf.len();
         let (mut base, mut end) = if len <= WHOLE {
@@ -523,7 +528,6 @@ impl TextFieldState {
             (base, end)
         };
         let mut now = Published {
-            rect,
             base,
             end,
             anchor: self.buf.anchor.clamp(base, end),
