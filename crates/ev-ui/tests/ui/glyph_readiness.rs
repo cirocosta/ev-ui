@@ -1,5 +1,6 @@
 //! a worker may be descheduled between claiming a glyph and publishing it.
 
+mod clip;
 #[cfg(target_os = "macos")]
 mod metal;
 

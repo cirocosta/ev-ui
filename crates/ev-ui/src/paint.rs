@@ -12,6 +12,8 @@
 //! an in-flight glyph defers the whole label or field block. the partial
 //! unit has no reusable hash. visible misses subscribe the current frame
 //! to publication. only absent keys spend the window's cold glyph budget.
+//! a wholly clipped label retains ready glyphs for scrolling. if it
+//! omits cold ink, reuse the chunk only under the same local clip.
 //!
 //! What the hash covers, for each node the unit paints, in paint order:
 //! the node's rectangle relative to the unit's origin (quantized to 1/64
@@ -63,7 +65,7 @@ use rustc_hash::FxHashMap;
 use crate::frame_wake::FrameWake;
 use crate::id::Id;
 use crate::interact::Interaction;
-use crate::node::{NONE, Table, UnitKind, flag};
+use crate::node::{NONE, Table, Unit, UnitKind, flag};
 use crate::style::Role;
 use crate::text_cache::TextCache;
 use crate::text_field::CARET;
@@ -74,8 +76,13 @@ const SKIPPED: SlotId = SlotId(u32::MAX);
 
 struct ChunkEntry {
     hash: Option<u64>,
+    clip: Option<Rect>,
     seen: u64,
     chunk: Chunk,
+}
+
+fn local_clip(unit: &Unit) -> Rect {
+    unit.clip.translate(-unit.origin.x, -unit.origin.y)
 }
 
 /// Which layer of the frame the painter works on.
@@ -360,30 +367,27 @@ impl Painter {
             if let Some(entry) = self.chunks.get_mut(&unit.id) {
                 entry.seen = self.epoch;
                 // a stale chunk has glyphs of an atlas epoch that is gone
-                if entry.hash == Some(hash) && !entry.chunk.is_stale(env.atlas) {
+                if entry.hash == Some(hash)
+                    && entry.clip.is_none_or(|clip| clip == local_clip(unit))
+                    && !entry.chunk.is_stale(env.atlas)
+                {
                     continue;
                 }
             }
-            let (chunk, complete) = self.paint_unit(env, u);
+            let entry = self.paint_unit(env, u);
             self.rebuilt += 1;
-            self.emitted += chunk.instance_count();
-            self.chunks.insert(
-                unit.id,
-                ChunkEntry {
-                    hash: complete.then_some(hash),
-                    seen: self.epoch,
-                    chunk,
-                },
-            );
+            self.emitted += entry.chunk.instance_count();
+            self.chunks.insert(unit.id, entry);
         }
     }
 
-    fn paint_unit(&mut self, env: &PaintEnv, u: usize) -> (Chunk, bool) {
+    fn paint_unit(&mut self, env: &PaintEnv, u: usize) -> ChunkEntry {
         let t = env.table;
         let unit = &t.units[u];
         let root = unit.root as usize;
         let b = &mut self.builder;
         let mut complete = true;
+        let mut omitted = false;
         let o = unit.origin;
         visit(t, u, |i, only_decoration| {
             let rect = Rect::new(
@@ -415,7 +419,12 @@ impl Painter {
             }
             if t.has(i, flag::TEXT) && !only_decoration {
                 let (shaped, lines) = env.texts.parts(t.labels[t.decl[i].label as usize].slot);
-                if let Err(miss) = b.try_text_lines(
+                let clip = t
+                    .rect(i)
+                    .intersect(t.clip[i])
+                    .is_empty()
+                    .then(|| local_clip(unit));
+                match b.try_text_lines_with_clip(
                     Point::new(rect.x, rect.y),
                     shaped,
                     &lines.lines,
@@ -423,18 +432,22 @@ impl Painter {
                     env.atlas,
                     Scale(env.scale),
                     &mut self.glyphs.remaining,
+                    clip,
                 ) {
-                    complete = false;
-                    if !t.rect(i).intersect(t.clip[i]).is_empty() {
+                    Ok(retained) => omitted |= !retained,
+                    Err(miss) => {
+                        complete = false;
                         self.glyphs.defer(miss, env);
                     }
                 }
             }
         });
-        (
-            b.finish(Size::new(t.size[root][0], t.size[root][1]), env.arena),
-            complete,
-        )
+        ChunkEntry {
+            hash: complete.then_some(self.hashes[u]),
+            clip: omitted.then(|| local_clip(unit)),
+            seen: self.epoch,
+            chunk: b.finish(Size::new(t.size[root][0], t.size[root][1]), env.arena),
+        }
     }
 
     /// Drops chunks of units that no frame used since the last sweep.

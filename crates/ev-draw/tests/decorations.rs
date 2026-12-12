@@ -397,3 +397,47 @@ fn a_deferred_slice_rolls_back_its_ink_decorations_and_epoch() {
     assert_eq!(heap.read(complete.fore()).len(), 4);
     assert_eq!(atlas.stats().misses, 2);
 }
+
+#[test]
+fn a_clip_keeps_visible_ink_after_an_omission_and_reuses_warm_ink() {
+    let shaped = shape(
+        &FixedShaper,
+        "ab",
+        &[StyleRun {
+            len: 2,
+            style: style(BODY),
+        }],
+    );
+    let mut lines = Lines::default();
+    shaped.wrap(Some(12.0), &mut lines);
+    let heap = Arc::new(HeapBlocks::new());
+    let arena = Arena::new(heap.clone(), 256);
+    let atlas = Atlas::new(256);
+    let mut builder = ChunkBuilder::new();
+    let clip = Some(Rect::new(0.0, 50.0, 10.0, 10.0));
+    let mut paint = |clip, mut budget| {
+        builder.shift(12.5);
+        let complete = builder
+            .try_text_lines_with_clip(
+                Point::default(),
+                &shaped,
+                &lines.lines,
+                &FixedShaper,
+                &atlas,
+                Scale(1.5),
+                &mut budget,
+                clip,
+            )
+            .unwrap();
+        let chunk = builder.finish(lines.size, &arena);
+        (complete, heap.read(chunk.fore()))
+    };
+    let (complete, second_line) = paint(clip, 1);
+    assert!(!complete);
+    assert_eq!(second_line.len(), 1);
+    let (complete, all) = paint(None, 1);
+    assert!(complete);
+    assert_eq!(second_line, all[1..]);
+    assert_eq!(paint(clip, 0), (true, all));
+    assert_eq!(atlas.stats().misses, 2);
+}

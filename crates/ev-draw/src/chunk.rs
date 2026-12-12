@@ -22,7 +22,7 @@ use std::any::Any;
 use std::sync::Arc;
 
 use crate::arena::{Arena, Lease, Range};
-use crate::atlas::{Atlas, GlyphKey, GlyphMiss, GlyphSlot, SlotEntry};
+use crate::atlas::{Atlas, GlyphKey, GlyphMiss, GlyphSlot, ReadyGlyph, SlotEntry};
 use crate::geom::{Point, Rect, Scale, Size};
 use crate::image::{ImageDraw, ImageKey, ImageRegistration};
 use crate::instance::Instance;
@@ -424,10 +424,10 @@ impl ChunkBuilder {
         scale: Scale,
     ) {
         self.use_atlas(atlas);
-        let Ok(()) = self.place_lines(origin, shaped, lines, backend, scale, |key| {
-            Ok::<_, std::convert::Infallible>(
+        let Ok(()) = self.place_lines(origin, shaped, lines, backend, scale, |key, _| {
+            Ok::<_, std::convert::Infallible>(Some(
                 atlas.glyph_entry(key, &mut |bitmap| backend.rasterize(key, bitmap)),
-            )
+            ))
         });
     }
 
@@ -449,17 +449,60 @@ impl ChunkBuilder {
         scale: Scale,
         remaining: &mut usize,
     ) -> Result<(), GlyphMiss> {
+        self.try_text_lines_with_clip(
+            origin, shaped, lines, backend, atlas, scale, remaining, None,
+        )
+        .map(drop)
+    }
+
+    /// like [`Self::try_text_lines`], with an optional chunk-local clip.
+    /// retain a warm label in full for scrolling. after the first cold
+    /// omission, skip all ink that cannot reach the clip. returns false
+    /// if the resulting chunk depends on this clip for correctness.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "text placement inputs, budget and clip"
+    )]
+    pub fn try_text_lines_with_clip(
+        &mut self,
+        origin: Point,
+        shaped: &Shaped,
+        lines: &[Line],
+        backend: &dyn Shaper,
+        atlas: &Atlas,
+        scale: Scale,
+        remaining: &mut usize,
+        clip: Option<Rect>,
+    ) -> Result<bool, GlyphMiss> {
         let (back, fore, epoch) = (self.back.len(), self.fore.len(), self.epoch);
         self.use_atlas(atlas);
-        let result = self.place_lines(origin, shaped, lines, backend, scale, |key| {
-            atlas.try_glyph_entry(key, remaining, &mut |bitmap| backend.rasterize(key, bitmap))
+        let mut complete = true;
+        let s = scale.0;
+        let clip = clip.map(|c| Rect::new(c.x * s, c.y * s, c.w * s, c.h * s));
+        let result = self.place_lines(origin, shaped, lines, backend, scale, |key, pen| {
+            if let Some(clip) = clip {
+                let ink = backend.glyph_bounds(key.size_q).translate(pen.x, pen.y);
+                if ink.intersect(clip).is_empty() {
+                    if complete {
+                        match atlas.glyph_if_ready(key) {
+                            Some(ReadyGlyph::Slot(slot, entry)) => return Ok(Some((slot, entry))),
+                            Some(ReadyGlyph::Unplaceable) => {}
+                            None => complete = false,
+                        }
+                    }
+                    return Ok(None);
+                }
+            }
+            atlas
+                .try_glyph_entry(key, remaining, &mut |bitmap| backend.rasterize(key, bitmap))
+                .map(Some)
         });
         if result.is_err() {
             self.back.truncate(back);
             self.fore.truncate(fore);
             self.epoch = epoch;
         }
-        result
+        result.map(|()| complete)
     }
 
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // pixel values, clamped
@@ -470,7 +513,7 @@ impl ChunkBuilder {
         lines: &[Line],
         backend: &dyn Shaper,
         scale: Scale,
-        mut lookup: impl FnMut(GlyphKey) -> Result<(GlyphSlot, SlotEntry), E>,
+        mut lookup: impl FnMut(GlyphKey, Point) -> Result<Option<(GlyphSlot, SlotEntry)>, E>,
     ) -> Result<(), E> {
         let origin = Point::new(origin.x, origin.y + self.dy);
         let s = scale.0;
@@ -507,7 +550,9 @@ impl ChunkBuilder {
                     size_q,
                     subpixel: (((pen_x - whole) * 4.0) as u8).min(3),
                 };
-                let (slot, entry) = lookup(key)?;
+                let Some((slot, entry)) = lookup(key, Point::new(whole, pen_y))? else {
+                    continue;
+                };
                 if entry.w == 0 || entry.h == 0 {
                     continue;
                 }
