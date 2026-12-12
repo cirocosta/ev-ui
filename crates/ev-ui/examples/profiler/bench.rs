@@ -73,11 +73,7 @@ fn metal(capacity: usize) -> Result<Script<Session<ev_ui::MetalPresenter>>, Stri
     ))
 }
 
-pub fn run(
-    frames: usize,
-    null: bool,
-    screenshot: Option<std::path::PathBuf>,
-) -> Result<(), String> {
+pub fn run(frames: usize, null: bool, screenshot: Option<&std::path::Path>) -> Result<(), String> {
     let capacity = frames.max(VISIBLE);
     if null {
         if screenshot.is_some() {
@@ -102,7 +98,7 @@ fn measure<P: Presenter>(
     frames: usize,
     backend: &str,
     idle: impl Fn(&P) -> bool,
-    screenshot: Option<std::path::PathBuf>,
+    screenshot: Option<&std::path::Path>,
 ) -> Result<(), String> {
     let window = *script
         .windows()
@@ -173,7 +169,7 @@ fn measure<P: Presenter>(
         stats.allocs, stats.bytes
     );
     if let Some(path) = screenshot {
-        script.handler_mut().0.app_mut().screenshot = Some(path);
+        script.handler_mut().0.app_mut().screenshot = Some(path.to_owned());
         if !script.frame(window) {
             return Err("missing capture frame".into());
         }
