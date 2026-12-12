@@ -159,6 +159,8 @@ struct Queue {
     // how long the oldest has waited, without holding any field alive.
     draft_wait: Option<(FrameWake, u32)>,
     draft_turn: u32,
+    #[cfg(test)]
+    before_wait: Option<std::sync::mpsc::Sender<()>>,
 }
 
 impl Queue {
@@ -178,6 +180,8 @@ impl Queue {
             active_drafts: 0,
             draft_wait: None,
             draft_turn: 0,
+            #[cfg(test)]
+            before_wait: None,
         }
     }
 
@@ -450,10 +454,11 @@ impl Shared {
         target.run(token, &mut worker);
     }
 
-    fn step(&self, mut draft: DraftStep) {
+    // true when another step is queued.
+    fn step(&self, mut draft: DraftStep) -> bool {
         if draft(&*self.shaper) {
             locked(&self.queue).drafts.push_back(draft);
-            return;
+            return true;
         }
         let wake = {
             let mut q = locked(&self.queue);
@@ -466,6 +471,7 @@ impl Shared {
         if let Some(wake) = wake {
             wake.wake();
         }
+        false
     }
 
     fn work(&self) {
@@ -516,6 +522,10 @@ impl Shared {
                     }
                     if !spent.is_empty() {
                         break None;
+                    }
+                    #[cfg(test)]
+                    if let Some(ready) = q.before_wait.take() {
+                        let _ = ready.send(());
                     }
                     q = self
                         .wake_workers
@@ -767,7 +777,11 @@ impl Pool {
                     .run(&*target, token, &mut locked(&self.shared.inline_builder));
             } else if let Some(draft) = q.drafts.pop_front() {
                 drop(q);
-                self.shared.step(draft);
+                // workers poll the queue again themselves. a caller can
+                // return at its limit while every worker is asleep.
+                if self.shared.step(draft) && self.shared.threaded {
+                    self.shared.wake_workers.notify_one();
+                }
             } else {
                 break;
             }
@@ -829,6 +843,47 @@ mod tests {
     fn parts() -> (Arc<dyn Shaper>, Atlas, Arena) {
         let arena = Arena::new(Arc::new(HeapBlocks::new()), 64);
         (Arc::new(FixedShaper), Atlas::default(), arena)
+    }
+
+    #[test]
+    fn run_pending_hands_the_next_draft_step_back_to_a_sleeping_worker() {
+        use std::sync::mpsc;
+
+        let timeout = Duration::from_secs(5);
+        let (s, a, r) = parts();
+        let pool = Pool::new(1, s, a, r, Arc::new(|| {}));
+        let (start, started) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        pool.release_draft(move || {
+            start.send(()).unwrap();
+            wait.recv_timeout(timeout).unwrap();
+            false
+        });
+        started.recv_timeout(timeout).unwrap();
+
+        let frames = crate::frame_wake::FrameWakes::default();
+        let ticket = frames.begin(ev_host::Waker::new(Arc::default(), Arc::new(|| {})));
+        let (ready, parked) = mpsc::channel();
+        locked(&pool.shared.queue).before_wait = Some(ready);
+        let (end, done) = mpsc::channel();
+        let mut first = true;
+        pool.schedule_draft(&ticket, 0, || {
+            Box::new(move |_| {
+                if std::mem::take(&mut first) {
+                    resume.send(()).unwrap();
+                    // the worker holds the queue lock until it parks.
+                    // the caller can requeue only after that handoff.
+                    parked.recv_timeout(timeout).unwrap();
+                    true
+                } else {
+                    end.send(()).unwrap();
+                    false
+                }
+            })
+        });
+        assert_eq!(pool.run_pending(1), 1);
+        done.recv_timeout(timeout).expect("draft step stranded");
+        assert_eq!(pool.queued(), 0);
     }
 
     #[test]
