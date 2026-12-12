@@ -223,6 +223,17 @@ impl Explorer {
         explorer
     }
 
+    pub fn evidence(&self, image: &'static str) -> crate::evidence::Selection<'_> {
+        crate::evidence::Selection {
+            profile: &self.profile,
+            track: self.track,
+            range: &self.selection.range,
+            analysis: &self.selection.costs,
+            query: None,
+            image: cfg!(target_os = "macos").then_some(image),
+        }
+    }
+
     pub fn show_time(&mut self) -> Result<(), String> {
         if self.active().kind == Kind::Aggregate {
             return Err("this profile contains weights without timestamps".into());

@@ -10,6 +10,7 @@ mod explore;
 pub mod import;
 #[cfg(target_os = "macos")]
 mod native;
+mod open;
 pub mod profile;
 mod record;
 mod stats;
@@ -192,72 +193,7 @@ fn main() -> Result<(), String> {
             output,
         } => bench::run(frames, null || !cfg!(target_os = "macos"), &output, None),
         Task::Live(save) => live(save),
-        Task::Open {
-            input,
-            track,
-            range,
-            baseline,
-            screenshot,
-            display,
-        } => {
-            let path = match input {
-                cli::Input::File(path) => path,
-                cli::Input::Record {
-                    command,
-                    output,
-                    seconds,
-                } => capture::record(&command, output.as_deref(), seconds)?,
-            };
-            let summary = display == cli::Display::Summary;
-            let time = display == cli::Display::Timeline;
-            let trace = match import::Recording::open(&path)? {
-                import::Recording::Frames(_) if time || track.is_some() || range.is_some() => {
-                    return Err("--timeline, --track and --range-ms need a stack profile".into());
-                }
-                import::Recording::Frames(trace) => trace,
-                import::Recording::Stacks(profile) => {
-                    if baseline.is_some() {
-                        return Err("--compare needs two ev-ui frame recordings".into());
-                    }
-                    let current = track.unwrap_or_else(|| profile.primary(time || range.is_some()));
-                    if current >= profile.tracks.len() {
-                        return Err(format!("--track must be in 1..={}", profile.tracks.len()));
-                    }
-                    let range = profile.window(&profile.tracks[current], range)?;
-                    if time && !cfg!(target_os = "macos") {
-                        return Err("--timeline requires the macOS viewer".into());
-                    }
-                    if summary || !cfg!(target_os = "macos") {
-                        print!("{}", profile.summary(current, &range));
-                        return Ok(());
-                    }
-                    let file = path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned();
-                    let mut explorer = Box::new(Explorer::new(profile, file, current, range));
-                    if time {
-                        explorer.show_time()?;
-                    }
-                    #[cfg(target_os = "macos")]
-                    if let Some(out) = screenshot {
-                        return bench::stack_screenshot(explorer, out);
-                    }
-                    #[cfg(target_os = "macos")]
-                    return native::run(native::Launch::Explore(explorer));
-                    #[cfg(not(target_os = "macos"))]
-                    drop(explorer);
-                    #[cfg(not(target_os = "macos"))]
-                    return Ok(());
-                }
-            };
-            let prior = bench::report(trace.backend, &trace.history, baseline.as_deref())?;
-            if summary {
-                return Ok(());
-            }
-            inspect(trace.history, prior, screenshot.as_deref())
-        }
+        Task::Open { input, view } => open::run(input, view),
     }
 }
 

@@ -6,6 +6,7 @@ use crate::trace;
 pub const HELP: &str = "\
 profiler record [--output FILE] [--duration SECONDS] [view options] [--] COMMAND [ARGS...]
 profiler [load] FILE [view options]
+profiler [load] FILE --benchmark [--timeline] [--frames N] [--null] [--save FILE]
 profiler [--live [--save FILE]]
 profiler --benchmark [--frames N | --stress] [--null | --screenshot FILE.png] [--save FILE] [--compare BASE]
 
@@ -15,7 +16,9 @@ macOS uses Xcode Time Profiler (.trace), Linux uses perf (.perf) and prints a su
 --duration limits recording on macOS. It does not limit the program's runtime.
 
 View options
-  [--track N] [--range-ms START..END] [--compare BASE] [--summary | [--timeline] [--screenshot FILE.png]]
+  [--track N] [--range-ms START..END] [--timeline]
+  [--summary | --screenshot FILE.png | --report DIR] [--compare BEFORE]
+  [--baseline-track N] [--image-alias OLD=NEW]
 
 With no arguments, open the live inspector on macOS or run the CPU benchmark elsewhere.
 --live saves up to the last 16384 frames on close. Use new paths for all outputs.
@@ -28,7 +31,11 @@ Use decimal milliseconds with up to six fractional digits. The end clips to the 
 Stack reports accept Instruments .trace or Time Profiler XML, macOS sample,
 perf script, folded stacks, speedscope, Firefox or Samply processed JSON,
 V8 .cpuprofile and Chrome Trace Event JSON, including gzip.
-Screenshots require Metal. Comparisons require the same backend, size and scale.";
+--report creates a local README.md and on macOS includes screenshots. Check for private data.
+For stack comparisons use --report and compatible tracks. Use --baseline-track to disambiguate
+the baseline. --image-alias pairs renamed binaries without merging other modules.
+Frame comparisons require the same backend, size and scale. Screenshots require Metal.
+With a stack file, --benchmark replays viewer interactions and measures input and frame callbacks.";
 
 #[derive(Default)]
 pub struct Output {
@@ -37,11 +44,46 @@ pub struct Output {
     pub compare: Option<PathBuf>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Display {
-    Default,
-    Timeline,
+#[derive(Default)]
+pub struct Inspection {
+    pub track: Option<usize>,
+    pub range: Option<Range<u64>>,
+    pub baseline: Option<PathBuf>,
+    pub timeline: bool,
+    pub mode: Mode,
+}
+
+#[derive(Default)]
+pub enum Mode {
+    #[default]
+    Window,
     Summary,
+    Screenshot(PathBuf),
+    Report(Report),
+    Benchmark {
+        frames: usize,
+        null: bool,
+        save: Option<PathBuf>,
+    },
+}
+
+pub struct Report {
+    pub dir: PathBuf,
+    pub baseline_track: Option<usize>,
+    pub alias: Option<(String, String)>,
+}
+
+#[derive(Default)]
+struct Options {
+    view: Inspection,
+    output: Output,
+    report: Option<PathBuf>,
+    baseline_track: Option<usize>,
+    alias: Option<(String, String)>,
+    frames: Option<usize>,
+    null: bool,
+    summary: bool,
+    benchmark: bool,
 }
 
 pub enum Task {
@@ -53,11 +95,7 @@ pub enum Task {
     },
     Open {
         input: Input,
-        track: Option<usize>,
-        range: Option<Range<u64>>,
-        baseline: Option<PathBuf>,
-        screenshot: Option<PathBuf>,
-        display: Display,
+        view: Inspection,
     },
     Help,
 }
@@ -73,7 +111,6 @@ pub enum Input {
 
 enum Source {
     Live,
-    Benchmark,
     Open(Input),
 }
 
@@ -127,8 +164,7 @@ fn next_option(
 
 pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Task, String> {
     let mut args = args.peekable();
-    let mut output = Output::default();
-    let mut frames = None;
+    let mut options = Options::default();
     let mut source = match args.peek() {
         Some(arg) if arg == "record" => {
             args.next();
@@ -147,85 +183,109 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Task, String> {
         }
         _ => None,
     };
-    let mut track = None;
-    let mut range = None;
-    let mut null = false;
-    let mut display = Display::Default;
     while let Some(option) = next_option(&mut source, &mut args)? {
         let arg = option.as_str();
         match arg {
-            "--live" | "--benchmark" | "--open" => {
+            "--live" | "--open" => {
                 if source.is_some() {
-                    return Err("choose --live, --benchmark or --open once".into());
+                    return Err("choose --live or --open once".into());
                 }
-                source = Some(match arg {
-                    "--live" => Source::Live,
-                    "--open" => Source::Open(Input::File(file(&mut args, arg)?)),
-                    _ => Source::Benchmark,
+                source = Some(if arg == "--live" {
+                    Source::Live
+                } else {
+                    Source::Open(Input::File(file(&mut args, arg)?))
                 });
             }
+            "--help" | "-h" => return Ok(Task::Help),
+            _ => options.option(arg, &mut args)?,
+        }
+    }
+    options.task(source)
+}
+
+fn once<T>(slot: &mut Option<T>, arg: &str, value: T) -> Result<(), String> {
+    if slot.replace(value).is_some() {
+        return Err(format!("repeated {arg}"));
+    }
+    Ok(())
+}
+
+fn flag(slot: &mut bool, arg: &str) -> Result<(), String> {
+    if std::mem::replace(slot, true) {
+        return Err(format!("repeated {arg}"));
+    }
+    Ok(())
+}
+
+impl Options {
+    fn option(
+        &mut self,
+        arg: &str,
+        args: &mut impl Iterator<Item = OsString>,
+    ) -> Result<(), String> {
+        match arg {
             "--range-ms" => {
-                if range.is_some() {
-                    return Err("choose --range-ms once".into());
-                }
-                range = Some(
-                    args.next()
-                        .as_deref()
-                        .and_then(std::ffi::OsStr::to_str)
-                        .and_then(time_range)
-                        .ok_or("--range-ms needs increasing START..END in decimal milliseconds")?,
-                );
+                let range = args
+                    .next()
+                    .as_deref()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .and_then(time_range)
+                    .ok_or("--range-ms needs increasing START..END in decimal milliseconds")?;
+                once(&mut self.view.range, arg, range)
             }
-            "--track" => {
-                if track.is_some() {
-                    return Err("choose --track once".into());
-                }
-                track = Some(
-                    args.next()
-                        .and_then(|s| s.to_str()?.parse::<usize>().ok())
-                        .and_then(|n| n.checked_sub(1))
-                        .ok_or("--track needs a positive index")?,
-                );
-            }
-            "--null" => null = true,
-            "--timeline" | "--summary" => {
-                if display != Display::Default {
-                    return Err("choose --timeline or --summary once".into());
-                }
-                display = if arg == "--timeline" {
-                    Display::Timeline
+            "--track" | "--baseline-track" => {
+                let id = args
+                    .next()
+                    .and_then(|s| s.to_str()?.parse::<usize>().ok())
+                    .and_then(|n| n.checked_sub(1))
+                    .ok_or_else(|| format!("{arg} needs a positive index"))?;
+                let slot = if arg == "--track" {
+                    &mut self.view.track
                 } else {
-                    Display::Summary
+                    &mut self.baseline_track
                 };
+                once(slot, arg, id)
             }
-            "--save" | "--screenshot" | "--compare" => {
+            "--image-alias" => {
+                let names = args
+                    .next()
+                    .and_then(|s| s.into_string().ok())
+                    .unwrap_or_default();
+                let (from, to) = names
+                    .split_once('=')
+                    .filter(|(a, b)| {
+                        !a.trim().is_empty() && !b.trim().is_empty() && !b.contains('=')
+                    })
+                    .ok_or("--image-alias needs OLD=NEW")?;
+                once(&mut self.alias, arg, (from.into(), to.into()))
+            }
+            "--benchmark" => flag(&mut self.benchmark, arg),
+            "--null" => flag(&mut self.null, arg),
+            "--timeline" => flag(&mut self.view.timeline, arg),
+            "--summary" => flag(&mut self.summary, arg),
+            "--save" | "--screenshot" | "--compare" | "--report" => {
                 let slot = match arg {
-                    "--save" => &mut output.save,
-                    "--screenshot" => &mut output.screenshot,
-                    _ => &mut output.compare,
+                    "--save" => &mut self.output.save,
+                    "--screenshot" => &mut self.output.screenshot,
+                    "--compare" => &mut self.output.compare,
+                    _ => &mut self.report,
                 };
-                if slot.replace(file(&mut args, arg)?).is_some() {
-                    return Err(format!("repeated {arg}"));
-                }
+                once(slot, arg, file(args, arg)?)
             }
             "--frames" | "--stress" => {
-                if frames.is_some() {
-                    return Err("choose --frames or --stress once".into());
-                }
-                frames = Some(if arg == "--stress" {
+                let frames = if arg == "--stress" {
                     81_920
                 } else {
                     args.next()
                         .and_then(|s| s.to_str()?.parse().ok())
                         .filter(|n| (1..=trace::MAX_FRAMES).contains(n))
                         .ok_or("--frames needs a count between 1 and 131072")?
-                });
+                };
+                once(&mut self.frames, "--frames or --stress", frames)
             }
-            "--help" | "-h" => return Ok(Task::Help),
-            _ => return Err(format!("unknown argument {arg}")),
+            _ => Err(format!("unknown argument {arg}")),
         }
     }
-    task(source, output, frames, track, range, null, display)
 }
 
 fn file(args: &mut impl Iterator<Item = OsString>, arg: &str) -> Result<PathBuf, String> {
@@ -266,63 +326,99 @@ fn time_range(s: &str) -> Option<Range<u64>> {
     (!window.is_empty()).then_some(window)
 }
 
-fn task(
-    source: Option<Source>,
-    output: Output,
-    frames: Option<usize>,
-    track: Option<usize>,
-    range: Option<Range<u64>>,
-    null: bool,
-    display: Display,
-) -> Result<Task, String> {
-    if display == Display::Timeline && !matches!(source, Some(Source::Open(_))) {
-        return Err("--timeline requires --open".into());
-    }
-    if display == Display::Summary
-        && (!matches!(source, Some(Source::Open(_))) || output.screenshot.is_some())
-    {
-        return Err("--summary requires --open without --screenshot".into());
-    }
-    if output.screenshot.is_some() && (null || !cfg!(target_os = "macos")) {
-        return Err("--screenshot requires Metal".into());
-    }
-    if let Some(Source::Open(input)) = source {
-        if let Input::Record { command, .. } = &input
-            && command.first().is_none_or(|arg| arg.is_empty())
+impl Options {
+    fn task(self, source: Option<Source>) -> Result<Task, String> {
+        if self.output.screenshot.is_some() && (self.null || !cfg!(target_os = "macos")) {
+            return Err("--screenshot requires Metal".into());
+        }
+        if (self.baseline_track.is_some() || self.alias.is_some())
+            && (self.report.is_none() || self.output.compare.is_none())
         {
-            return Err("record needs a command. Try profiler record ./my-program".into());
+            return Err("--baseline-track and --image-alias need --compare with --report".into());
         }
-        if frames.is_some() || null || output.save.is_some() {
-            return Err("use --frames, --null and --save with the self-profiler".into());
+        if let Some(Source::Open(input)) = source {
+            return self.inspect(input);
         }
-        return Ok(Task::Open {
-            input,
-            track,
-            range,
-            baseline: output.compare,
-            screenshot: output.screenshot,
-            display,
-        });
-    }
-    if track.is_some() || range.is_some() {
-        return Err("--track and --range-ms require --open".into());
-    }
-    let measuring =
-        null || frames.is_some() || output.screenshot.is_some() || output.compare.is_some();
-    if matches!(source, Some(Source::Live)) {
-        if measuring {
-            return Err("--live accepts only --save".into());
+        let v = &self.view;
+        if v.timeline
+            || v.track.is_some()
+            || v.range.is_some()
+            || self.summary
+            || self.report.is_some()
+        {
+            return Err("view options require a recording".into());
         }
-        return Ok(Task::Live(output.save));
+        let measuring = self.benchmark
+            || self.null
+            || self.frames.is_some()
+            || self.output.screenshot.is_some()
+            || self.output.compare.is_some();
+        if matches!(source, Some(Source::Live)) {
+            if measuring {
+                return Err("--live accepts only --save".into());
+            }
+            return Ok(Task::Live(self.output.save));
+        }
+        if cfg!(target_os = "macos") && !measuring && self.output.save.is_none() {
+            return Ok(Task::Live(None));
+        }
+        Ok(Task::Benchmark {
+            frames: self.frames.unwrap_or(1000),
+            null: self.null,
+            output: self.output,
+        })
     }
-    if cfg!(target_os = "macos") && source.is_none() && !measuring && output.save.is_none() {
-        return Ok(Task::Live(None));
+
+    fn inspect(self, input: Input) -> Result<Task, String> {
+        if let Input::Record { command, .. } = &input {
+            if command.first().is_none_or(|arg| arg.is_empty()) {
+                return Err("record needs a command. Try profiler record ./my-program".into());
+            }
+            if self.benchmark {
+                return Err("--benchmark needs an existing recording".into());
+            }
+        }
+        if !self.benchmark && (self.frames.is_some() || self.null || self.output.save.is_some()) {
+            return Err("use --frames, --null and --save with --benchmark".into());
+        }
+        let mut view = self.view;
+        view.baseline = self.output.compare;
+        let outputs = [
+            self.summary,
+            self.benchmark,
+            self.report.is_some(),
+            self.output.screenshot.is_some(),
+        ];
+        if outputs.into_iter().filter(|&v| v).count() > 1 {
+            return Err("choose one of --summary, --benchmark, --report or --screenshot".into());
+        }
+        view.mode = if self.summary {
+            if view.timeline {
+                return Err("--summary cannot show a stack chart".into());
+            }
+            Mode::Summary
+        } else if self.benchmark {
+            if view.baseline.is_some() {
+                return Err("explorer benchmarks cannot compare profiles".into());
+            }
+            Mode::Benchmark {
+                frames: self.frames.unwrap_or(1000),
+                null: self.null,
+                save: self.output.save,
+            }
+        } else if let Some(dir) = self.report {
+            Mode::Report(Report {
+                dir,
+                baseline_track: self.baseline_track,
+                alias: self.alias,
+            })
+        } else if let Some(path) = self.output.screenshot {
+            Mode::Screenshot(path)
+        } else {
+            Mode::Window
+        };
+        Ok(Task::Open { input, view })
     }
-    Ok(Task::Benchmark {
-        frames: frames.unwrap_or(1000),
-        null,
-        output,
-    })
 }
 
 #[cfg(test)]
@@ -370,7 +466,7 @@ mod tests {
         let task = parse(tokens.map(OsString::from).into_iter());
         assert!(matches!(task, Ok(Task::Open {
             input: Input::Record { command, seconds: Some(2), output: None },
-            track: None, display: Display::Summary, ..
+            view: Inspection {track: None, mode: Mode::Summary, ..}
         }) if command == tokens[5..]));
     }
 
@@ -379,7 +475,7 @@ mod tests {
         for command in ["load run.xml", "run.xml", "--open run.xml"] {
             assert!(matches!(
                 args(&format!("{command} --track 3 --summary")),
-                Ok(Task::Open { input: Input::File(path), track: Some(2), display: Display::Summary, .. })
+                Ok(Task::Open { input: Input::File(path), view: Inspection {track: Some(2), mode: Mode::Summary, ..} })
                     if path == std::path::Path::new("run.xml")
             ));
         }
@@ -396,6 +492,35 @@ mod tests {
         assert!(
             matches!(parse([raw.clone()].into_iter()), Ok(Task::Open { input: Input::File(path), .. }) if path == std::path::Path::new(&raw))
         );
+    }
+
+    #[test]
+    fn record_and_replay_outputs_are_distinct() {
+        for valid in [
+            "run.xml --benchmark --timeline --null --save out --frames 15",
+            "--open run.xml --benchmark --track 2 --range-ms 0..1",
+            "record --report results -- my-command",
+            "load after.xml --track 4 --compare before.xml --baseline-track 2 --image-alias old=new --report diff",
+            "log.jsonl --report frames",
+        ] {
+            assert!(args(valid).is_ok(), "{valid}");
+        }
+        for invalid in [
+            "record --benchmark app",
+            "file --benchmark --report out",
+            "file --report result --timeline --summary",
+            "file --report result --screenshot extra.png",
+            "file --report report --report report",
+            "file --baseline-track 1 --report out",
+            "file --compare before --report out --baseline-track 0",
+            "file --compare before --report out --image-alias =empty",
+            "file --compare before --image-alias old=new",
+            "--report out",
+            "--live --report out",
+            "--benchmark --baseline-track 1",
+        ] {
+            assert!(args(invalid).is_err(), "{invalid}");
+        }
     }
 
     #[test]
@@ -420,7 +545,7 @@ mod tests {
             assert!(time_range(bad).is_none(), "{bad}");
         }
         assert!(matches!(args("--range-ms 0..1 --open trace --summary"),
-            Ok(Task::Open { range: Some(r), .. }) if r == (0..1_000_000)));
+            Ok(Task::Open { view:Inspection{range: Some(r),..}, .. }) if r == (0..1_000_000)));
         assert!(args("--range-ms 0..1 --live").is_err());
         assert!(args("--open trace --range-ms 0..1 --range-ms 1..2").is_err());
     }
@@ -438,7 +563,10 @@ mod tests {
         assert!(matches!(
             args("--open a --summary"),
             Ok(Task::Open {
-                display: Display::Summary,
+                view: Inspection {
+                    mode: Mode::Summary,
+                    ..
+                },
                 ..
             })
         ));
@@ -460,7 +588,10 @@ mod tests {
         ));
         assert!(matches!(
             args("--track 1 --open a"),
-            Ok(Task::Open { track: Some(0), .. })
+            Ok(Task::Open {
+                view: Inspection { track: Some(0), .. },
+                ..
+            })
         ));
         for invalid in [
             "--track 1",
@@ -468,7 +599,10 @@ mod tests {
             "--open a --track 1 --track 2",
             "--open a --save b",
             "--open a --live",
-            "--open a --benchmark",
+            "--open a --benchmark --summary",
+            "--open a --benchmark --compare old",
+            "--open a --benchmark --screenshot b",
+            "--open a --benchmark --benchmark",
             "--open a --open b",
             "--open a --frames 1",
             "--open a --null",

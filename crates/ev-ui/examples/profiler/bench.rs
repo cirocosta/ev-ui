@@ -184,7 +184,12 @@ fn measure<P: Presenter>(
         .checked_sub(frames)
         .ok_or("incomplete recording")?;
     app.history.samples.drain(..first);
-    let baseline = report(backend, &app.history, output.compare.as_deref())?;
+    let prior = output
+        .compare
+        .as_deref()
+        .map(trace::Trace::open)
+        .transpose()?;
+    let baseline = report(backend, &app.history, prior.as_ref())?;
     if let Some(path) = &output.save {
         trace::Destination::create(path.clone())?.write(backend, &app.history)?;
     }
@@ -249,14 +254,13 @@ fn capture_frame<P: Presenter>(
 pub fn report(
     backend: Backend,
     history: &History,
-    compare: Option<&std::path::Path>,
+    compare: Option<&trace::Trace>,
 ) -> Result<Option<Summary>, String> {
     let samples = &history.samples;
     let frames = samples.len();
     let mut scratch = Vec::with_capacity(frames);
     let stats = Summary::of(samples.iter(), &mut scratch);
-    let baseline = if let Some(path) = compare {
-        let prior = trace::Trace::open(path)?;
+    let baseline = if let Some(prior) = compare {
         prior.baseline(backend, history)?;
         Some(Summary::of(prior.history.samples.iter(), &mut scratch))
     } else {
