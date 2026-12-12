@@ -233,6 +233,35 @@ fn replacing_a_large_draft_with_a_trailing_break_retires_the_whole_table() {
 }
 
 #[test]
+fn shrinking_a_restored_page_keeps_the_caret_and_ime_inside_it() {
+    let (mut script, resume) = hold(None);
+    let id = script.windows()[0];
+    assert!(script.frame_now(id)); // focus
+    let app = script.handler_mut().app_mut();
+    assert_eq!(app.state.multiline_caret().unwrap().y, 42.0);
+    app.style.max_lines = 2;
+    script.send(
+        id,
+        Event::Resized {
+            size: (300.0, 400.0),
+            scale: 1.0,
+        },
+    );
+    assert!(script.frame_now(id));
+    resume.send(()).unwrap();
+    let app = script.handler().app();
+    assert_eq!(app.viewport.h, 28.0);
+    assert_eq!(app.state.multiline_caret().unwrap().y, 14.0);
+    let input = script.window(id).unwrap().text_input().unwrap();
+    assert_eq!(input.rect.y, app.viewport.y + 14.0);
+    settle(&mut script);
+    assert_eq!(
+        script.handler().app().state.multiline_caret().unwrap().y,
+        14.0
+    );
+}
+
+#[test]
 fn a_blocked_worker_does_not_delay_input_or_revive_a_stale_wrap() {
     let (mut script, resume) = hold(None);
     let id = script.windows()[0];

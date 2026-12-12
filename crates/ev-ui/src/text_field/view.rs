@@ -766,7 +766,9 @@ impl Layout {
                 at,
                 side,
                 screen_y,
-                original_page: previous_page,
+                // a reveal chose its offset in the new page, even when
+                // the previous frame had no viewport for this field.
+                original_page: if reveal { page } else { previous_page },
             }
         });
         self.anchor = Some(anchor);
