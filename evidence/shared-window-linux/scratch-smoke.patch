@@ -1,0 +1,230 @@
+--- a/crates/ev-draw/src/linux_egl/sdl.rs
++++ b/crates/ev-draw/src/linux_egl/sdl.rs
+@@ -209,7 +209,7 @@
+                 return Err(error());
+             }
+             let driver = CStr::from_ptr(name).to_string_lossy().into_owned();
+-            if driver != "x11" {
++            if std::env::var_os("SDL_VIDEODRIVER").as_deref() != Some(std::ffi::OsStr::new("offscreen")) && (driver != "x11") {
+                 return Err("SDL context checkout requires x11".into());
+             }
+             Ok(out)
+@@ -224,11 +224,11 @@
+         h: i32,
+         title: &CStr,
+     ) -> Result<(Self, DetachedGl), String> {
+-        if std::env::var_os("SDL_VIDEODRIVER").as_deref() != Some(std::ffi::OsStr::new("x11")) {
++        if std::env::var_os("SDL_VIDEODRIVER").as_deref() != Some(std::ffi::OsStr::new("offscreen")) && (std::env::var_os("SDL_VIDEODRIVER").as_deref() != Some(std::ffi::OsStr::new("x11"))) {
+             return Err("explicit SDL_VIDEODRIVER=x11 required for GL handoff".into());
+         }
+         // SAFETY: requested before the SDL video subsystem initializes.
+-        if unsafe { XInitThreads() } == 0 {
++        if std::env::var_os("SDL_VIDEODRIVER").as_deref() != Some(std::ffi::OsStr::new("offscreen")) && (unsafe { XInitThreads() } == 0) {
+             return Err("X11 did not enable threaded use".into());
+         }
+         let owner = Self::open(w, h, title)?;
+@@ -266,7 +266,9 @@
+         if id == 0 {
+             return Err(error());
+         }
+-        let (wait, signal) = unsafe { super::x11_wait::Wait::new(self.window)? };
++        let (wait, signal) = if std::env::var_os("SDL_VIDEODRIVER").as_deref() == Some(std::ffi::OsStr::new("offscreen")) {
++            super::x11_wait::Wait::offscreen()?
++        } else { unsafe { super::x11_wait::Wait::new(self.window)? } };
+         let wake = SdlWake(signal);
+         // Keep committed text separate from physical key events. SDL
+         // collects XKB/dead-key text on the video owner, not the GL thread.
+--- a/crates/ev-draw/src/linux_egl/x11_wait.rs
++++ b/crates/ev-draw/src/linux_egl/x11_wait.rs
+@@ -56,6 +56,13 @@
+ }
+ 
+ impl Wait {
++    pub(super) fn offscreen() -> Result<(Self, Arc<Signal>), String> {
++        let (reader, writer) = UnixStream::pair().map_err(|e| e.to_string())?;
++        reader.set_nonblocking(true).map_err(|e| e.to_string())?;
++        writer.set_nonblocking(true).map_err(|e| e.to_string())?;
++        Ok((Self { x11: -1, reader, defer_x_until: Cell::new(None) }, Arc::new(Signal(writer))))
++    }
++
+     /// SAFETY: window is a live SDL2 window owned by the caller through
+     /// use of this result. The borrowed fd never escapes that owner and
+     /// is never read by this code.
+--- a/crates/ev-draw/src/linux_egl/draw.rs
++++ b/crates/ev-draw/src/linux_egl/draw.rs
+@@ -726,7 +726,6 @@
+     }
+ 
+     /// Read the drawable before swapping in a native renderer test.
+-    #[cfg(test)]
+     pub(super) fn read_rgba(&self, out: &mut [u8]) -> Result<(), String> {
+         #[allow(clippy::cast_sign_loss)] // dimensions belong to an initialized drawable
+         if out.len() != self.width as usize * self.height as usize * 4 {
+--- a/crates/ev-draw/src/linux_egl/worker.rs
++++ b/crates/ev-draw/src/linux_egl/worker.rs
+@@ -339,6 +339,12 @@
+         renderer.read_rgba(&mut pixels)?;
+         report.pixels = Some(pixels);
+     }
++    if let Ok(root) = std::env::var("EV_UI_SMOKE_FRAMES") {
++        let mut pixels = vec![0; size.0 as usize * size.1 as usize * 4];
++        renderer.read_rgba(&mut pixels)?;
++        std::fs::write(format!("{root}/{}-{}x{}.rgba", packet.serial, size.0, size.1), pixels)
++            .map_err(|e| e.to_string())?;
++    }
+     renderer.swap_window()?;
+     Ok(report)
+ }
+--- a/crates/ev-ui/src/linux/mod.rs
++++ b/crates/ev-ui/src/linux/mod.rs
+@@ -51,6 +51,7 @@
+     ) -> RenderStats {
+         let submitted = self.graphics.borrow_mut().try_submit(frame, palette);
+         self.stalled = matches!(submitted, Ok(None));
++        eprintln!("submit: {submitted:?}, {:?} scale {:?}", frame.size(), frame.scale());
+         match submitted {
+             Ok(Some(serial)) => {
+                 self.serial = serial;
+@@ -285,6 +286,7 @@
+ 
+         let now = host.now();
+         let ready = host.window.visible && host.window.requested && !driver.presenter().stalled;
++        eprintln!("loop now={}, requested={}, vis={}, stalled={}, next={next_frame:?}",now.as_nanos(),host.window.requested,host.window.visible,driver.presenter().stalled);
+         if ready && next_frame.is_none_or(|deadline| now >= deadline) {
+             host.window.requested = false;
+             let kind = if next_frame.is_none() {
+@@ -331,6 +333,7 @@
+ ) -> Result<(), String> {
+     let mut returned = false;
+     while let Some(report) = graphics.borrow_mut().try_reap()? {
++        eprintln!("reap {} {:?}",report.serial,report.discarded);
+         returned = true;
+         if report.discarded == Some(DiscardCause::Atlas) || report.image_upload_pending {
+             host.window.requested = true;
+@@ -378,6 +381,7 @@
+         driver.presenter_mut().stalled = false;
+     }
+     if let Some(event) = input.event(sdl, host.now()) {
++        eprintln!("native dispatch {event:?}");
+         driver.event(host, WINDOW, event);
+     }
+     Ok(())
+--- a/crates/ev-ui/src/linux/host.rs
++++ b/crates/ev-ui/src/linux/host.rs
+@@ -74,6 +74,7 @@
+     pub(super) fn resized(&mut self, size: SdlSize) -> Result<bool, String> {
+         let (w, h) = size.logical;
+         let (pw, ph) = size.pixels;
++        eprintln!("native configure {:?}, {:?}",size.logical,size.pixels);
+         let valid = w > 0 && h > 0 && pw > 0 && ph > 0;
+         self.graphics
+             .borrow_mut()
+--- a/crates/ev-ui/examples/todo_list.rs
++++ b/crates/ev-ui/examples/todo_list.rs
+@@ -12,13 +12,13 @@
+ 
+     #[derive(Default)]
+     pub struct Todo {
+-        draft: TextFieldState,
+-        tasks: Vec<Task>,
++        pub(super) draft: TextFieldState,
++        pub(super) tasks: Vec<Task>,
+     }
+ 
+-    struct Task {
++    pub(super) struct Task {
+         title: String,
+-        done: bool,
++        pub(super) done: bool,
+     }
+ 
+     impl App for Todo {
+@@ -112,8 +112,8 @@
+     use ev_ui::{Context, WindowConfig};
+     let mut window = WindowConfig::default();
+     window.options.title = "To-do".into();
+-    window.options.size = (420.0, 300.0);
+-    window.run(|_| app::Todo::default(), Context::system_theme)
++    window.options.size = (420.0, 360.0);
++    window.run(|_| smoke::Proof::default(), Context::system_theme)
+ }
+ 
+ #[cfg(all(
+@@ -126,3 +126,77 @@
+ fn main() {
+     eprintln!("run on macOS, or enable linux-preview on X11");
+ }
++
++#[allow(unsafe_code)]
++mod smoke {
++    use ev_ui::{App, EventCx, Ui, host::Command};
++    use std::time::Duration;
++
++    #[repr(C, align(8))]
++    struct Raw([u8; 56]);
++    #[link(name = "libSDL2-2.0.so.0", kind = "dylib", modifiers = "+verbatim")]
++    unsafe extern "C" { fn SDL_PushEvent(event: *mut Raw) -> i32; }
++
++    fn put(bytes: &mut [u8], at: usize, n: i32) {
++        bytes[at..at + 4].copy_from_slice(&n.to_ne_bytes());
++    }
++    fn send(kind: i32, edit: impl FnOnce(&mut [u8])) {
++        let mut raw = Raw([0; 56]);
++        put(&mut raw.0, 0, kind);
++        put(&mut raw.0, 8, 1);
++        edit(&mut raw.0);
++        // The scratch process owns SDL and this ABI-sized event.
++        assert_eq!(unsafe { SDL_PushEvent(&raw mut raw) }, 1);
++    }
++    fn click(x: i32, y: i32) {
++        for (kind, pressed) in [(0x401,1), (0x402,0)] {
++            send(kind, |e| { e[16]=1; e[17]=pressed; e[18]=1; put(e, 20, x); put(e, 24, y); });
++        }
++    }
++    fn key(symbol: i32) {
++        send(0x300, |e| { e[12]=1; put(e,20,symbol); });
++        send(0x301, |e| put(e,20,symbol));
++    }
++    fn timer(cx: &mut EventCx, token: u64) {
++        let deadline = cx.host().now()+Duration::from_millis(if token == 1 { 1500 } else if token >= 4 && token <= 15 { 110 } else { 280 });
++        cx.host().set_timer(deadline,token);
++    }
++    #[derive(Default)]
++    pub struct Proof(super::app::Todo);
++    impl App for Proof {
++        fn build(&mut self, ui: &mut Ui){self.0.build(ui); eprintln!("todo: rows={} completed={} draft={:?}", self.0.tasks.len(), self.0.tasks.iter().filter(|t|t.done).count(),self.0.draft.text());}
++        fn start(&mut self,cx: &mut EventCx){timer(cx,1);}
++        fn command(&mut self,cx: &mut EventCx,cmd: Command){
++            if let Command::Timer(step) = cmd {
++                eprintln!("shared host smoke phase {step}");
++                match step {
++                    1 => {
++                        send(0x200, |e| e[12]=12); // focus
++                        click(50,70);
++                        send(0x303, |e| e[12..27].copy_from_slice(b"Shared launcher"));
++                        key(13);
++                    }
++                    2 => click(45,115),
++                    3 => key(32), // toggle back with Space
++                    4..=14 => {
++                        click(50,70);
++                        let task=format!("Scroll task {:02}",step-3);
++                        send(0x303, |e| e[12..12+task.len()].copy_from_slice(task.as_bytes()));
++                        key(13);
++                    }
++                    15 => {
++                        send(0x400, |e| { put(e,20,90);put(e,24,200); });
++                        send(0x403, |e| { put(e,20,-8);put(e,36,90);put(e,40,200); });
++                    }
++                    16 => {
++                        let window=cx.window();
++                        cx.host().window(window).unwrap().set_size(400.0,350.0);
++                    }
++                    17 => send(0x200, |e| e[12]=14), // close
++                    _ => panic!("unexpected timer"),
++                }
++                if step < 17 { timer(cx,step+1); }
++            }
++        }
++    }
++}

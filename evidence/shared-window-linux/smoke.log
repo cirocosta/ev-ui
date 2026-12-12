@@ -1,0 +1,351 @@
+   Compiling ev-ui v0.1.0 (/tmp/ev-ui-shared-host-smoke.pMte/crates/ev-ui)
+    Finished `release` profile [optimized] target(s) in 1.07s
+     Running `/workspace/scratch/9c8e244c5759/ui-audit-toolchain/target/release/examples/todo_list`
+native configure (420, 360), (420, 360)
+loop now=84207, requested=true, vis=true, stalled=false, next=None
+todo: rows=0 completed=0 draft=""
+submit: Ok(Some(1)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+native dispatch Focus(true)
+native configure (420, 360), (420, 360)
+native dispatch Visibility(true)
+loop now=324821796, requested=true, vis=true, stalled=false, next=None
+todo: rows=0 completed=0 draft=""
+submit: Ok(Some(2)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+reap 1 None
+loop now=864194284, requested=false, vis=true, stalled=false, next=None
+reap 2 None
+loop now=867777119, requested=false, vis=true, stalled=false, next=None
+shared host smoke phase 1
+loop now=1501533635, requested=true, vis=true, stalled=false, next=None
+todo: rows=0 completed=0 draft=""
+submit: Ok(Some(3)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+native dispatch Focus(true)
+native dispatch Pointer(Pointer { kind: Down, position: (50.0, 70.0), button: Some(Left), clicks: 1, modifiers: Modifiers(0), time: Time(1501608618) })
+native dispatch Pointer(Pointer { kind: Up, position: (50.0, 70.0), button: Some(Left), clicks: 1, modifiers: Modifiers(0), time: Time(1501657542) })
+native dispatch Text(Commit("Shared launcher"), Time(1501694127))
+native dispatch Key(KeyEvent { state: Down, key: Enter, code: 65535, modifiers: Modifiers(0), repeat: false, text: None, time: Time(1501709029) })
+native dispatch Key(KeyEvent { state: Up, key: Enter, code: 65535, modifiers: Modifiers(0), repeat: false, text: None, time: Time(1501719225) })
+loop now=1501731633, requested=true, vis=true, stalled=false, next=None
+todo: rows=1 completed=0 draft=""
+submit: Ok(Some(4)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+reap 3 None
+loop now=1504768857, requested=true, vis=true, stalled=false, next=Some(Time(1518398299))
+reap 4 None
+loop now=1506940918, requested=true, vis=true, stalled=false, next=Some(Time(1518398299))
+loop now=1519037451, requested=true, vis=true, stalled=false, next=Some(Time(1518398299))
+todo: rows=1 completed=0 draft=""
+submit: Ok(Some(5)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+reap 5 None
+loop now=1521694703, requested=false, vis=true, stalled=false, next=None
+shared host smoke phase 2
+loop now=1784254776, requested=true, vis=true, stalled=false, next=None
+todo: rows=1 completed=0 draft=""
+submit: Ok(Some(6)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+native dispatch Pointer(Pointer { kind: Down, position: (45.0, 115.0), button: Some(Left), clicks: 1, modifiers: Modifiers(0), time: Time(1784940389) })
+native dispatch Pointer(Pointer { kind: Up, position: (45.0, 115.0), button: Some(Left), clicks: 1, modifiers: Modifiers(0), time: Time(1784956593) })
+loop now=1784974701, requested=true, vis=true, stalled=false, next=None
+todo: rows=1 completed=1 draft=""
+submit: Ok(Some(7)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+reap 6 None
+loop now=1789494307, requested=false, vis=true, stalled=false, next=None
+reap 7 None
+loop now=1792754207, requested=false, vis=true, stalled=false, next=None
+loop now=2002117725, requested=true, vis=true, stalled=false, next=None
+todo: rows=1 completed=1 draft=""
+submit: Ok(Some(8)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+reap 8 None
+loop now=2006128095, requested=false, vis=true, stalled=false, next=None
+shared host smoke phase 3
+loop now=2065293353, requested=true, vis=true, stalled=false, next=None
+todo: rows=1 completed=1 draft=""
+submit: Ok(Some(9)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+native dispatch Key(KeyEvent { state: Down, key: Space, code: 65535, modifiers: Modifiers(0), repeat: false, text: None, time: Time(2065365412) })
+native dispatch Key(KeyEvent { state: Up, key: Space, code: 65535, modifiers: Modifiers(0), repeat: false, text: None, time: Time(2065392162) })
+loop now=2065413344, requested=true, vis=true, stalled=false, next=None
+todo: rows=1 completed=0 draft=""
+submit: Ok(Some(10)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+reap 9 None
+loop now=2067869282, requested=false, vis=true, stalled=false, next=None
+reap 10 None
+loop now=2070066672, requested=false, vis=true, stalled=false, next=None
+shared host smoke phase 4
+loop now=2176312760, requested=true, vis=true, stalled=false, next=None
+todo: rows=1 completed=0 draft=""
+submit: Ok(Some(11)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+native dispatch Pointer(Pointer { kind: Down, position: (50.0, 70.0), button: Some(Left), clicks: 1, modifiers: Modifiers(0), time: Time(2176403757) })
+native dispatch Pointer(Pointer { kind: Up, position: (50.0, 70.0), button: Some(Left), clicks: 1, modifiers: Modifiers(0), time: Time(2176418890) })
+native dispatch Text(Commit("Scroll task 01"), Time(2176433262))
+native dispatch Key(KeyEvent { state: Down, key: Enter, code: 65535, modifiers: Modifiers(0), repeat: false, text: None, time: Time(2176442015) })
+native dispatch Key(KeyEvent { state: Up, key: Enter, code: 65535, modifiers: Modifiers(0), repeat: false, text: None, time: Time(2176452621) })
+loop now=2176466772, requested=true, vis=true, stalled=false, next=None
+todo: rows=2 completed=0 draft=""
+submit: Ok(Some(12)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+reap 11 None
+loop now=2180012242, requested=true, vis=true, stalled=false, next=Some(Time(2193133438))
+reap 12 None
+loop now=2183791534, requested=true, vis=true, stalled=false, next=Some(Time(2193133438))
+loop now=2193906907, requested=true, vis=true, stalled=false, next=Some(Time(2193133438))
+todo: rows=2 completed=0 draft=""
+submit: Ok(Some(13)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+reap 13 None
+loop now=2197353673, requested=false, vis=true, stalled=false, next=None
+shared host smoke phase 5
+loop now=2286560366, requested=true, vis=true, stalled=false, next=None
+todo: rows=2 completed=0 draft=""
+submit: Ok(Some(14)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+native dispatch Pointer(Pointer { kind: Down, position: (50.0, 70.0), button: Some(Left), clicks: 1, modifiers: Modifiers(0), time: Time(2286626796) })
+native dispatch Pointer(Pointer { kind: Up, position: (50.0, 70.0), button: Some(Left), clicks: 1, modifiers: Modifiers(0), time: Time(2286647017) })
+native dispatch Text(Commit("Scroll task 02"), Time(2286662690))
+native dispatch Key(KeyEvent { state: Down, key: Enter, code: 65535, modifiers: Modifiers(0), repeat: false, text: None, time: Time(2286668279) })
+native dispatch Key(KeyEvent { state: Up, key: Enter, code: 65535, modifiers: Modifiers(0), repeat: false, text: None, time: Time(2286684122) })
+loop now=2286698003, requested=true, vis=true, stalled=false, next=None
+todo: rows=3 completed=0 draft=""
+submit: Ok(Some(15)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+reap 14 None
+loop now=2289500604, requested=true, vis=true, stalled=false, next=Some(Time(2303364669))
+reap 15 None
+loop now=2292645466, requested=true, vis=true, stalled=false, next=Some(Time(2303364669))
+loop now=2303742723, requested=true, vis=true, stalled=false, next=Some(Time(2303364669))
+todo: rows=3 completed=0 draft=""
+submit: Ok(Some(16)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+reap 16 None
+loop now=2306901490, requested=false, vis=true, stalled=false, next=None
+shared host smoke phase 6
+loop now=2397151437, requested=true, vis=true, stalled=false, next=None
+todo: rows=3 completed=0 draft=""
+submit: Ok(Some(17)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+native dispatch Pointer(Pointer { kind: Down, position: (50.0, 70.0), button: Some(Left), clicks: 1, modifiers: Modifiers(0), time: Time(2397224127) })
+native dispatch Pointer(Pointer { kind: Up, position: (50.0, 70.0), button: Some(Left), clicks: 1, modifiers: Modifiers(0), time: Time(2397243746) })
+native dispatch Text(Commit("Scroll task 03"), Time(2397259550))
+native dispatch Key(KeyEvent { state: Down, key: Enter, code: 65535, modifiers: Modifiers(0), repeat: false, text: None, time: Time(2397267823) })
+native dispatch Key(KeyEvent { state: Up, key: Enter, code: 65535, modifiers: Modifiers(0), repeat: false, text: None, time: Time(2397285279) })
+loop now=2397294653, requested=true, vis=true, stalled=false, next=None
+todo: rows=4 completed=0 draft=""
+submit: Ok(Some(18)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+reap 17 None
+loop now=2399878329, requested=true, vis=true, stalled=false, next=Some(Time(2413961319))
+reap 18 None
+loop now=2402213305, requested=true, vis=true, stalled=false, next=Some(Time(2413961319))
+loop now=2414311025, requested=true, vis=true, stalled=false, next=Some(Time(2413961319))
+todo: rows=4 completed=0 draft=""
+submit: Ok(Some(19)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+reap 19 None
+loop now=2417203050, requested=false, vis=true, stalled=false, next=None
+shared host smoke phase 7
+loop now=2507395259, requested=true, vis=true, stalled=false, next=None
+todo: rows=4 completed=0 draft=""
+submit: Ok(Some(20)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+native dispatch Pointer(Pointer { kind: Down, position: (50.0, 70.0), button: Some(Left), clicks: 1, modifiers: Modifiers(0), time: Time(2507463972) })
+native dispatch Pointer(Pointer { kind: Up, position: (50.0, 70.0), button: Some(Left), clicks: 1, modifiers: Modifiers(0), time: Time(2507479435) })
+native dispatch Text(Commit("Scroll task 04"), Time(2507492175))
+native dispatch Key(KeyEvent { state: Down, key: Enter, code: 65535, modifiers: Modifiers(0), repeat: false, text: None, time: Time(2507502901) })
+native dispatch Key(KeyEvent { state: Up, key: Enter, code: 65535, modifiers: Modifiers(0), repeat: false, text: None, time: Time(2507511634) })
+loop now=2507520007, requested=true, vis=true, stalled=false, next=None
+todo: rows=5 completed=0 draft=""
+submit: Ok(Some(21)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+reap 20 None
+loop now=2510698373, requested=true, vis=true, stalled=false, next=Some(Time(2524186673))
+reap 21 None
+loop now=2513271599, requested=true, vis=true, stalled=false, next=Some(Time(2524186673))
+loop now=2524362421, requested=true, vis=true, stalled=false, next=Some(Time(2524186673))
+todo: rows=5 completed=0 draft=""
+submit: Ok(Some(22)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+reap 22 None
+loop now=2527247046, requested=false, vis=true, stalled=false, next=None
+shared host smoke phase 8
+loop now=2618462149, requested=true, vis=true, stalled=false, next=None
+todo: rows=5 completed=0 draft=""
+submit: Ok(Some(23)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+native dispatch Pointer(Pointer { kind: Down, position: (50.0, 70.0), button: Some(Left), clicks: 1, modifiers: Modifiers(0), time: Time(2618526066) })
+native dispatch Pointer(Pointer { kind: Up, position: (50.0, 70.0), button: Some(Left), clicks: 1, modifiers: Modifiers(0), time: Time(2618542250) })
+native dispatch Text(Commit("Scroll task 05"), Time(2618561359))
+native dispatch Key(KeyEvent { state: Down, key: Enter, code: 65535, modifiers: Modifiers(0), repeat: false, text: None, time: Time(2618565745) })
+native dispatch Key(KeyEvent { state: Up, key: Enter, code: 65535, modifiers: Modifiers(0), repeat: false, text: None, time: Time(2618576852) })
+loop now=2618591404, requested=true, vis=true, stalled=false, next=None
+todo: rows=6 completed=0 draft=""
+submit: Ok(Some(24)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+reap 23 None
+loop now=2621540887, requested=true, vis=true, stalled=false, next=Some(Time(2635258070))
+reap 24 None
+loop now=2623810004, requested=true, vis=true, stalled=false, next=Some(Time(2635258070))
+loop now=2635935718, requested=true, vis=true, stalled=false, next=Some(Time(2635258070))
+todo: rows=6 completed=0 draft=""
+submit: Ok(Some(25)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+reap 25 None
+loop now=2638491777, requested=false, vis=true, stalled=false, next=None
+loop now=2676600866, requested=true, vis=true, stalled=false, next=None
+todo: rows=6 completed=0 draft=""
+submit: Ok(Some(26)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+reap 26 None
+loop now=2679172930, requested=false, vis=true, stalled=false, next=None
+shared host smoke phase 9
+loop now=2729335508, requested=true, vis=true, stalled=false, next=None
+todo: rows=6 completed=0 draft=""
+submit: Ok(Some(27)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+native dispatch Pointer(Pointer { kind: Down, position: (50.0, 70.0), button: Some(Left), clicks: 1, modifiers: Modifiers(0), time: Time(2729460516) })
+native dispatch Pointer(Pointer { kind: Up, position: (50.0, 70.0), button: Some(Left), clicks: 1, modifiers: Modifiers(0), time: Time(2729474537) })
+native dispatch Text(Commit("Scroll task 06"), Time(2729484182))
+native dispatch Key(KeyEvent { state: Down, key: Enter, code: 65535, modifiers: Modifiers(0), repeat: false, text: None, time: Time(2729488198) })
+native dispatch Key(KeyEvent { state: Up, key: Enter, code: 65535, modifiers: Modifiers(0), repeat: false, text: None, time: Time(2729496851) })
+loop now=2729505744, requested=true, vis=true, stalled=false, next=None
+todo: rows=7 completed=0 draft=""
+submit: Ok(Some(28)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+reap 27 None
+loop now=2732259341, requested=true, vis=true, stalled=false, next=Some(Time(2746172410))
+reap 28 None
+loop now=2734696693, requested=true, vis=true, stalled=false, next=Some(Time(2746172410))
+loop now=2746794564, requested=true, vis=true, stalled=false, next=Some(Time(2746172410))
+todo: rows=7 completed=0 draft=""
+submit: Ok(Some(29)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+reap 29 None
+loop now=2749616814, requested=false, vis=true, stalled=false, next=None
+shared host smoke phase 10
+loop now=2839835089, requested=true, vis=true, stalled=false, next=None
+todo: rows=7 completed=0 draft=""
+submit: Ok(Some(30)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+native dispatch Pointer(Pointer { kind: Down, position: (50.0, 70.0), button: Some(Left), clicks: 1, modifiers: Modifiers(0), time: Time(2839946196) })
+native dispatch Pointer(Pointer { kind: Up, position: (50.0, 70.0), button: Some(Left), clicks: 1, modifiers: Modifiers(0), time: Time(2839960317) })
+native dispatch Text(Commit("Scroll task 07"), Time(2839970373))
+native dispatch Key(KeyEvent { state: Down, key: Enter, code: 65535, modifiers: Modifiers(0), repeat: false, text: None, time: Time(2839974158) })
+native dispatch Key(KeyEvent { state: Up, key: Enter, code: 65535, modifiers: Modifiers(0), repeat: false, text: None, time: Time(2839982601) })
+loop now=2839991354, requested=true, vis=true, stalled=false, next=None
+todo: rows=8 completed=0 draft=""
+submit: Ok(Some(31)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+reap 30 None
+loop now=2843234349, requested=true, vis=true, stalled=false, next=Some(Time(2856658020))
+reap 31 None
+loop now=2845522084, requested=true, vis=true, stalled=false, next=Some(Time(2856658020))
+loop now=2857623351, requested=true, vis=true, stalled=false, next=Some(Time(2856658020))
+todo: rows=8 completed=0 draft=""
+submit: Ok(Some(32)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+reap 32 None
+loop now=2860119731, requested=false, vis=true, stalled=false, next=None
+shared host smoke phase 11
+loop now=2950323993, requested=true, vis=true, stalled=false, next=None
+todo: rows=8 completed=0 draft=""
+submit: Ok(Some(33)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+native dispatch Pointer(Pointer { kind: Down, position: (50.0, 70.0), button: Some(Left), clicks: 1, modifiers: Modifiers(0), time: Time(2950402591) })
+native dispatch Pointer(Pointer { kind: Up, position: (50.0, 70.0), button: Some(Left), clicks: 1, modifiers: Modifiers(0), time: Time(2950416312) })
+native dispatch Text(Commit("Scroll task 08"), Time(2950426567))
+native dispatch Key(KeyEvent { state: Down, key: Enter, code: 65535, modifiers: Modifiers(0), repeat: false, text: None, time: Time(2950431114) })
+native dispatch Key(KeyEvent { state: Up, key: Enter, code: 65535, modifiers: Modifiers(0), repeat: false, text: None, time: Time(2950439637) })
+loop now=2950448460, requested=true, vis=true, stalled=false, next=None
+todo: rows=9 completed=0 draft=""
+submit: Ok(Some(34)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+reap 33 None
+loop now=2953321517, requested=true, vis=true, stalled=false, next=Some(Time(2967115126))
+reap 34 None
+loop now=2955826229, requested=true, vis=true, stalled=false, next=Some(Time(2967115126))
+loop now=2967952892, requested=true, vis=true, stalled=false, next=Some(Time(2967115126))
+todo: rows=9 completed=0 draft=""
+submit: Ok(Some(35)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+reap 35 None
+loop now=2970722714, requested=false, vis=true, stalled=false, next=None
+shared host smoke phase 12
+loop now=3060957661, requested=true, vis=true, stalled=false, next=None
+todo: rows=9 completed=0 draft=""
+submit: Ok(Some(36)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+native dispatch Pointer(Pointer { kind: Down, position: (50.0, 70.0), button: Some(Left), clicks: 1, modifiers: Modifiers(0), time: Time(3061037321) })
+native dispatch Pointer(Pointer { kind: Up, position: (50.0, 70.0), button: Some(Left), clicks: 1, modifiers: Modifiers(0), time: Time(3061050831) })
+native dispatch Text(Commit("Scroll task 09"), Time(3061060826))
+native dispatch Key(KeyEvent { state: Down, key: Enter, code: 65535, modifiers: Modifiers(0), repeat: false, text: None, time: Time(3061064472) })
+native dispatch Key(KeyEvent { state: Up, key: Enter, code: 65535, modifiers: Modifiers(0), repeat: false, text: None, time: Time(3061073045) })
+loop now=3061081958, requested=true, vis=true, stalled=false, next=None
+todo: rows=10 completed=0 draft=""
+submit: Ok(Some(37)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+reap 36 None
+loop now=3064206048, requested=true, vis=true, stalled=false, next=Some(Time(3077748624))
+reap 37 None
+loop now=3066666915, requested=true, vis=true, stalled=false, next=Some(Time(3077748624))
+loop now=3078775326, requested=true, vis=true, stalled=false, next=Some(Time(3077748624))
+todo: rows=10 completed=0 draft=""
+submit: Ok(Some(38)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+reap 38 None
+loop now=3081519163, requested=false, vis=true, stalled=false, next=None
+loop now=3119643492, requested=true, vis=true, stalled=false, next=None
+todo: rows=10 completed=0 draft=""
+submit: Ok(Some(39)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+reap 39 None
+loop now=3122532523, requested=false, vis=true, stalled=false, next=None
+shared host smoke phase 13
+loop now=3171704472, requested=true, vis=true, stalled=false, next=None
+todo: rows=10 completed=0 draft=""
+submit: Ok(Some(40)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+native dispatch Pointer(Pointer { kind: Down, position: (50.0, 70.0), button: Some(Left), clicks: 1, modifiers: Modifiers(0), time: Time(3171778233) })
+native dispatch Pointer(Pointer { kind: Up, position: (50.0, 70.0), button: Some(Left), clicks: 1, modifiers: Modifiers(0), time: Time(3171795269) })
+native dispatch Text(Commit("Scroll task 10"), Time(3171805294))
+native dispatch Key(KeyEvent { state: Down, key: Enter, code: 65535, modifiers: Modifiers(0), repeat: false, text: None, time: Time(3171809470) })
+native dispatch Key(KeyEvent { state: Up, key: Enter, code: 65535, modifiers: Modifiers(0), repeat: false, text: None, time: Time(3171818534) })
+loop now=3171827107, requested=true, vis=true, stalled=false, next=None
+todo: rows=11 completed=0 draft=""
+submit: Ok(Some(41)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+reap 40 None
+loop now=3174941201, requested=true, vis=true, stalled=false, next=Some(Time(3188493773))
+reap 41 None
+loop now=3177508358, requested=true, vis=true, stalled=false, next=Some(Time(3188493773))
+loop now=3188609746, requested=true, vis=true, stalled=false, next=Some(Time(3188493773))
+todo: rows=11 completed=0 draft=""
+submit: Ok(Some(42)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+reap 42 None
+loop now=3191386168, requested=false, vis=true, stalled=false, next=None
+shared host smoke phase 14
+loop now=3282767479, requested=true, vis=true, stalled=false, next=None
+todo: rows=11 completed=0 draft=""
+submit: Ok(Some(43)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+native dispatch Pointer(Pointer { kind: Down, position: (50.0, 70.0), button: Some(Left), clicks: 1, modifiers: Modifiers(0), time: Time(3282849452) })
+native dispatch Pointer(Pointer { kind: Up, position: (50.0, 70.0), button: Some(Left), clicks: 1, modifiers: Modifiers(0), time: Time(3282862993) })
+native dispatch Text(Commit("Scroll task 11"), Time(3282872417))
+native dispatch Key(KeyEvent { state: Down, key: Enter, code: 65535, modifiers: Modifiers(0), repeat: false, text: None, time: Time(3282876463) })
+native dispatch Key(KeyEvent { state: Up, key: Enter, code: 65535, modifiers: Modifiers(0), repeat: false, text: None, time: Time(3282885096) })
+loop now=3282918717, requested=true, vis=true, stalled=false, next=None
+todo: rows=12 completed=0 draft=""
+submit: Ok(Some(44)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+reap 43 None
+loop now=3286078671, requested=true, vis=true, stalled=false, next=Some(Time(3299585383))
+reap 44 None
+loop now=3288700810, requested=true, vis=true, stalled=false, next=Some(Time(3299585383))
+loop now=3299798954, requested=true, vis=true, stalled=false, next=Some(Time(3299585383))
+todo: rows=12 completed=0 draft=""
+submit: Ok(Some(45)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+reap 45 None
+loop now=3303510798, requested=false, vis=true, stalled=false, next=None
+shared host smoke phase 15
+loop now=3393732216, requested=true, vis=true, stalled=false, next=None
+todo: rows=12 completed=0 draft=""
+submit: Ok(Some(46)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+native dispatch Pointer(Pointer { kind: Moved, position: (90.0, 200.0), button: None, clicks: 0, modifiers: Modifiers(0), time: Time(3393842241) })
+native dispatch Scroll(Scroll { delta: (0.0, -8.0), unit: Lines, phase: None, position: (90.0, 200.0), modifiers: Modifiers(0), inverted: false, time: Time(3393860068) })
+loop now=3393877394, requested=true, vis=true, stalled=false, next=None
+todo: rows=12 completed=0 draft=""
+submit: Ok(Some(47)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+reap 46 None
+loop now=3398972519, requested=false, vis=true, stalled=false, next=None
+reap 47 None
+loop now=3403317448, requested=false, vis=true, stalled=false, next=None
+loop now=3561591015, requested=true, vis=true, stalled=false, next=None
+todo: rows=12 completed=0 draft=""
+submit: Ok(Some(48)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+reap 48 None
+loop now=3564460216, requested=false, vis=true, stalled=false, next=None
+shared host smoke phase 16
+loop now=3674711410, requested=true, vis=true, stalled=false, next=None
+todo: rows=12 completed=0 draft=""
+submit: Ok(Some(49)), Size { w: 420.0, h: 360.0 } scale Scale(1.0)
+native configure (400, 350), (400, 350)
+loop now=3674981547, requested=true, vis=true, stalled=false, next=None
+todo: rows=12 completed=0 draft=""
+submit: Ok(Some(50)), Size { w: 400.0, h: 350.0 } scale Scale(1.0)
+reap 49 Some(Surface)
+loop now=3675821007, requested=false, vis=true, stalled=false, next=None
+reap 50 None
+loop now=3678564599, requested=false, vis=true, stalled=false, next=None
+loop now=3784989111, requested=true, vis=true, stalled=false, next=None
+todo: rows=12 completed=0 draft=""
+submit: Ok(Some(51)), Size { w: 400.0, h: 350.0 } scale Scale(1.0)
+reap 51 None
+loop now=3795028517, requested=false, vis=true, stalled=false, next=None
+shared host smoke phase 17
+loop now=3955305222, requested=true, vis=true, stalled=false, next=None
+todo: rows=12 completed=0 draft=""
+submit: Ok(Some(52)), Size { w: 400.0, h: 350.0 } scale Scale(1.0)
+native dispatch CloseRequested
