@@ -95,9 +95,10 @@ animating. Keep blocking work off the UI thread.
 The default renderer uses two drawables and no frame lead. Each window
 has its own arena and preparation pool. For small windows, set
 `arena_block_instances` to `NonZeroU32::new(1 << 17).unwrap()` for 4 MiB
-blocks instead of the default 128 MiB. Size blocks for the largest single
-retained chunk. Set `prepare_threads` to a `NonZeroUsize` to budget workers
-across windows. Both settings apply only at startup.
+blocks instead of the default 128 MiB. Large retained chunks span blocks.
+Smaller blocks can require more draw calls. Set `prepare_threads` to a
+`NonZeroUsize` to budget workers across windows. Both settings apply only
+at startup.
 
 ## Develop and measure
 

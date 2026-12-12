@@ -304,16 +304,16 @@ impl Frame {
         self.images(chunk.images(), slot);
     }
 
+    /// appends all instance ranges in paint order, leaving images to the caller.
     pub fn draw_spans(&mut self, chunk: &Chunk, slot: SlotId) {
-        let (back, fore) = (chunk.back(), chunk.fore());
         self.slot_limit = self.slot_limit.max(chunk.atlas_slot_limit());
         #[cfg(all(target_os = "linux", feature = "linux-preview"))]
         self.note_slot_min(chunk.atlas_slot_min());
-        if !back.is_empty() {
+        for back in chunk.back_ranges() {
             self.back.push(Span { range: back, slot });
             self.signature = fold(self.signature, 1, back, slot);
         }
-        if !fore.is_empty() {
+        for fore in chunk.fore_ranges() {
             self.fore.push(Span { range: fore, slot });
             self.signature = fold(self.signature, 2, fore, slot);
         }
@@ -448,6 +448,20 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "use Chunk::back_ranges")]
+    fn single_background_range_never_returns_a_prefix() {
+        let arena = Arena::new(Arc::new(HeapBlocks::new()), 1);
+        chunk(&arena, 2, 1).back();
+    }
+
+    #[test]
+    #[should_panic(expected = "use Chunk::fore_ranges")]
+    fn single_foreground_range_never_returns_a_prefix() {
+        let arena = Arena::new(Arc::new(HeapBlocks::new()), 1);
+        chunk(&arena, 1, 2).fore();
+    }
+
+    #[test]
     fn custom_image_append_keeps_retained_draws_unchanged() {
         use crate::image::ImageKey;
         let arena = Arena::new(Arc::new(HeapBlocks::new()), 64);
@@ -506,7 +520,7 @@ mod tests {
     #[test]
     fn the_atlas_slot_limit_follows_chunks_and_transients_and_resets() {
         use crate::atlas::GlyphSlot;
-        let arena = Arena::new(Arc::new(HeapBlocks::new()), 64);
+        let arena = Arena::new(Arc::new(HeapBlocks::new()), 1);
         let glyph = |slot| {
             Instance::glyph(
                 Rect::new(0.0, 0.0, 1.0, 1.0),
@@ -515,7 +529,10 @@ mod tests {
             )
         };
         let mut builder = ChunkBuilder::new();
+        // both bounds come from later runs.
+        builder.back(glyph(6));
         builder.back(glyph(4));
+        builder.fore(glyph(8));
         builder.fore(glyph(9));
         let chunk = builder.finish(Size::new(1.0, 1.0), &arena);
         assert_eq!(chunk.atlas_slot_limit(), 10);
@@ -530,6 +547,8 @@ mod tests {
         assert_eq!(frame.atlas_slot_limit(), 0);
         frame.draw(&chunk, slot);
         assert_eq!(frame.atlas_slot_limit(), 10);
+        #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+        assert_eq!(frame.atlas_slot_bounds(), (5, 10));
         frame.mid(glyph(30), slot);
         assert_eq!(frame.atlas_slot_limit(), 31);
         frame.over(glyph(12), slot);
