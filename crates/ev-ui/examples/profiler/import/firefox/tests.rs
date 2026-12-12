@@ -16,7 +16,8 @@ fn load(input: &Value) -> Result<Profile, String> {
 
 fn samply() -> Value {
     json!({
-        "meta":{"preprocessedProfileVersion":75,"symbolicated":false,"sampleUnits":{"time":"ms"}},
+        "meta":{"preprocessedProfileVersion":75,"symbolicated":false,
+                "sampleUnits":{"time":"ms","threadCPUDelta":"µs"}},
         "shared":{
             "stringArray":["main","lib.so","0x2a","pulse","paint"],
             "resourceTable":{"length":1,"name":[1]},
@@ -57,6 +58,10 @@ fn gzipped_shared_tables_keep_weights_recursion_and_marker_boundaries() {
     assert_eq!(main.records.len(), 2);
     assert_eq!((main.records[0].at, main.records[0].weight), (2_000_001, 7));
     assert_eq!(main.records[1].at, 3_250_001);
+    let cpu = main.cpu.as_ref().unwrap();
+    assert_eq!((cpu.raw_ns, cpu.attributed_ns), (1_000, 0));
+    assert_eq!(cpu.deltas_ns, [Some(0), Some(0)]);
+    assert!(worker.cpu.is_none() && markers.cpu.is_none());
     let path = p.path(main.records[0].stack);
     assert_eq!(path.len(), 3);
     assert_eq!(path[1], path[2]);
@@ -143,6 +148,81 @@ fn missing_stacks_do_not_hide_invalid_weights() {
     let mut p = samply();
     p["threads"][0]["samples"]["weight"][0] = json!("secret");
     assert!(load(&p).is_err());
+}
+
+#[test]
+fn thread_cpu_follows_sorted_rows_and_keeps_raw_totals() {
+    for (unit, scale) in [("ns", 1), ("µs", 1_000)] {
+        let mut p = samply();
+        p["meta"]["sampleUnits"]["threadCPUDelta"] = json!(unit);
+        p["threads"][0]["samples"] = json!({
+            "length":8,"stack":[0,2,1,null,0,1,2,0],"weight":[1,2,3,4,0,6,7,8],
+            "time":[3,1,1,2,3,4,2,1],"threadCPUDelta":[50,11,0,13,9,null,16,17]
+        });
+        let profile = load(&p).unwrap();
+        let t = &profile.tracks[0];
+        let cpu = t.cpu.as_ref().unwrap();
+        assert_eq!((t.unit, t.total), (Unit::Samples, 27));
+        assert_eq!(
+            t.records.iter().map(|r| r.weight).collect::<Vec<_>>(),
+            [2, 3, 8, 7, 1, 6]
+        );
+        assert_eq!(
+            cpu.deltas_ns,
+            [
+                Some(11 * scale),
+                Some(0),
+                Some(17 * scale),
+                Some(16 * scale),
+                None,
+                None
+            ]
+        );
+        assert_eq!(cpu.missing, 1);
+        assert_eq!((cpu.raw_ns, cpu.attributed_ns), (116 * scale, 44 * scale));
+    }
+}
+
+#[test]
+fn cpu_with_unknown_units_does_not_invent_time() {
+    for unit in [json!("variable CPU cycles"), Value::Null] {
+        let mut p = samply();
+        p["meta"]["sampleUnits"]["threadCPUDelta"] = unit;
+        let profile = load(&p).unwrap();
+        let thread = &profile.tracks[0];
+        assert!(thread.cpu.is_none());
+        assert_eq!(thread.total, 9);
+        assert!(profile.notes.iter().any(|note| note.contains("CPU deltas")));
+    }
+}
+
+#[test]
+fn an_empty_cpu_column_does_not_make_a_marker_thread_look_measured() {
+    let mut p = samply();
+    p["threads"][2]["samples"] = json!({
+        "length":0, "timeDeltas":[], "stack":[], "threadCPUDelta":[]
+    });
+    let profile = load(&p).unwrap();
+    let markers = &profile.tracks[2];
+    assert!(markers.cpu.is_none());
+    assert_eq!(markers.marks.len(), 5);
+}
+
+#[test]
+fn rejects_misaligned_negative_and_overflowing_cpu_deltas() {
+    for cpu in [
+        json!([1, 2, 3]),
+        json!([1, 2, 3, 4, 5]),
+        json!([1, 2, -1, 0]),
+        json!([1, "secret", 3, 4]),
+        json!([u64::MAX, 0, 0, 0]),
+        json!([u64::MAX / 1000, 1, 0, 0]),
+    ] {
+        let mut p = samply();
+        p["threads"][0]["samples"]["threadCPUDelta"] = cpu;
+        let message = load(&p).unwrap_err();
+        assert!(!message.contains("secret"));
+    }
 }
 
 #[test]

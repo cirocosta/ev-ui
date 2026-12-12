@@ -3,7 +3,7 @@
 
 use super::{
     Kind, MAX_DEPTH, MAX_RECORDS, MAX_STACKS, MAX_SYMBOLS, Mark, Node, Profile, Record, StackId,
-    Symbol, SymbolId, Track, TrackId, Unit,
+    Symbol, SymbolId, ThreadCpu, Track, TrackId, Unit,
 };
 use std::collections::HashMap;
 use std::ops::Range;
@@ -112,6 +112,7 @@ impl Builder {
             total: 0,
             records: Vec::new(),
             marks: Vec::new(),
+            cpu: None,
         });
         Ok(id)
     }
@@ -190,6 +191,19 @@ impl Builder {
         )
     }
 
+    pub fn thread_cpu(&mut self, track: TrackId, cpu: ThreadCpu) -> Result<(), String> {
+        let t = self
+            .profile
+            .tracks
+            .get_mut(track.0 as usize)
+            .ok_or("invalid track")?;
+        if t.kind == Kind::Aggregate || t.cpu.is_some() {
+            return Err("invalid thread CPU column".into());
+        }
+        t.cpu = Some(cpu);
+        Ok(())
+    }
+
     pub fn mark(&mut self, track: TrackId, at: u64, symbol: SymbolId) -> Result<(), String> {
         if symbol.0 as usize >= self.symbols.len() {
             return Err("invalid mark symbol".into());
@@ -248,10 +262,40 @@ impl Builder {
     }
 }
 
+fn sort_records(t: &mut Track) -> Result<(), String> {
+    let Some(cpu) = &mut t.cpu else {
+        t.records.sort_by_key(|r| r.at);
+        return Ok(());
+    };
+    if t.records.len() != cpu.deltas_ns.len() {
+        return Err("thread CPU deltas do not match records".into());
+    }
+    if t.records.is_sorted_by_key(|r| r.at) {
+        return Ok(());
+    }
+    // keep ties in input order. apply each permutation cycle in place so
+    // even an out-of-order profile only needs one temporary index per row.
+    let mut source: Vec<_> = (0..t.records.len()).collect();
+    source.sort_unstable_by_key(|&i| (t.records[i].at, i));
+    for start in 0..source.len() {
+        let mut to = start;
+        loop {
+            let from = std::mem::replace(&mut source[to], to);
+            if from == start {
+                break;
+            }
+            t.records.swap(to, from);
+            cpu.deltas_ns.swap(to, from);
+            to = from;
+        }
+    }
+    Ok(())
+}
+
 fn normalize(tracks: &mut [Track]) -> Result<u64, String> {
     let mut base = u64::MAX;
     for t in tracks.iter_mut().filter(|t| t.kind != Kind::Aggregate) {
-        t.records.sort_by_key(|r| r.at);
+        sort_records(t)?;
         t.marks.sort_by_key(|m| m.at);
         if let Some(r) = t.records.first() {
             base = base.min(r.at);

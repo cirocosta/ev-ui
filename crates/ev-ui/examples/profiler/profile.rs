@@ -75,6 +75,21 @@ pub struct Mark {
     pub symbol: SymbolId,
 }
 
+/// thread CPU time since the previous input sample, independent of sample
+/// weight. each delta is an observation at the current sample.
+#[derive(Debug, Default)]
+pub struct ThreadCpu {
+    /// one per retained record, in record order. `Some(0)` means measured zero.
+    /// `None` means missing, or no preceding sample to establish a baseline.
+    pub deltas_ns: Vec<Option<u64>>,
+    /// all reported values, including the first and rows without a usable stack.
+    pub raw_ns: u64,
+    /// sum of `deltas_ns`. only this time can be charged to sampled stacks.
+    pub attributed_ns: u64,
+    /// number of nulls in the original CPU column, including omitted rows.
+    pub missing: usize,
+}
+
 #[derive(Debug)]
 pub struct Track {
     pub name: String,
@@ -83,6 +98,7 @@ pub struct Track {
     pub total: u64,
     pub records: Vec<Record>,
     pub marks: Vec<Mark>,
+    pub cpu: Option<ThreadCpu>,
 }
 
 #[derive(Debug)]
