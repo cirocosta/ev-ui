@@ -38,6 +38,7 @@ struct Tracking {
     lookups: Cell<usize>,
     drop_signal: Cell<Option<Weak<dyn Fn() + Send + Sync>>>,
     drop_at: Option<DropAt>,
+    image_ready: Cell<bool>,
 }
 
 impl Tracking {
@@ -59,6 +60,10 @@ impl Presenter for Tracking {
 
     fn retains_output(&self) -> bool {
         self.retains
+    }
+
+    fn images_need_retry(&self) -> bool {
+        self.image_ready.get()
     }
 
     fn reuse_frame(&mut self, frame: &mut Frame, _: &mut dyn Window) -> bool {
@@ -89,6 +94,7 @@ impl Presenter for Tracking {
         window: &mut dyn Window,
         time: &FrameTime,
     ) -> RenderStats {
+        self.image_ready.set(false);
         self.last = if time.kind == FrameKind::Resize || window.is_visible() {
             std::mem::replace(&mut self.next, Presentation::Submitted)
         } else {
@@ -152,6 +158,7 @@ fn script_with(retains: bool, atlas: Atlas) -> Script<Driver<TestApp, Tracking>>
         lookups: Cell::new(0),
         drop_signal: Cell::default(),
         drop_at: None,
+        image_ready: Cell::new(false),
     };
     let shaper = Arc::new(FixedShaper);
     let theme = Theme::dark(&*shaper);

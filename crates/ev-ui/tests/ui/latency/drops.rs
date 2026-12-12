@@ -29,6 +29,80 @@ fn a_drop_during_submit_retries_once_then_parks_on_unavailable() {
 }
 
 #[test]
+fn a_coalesced_app_change_keeps_its_missing_drawable_retry() {
+    let mut script = script_with(true, Atlas::default());
+    let window = script.windows()[0];
+    script.handler_mut().presenter_mut().drop_at = Some(DropAt::Submit(Presentation::Unavailable));
+    assert!(script.frame(window));
+    let app = script.handler_mut().app_mut();
+    app.build = scene(Some("fresh"));
+    app.wake_result = true;
+    script.host().waker().wake();
+    assert!(script.wake_pending());
+    assert!(!script.wake_pending());
+    assert_eq!(script.handler().app().wakes, 1);
+    script.handler_mut().app_mut().wake_result = false;
+    assert!(script.frame(window));
+    assert_eq!(
+        script.handler().last_presentation(),
+        Some(Presentation::Unavailable)
+    );
+    assert!(script.frame(window), "the app's new scene lost its retry");
+    assert_eq!(script.handler().presenter().serial(), 2);
+    assert_eq!(script.window(window).unwrap().announcements(), ["fresh"]);
+    assert!(!script.frame(window));
+}
+
+#[test]
+fn a_coalesced_row_completion_arms_the_new_submission() {
+    use crate::surface_support::{Rig, VIEW, everything, rows};
+
+    let mut script = script();
+    let window = script.windows()[0];
+    let rig = Rig::new();
+    let pool = rig.inline_pool();
+    let mut surface = rig.surface(&pool);
+    let list = rows(1);
+    surface.set_rows(list.clone(), &everything(&list));
+    script.handler_mut().app_mut().paint = Some(Box::new(move |cx| {
+        surface.layout_in(cx, VIEW, Duration::ZERO);
+    }));
+    assert!(script.frame(window));
+    assert_eq!(pool.run_pending(1), 1);
+    script.handler().presenter().report_drop(1);
+    assert!(script.wake_pending());
+    assert!(!script.wake_pending());
+    assert!(script.frame(window));
+    script.handler().presenter().report_drop(2);
+    assert!(
+        script.wake_pending(),
+        "the prepared row lost its drop watch"
+    );
+    assert!(script.frame(window));
+    assert_eq!(script.handler().presenter().serial(), 3);
+    script.handler().presenter().report_drop(3);
+    assert!(!script.wake_pending());
+    assert!(!script.frame(window));
+}
+
+#[test]
+fn a_coalesced_image_retry_arms_the_new_submission() {
+    let mut script = script();
+    let window = script.windows()[0];
+    assert!(script.frame(window));
+    script.handler().presenter().report_drop(1);
+    script.handler().presenter().image_ready.set(true);
+    script.host().waker().wake();
+    assert!(script.wake_pending());
+    assert!(script.frame(window));
+    script.handler().presenter().report_drop(2);
+    assert!(script.wake_pending(), "the image lost its drop watch");
+    assert!(script.frame(window));
+    assert_eq!(script.handler().presenter().serial(), 3);
+    assert!(!script.frame(window));
+}
+
+#[test]
 fn a_missing_drawable_retry_only_arms_for_new_demand() {
     for new_demand in [false, true] {
         let mut script = script();

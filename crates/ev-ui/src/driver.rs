@@ -2029,29 +2029,25 @@ impl<A: App, P: Presenter> Handler for Driver<A, P> {
                 .drop_watch
                 .serial
                 .is_some_and(|s| self.presenter.was_dropped(s.get()));
-        if dropped {
-            self.force_present();
-            if self
+        // host wakes coalesce. a fresh update keeps its own retry even
+        // when the same wake reports a drop of the previous submission.
+        let ready = !app && (completed || self.presenter.images_need_retry());
+        let visible = (dropped || ready)
+            && self
                 .window
                 .and_then(|id| host.window(id))
-                .is_some_and(scene_visible)
-            {
-                if self.cause.is_none() {
-                    self.pending = Some(PendingSubmission::DropRetry);
-                    self.request_frame(host, Cause::of("retry"));
-                }
-                return;
+                .is_some_and(scene_visible);
+        if dropped {
+            self.force_present();
+            if !visible {
+                self.drop_watch.cancel(&mut self.presenter);
             }
-            self.drop_watch.cancel(&mut self.presenter);
         }
-        if app
-            || ((completed || self.presenter.images_need_retry())
-                && self
-                    .window
-                    .and_then(|id| host.window(id))
-                    .is_some_and(scene_visible))
-        {
+        if app || (ready && visible) {
             self.want(host, Cause::of("wake"));
+        } else if dropped && visible && self.cause.is_none() {
+            self.pending = Some(PendingSubmission::DropRetry);
+            self.request_frame(host, Cause::of("retry"));
         }
     }
 
