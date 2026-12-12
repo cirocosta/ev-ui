@@ -6,7 +6,8 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSString, ns_string};
 use objc2_metal::{
-    MTLBlendFactor, MTLCompileOptions, MTLDevice, MTLLibrary, MTLRenderPipelineDescriptor,
+    MTLBlendFactor, MTLCompareFunction, MTLCompileOptions, MTLDepthStencilDescriptor,
+    MTLDepthStencilState, MTLDevice, MTLLibrary, MTLPixelFormat, MTLRenderPipelineDescriptor,
     MTLRenderPipelineState,
 };
 
@@ -15,15 +16,28 @@ use super::{Device, MetalError, PIXEL_FORMAT};
 const SOURCE: &str = include_str!("shader.metal");
 
 pub(super) type Pipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
+type DepthState = Retained<ProtocolObject<dyn MTLDepthStencilState>>;
 
-/// The quad pipeline (rectangles and glyphs) and the image pipeline.
 pub(super) struct Pipelines {
-    pub quad: Pipeline,
-    pub image: Pipeline,
+    pub color: Blended,
+    pub depth: Option<Depth>,
 }
 
-/// Compiles the shader once and builds both pipelines for BGRA8 targets
-/// with premultiplied-alpha blending.
+pub(super) struct Blended {
+    pub quad: Pipeline,
+    pub image: Pipeline,
+    pub clear: Option<Pipeline>,
+}
+
+pub(super) struct Depth {
+    pub opaque: Pipeline,
+    pub blended: Blended,
+    pub write: DepthState,
+    pub read: DepthState,
+}
+
+/// Metal requires the pipeline's depth format to match the render pass,
+/// including when a frame needs only color.
 pub(super) fn build(device: &Device) -> Result<Pipelines, MetalError> {
     let options = MTLCompileOptions::new();
     let library = device
@@ -39,27 +53,72 @@ pub(super) fn build(device: &Device) -> Result<Pipelines, MetalError> {
             .newFunctionWithName(name)
             .ok_or_else(|| MetalError::new(format!("the shader has no function {name}")))
     };
-    let make = |vertex: &NSString, fragment: &NSString| {
+    let make = |vertex: &NSString, fragment: &NSString, depth, blend| {
         let descriptor = MTLRenderPipelineDescriptor::new();
         descriptor.setVertexFunction(Some(&*function(vertex)?));
         descriptor.setFragmentFunction(Some(&*function(fragment)?));
-        state(device, &descriptor)
+        descriptor.setDepthAttachmentPixelFormat(depth);
+        state(device, &descriptor, blend)
+    };
+    let blended = |depth| -> Result<Blended, MetalError> {
+        Ok(Blended {
+            clear: make(
+                ns_string!("clear_vertex"),
+                ns_string!("opaque_fragment"),
+                depth,
+                false,
+            )
+            .ok(),
+            quad: make(
+                ns_string!("quad_vertex"),
+                ns_string!("quad_fragment"),
+                depth,
+                true,
+            )?,
+            image: make(
+                ns_string!("image_vertex"),
+                ns_string!("image_fragment"),
+                depth,
+                true,
+            )?,
+        })
+    };
+    let test = |compare, write| {
+        let descriptor = MTLDepthStencilDescriptor::new();
+        descriptor.setDepthCompareFunction(compare);
+        descriptor.setDepthWriteEnabled(write);
+        device.newDepthStencilStateWithDescriptor(&descriptor)
+    };
+    let depth = || {
+        Some(Depth {
+            write: test(MTLCompareFunction::Greater, true)?,
+            read: test(MTLCompareFunction::GreaterEqual, false)?,
+            opaque: make(
+                ns_string!("opaque_vertex"),
+                ns_string!("opaque_fragment"),
+                MTLPixelFormat::Depth32Float,
+                false,
+            )
+            .ok()?,
+            blended: blended(MTLPixelFormat::Depth32Float).ok()?,
+        })
     };
     Ok(Pipelines {
-        quad: make(ns_string!("quad_vertex"), ns_string!("quad_fragment"))?,
-        image: make(ns_string!("image_vertex"), ns_string!("image_fragment"))?,
+        color: blended(MTLPixelFormat::Invalid)?,
+        depth: depth(),
     })
 }
 
 fn state(
     device: &Device,
     descriptor: &MTLRenderPipelineDescriptor,
+    blend: bool,
 ) -> Result<Pipeline, MetalError> {
     let attachments = descriptor.colorAttachments();
     // SAFETY: attachment 0 always exists on a pipeline descriptor.
     let color = unsafe { attachments.objectAtIndexedSubscript(0) };
     color.setPixelFormat(PIXEL_FORMAT);
-    color.setBlendingEnabled(true);
+    color.setBlendingEnabled(blend);
     color.setSourceRGBBlendFactor(MTLBlendFactor::One);
     color.setSourceAlphaBlendFactor(MTLBlendFactor::One);
     color.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);

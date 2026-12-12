@@ -204,6 +204,88 @@ fn a_steady_frame_allocates_nothing() {
 }
 
 #[test]
+fn tracking_and_draining_delayed_presentation_reports_allocates_nothing() {
+    use std::sync::Arc;
+
+    use common::events::{at, scroll};
+    use ev_draw::arena::{Arena, HeapBlocks};
+    use ev_draw::atlas::Atlas;
+    use ev_draw::color::Palette;
+    use ev_draw::frame::Frame;
+    use ev_draw::render::RenderStats;
+    use ev_draw::text::FixedShaper;
+    use ev_host::{FrameTime, Script, Time, Window, WindowOptions};
+    use ev_ui::{App, Driver, Presenter, Theme};
+
+    struct Empty;
+    impl App for Empty {
+        fn build(&mut self, _: &mut Ui) {}
+    }
+
+    #[derive(Default)]
+    struct Delayed {
+        serial: u64,
+        ready: bool,
+    }
+    impl Presenter for Delayed {
+        fn present(
+            &mut self,
+            _: &Frame,
+            _: &Palette,
+            _: &mut dyn Window,
+            _: &FrameTime,
+        ) -> RenderStats {
+            self.ready = false;
+            self.serial += 1;
+            RenderStats::default()
+        }
+
+        fn serial(&self) -> u64 {
+            self.serial
+        }
+
+        fn presented_at(&self, serial: u64) -> Option<Time> {
+            (self.ready && serial.is_multiple_of(2)).then(|| Time::from_nanos(serial * 100))
+        }
+
+        fn was_dropped(&self, serial: u64) -> bool {
+            self.ready && !serial.is_multiple_of(2)
+        }
+    }
+
+    let mut script = Script::new(Driver::new(
+        Empty,
+        Delayed::default(),
+        Arc::new(FixedShaper),
+        Atlas::default(),
+        Arena::new(Arc::new(HeapBlocks::new()), 64),
+        WindowOptions::default(),
+        Theme::dark(&FixedShaper),
+    ));
+    let window = script.windows()[0];
+    while script.frame(window) {}
+    for batch in 1..=70 {
+        let (count, (counts, summary)) = allocations(|| {
+            for _ in 0..10 {
+                script.send(window, at(scroll(10.0, 10.0, 0.0, 1.0), 1));
+                assert!(script.frame(window));
+            }
+            let driver = script.handler_mut();
+            driver.presenter_mut().ready = true;
+            (driver.poll_latency(), driver.latency())
+        });
+        if batch > 2 {
+            assert_eq!(count, 0, "batch {batch}");
+        }
+        assert_eq!(counts.presented, batch * 4);
+        assert_eq!(counts.dropped, batch * 4);
+        assert_eq!(counts.evicted, batch * 2);
+        assert_eq!(counts.pending, 0);
+        assert_eq!(u64::from(summary.samples), counts.presented.min(256));
+    }
+}
+
+#[test]
 fn a_static_logical_page_allocates_nothing_and_stops_requesting_frames() {
     let mut w = logical_flow_support::Window::new(16_777_216.5, 2.0);
     w.script.handler_mut().app_mut().cache = true;
@@ -367,6 +449,18 @@ fn a_frame_that_copies_cached_subtrees_allocates_nothing() {
         assert_eq!(steady_frame(&mut rig), 0, "frame {n}");
         assert!(rig.stats().nodes_cached > 60);
     }
+    for n in 0..35 {
+        let (count, drawn) = allocations(|| {
+            rig.send(common::events::scroll(10.0, 10.0, 0.0, -0.2));
+            rig.frame()
+        });
+        assert!(drawn);
+        if n >= 5 {
+            assert_eq!(count, 0, "fractional scroll frame {n}");
+            assert!(rig.stats().nodes_cached > 60);
+            assert_eq!(rig.stats().layers_rebuilt, 0);
+        }
+    }
 }
 
 #[test]
@@ -416,6 +510,95 @@ fn freed_text_slots_release_their_payloads_and_steady_frames_still_allocate_noth
     }
     for n in 0..20 {
         assert_eq!(steady_frame(&mut rig), 0, "steady frame {n}");
+    }
+}
+
+#[test]
+fn a_sampled_view_can_change_grids_without_allocating_after_warmup() {
+    use ev_draw::geom::{Rect, Scale, Size};
+    use ev_ui::surface::{Prepare, PrepareCx, Prepared, Surface};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    struct Tiny;
+    impl Prepare for Tiny {
+        type Row = surface_support::R;
+        fn estimate(&self, _: &Self::Row, _: f32) -> f32 {
+            0.125
+        }
+        fn prepare(&self, _: &Self::Row, cx: &mut PrepareCx<'_>) -> Prepared {
+            let height = 0.125;
+            let chunk = cx.builder.finish(Size::new(cx.width, height), cx.arena);
+            Prepared { height, chunk }
+        }
+    }
+
+    let rect = Rect::new(0.0, 0.0, 800.0, 96.0);
+    let pool = surface_support::Rig::new().inline_pool();
+    let mut surface = Surface::new(Arc::new(Tiny), &pool);
+    let rows = surface_support::rows(768);
+    surface.set_rows(rows.clone(), &surface_support::everything(&rows));
+    for _ in 0..8 {
+        if !surface.layout(rect, Scale(1.0), Duration::ZERO).needs_frame {
+            break;
+        }
+        pool.run_pending(usize::MAX);
+    }
+    assert_eq!(surface.stats().chunks_retained, 768);
+    // alternating pixel centers discard 96 samples on each pass. an
+    // idle pool should have no references to retire for indexed rows.
+    for (n, y) in [0.25, 0.0].into_iter().cycle().take(64).enumerate() {
+        let (allocs, layout) =
+            allocations(|| surface.layout(Rect { y, ..rect }, Scale(1.0), Duration::ZERO));
+        assert!(!layout.needs_frame);
+        assert_eq!(
+            surface.shown_rows().nth(1).unwrap().id,
+            if n % 2 == 0 { 3 } else { 5 }
+        );
+        assert_eq!(allocs, 0, "layout move {}", n + 1);
+    }
+    // a splice can also move every presented row to another index.
+    // the extra prefix is outside both the view and overscan.
+    surface.set_reach(0.0, 0.0, 0.0);
+    let (longer, insert) = surface_support::insert(&rows, 0, vec![surface_support::row(769, 0)]);
+    let (_, remove) = surface_support::remove(&longer, 0..1);
+    for (list, change) in [(&longer, &insert), (&rows, &remove)]
+        .into_iter()
+        .cycle()
+        .take(64)
+    {
+        surface.set_rows(list.clone(), change);
+        let (allocs, layout) = allocations(|| surface.layout(rect, Scale(1.0), Duration::ZERO));
+        assert!(!layout.needs_frame);
+        assert_eq!(surface.shown_rows().next().unwrap().id, 1);
+        assert_eq!(allocs, 0, "shifted snapshot");
+    }
+    let view = Rc::new(RefCell::new(ev_ui::SurfaceView::new(
+        Id::new("held"),
+        surface,
+    )));
+    let declared = view.clone();
+    let mut rig = Rig::new(rect.w, rect.h, 1.0, move |ui| {
+        ui.container(Id::new("root"), &Style::column().grow(), |ui| {
+            declared.borrow_mut().declare(ui);
+        });
+    });
+    let mut pass = 0;
+    rig.app().paint = Some(Box::new(move |cx| {
+        let mut view = view.borrow_mut();
+        let (allocs, ()) = allocations(|| {
+            view.paint_with_layout_width(cx, None, true, |_, _, _, _, _| {});
+        });
+        if pass >= 8 {
+            assert_eq!(allocs, 0, "held move {pass}");
+        }
+        pass += 1;
+        let expected = if cx.scale() == Scale(1.0) { 98 } else { 194 };
+        assert_eq!(view.surface().shown_rows().count(), expected);
+    }));
+    for scale in [2.0, 1.0].into_iter().cycle().take(32) {
+        rig.send(resized(rect.w, rect.h, scale));
+        assert!(rig.frame());
     }
 }
 

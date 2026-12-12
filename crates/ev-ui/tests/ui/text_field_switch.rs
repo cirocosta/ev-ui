@@ -12,8 +12,11 @@ use std::rc::Rc;
 use common::Rig;
 use common::events::{cancel_compose, compose, key_down, pointer_down, pointer_up, text_commit};
 use common::field::{BUTTON, single_style};
-use ev_host::{Event, Host, Key, TextInput};
+use ev_host::{Event, Host, Key, TextEvent, TextInput};
 use ev_ui::{Id, Role, Sizing, Style, TextFieldState, Ui};
+
+mod interception;
+mod transactions;
 
 #[test]
 fn quit_wake_observes_queued_text_before_checking_receipt() {
@@ -201,4 +204,298 @@ fn identical_text_input_in_two_nodes_still_updates_the_owner() {
         "B took it, though the value is equal"
     );
     assert_eq!(second.1, first.1 + 1, "A's composition ended first");
+}
+
+#[test]
+fn a_range_cannot_follow_focus_to_another_field_before_publication() {
+    let mut t = two();
+    t.a.borrow_mut().set_text("abc");
+    t.b.borrow_mut().set_text("abc");
+    t.click_a();
+    assert_eq!(t.input().unwrap().text, "abc");
+    t.rig.send(key_down(Key::Tab));
+    t.rig.send(common::events::commit_replacing("X", (1, 2)));
+    t.rig.settle();
+    assert_eq!(Two::text(&t.a), "abc");
+    assert_eq!(Two::text(&t.b), "abc");
+    assert_eq!(t.ends(), 1);
+    t.send(common::events::commit_replacing("Y", (1, 2)));
+    assert_eq!(Two::text(&t.b), "aYc");
+}
+
+#[test]
+fn a_mark_and_its_commit_cannot_follow_focus_in_the_same_batch() {
+    for (replacement, updates) in [
+        (None, false),
+        (None, true),
+        (Some((0, 1)), false),
+        (Some((0, 1)), true),
+    ] {
+        let mut t = two();
+        t.a.borrow_mut().set_text("abc");
+        t.click_a();
+        t.rig.send(compose("k", (1, 1), replacement));
+        t.rig.send(key_down(Key::Tab));
+        if updates {
+            t.rig.send(compose("ka", (2, 2), None));
+        }
+        t.rig.send(text_commit("か"));
+        t.rig.send(text_commit("!"));
+        t.rig.settle();
+        assert_eq!(Two::text(&t.a), "abc");
+        assert_eq!(Two::text(&t.b), "!");
+        assert_eq!(t.ends(), 1);
+        assert!(
+            !t.rig
+                .app()
+                .events
+                .iter()
+                .any(|(_, event)| matches!(event, Event::Text(..)))
+        );
+    }
+}
+
+#[test]
+fn an_accepted_mark_cannot_commit_into_the_next_owner() {
+    let mut t = two();
+    t.a.borrow_mut().set_text("abc");
+    t.click_a();
+    t.send(compose("k", (1, 1), Some((0, 1))));
+    t.rig.send(key_down(Key::Tab));
+    t.rig.send(text_commit("か"));
+    t.rig.send(text_commit("!"));
+    t.rig.settle();
+    assert_eq!(Two::text(&t.a), "kbc");
+    assert_eq!(Two::text(&t.b), "!");
+    assert_eq!(t.ends(), 1);
+}
+
+#[test]
+fn masking_a_state_before_moving_it_cannot_transfer_the_mark() {
+    let mut t = two();
+    t.a.borrow_mut().set_text("abc");
+    t.click_a();
+    t.send(compose("k", (1, 1), Some((1, 2))));
+    t.a.borrow_mut().set_secret(true);
+    t.a.swap(&t.b);
+    t.send(key_down(Key::Tab));
+    assert_eq!(t.input().unwrap().text, "•••");
+    assert_eq!(t.b.borrow().composition(), None);
+    assert_eq!(t.ends(), 1);
+    t.send(text_commit("!"));
+    assert_eq!(Two::text(&t.b), "ak!c");
+}
+
+#[test]
+fn routing_plain_typing_to_a_field_does_not_redirect_a_mark_commit() {
+    for (accepted, bounded, result) in [
+        (false, false, "abc"),
+        (false, true, "かbc"),
+        (true, false, "kbc"),
+        (true, true, "かbc"),
+    ] {
+        let mut t = two();
+        t.a.borrow_mut().set_text("abc");
+        t.click_a();
+        if accepted {
+            t.send(compose("k", (1, 1), Some((0, 1))));
+        } else {
+            t.a.borrow_mut().select(0, 1);
+            t.send(Event::Visibility(true));
+            t.rig.send(compose("k", (1, 1), None));
+        }
+        let build = &mut t.rig.app().build;
+        let mut fields = std::mem::replace(build, Box::new(|_| {}));
+        *build = Box::new(move |ui| {
+            let trigger = ui
+                .events()
+                .position(|e| matches!(&e.event, Event::Key(k) if k.key == Key::char('f')));
+            if let Some(trigger) = trigger {
+                ui.events().nth(trigger).unwrap().consume();
+                ui.route_field_input(B, trigger, bounded.then_some(trigger + 2));
+            }
+            fields(ui);
+        });
+        t.rig.send(common::events::key_down_with(
+            Key::char('f'),
+            ev_host::Modifiers::META,
+        ));
+        t.rig.send(text_commit("か"));
+        t.rig.send(text_commit("!"));
+        t.rig.settle();
+        assert_eq!(Two::text(&t.a), result);
+        assert_eq!(Two::text(&t.b), "!");
+        assert_eq!(t.ends(), u32::from(!bounded));
+        assert!(
+            !t.rig
+                .app()
+                .events
+                .iter()
+                .any(|(_, event)| matches!(event, Event::Text(..)))
+        );
+    }
+}
+
+#[test]
+fn a_new_implicit_composition_for_a_custom_target_reaches_the_application() {
+    let mut t = two();
+    t.click_a();
+    t.rig.send(compose("k", (1, 1), None));
+    t.rig.send(key_down(Key::Tab));
+    t.rig.send(key_down(Key::Tab));
+    t.rig.send(text_commit("か"));
+    t.rig.send(compose("n", (1, 1), None));
+    t.rig.send(text_commit("な"));
+    // the application's sequence finished at the button before focus
+    // returned to the original field.
+    t.rig.send(key_down(Key::Tab));
+    t.rig.settle();
+    let events: Vec<_> = t
+        .rig
+        .app()
+        .events
+        .iter()
+        .filter_map(|(target, event)| match event {
+            Event::Text(text, _) => Some((*target, text)),
+            _ => None,
+        })
+        .collect();
+    assert!(matches!(events.as_slice(), [
+        (Some(BUTTON), TextEvent::Compose { text: mark, .. }),
+        (Some(BUTTON), TextEvent::Commit(commit))
+    ] if mark == "n" && commit == "な"));
+}
+
+#[test]
+fn an_evicted_mark_cannot_turn_its_commit_into_plain_typing() {
+    for transfer in [true, false] {
+        let mut t = two();
+        t.a.borrow_mut().set_text("abc");
+        t.click_a();
+        t.rig.send(compose("k", (1, 1), Some((0, 1))));
+        for _ in 0..4094 {
+            t.rig.send(Event::FilesLeft);
+        }
+        t.rig.send(if transfer {
+            key_down(Key::Tab)
+        } else {
+            Event::FilesLeft
+        });
+        t.rig.send(text_commit("か"));
+        t.rig.send(text_commit("!"));
+        t.rig.settle();
+        assert_eq!(Two::text(&t.b), if transfer { "!" } else { "" });
+        assert_eq!(Two::text(&t.a), if transfer { "abc" } else { "!abc" });
+        assert_eq!(t.ends(), 1);
+        assert!(
+            !t.rig
+                .app()
+                .events
+                .iter()
+                .any(|(_, event)| matches!(event, Event::Text(..)))
+        );
+    }
+}
+
+#[test]
+fn evicting_the_terminal_does_not_bind_later_typing_to_the_old_mark() {
+    let mut t = two();
+    t.a.borrow_mut().set_text("abc");
+    t.click_a();
+    t.send(compose("k", (1, 1), Some((0, 1))));
+    t.rig.send(text_commit("か"));
+    for _ in 0..4095 {
+        t.rig.send(Event::FilesLeft);
+    }
+    t.rig.send(text_commit("!"));
+    t.rig.settle();
+    assert_eq!(Two::text(&t.a), "k!bc");
+    assert_eq!(t.ends(), 1);
+}
+
+#[test]
+fn an_implicit_mark_in_a_new_field_cannot_return_to_the_published_owner() {
+    let mut t = two();
+    t.click_a();
+    t.rig.send(key_down(Key::Tab));
+    t.rig.send(compose("k", (1, 1), None));
+    t.rig.send(common::events::key_down_with(
+        Key::Tab,
+        ev_host::Modifiers::SHIFT,
+    ));
+    t.rig.send(text_commit("か"));
+    t.rig.send(text_commit("!"));
+    t.rig.settle();
+    assert_eq!(Two::text(&t.a), "!");
+    assert_eq!(Two::text(&t.b), "");
+    assert_eq!(t.ends(), 1);
+    assert!(
+        !t.rig
+            .app()
+            .events
+            .iter()
+            .any(|(_, event)| matches!(event, Event::Text(..)))
+    );
+}
+
+#[test]
+fn an_unfinished_implicit_mark_cannot_outlive_a_focus_round_trip() {
+    let mut t = two();
+    t.click_a();
+    t.rig.send(key_down(Key::Tab));
+    t.rig.send(compose("k", (1, 1), None));
+    t.rig.send(common::events::key_down_with(
+        Key::Tab,
+        ev_host::Modifiers::SHIFT,
+    ));
+    t.rig.settle();
+    assert_eq!(t.ends(), 1);
+    t.send(text_commit("!"));
+    assert_eq!(Two::text(&t.a), "!");
+    assert_eq!(Two::text(&t.b), "");
+}
+
+#[test]
+fn an_implicit_mark_in_a_new_field_can_finish_there_before_publication() {
+    let mut t = two();
+    t.click_a();
+    t.rig.send(key_down(Key::Tab));
+    t.rig.send(compose("k", (1, 1), None));
+    t.rig.send(text_commit("か"));
+    t.rig.send(text_commit("!"));
+    t.rig.settle();
+    assert_eq!(Two::text(&t.a), "");
+    assert_eq!(Two::text(&t.b), "か!");
+}
+
+#[test]
+fn evicting_the_terminal_must_not_discard_a_new_native_mark() {
+    let mut t = two();
+    t.a.borrow_mut().set_text("abc");
+    t.click_a();
+    t.send(compose("k", (1, 1), Some((0, 1))));
+    t.rig.send(text_commit("か"));
+    for _ in 0..4095 {
+        t.rig.send(Event::FilesLeft);
+    }
+    t.rig.send(compose("n", (1, 1), None));
+    t.rig.settle();
+    assert_eq!(Two::text(&t.a), "knbc");
+    assert_eq!(t.a.borrow().composition(), Some((1, 2)));
+    assert_eq!(t.ends(), 0, "the native mark now belongs to n");
+    t.send(text_commit("な"));
+    assert_eq!(Two::text(&t.a), "kなbc");
+}
+
+#[test]
+fn handing_over_input_must_not_discard_a_new_native_mark() {
+    let mut t = two();
+    t.click_a();
+    t.rig.send(key_down(Key::Tab));
+    t.rig.send(compose("n", (1, 1), None));
+    t.rig.settle();
+    assert_eq!(t.b.borrow().composition(), Some((0, 1)));
+    assert_eq!(t.ends(), 0, "the native mark now belongs to B");
+    t.send(text_commit("な"));
+    assert_eq!(Two::text(&t.b), "な");
 }

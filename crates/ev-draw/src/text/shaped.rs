@@ -1,10 +1,12 @@
 //! Shaping a whole text: the width-independent half of layout.
 
 use std::ops::Range;
+use std::sync::OnceLock;
 
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::chars::is_cjk;
+use super::positions::Positions;
 use super::{ShapedGlyph, Shaper, StyleRun, TextStyle};
 
 /// A line may break after this glyph.
@@ -56,7 +58,10 @@ pub struct Shaped {
     pub(super) paragraphs: Vec<Paragraph>,
     pub(super) runs: Vec<RunInfo>,
     pub(super) source: Option<Box<str>>,
+    pub(super) positions: OnceLock<Positions>,
     width: f32,
+    left_overhang: f32,
+    y_offsets: (f32, f32),
     len: u32,
 }
 
@@ -64,6 +69,19 @@ impl Shaped {
     /// The glyphs of every paragraph, in order.
     pub fn glyphs(&self) -> &[ShapedGlyph] {
         &self.glyphs
+    }
+
+    /// minimum and maximum vertical glyph offsets in logical pixels,
+    /// including zero. positive offsets shift ink down from its line.
+    pub fn y_offsets(&self) -> (f32, f32) {
+        self.y_offsets
+    }
+
+    /// an upper bound on how far any remaining glyph's pen can reach
+    /// left of the current pen, including x offsets but excluding bitmap
+    /// bearings. a negative advance gives an unbounded result.
+    pub fn left_overhang(&self) -> f32 {
+        self.left_overhang
     }
 
     /// The style of run `run` (a glyph's `run` field).
@@ -92,6 +110,7 @@ impl Shaped {
         self.source().map_or(0, str::len)
             + self.glyphs.capacity() * size_of::<ShapedGlyph>()
             + self.flags.capacity()
+            + self.positions.get().map_or(0, |_| self.position_bytes())
             + self.splits.capacity() * size_of::<Split>()
             + self
                 .splits
@@ -138,6 +157,8 @@ pub fn shape(shaper: &dyn Shaper, text: &str, runs: &[StyleRun]) -> Shaped {
     let mut paragraphs = Vec::new();
     let mut scratch = (Vec::new(), Vec::new());
     let mut offset = 0;
+    let mut left_overhang = 0.0_f32;
+    let mut y_offsets = (0.0_f32, 0.0_f32);
     for paragraph in text.split('\n') {
         let end = offset + paragraph.len();
         let first = glyphs.len();
@@ -161,6 +182,13 @@ pub fn shape(shaper: &dyn Shaper, text: &str, runs: &[StyleRun]) -> Shaped {
         let last_run = u16::try_from(infos.len().saturating_sub(1)).unwrap_or(u16::MAX);
         for glyph in &mut glyphs[first..] {
             glyph.run = glyph.run.min(last_run);
+            left_overhang = if glyph.advance >= 0.0 {
+                left_overhang.max(-glyph.x_offset)
+            } else {
+                f32::INFINITY
+            };
+            y_offsets.0 = y_offsets.0.min(glyph.y_offset);
+            y_offsets.1 = y_offsets.1.max(glyph.y_offset);
         }
         paragraphs.push(Paragraph {
             glyphs: first as u32..glyphs.len() as u32,
@@ -187,7 +215,10 @@ pub fn shape(shaper: &dyn Shaper, text: &str, runs: &[StyleRun]) -> Shaped {
         paragraphs,
         runs: infos,
         source: None,
+        positions: OnceLock::new(),
         width,
+        left_overhang,
+        y_offsets,
         len: text.len() as u32,
     }
 }
@@ -259,6 +290,17 @@ fn classify(
         .unwrap_or("");
     // grapheme starts matter only where a mark can start its own cluster
     let starts: Vec<u32> = if body.is_ascii() {
+        // with one glyph at every byte, each unit is exactly one byte.
+        // matching counts alone would miss ligatures and repeated clusters.
+        if mine.iter().map(|g| g.cluster).eq(p.bytes.clone()) {
+            flags.extend(body.bytes().map(|byte| match byte {
+                // char::is_whitespace includes vertical tab
+                b' ' | b'\t'..=b'\r' => SPACE | BREAK_AFTER,
+                b'-' => BREAK_AFTER,
+                _ => 0,
+            }));
+            return;
+        }
         Vec::new()
     } else {
         body.grapheme_indices(true)
@@ -312,5 +354,74 @@ fn classify(
             }
         }
         k = j;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::color::Paint;
+    use crate::text::{FixedShaper, FontId};
+
+    fn shaped(text: &str) -> Shaped {
+        let style = TextStyle {
+            font: FontId(0),
+            size: 12.0,
+            line_height: 16.0,
+            paint: Paint::indexed(0),
+            underline: false,
+            strike: false,
+            background: None,
+        };
+        let len = u32::try_from(text.len()).unwrap();
+        let split = u32::try_from(text.find('\r').map_or(1, |at| at + 1)).unwrap();
+        shape(
+            &FixedShaper,
+            text,
+            &[
+                StyleRun { len: split, style },
+                StyleRun {
+                    len: len - split,
+                    style: TextStyle {
+                        underline: true,
+                        ..style
+                    },
+                },
+            ],
+        )
+    }
+
+    #[test]
+    fn ascii_break_flags_match_the_grapheme_path() {
+        // the non-ASCII prefix forces full grapheme classification on each
+        // paragraph. the run boundary falls between CR and LF.
+        let ascii: String = (0..=127u8).map(char::from).filter(|c| *c != '\n').collect();
+        let ascii = format!("start\r\n{ascii}\nend - ");
+        let unicode = format!("界{}", ascii.replace('\n', "\n界"));
+        let plain = shaped(&ascii);
+        let mixed = shaped(&unicode);
+        assert_eq!(plain.paragraphs.len(), mixed.paragraphs.len());
+        for (p, q) in plain.paragraphs.iter().zip(&mixed.paragraphs) {
+            assert_eq!(
+                &plain.flags[p.glyphs.start as usize..p.glyphs.end as usize],
+                &mixed.flags[q.glyphs.start as usize + 1..q.glyphs.end as usize]
+            );
+        }
+    }
+
+    #[test]
+    fn equal_byte_and_glyph_counts_can_still_have_ligatures() {
+        let text = "ffi- ";
+        let mut s = shaped(text);
+        s.glyphs[1].cluster = 0;
+        s.glyphs[2].cluster = 0;
+        let mut flags = Vec::new();
+        let mut splits = Vec::new();
+        classify(text, &s.paragraphs[0], &s.glyphs, &mut flags, &mut splits);
+        assert_eq!(
+            flags,
+            [SPLIT, JOINED, JOINED, BREAK_AFTER, SPACE | BREAK_AFTER]
+        );
+        assert_eq!(*splits[0].bounds, [1, 2]);
     }
 }

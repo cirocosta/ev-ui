@@ -137,6 +137,29 @@ fn extending_the_selection_allocates_only_the_text_input() {
 }
 
 #[test]
+fn plain_commits_cost_no_more_than_typing_the_same_key() {
+    let mut input = Field::new();
+    let mut keys = Field::new();
+    warm(&mut input);
+    warm(&mut keys);
+    for _ in 0..20 {
+        let mut key = key_down_with(Key::char('x'), NONE);
+        if let Event::Key(k) = &mut key {
+            k.text = Some("x".into());
+        }
+        keys.rig.send(key);
+        input.rig.send(common::events::text_commit("x"));
+        let (a, _) = allocations(|| keys.rig.frame());
+        let (b, _) = allocations(|| input.rig.frame());
+        assert_eq!(input.text(), keys.text());
+        assert!(
+            b <= a,
+            "plain text allocated {b} times for {a} key allocations"
+        );
+    }
+}
+
+#[test]
 fn a_steady_masked_frame_allocates_nothing() {
     let mut f = Field::new();
     f.state.borrow_mut().set_secret(true);
@@ -153,5 +176,105 @@ fn a_steady_masked_frame_allocates_nothing() {
         f.rig.send(Event::Visibility(true));
         let (n, _) = allocations(|| f.rig.frame());
         assert_eq!(n, 0);
+    }
+}
+
+#[test]
+fn scrolling_a_warm_long_paragraph_reuses_blocks_and_allocates_only_for_input() {
+    for focused in [false, true] {
+        let mut f = Field::new();
+        if focused {
+            f.focus();
+        }
+        f.set(&"word ".repeat(2048), 0, 0);
+        for round in 0..64 {
+            let dy = if round % 2 == 0 { -LINE } else { LINE };
+            f.rig.send(common::events::scroll(30.0, 15.0, 0.0, dy));
+            let (count, drawn) = allocations(|| f.rig.frame());
+            assert!(drawn);
+            if round >= 32 {
+                // a focused caret moves in window coordinates. only the
+                // host's new TextInput and the driver's copy can allocate.
+                assert!(count <= if focused { 2 } else { 0 }, "{count} allocations");
+                assert_eq!(f.rig.stats().layers_rebuilt, 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn fractional_horizontal_scroll_reuses_the_fragment_buffers() {
+    for (len, offset) in [(65_536, 34_500.0), (1_048_576, 6_289_955.0)] {
+        let mut f = Field::with(single_style(), 1.5, false);
+        f.set(&"a".repeat(len), 0, 0);
+        f.send(common::events::scroll(30.0, 12.0, -offset, 0.0));
+        for round in 0..32 {
+            let dx = if round % 2 == 0 { -1.0 } else { 1.0 };
+            f.rig.send(common::events::scroll(30.0, 12.0, dx, 0.0));
+            let (count, drawn) = allocations(|| f.rig.frame());
+            assert!(drawn);
+            if round >= 16 {
+                assert_eq!(count, 0, "round {round}");
+                assert!(f.rig.stats().render.instances < 1024);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_warm_tall_selection_with_marks_allocates_nothing() {
+    let mut style = style();
+    style.max_lines = 2048;
+    let selection = style.selection;
+    let mut f = Field::with(style, 1.0, false);
+    let text = "a".repeat(65_536);
+    f.state
+        .borrow_mut()
+        .set_marks(&[(0..text.len(), selection)], 3.0);
+    f.set(&text, 0, text.len());
+    for round in 0..32 {
+        f.rig.send(Event::Visibility(true));
+        let (count, drawn) = allocations(|| f.rig.frame());
+        assert!(drawn);
+        if round >= 16 {
+            assert_eq!(count, 0, "round {round}");
+        }
+    }
+}
+
+#[test]
+fn painting_a_selection_and_marks_skips_hanging_spaces() {
+    fn instructions(spaces: usize, marked: bool) -> u64 {
+        // eleven rows defer the overlays until paint. the last row holds
+        // 32 letters and the entire tail, even beyond the right clip.
+        let mut f = Field::new();
+        let text = "x".repeat(512) + &" ".repeat(spaces);
+        if marked {
+            f.state
+                .borrow_mut()
+                .set_marks(&[(0..text.len(), style().selection)], 3.0);
+        }
+        f.set(&text, 0, text.len());
+        assert_eq!(f.state.borrow().scroll_offset(), 7.0 * LINE);
+        for _ in 0..4 {
+            f.send(Event::Visibility(true));
+        }
+        f.rig.send(Event::Visibility(true));
+        let (drawn, sample) = ev_gauge::measure(|| f.rig.frame());
+        assert!(drawn);
+        assert_eq!(sample.allocs, 0);
+        let rows = &f.drawn.borrow().selection;
+        let width = (32 + spaces) as f32 * CHAR;
+        assert!(rows.contains(&[PAD, PAD + 3.0 * LINE, width, LINE]));
+        assert_eq!(rows.iter().any(|r| r[3] < LINE && r[2] > width), marked);
+        sample.instructions
+    }
+
+    for marked in [false, true] {
+        let short = instructions(4096, marked);
+        let long = instructions(1 << 20, marked);
+        if short != 0 && long != 0 {
+            assert!(long < short * 4, "{short} vs {long} instructions");
+        }
     }
 }

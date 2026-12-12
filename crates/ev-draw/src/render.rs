@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use crate::arena::{Arena, Completed, HeapBlocks, Range};
+use crate::arena::{Arena, Completed, HeapBlocks, Range, RendererClaim};
 use crate::atlas::{Atlas, AtlasUpdates};
 use crate::color::Palette;
 use crate::frame::{Frame, Slot, Span};
@@ -26,12 +26,12 @@ const TRANSIENT: u32 = 1 << 31;
 /// What a render pass did, or would have done on a GPU.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct RenderStats {
-    /// Draws issued: for each layer of the frame, one per non-empty
-    /// segment (`back`, `mid`, `fore`, `over`; at most four), and one more
-    /// for each run of consecutive spans of a segment that switches to
-    /// another arena block. All atlas pages are bound at once, so paint
-    /// order never splits a draw.
+    /// Draws issued, including images and arena block switches. Metal
+    /// issues one extra draw per contiguous run of back entries in the
+    /// same block when depth testing is enabled and one scissored clear
+    /// when updating part of an offscreen target.
     pub draw_calls: u32,
+    /// Logical instances, counted once across rendering passes.
     pub instances: u32,
     /// Index bytes written this frame: everything after a change of
     /// spans, only the transients when the list is reused.
@@ -49,7 +49,8 @@ pub struct RenderStats {
     /// What resolving and encoding the frame's images cost the render
     /// thread, in nanoseconds.
     pub image_nanos: u64,
-    /// Nothing was drawn because a screen drawable was unavailable or unnecessary.
+    /// no drawable was available or needed, or the headless renderer
+    /// rejected a frame with stale or foreign instance ranges.
     pub skipped: bool,
 }
 
@@ -85,6 +86,7 @@ pub trait Renderer {
 /// buffer finishes.
 pub struct NullRenderer {
     arena: Arena,
+    _claim: Arc<RendererClaim>,
     blocks: Arc<HeapBlocks>,
     atlas: Atlas,
     updates: AtlasUpdates,
@@ -125,10 +127,16 @@ struct Segment {
 }
 
 impl NullRenderer {
-    /// `blocks` must be the provider that `arena` was built on, so that
-    /// instances can be read back.
+    /// uses the arena's heap blocks to read back the resolved draws.
+    ///
+    /// # Panics
+    /// panics if `blocks` is not the provider of `arena` or the arena
+    /// already has a renderer.
     pub fn new(arena: Arena, blocks: Arc<HeapBlocks>, atlas: Atlas) -> Self {
         Self {
+            _claim: arena
+                .claim_renderer(blocks.as_ref())
+                .expect("null renderer"),
             arena,
             blocks,
             atlas,
@@ -240,12 +248,11 @@ impl NullRenderer {
 
     /// Panics on a span outside its block or a slot outside the table.
     fn validate(&self, frame: &Frame) {
-        let blocks = u64::from(self.arena.stats().blocks);
         let capacity = u64::from(self.arena.block_capacity());
         for span in frame.back().iter().chain(frame.fore()) {
             let Range { block, start, len } = span.range;
             assert!(
-                u64::from(block) < blocks && u64::from(start) + u64::from(len) <= capacity,
+                self.arena.has_block(block) && u64::from(start) + u64::from(len) <= capacity,
                 "span {:?} lies outside the arena",
                 span.range
             );
@@ -325,7 +332,15 @@ impl Renderer for NullRenderer {
     /// The palette is not consulted: nothing is drawn, so no color is
     /// resolved.
     fn render(&mut self, frame: &Frame, _palette: &Palette) -> RenderStats {
-        let serial = self.arena.begin_frame();
+        if cfg!(debug_assertions) {
+            self.validate(frame);
+        }
+        let Ok(serial) = self.arena.begin_submission(frame) else {
+            return RenderStats {
+                skipped: true,
+                ..RenderStats::default()
+            };
+        };
         // a frame is complete once the next one begins: nothing is queued
         self.arena
             .collect_frame(Completed::new(serial - 1), &frame.reclaims);
@@ -334,9 +349,6 @@ impl Renderer for NullRenderer {
 
         self.slots.clear();
         self.slots.extend_from_slice(frame.slots());
-        if cfg!(debug_assertions) {
-            self.validate(frame);
-        }
 
         let capacity = self.arena.block_capacity();
         // a matching hash is not proof: compare the lists and the layer
@@ -415,7 +427,39 @@ impl Renderer for NullRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chunk::ChunkBuilder;
     use crate::frame::SlotId;
+    use crate::geom::Size;
+
+    #[test]
+    fn retained_span_validation_does_not_wait_for_arena_state() {
+        let heap = Arc::new(HeapBlocks::new());
+        let arena = Arena::new(heap.clone(), 1);
+        let mut renderer = NullRenderer::new(arena.clone(), heap, Atlas::new(64));
+        let mut builder = ChunkBuilder::new();
+        builder.back(Instance::default());
+        builder.fore(Instance::default());
+        let mut frame = Frame::new();
+        let slot = frame.slot(Slot::default());
+        frame.draw(&builder.finish(Size::default(), &arena), slot);
+        let palette = Palette::default();
+        assert!(!renderer.render(&frame, &palette).skipped);
+
+        // only validation can proceed while reclamation holds the lock.
+        // replay still needs it to reserve the dropped chunk's ranges.
+        let (done, validated) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let held = arena.hold_state();
+            scope.spawn(|| {
+                renderer.validate(&frame);
+                let _ = done.send(());
+            });
+            let result = validated.recv_timeout(std::time::Duration::from_secs(5));
+            drop(held);
+            result.expect("validation waited for allocator state");
+        });
+        assert!(!renderer.render(&frame, &palette).skipped);
+    }
 
     #[test]
     fn final_retained_index_below_the_transient_bit_is_valid() {

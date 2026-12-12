@@ -27,6 +27,23 @@ pub struct KeyPress {
     pub repeat: bool,
 }
 
+/// a named range belongs to a publication. a mark started at the
+/// selection belongs to the target that received its first callback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImeBinding {
+    Named,
+    Selection,
+    Continuation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Delivery {
+    Available,
+    /// blur hides a valid field edit until explicit overlay replay.
+    ReplayOnly,
+    Consumed,
+}
+
 /// One event of the frame, in arrival order. A widget that uses it calls
 /// [`UiEvent::consume`]; what is still unconsumed after the build goes to
 /// `App::event`. Of the pointer events, every button down and up is
@@ -54,7 +71,11 @@ pub struct UiEvent {
     pub(crate) selection_scene: Option<std::num::NonZeroU64>,
     // an earlier key or text commit for a field that can have lost focus by frame time
     pub(crate) forwarded: bool,
-    consumed: Cell<bool>,
+    pub(crate) ime: Option<ImeBinding>,
+    // whether an intercepted callback before this event left a mark
+    // open. a rejected transaction ends its field mark here as well.
+    pub(crate) claimed_mark: Option<bool>,
+    delivery: Cell<Delivery>,
 }
 
 impl UiEvent {
@@ -85,19 +106,42 @@ impl UiEvent {
             pointer_epoch: 0,
             selection_scene: None,
             forwarded: false,
-            consumed: Cell::new(consumed),
+            ime: None,
+            claimed_mark: None,
+            delivery: Cell::new(if consumed {
+                Delivery::Consumed
+            } else {
+                Delivery::Available
+            }),
         }
     }
 
     /// Whether the toolkit or a widget has dealt with the event.
     pub fn consumed(&self) -> bool {
-        self.consumed.get()
+        self.delivery.get() != Delivery::Available
+    }
+
+    pub(crate) fn hold_for_replay(&self) {
+        if !self.consumed() {
+            self.delivery.set(Delivery::ReplayOnly);
+        }
+    }
+
+    /// only blur can be lifted by replay. a mismatched or consumed
+    /// callback remains unavailable to the field.
+    pub(crate) fn replay(&mut self) -> bool {
+        if self.delivery.get() == Delivery::Consumed {
+            return false;
+        }
+        self.delivery.set(Delivery::Available);
+        self.forwarded = true;
+        true
     }
 
     /// Says a widget dealt with the event: nobody after it sees it as
     /// unconsumed, and the application does not get it.
     pub fn consume(&self) {
-        self.consumed.set(true);
+        self.delivery.set(Delivery::Consumed);
     }
 }
 

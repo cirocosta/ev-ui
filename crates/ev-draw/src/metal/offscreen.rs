@@ -6,7 +6,8 @@
 //! count and byte count are computed with checked arithmetic. Rendering
 //! into it goes through `Target::Offscreen`, and the renderer records the
 //! command buffer of that frame inside the target: the target tracks its
-//! own latest submission, and nothing is passed in by the caller. `read`
+//! own latest submission, and nothing is passed in by the caller. only
+//! the same queue may submit again before that command finishes. `read`
 //! takes the target by exclusive reference, so no render can start while
 //! it runs, waits for that command buffer (the render path never waits),
 //! and copies exactly the checked size.
@@ -20,7 +21,7 @@ use objc2_metal::{
     MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
 };
 
-use super::{CommandBuffer, Device, MetalError, MetalRenderer, PIXEL_FORMAT};
+use super::{CommandBuffer, Device, MetalError, MetalRenderer, PIXEL_FORMAT, Target};
 
 /// Bytes in one `BGRA8Unorm` pixel.
 const BYTES_PER_PIXEL: usize = 4;
@@ -138,6 +139,25 @@ impl OffscreenTarget {
 }
 
 impl MetalRenderer {
+    // the latest submission covers prior writes only in queue order.
+    // a second queue can complete first and leave both readback and
+    // partial redraw using a fence that misses an outstanding writer.
+    pub(super) fn check_writer(&self, target: &Target<'_>) -> Result<(), MetalError> {
+        if let Target::Offscreen(offscreen) = target
+            && let Some(last) = &offscreen.latest
+            && !matches!(
+                last.status(),
+                MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+            )
+            && Retained::as_ptr(&last.commandQueue()) != Retained::as_ptr(&self.queue)
+        {
+            return Err(MetalError::new(
+                "offscreen target has a pending write on another queue",
+            ));
+        }
+        Ok(())
+    }
+
     /// A new target of `width` by `height` device pixels for
     /// `Target::Offscreen`. Fails for a zero side, a size whose byte count
     /// overflows, or when Metal cannot make the texture.
@@ -152,7 +172,241 @@ impl MetalRenderer {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use objc2_metal::MTLCommandQueue;
+
     use super::*;
+    use crate::arena::{Arena, HeapBlocks};
+    use crate::atlas::Atlas;
+    use crate::chunk::ChunkBuilder;
+    use crate::color::{Palette, Rgba};
+    use crate::frame::{Frame, Slot};
+    use crate::geom::{Point, Rect, Scale, Size};
+    use crate::instance::Instance;
+    use crate::metal::{MetalBlocks, Present};
+    use crate::render::NullRenderer;
+
+    #[test]
+    fn a_metal_timeline_requires_its_own_blocks_and_rejects_headless_readers() {
+        let Some(device) = MetalRenderer::system_device() else {
+            eprintln!("skipped: no Metal device");
+            return;
+        };
+        let blocks = Arc::new(MetalBlocks::new(device.clone()));
+        let arena = Arena::new(blocks.clone(), 1);
+        let foreign = Arc::new(MetalBlocks::new(device.clone()));
+        assert!(
+            MetalRenderer::new(device.clone(), arena.clone(), foreign, Atlas::default()).is_err()
+        );
+        let _renderer =
+            MetalRenderer::new(device, arena.clone(), blocks, Atlas::default()).unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            NullRenderer::new(arena, Arc::new(HeapBlocks::new()), Atlas::default())
+        }));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_metal_timeline_lasts_until_the_last_command_completion() {
+        let Some(device) = MetalRenderer::system_device() else {
+            eprintln!("skipped: no Metal device");
+            return;
+        };
+        let blocks = Arc::new(MetalBlocks::new(device.clone()));
+        let arena = Arena::new(blocks.clone(), 1);
+        let open = |atlas| MetalRenderer::new(device.clone(), arena.clone(), blocks.clone(), atlas);
+        assert!(open(Atlas::with_page_limit(64, 17)).is_err());
+        let mut first = open(Atlas::default()).unwrap();
+        assert!(open(Atlas::default()).is_err());
+
+        let mut target = first.create_offscreen(1, 1).unwrap();
+        let frame = temporary_quad(&arena);
+        // reserve the preceding queue position so the frame cannot finish
+        // before we try to start a new renderer.
+        let gate = first.queue.commandBuffer().unwrap();
+        gate.enqueue();
+        let stats = first.render_to(
+            &frame,
+            &Palette::default(),
+            Target::Offscreen(&mut target),
+            Present::Now,
+        );
+        drop(first);
+        let premature = open(Atlas::default());
+        let pending = arena.stats().pending;
+        gate.commit();
+        assert_eq!(stats.instances, 1);
+        assert!(premature.is_err());
+        assert_eq!(pending, 1);
+        let pixels = target.read().unwrap();
+        assert_eq!(pixels, [0, 0, 255, 255]);
+        let _second = open(Atlas::default()).unwrap();
+        assert_eq!(target.read().unwrap(), pixels);
+    }
+
+    #[test]
+    fn a_queue_handoff_cannot_lose_a_pending_target_writer() {
+        // release the reserved position even on a failed assertion.
+        struct Gate(CommandBuffer);
+        impl Drop for Gate {
+            fn drop(&mut self) {
+                self.0.commit();
+            }
+        }
+
+        fn finished(renderer: &MetalRenderer) -> bool {
+            let start = Instant::now();
+            while renderer.completed_serial() < renderer.submitted_serial() {
+                if start.elapsed() > Duration::from_secs(5) {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            true
+        }
+
+        let Some(device) = MetalRenderer::system_device() else {
+            eprintln!("skipped: no Metal device");
+            return;
+        };
+        let open = || {
+            let blocks = Arc::new(MetalBlocks::new(device.clone()));
+            let arena = Arena::new(blocks.clone(), 1);
+            MetalRenderer::new(device.clone(), arena, blocks, Atlas::default()).unwrap()
+        };
+        let (mut a, mut b) = (open(), open());
+        let mut target = a.create_offscreen(32, 32).unwrap();
+        let palette = Palette::default();
+        let draw = |renderer: &mut MetalRenderer, frame: &Frame, target: &mut OffscreenTarget| {
+            renderer.render_to(frame, &palette, Target::Offscreen(target), Present::Now)
+        };
+        let size = Size::new(32.0, 32.0);
+        let mut frame = Frame::new();
+        let gate = Gate(a.queue.commandBuffer().unwrap());
+        gate.0.enqueue();
+        frame.begin(size, Scale(1.0), Rgba::hex(0xff00_00ff));
+        draw(&mut a, &frame, &mut target);
+        draw(&mut a, &frame, &mut target);
+        assert_eq!(a.submitted_serial(), 2, "same queue stays pipelined");
+        let red = target.latest.clone().unwrap();
+        frame.begin(size, Scale(1.0), Rgba::hex(0x0000_ffff));
+        draw(&mut b, &frame, &mut target);
+        let error = b.take_error();
+        let submitted = b.submitted_serial();
+        let done = finished(&b);
+        let preserved = std::ptr::eq(Retained::as_ptr(&red), target.latest.as_deref().unwrap());
+        drop(gate);
+        assert!(done && finished(&a));
+
+        // if blue completed ahead of red, scissoring to the caret now
+        // leaves a red corner outside the damage rectangle.
+        let slot = frame.slot(Slot::new(Point::default(), Rect::default(), 1.0));
+        frame.over(
+            Instance::quad(Rect::new(0.0, 0.0, 1.0, 1.0), Rgba::hex(0xffff_ffff).into()),
+            slot,
+        );
+        let stats = draw(&mut b, &frame, &mut target);
+        assert!(b.take_error().is_none() && finished(&b));
+        let pixels = target.read().unwrap();
+        assert_eq!(&pixels[..4], &[255; 4]);
+        assert_eq!(&pixels[pixels.len() - 4..], &[255, 0, 0, 255]);
+        assert_eq!(stats.draw_calls, 1, "full redraw after handoff");
+        assert!(preserved);
+        assert_eq!(
+            error.unwrap().to_string(),
+            "offscreen target has a pending write on another queue"
+        );
+        assert_eq!(submitted, 0);
+        frame.slot_mut(slot).offset[0] = 1.0;
+        let moved = draw(&mut b, &frame, &mut target);
+        assert_eq!(moved.draw_calls, 2, "partial redraw on the same queue");
+        assert!(finished(&b));
+        assert_eq!(&target.read().unwrap()[..4], &[255, 0, 0, 255]);
+    }
+
+    fn temporary_quad(arena: &Arena) -> Frame {
+        let size = Size::new(1.0, 1.0);
+        let mut frame = Frame::new();
+        frame.begin(size, Scale(1.0), Rgba::TRANSPARENT);
+        let slot = frame.slot(Slot::new(Point::default(), Rect::default(), 1.0));
+        let mut builder = ChunkBuilder::new();
+        builder.back(Instance::quad(
+            Rect::new(0.0, 0.0, 1.0, 1.0),
+            Rgba::hex(0xff00_00ff).into(),
+        ));
+        frame.draw(&builder.finish(size, arena), slot);
+        frame
+    }
+
+    fn draw_quad(renderer: &mut MetalRenderer, frame: &Frame) {
+        let mut target = renderer.create_offscreen(1, 1).unwrap();
+        let stats = renderer.render_to(
+            frame,
+            &Palette::default(),
+            Target::Offscreen(&mut target),
+            Present::Now,
+        );
+        assert_eq!(stats.instances, 1);
+        assert_eq!(target.read().unwrap(), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn metal_handoffs_reclaim_the_previous_renderers_ranges() {
+        let Some(device) = MetalRenderer::system_device() else {
+            eprintln!("skipped: no Metal device");
+            return;
+        };
+        let blocks = Arc::new(MetalBlocks::new(device.clone()));
+        let arena = Arena::new(blocks.clone(), 1);
+        for serial in 1..=6 {
+            let mut renderer = MetalRenderer::new(
+                device.clone(),
+                arena.clone(),
+                blocks.clone(),
+                Atlas::default(),
+            )
+            .unwrap();
+            assert_eq!(renderer.submitted_serial(), 0);
+            assert_eq!(renderer.completed_serial(), 0);
+            assert_eq!(renderer.last_gpu_time(), None);
+            draw_quad(&mut renderer, &temporary_quad(&arena));
+            assert_eq!(renderer.submitted_serial(), serial);
+            assert_eq!(renderer.completed_serial(), serial);
+        }
+        // each upload precedes the first collection on the new queue.
+        assert_eq!(arena.stats().blocks, 2);
+        assert_eq!(arena.stats().pending, 1);
+    }
+
+    #[test]
+    fn metal_handoff_reserves_replay_before_collection_and_honors_discard() {
+        let Some(device) = MetalRenderer::system_device() else {
+            eprintln!("skipped: no Metal device");
+            return;
+        };
+        let blocks = Arc::new(MetalBlocks::new(device.clone()));
+        let arena = Arena::new(blocks.clone(), 1);
+        let open = || {
+            MetalRenderer::new(
+                device.clone(),
+                arena.clone(),
+                blocks.clone(),
+                Atlas::default(),
+            )
+            .unwrap()
+        };
+        let mut frame = temporary_quad(&arena);
+        draw_quad(&mut open(), &frame);
+        draw_quad(&mut open(), &frame);
+        assert_eq!(arena.stats().pending, 1);
+        let mut final_renderer = open();
+        final_renderer.discard_frame(&mut frame);
+        assert_eq!(arena.stats().pending, 0);
+        assert_eq!(final_renderer.submitted_serial(), 0);
+        assert_eq!(final_renderer.completed_serial(), 0);
+    }
 
     #[test]
     fn sizes_are_checked() {
