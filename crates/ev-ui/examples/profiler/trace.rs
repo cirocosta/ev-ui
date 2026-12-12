@@ -150,18 +150,29 @@ fn validate(sample: &Sample, prev: Option<&Sample>, backend: Backend) -> io::Res
     Ok(())
 }
 
-pub fn save(path: &Path, backend: Backend, history: &History) -> Result<(), String> {
-    let write = || {
-        if history.samples.is_empty() || history.samples.len() > MAX_FRAMES {
-            return Err(invalid("empty or oversized recording"));
-        }
-        let mut file = BufWriter::new(File::create_new(path)?);
-        encode(&mut file, backend, history)
-    };
-    write().map_err(|e| format!("{}: {e}", path.display()))
+/// Reserve the path up front, then consume the writer on the first close.
+/// `AppKit` may exit without returning from the run loop.
+pub struct Destination {
+    path: std::path::PathBuf,
+    file: File,
+}
+
+impl Destination {
+    pub fn create(path: std::path::PathBuf) -> Result<Self, String> {
+        let file = File::create_new(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(Self { path, file })
+    }
+
+    pub fn write(self, backend: Backend, history: &History) -> Result<(), String> {
+        encode(&mut BufWriter::new(self.file), backend, history)
+            .map_err(|e| format!("{}: {e}", self.path.display()))
+    }
 }
 
 fn encode(out: &mut impl Write, backend: Backend, history: &History) -> io::Result<()> {
+    if history.samples.is_empty() || history.samples.len() > MAX_FRAMES {
+        return Err(invalid("empty or oversized recording"));
+    }
     serde_json::to_writer(&mut *out, &Header::new(backend, history.samples.len()))?;
     out.write_all(b"\n")?;
     let mut previous = None;
@@ -194,6 +205,24 @@ mod tests {
             history.push(s);
         }
         history
+    }
+
+    #[test]
+    fn reserve_a_new_output_before_running_and_flush_at_exit() {
+        let path =
+            std::env::temp_dir().join(format!("ev-ui-profiler-{}.jsonl", std::process::id()));
+        let file = Destination::create(path.clone()).unwrap();
+        assert!(Destination::create(path.clone()).is_err());
+        assert_eq!(path.metadata().unwrap().len(), 0);
+        let mut history = fixture();
+        history.samples[0].presentation = Outcome::Covered;
+        history.samples[1].viewport[2] = 1.5;
+        file.write(Backend::AppKit, &history).unwrap();
+        assert!(Destination::create(path.clone()).is_err());
+        let trace = Trace::open(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(trace.backend, Backend::AppKit);
+        assert_eq!(trace.history.samples, history.samples);
     }
 
     #[test]
