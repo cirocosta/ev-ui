@@ -7,9 +7,10 @@
 /// unlike `kpc`, and per thread, unlike `getrusage`.
 #[cfg(target_os = "macos")]
 const PROC_PIDTHREADCOUNTS: std::ffi::c_int = 34;
-/// Core types read; Apple silicon has two (performance, efficiency).
+/// Room for super, performance and efficiency cores. The kernel reports
+/// the full level count even when the caller supplies a shorter buffer.
 #[cfg(target_os = "macos")]
-const LEVELS: usize = 2;
+const LEVELS: usize = 3;
 
 #[cfg(target_os = "macos")]
 #[repr(C)]
@@ -55,8 +56,32 @@ pub fn thread_instructions() -> Option<u64> {
     if !read {
         return None;
     }
-    let levels = counts.levels.get(..usize::from(counts.len).min(LEVELS))?;
-    Some(levels.iter().map(|l| l.instructions).sum())
+    counts.instructions()
+}
+
+#[cfg(target_os = "macos")]
+impl ThreadCounts {
+    fn instructions(&self) -> Option<u64> {
+        let levels = self.levels.get(..usize::from(self.len))?;
+        Some(levels.iter().map(|l| l.instructions).sum())
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn includes_all_three_cpu_levels_and_rejects_partial_counts() {
+    let mut counts = ThreadCounts {
+        len: 3,
+        ..ThreadCounts::default()
+    };
+    for (level, value) in counts.levels.iter_mut().zip([11, 23, 47]) {
+        level.instructions = value;
+    }
+    assert_eq!(counts.instructions(), Some(81));
+    counts.len = 2;
+    assert_eq!(counts.instructions(), Some(34));
+    counts.len = u16::MAX;
+    assert_eq!(counts.instructions(), None);
 }
 
 /// Retired instructions of the calling thread. Not read on this OS.
