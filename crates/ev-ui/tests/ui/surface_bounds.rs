@@ -1491,6 +1491,98 @@ fn expanding_the_view_keeps_a_failed_row_beyond_the_first_measurement_batch() {
 }
 
 #[test]
+fn deferred_measurement_expansion_keeps_a_failed_overscan_row() {
+    use crate::surface_support::{everything, rows};
+    struct Failures;
+    impl Prepare for Failures {
+        type Row = R;
+        fn estimate(&self, _: &R, _: f32) -> f32 {
+            0.125
+        }
+        fn allow_inline(&self, _: &R) -> bool {
+            false
+        }
+        fn prepare(&self, row: &R, cx: &mut PrepareCx<'_>) -> Prepared {
+            assert!(row.id > 129 && row.id != 314, "deliberate failure");
+            let chunk = cx.builder.finish(Size::new(cx.width, 0.125), cx.arena);
+            Prepared {
+                height: 0.125,
+                chunk,
+            }
+        }
+    }
+    let pool = Rig::new().inline_pool();
+    let mut surface = Surface::new(Arc::new(Failures), &pool);
+    let list = rows(768);
+    surface.set_rows(list.clone(), &everything(&list));
+    surface.set_reach(0.0, 0.0, 0.0);
+    surface.scroll_to_top();
+    drain(&pool, &mut surface, Rect { h: 16.125, ..VIEW });
+    assert_eq!(surface.stats().failed_prepares, 129);
+    surface.set_reach(0.0, 1.0, 1.0);
+    surface.scroll_to(Anchor::Row {
+        id: 249,
+        offset: 0.0,
+    });
+    drain(&pool, &mut surface, Rect { h: 8.0, ..VIEW });
+    assert_eq!(surface.stats().failed_prepares, 130);
+    drain(&pool, &mut surface, VIEW);
+    assert_eq!(surface.stats().failed_prepares, 259);
+}
+
+#[test]
+fn a_full_batch_of_deferred_failures_catches_up_before_new_attempts() {
+    use crate::surface_support::{everything, rows};
+    struct Panics(AtomicUsize);
+    impl Prepare for Panics {
+        type Row = R;
+        fn estimate(&self, _: &R, _: f32) -> f32 {
+            0.125
+        }
+        fn allow_inline(&self, _: &R) -> bool {
+            true
+        }
+        fn prepare(&self, row: &R, _: &mut PrepareCx<'_>) -> Prepared {
+            if row.id > 1536 {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+            panic!("deliberate failure");
+        }
+    }
+    let pool = Rig::new().inline_pool();
+    let painter = Arc::new(Panics(AtomicUsize::new(0)));
+    let mut surface = Surface::new(painter.clone(), &pool);
+    let list = rows(1664);
+    surface.set_rows(list.clone(), &everything(&list));
+    surface.set_clock(Arc::new(|| Duration::ZERO));
+    surface.set_reach(0.0, 0.0, 0.0);
+    surface.scroll_to_top();
+    let small = Rect { h: 64.0, ..VIEW };
+    drain(&pool, &mut surface, small);
+    assert_eq!(surface.stats().failed_prepares, 512);
+    surface.set_reach(0.0, 1.0, 1.0);
+    surface.scroll_to(Anchor::Row {
+        id: 513,
+        offset: 0.0,
+    });
+    surface.layout(small, Scale(1.0), BUDGET);
+    assert_eq!(pool.run_pending(usize::MAX), 512);
+    drain(&pool, &mut surface, small);
+    assert_eq!(surface.stats().failed_prepares, 1536);
+    surface.scroll_to_top();
+    let full = Rect { h: 208.0, ..VIEW };
+    for budget in [Duration::ZERO, BUDGET, BUDGET] {
+        let layout = surface.layout(full, Scale(1.0), budget);
+        assert!(layout.needs_frame);
+        assert!(pool.run_pending(usize::MAX) <= 128);
+        assert_eq!(painter.0.load(Ordering::Relaxed), 0);
+    }
+    drain(&pool, &mut surface, full);
+    assert_eq!(surface.stats().failed_prepares, 2176);
+    assert_eq!(painter.0.load(Ordering::Relaxed), 128);
+}
+
+#[test]
 fn stale_and_failed_chunks_keep_unsampled_geometry() {
     use crate::surface_support::{TextPrepare, bump_epoch, everything, rows};
     for inline in [false, true] {

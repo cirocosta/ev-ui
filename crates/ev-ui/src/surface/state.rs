@@ -250,6 +250,8 @@ pub struct Surface<L: RowList, P: Prepare<Row = L::Row>> {
     pub(super) failed: FxHashMap<JobKey, u32>,
     pub(super) measurement_window: Range<usize>,
     pub(super) measurement_key: (u32, u32),
+    /// a batch of current failures is waiting for the window to catch up
+    pub(super) limit_to_window: bool,
     pub(super) view: View,
     /// The rows the last layout presented, top to bottom, and the
     /// viewport they were laid out in.
@@ -324,6 +326,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             failed: FxHashMap::default(),
             measurement_window: 0..0,
             measurement_key: (0, 0),
+            limit_to_window: false,
             view: View::default(),
             shown: Vec::new(),
             shown_view: Rect::default(),

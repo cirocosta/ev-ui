@@ -266,6 +266,7 @@ struct Planner<'a, L: RowList, P: Prepare<Row = L::Row>> {
     outstanding: &'a mut rustc_hash::FxHashMap<JobKey, Out>,
     failed: &'a mut rustc_hash::FxHashMap<JobKey, u32>,
     previous_measurements: Range<usize>,
+    admission: Option<&'a Range<usize>>,
     tokens: &'a mut Vec<u32>,
     batch: &'a mut Batch,
     planned: &'a mut Vec<Planned>,
@@ -279,6 +280,29 @@ struct Planner<'a, L: RowList, P: Prepare<Row = L::Row>> {
 }
 
 impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
+    /// old attempts on one edge can exhaust the retry budget before
+    /// the other edge reaches a current failure. bridge that gap with
+    /// the key until its stamp is inside the active interval.
+    fn carry_failures(&mut self, eligible: &Range<usize>, active: &Range<usize>) -> bool {
+        let mut count = 0;
+        for (key, seen) in &mut *self.failed {
+            if (key.width, key.scale) == (self.width, self.scale)
+                && let Some(at) = self.index.find_cursor(key.id)
+                && eligible.contains(&at.index())
+                && !active.contains(&at.index())
+            {
+                let row = self.index.row(&at);
+                if !row.hidden && row.data.rev == key.rev {
+                    *seen = self.pass;
+                    count += 1;
+                }
+            }
+        }
+        // once a full batch is waiting, keep new attempts inside the
+        // active interval. only work already in flight can add to it.
+        count >= JOBS
+    }
+
     /// return each admitted key once, even if a worker already owns it.
     fn consider(&mut self, at: &Cursor, prio: u32) -> Option<JobKey> {
         let index = at.index();
@@ -308,7 +332,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
             self.failed.insert(key, self.pass);
             return None;
         }
-        if self.wanted >= JOBS {
+        if self.wanted >= JOBS || self.admission.is_some_and(|span| !span.contains(&index)) {
             return None;
         }
         let mut moving = None;
@@ -439,7 +463,8 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
         let mut remaining = OVERSCAN_ROWS;
         for k in 1..=OVERSCAN_ROWS {
             for favored in [true, false] {
-                if remaining == 0 || self.wanted >= JOBS || !(up || dn) {
+                if remaining == 0 || (self.wanted >= JOBS && self.failed.is_empty()) || !(up || dn)
+                {
                     return;
                 }
                 let at = if favored == down {
@@ -518,6 +543,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
                 outstanding: &mut self.outstanding,
                 failed: &mut self.failed,
                 previous_measurements,
+                admission: None,
                 tokens: &mut self.tokens,
                 batch: &mut self.batch,
                 planned: &mut self.planned,
@@ -529,6 +555,11 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
                 wanted: 0,
                 blocked: false,
             };
+            self.limit_to_window =
+                self.replan && planner.carry_failures(&eligible, &self.measurement_window);
+            if self.limit_to_window {
+                planner.admission = Some(&self.measurement_window);
+            }
             let view_h = f64::from(self.viewport.h);
             let (down, reach) = (self.moving_down, &self.reach);
             let pixels = |views: f32| f64::from(views.clamp(0.0, reach.retain)) * view_h;

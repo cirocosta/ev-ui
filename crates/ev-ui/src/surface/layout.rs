@@ -299,6 +299,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     pub(crate) fn collapse(&mut self) -> SurfaceLayout {
         self.view.clear();
         self.measurement_window = 0..0;
+        self.limit_to_window = false;
         self.failed.clear();
         self.sampled = None;
         self.waiting.clear();
@@ -694,6 +695,12 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         for blank in [true, false] {
             for i in 0..self.view.rows.len() {
                 let cursor = self.view.rows[i].cursor;
+                if self.limit_to_window
+                    && self.measurement_key == (width, scale)
+                    && !self.measurement_window.contains(&cursor.index())
+                {
+                    continue;
+                }
                 let row = self.index.row(&cursor);
                 if row.data.needs_inline(width, scale, epoch) && row.data.held.is_none() == blank {
                     let key = JobKey {
