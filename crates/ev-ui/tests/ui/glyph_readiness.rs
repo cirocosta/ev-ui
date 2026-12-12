@@ -332,6 +332,93 @@ fn repairing_an_epoch_rollover_shares_the_frames_cold_budget() {
 }
 
 #[test]
+fn a_dirty_page_retries_mixed_sizes_in_label_order() {
+    // an empty shelf fits a and the taller glyph. after a rollover
+    // starting with the taller glyph leaves no room for the next shelf.
+    for (held, upload) in [(false, false), (true, false), (true, true)] {
+        for dirty in [false, true] {
+            let atlas = Atlas::with_page_limit(24, 1);
+            if dirty {
+                hold(&atlas, 'j', 40)();
+            }
+            let release = held.then(|| hold(&atlas, 'a', 40));
+            let mut rig = Rig::with_atlas(200.0, 100.0, 1.0, atlas.clone(), move |ui| {
+                let taller = TextStyle {
+                    size: 11.0,
+                    ..text()
+                };
+                if held {
+                    let middle = 1..4;
+                    ui.label_styled(
+                        Id::new("mixed"),
+                        "a一二",
+                        &text(),
+                        (&[middle], &[taller]),
+                        false,
+                    );
+                } else {
+                    ui.label(Id::new("first"), "a", &text(), false);
+                    ui.label(Id::new("second"), "一", &taller, false);
+                    ui.label(Id::new("third"), "二", &text(), false);
+                }
+            });
+            if let Some(release) = release {
+                assert_eq!(drawn(&rig), []);
+                release();
+                assert!(rig.script.wake_pending());
+                if upload {
+                    assert!(rig.frame());
+                    atlas.image(1, 1, &[255; 4]);
+                }
+                assert!(rig.settle() <= 3);
+            }
+            let ink: Vec<_> = drawn(&rig)
+                .iter()
+                .map(|&slot| atlas.entry(slot).w)
+                .collect();
+            assert_eq!(
+                ink,
+                [6, 14, 12],
+                "dirty = {dirty}, held = {held}, upload = {upload}"
+            );
+            assert!(!rig.script.wake_pending());
+        }
+    }
+}
+
+#[test]
+fn worker_rollovers_after_build_cannot_strand_a_ready_label() {
+    let atlas = Atlas::with_page_limit(16, 1);
+    let release = hold(&atlas, 'k', 40);
+    let mut rig = Rig::with_atlas(200.0, 100.0, 1.0, atlas.clone(), |ui| {
+        ui.label(Id::new("pending"), "k", &text(), false);
+    });
+    let other = atlas.clone();
+    let mut bursts = 4;
+    rig.app().paint = Some(Box::new(move |_| {
+        if bursts > 0 {
+            bursts -= 1;
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    for _ in 0..2 {
+                        other.image(16, 16, &[0; 16 * 16 * 4]);
+                    }
+                });
+            });
+        }
+    }));
+    release();
+    assert!(rig.script.wake_pending());
+    let frames = rig.settle();
+    let ink: Vec<_> = drawn(&rig)
+        .iter()
+        .map(|&slot| atlas.entry(slot).w)
+        .collect();
+    assert_eq!(ink, [6], "gave up after {frames} frames");
+    assert!(!rig.script.wake_pending());
+}
+
+#[test]
 fn a_working_set_larger_than_the_atlas_cannot_spin_frames() {
     // the second page fits more than two frame budgets, but not 321 keys.
     for (edge, limit) in [(16, 2), (240, 6)] {
@@ -382,15 +469,23 @@ fn unrelated_clips_cannot_restart_an_oversized_label() {
 
 #[test]
 fn competing_image_uploads_cannot_hide_repeated_self_evictions() {
-    let atlas = Atlas::with_page_limit(16, 1);
-    let mut rig = cold_text(atlas.clone());
-    for _ in 0..6 {
-        if !rig.frame() {
-            return;
+    // 16px rolls many times per callback. a 240px page holds 306
+    // masks and takes more than two callbacks to overflow.
+    for (edge, limit) in [(16, 6), (240, 64)] {
+        let atlas = Atlas::with_page_limit(edge, 1);
+        let mut rig = cold_text(atlas.clone());
+        for _ in 0..limit {
+            if !rig.frame() {
+                break;
+            }
+            atlas.image(1, 1, &[0; 4]);
         }
-        atlas.image(1, 1, &[0; 4]);
+        assert!(
+            !rig.wants_frame(),
+            "page size {edge}, epoch {}",
+            atlas.epoch()
+        );
     }
-    assert!(!rig.wants_frame());
 }
 
 #[test]
@@ -432,6 +527,7 @@ fn fill_remaining_space(atlas: &Atlas) {
 struct Competing {
     atlas: Atlas,
     bursts: u64,
+    color: bool,
 }
 
 impl Shaper for Competing {
@@ -455,7 +551,31 @@ impl Shaper for Competing {
             });
         }
         FixedShaper.rasterize(key, out);
+        if self.color {
+            out.color = true;
+            out.data.resize(out.data.len() * 4, 255);
+        }
     }
+}
+
+#[test]
+fn images_filling_the_color_page_cannot_strand_color_glyphs() {
+    let atlas = Atlas::with_page_limit(256, 1);
+    let color = Competing {
+        atlas: atlas.clone(),
+        bursts: 0,
+        color: true,
+    };
+    let mut rig = cold_with(atlas.clone(), Arc::new(color), 0x4e00);
+    for n in 0..8 {
+        assert!(rig.frame(), "stalled after {n} bursts");
+        assert_eq!(atlas.epoch(), n);
+        for _ in 128..19 * 18 {
+            atlas.image(12, 10, &[255; 12 * 10 * 4]);
+        }
+    }
+    assert_eq!(rig.settle(), 3);
+    assert_eq!(drawn(&rig).len(), 321);
 }
 
 #[test]
@@ -530,6 +650,7 @@ fn other_producers_during_rasterization_cannot_strand_cold_text() {
         let shaper = Competing {
             atlas: atlas.clone(),
             bursts,
+            color: false,
         };
         let mut rig = cold_with(atlas.clone(), Arc::new(shaper), 0x4e00);
         assert!(rig.frame());

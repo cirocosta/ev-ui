@@ -136,9 +136,12 @@ const COLD_GLYPHS: usize = 128;
 struct Recovery {
     // actual packer state after the application and presenter finished.
     frame_end: u64,
+    images: u64,
     epoch: u64,
     // submissions expected if only our own glyphs filled the new page.
     expected: Option<u64>,
+    other_images: bool,
+    retried: bool,
     app_resets: u8,
     yield_left: u8,
     backoff: u8,
@@ -147,7 +150,9 @@ struct Recovery {
 
 impl Recovery {
     fn begin(&mut self, atlas: &Atlas) {
-        let quiet = self.frame_end == atlas.submissions();
+        let (glyphs, images) = atlas.submissions();
+        self.other_images |= images != self.images;
+        let quiet = self.frame_end == glyphs && self.epoch == atlas.epoch();
         let yielding = self.yield_left != 0;
         if yielding {
             // callback order can reverse between refreshes. one quiet
@@ -164,6 +169,7 @@ impl Recovery {
         }
         // other submissions between callbacks invalidate a size estimate.
         self.expected = None;
+        self.retried = false;
         self.app_resets = 0;
         if !yielding && self.epoch != atlas.epoch() {
             // after repeated losses to another window, leave it enough
@@ -177,6 +183,7 @@ impl Recovery {
 #[derive(Default)]
 struct Glyphs {
     remaining: usize,
+    spent: u64,
     more: bool,
     epoch: u64,
     repair: bool,
@@ -454,51 +461,100 @@ impl Painter {
         };
         let epoch = env.atlas.epoch();
         self.build_units(env);
-        let after = env.atlas.epoch();
+        let mut after = env.atlas.epoch();
         self.glyphs.epoch = after;
         if after != epoch {
             // a later chunk can evict glyphs in an earlier one. repair
             // once with the remaining budget and rearm visible interests.
             self.glyphs.more = false;
             self.glyphs.wake = None;
+            if self.repair_order(env.atlas, before, budget, epoch, after) {
+                after = env.atlas.epoch();
+            }
             self.build_units(env);
             self.glyphs.epoch = env.atlas.epoch();
             self.glyphs.repair = self.glyphs.epoch != after || self.glyphs.more;
         }
-        if let Some(start) = before {
+        self.glyphs.spent = (budget - self.glyphs.remaining) as u64;
+        if let Some((start, images)) = before {
             // workers may also fill the page while we rasterize.
-            let spent = (budget - self.glyphs.remaining) as u64;
-            if env.atlas.submissions().wrapping_sub(start) != spent {
+            let (glyphs, end_images) = env.atlas.submissions();
+            if glyphs.wrapping_sub(start) != self.glyphs.spent {
                 self.recovery = None;
-            } else if self.glyphs.epoch.wrapping_sub(epoch) > 1 {
-                // we filled a complete fresh atlas in this callback alone.
-                // unrelated uploads between frames cannot change that.
-                self.glyphs.more = false;
-                self.glyphs.repair = false;
+            } else if let Some(r) = &mut self.recovery {
+                r.other_images |= end_images != images;
             }
         }
+    }
+
+    fn repair_order(
+        &mut self,
+        atlas: &Atlas,
+        before: Option<(u64, u64)>,
+        budget: usize,
+        epoch: u64,
+        after: u64,
+    ) -> bool {
+        let Some(rollover) = atlas.local_rollover(after) else {
+            self.recovery = None;
+            return false;
+        };
+        let recovery = self.recovery.get_or_insert_default();
+        if let Some((start, start_images)) = before {
+            let (glyphs, images) = atlas.submissions();
+            recovery.other_images |= images != start_images;
+            if glyphs.wrapping_sub(start) != (budget - self.glyphs.remaining) as u64
+                || (rollover.color() && recovery.other_images)
+            {
+                self.recovery = None;
+                return false;
+            }
+        }
+        // starting the shelves with an arbitrary suffix can overflow
+        // even when these glyphs fit in natural paint order.
+        if recovery.retried || (after.wrapping_sub(epoch) == 1 && recovery.expected.is_none()) {
+            return false;
+        }
+        if !rollover.retry() {
+            self.recovery = None;
+            return false;
+        }
+        recovery.retried = true;
+        recovery.expected = None;
+        true
     }
 
     /// app paint or another producer can invalidate the slots after
     /// building the chunks. check once the presenter has used them.
     pub fn needs_frame(&mut self, atlas: &Atlas, frame: &Frame) -> bool {
-        let late_reset = (self.glyphs.more || frame.atlas_slot_limit() != 0)
-            && self.glyphs.epoch != atlas.epoch();
+        let epoch = atlas.epoch();
+        let late_reset =
+            (self.glyphs.more || frame.atlas_slot_limit() != 0) && self.glyphs.epoch != epoch;
         let reset = self.glyphs.repair || late_reset;
         if !reset && !self.glyphs.more {
             self.recovery = None;
             return false;
         }
-        let recovery = self.recovery.get_or_insert_default();
-        recovery.frame_end = atlas.submissions();
-        recovery.epoch = atlas.epoch();
+        if reset && atlas.local_rollover(epoch).is_none() {
+            // a worker displaced this frame during repair or app paint.
+            self.recovery = None;
+            return true;
+        }
+        let (glyphs, images) = atlas.submissions();
+        let recovery = self.recovery.get_or_insert_with(|| Recovery {
+            // an empty atlas already gave us a natural-order attempt.
+            retried: !reset && glyphs == self.glyphs.spent && images == 0,
+            ..Recovery::default()
+        });
+        recovery.frame_end = glyphs;
+        recovery.images = images;
+        recovery.epoch = epoch;
         if let Some(expected) = &mut recovery.expected {
-            let spent = (COLD_GLYPHS - self.glyphs.remaining) as u64;
-            *expected = expected.wrapping_add(spent);
+            *expected = expected.wrapping_add(self.glyphs.spent);
             if reset {
-                // a second reset with no competing writes means our
-                // working set cannot fit. bound app-driven resets too.
-                if *expected == recovery.frame_end || recovery.app_resets >= 2 {
+                // bound app resets and stop when our own glyphs do not
+                // fit even after starting in natural order.
+                if (!late_reset && *expected == recovery.frame_end) || recovery.app_resets >= 2 {
                     self.recovery = None;
                     return false;
                 }

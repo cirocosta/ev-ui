@@ -302,6 +302,58 @@ fn a_reset_wakes_waiters_and_late_work_cannot_evict_the_new_epoch() {
 }
 
 #[test]
+fn a_glyph_rollover_is_retried_only_once_and_only_while_unchanged() {
+    let atlas = Atlas::with_page_limit(8, 1);
+    let observe = || atlas.local_rollover(atlas.epoch()).unwrap();
+    assert!(atlas.local_rollover(0).is_none());
+    atlas.glyph(key(1), &mut filled(8, 8, 1));
+    atlas.glyph(key(2), &mut filled(2, 2, 2));
+    let foreign = observe();
+    std::thread::scope(|scope| {
+        scope.spawn(move || assert!(!foreign.retry()));
+    });
+    let retry = observe();
+    let slot = atlas.glyph(key(3), &mut filled(2, 2, 3));
+    assert!(!retry.retry());
+    assert_eq!(atlas.entry(slot).w, 2);
+    let retry = observe();
+    let icon = atlas.image(8, 8, &[0; 8 * 8 * 4]);
+    assert!(!retry.retry());
+    assert_eq!(atlas.entry(icon).w, 8);
+
+    atlas.image(8, 8, &[0; 8 * 8 * 4]);
+    assert!(!observe().retry(), "image overflow");
+    atlas.glyph(key(1), &mut filled(8, 8, 1));
+    atlas.glyph(key(2), &mut filled(2, 2, 2));
+    let duplicate = observe();
+    assert!(observe().retry());
+    assert!(!duplicate.retry());
+    assert!(!observe().retry(), "the retry is not a glyph overflow");
+}
+
+#[test]
+fn a_glyph_retry_releases_waiters_outside_the_packer_lock() {
+    let atlas = Atlas::with_page_limit(8, 1);
+    atlas.glyph(key(2), &mut filled(8, 8, 1));
+    atlas.glyph(key(3), &mut filled(2, 2, 2));
+    let retry = atlas.local_rollover(atlas.epoch()).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let wake: Arc<dyn Fn() + Send + Sync> = {
+        let atlas = atlas.clone();
+        Arc::new(move || tx.send(atlas.stats().slots).unwrap())
+    };
+    let mut retry = Some(retry);
+    let stale = atlas.glyph(key(1), &mut |bitmap| {
+        pending(&atlas).wake_when_ready(&wake);
+        assert!(retry.take().unwrap().retry());
+        assert_eq!(rx.try_recv(), Ok(0));
+        filled(2, 2, 1)(bitmap);
+    });
+    assert_eq!(atlas.entry(stale).w, 0);
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
 fn a_reset_publishes_its_first_glyph_before_waking_windows() {
     let atlas = Atlas::with_page_limit(8, 1);
     atlas.glyph(key(2), &mut filled(8, 8, 2));

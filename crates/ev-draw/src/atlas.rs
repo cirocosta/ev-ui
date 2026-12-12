@@ -359,7 +359,8 @@ struct Page {
 #[derive(Default)]
 struct Core {
     pages: Vec<Page>,
-    misses: u64,
+    // only the thread that ran out of room can retry that rollover.
+    rollover: Option<(std::thread::ThreadId, Option<u16>)>,
     /// The entries of the current epoch: slot id `base + i` is `entries[i]`.
     entries: Vec<SlotEntry>,
     /// The first slot id of the current epoch.
@@ -384,13 +385,47 @@ struct Inner {
     /// Batches a renderer finished with, for the next ones. Never held
     /// while taking `core`, and only briefly under it.
     spent: Mutex<Vec<UploadBatch>>,
-    submissions: AtomicU64,
+    misses: AtomicU64,
+    images: AtomicU64,
 }
 
 /// A shared glyph cache. Cloning shares it.
 #[derive(Clone)]
 pub struct Atlas {
     inner: Arc<Inner>,
+}
+
+/// A single opportunity to repack a rollover in the original glyph order.
+/// Another glyph or image arriving first invalidates the opportunity.
+pub struct GlyphRollover<'a> {
+    atlas: &'a Atlas,
+    epoch: u64,
+    kind: Option<u16>,
+    submissions: (u64, u64),
+}
+
+impl GlyphRollover<'_> {
+    /// Whether a color glyph overflowed a page shared with images.
+    pub fn color(&self) -> bool {
+        self.kind == Some(COLOR)
+    }
+
+    /// Start fresh only if the same glyph rollover is still current.
+    /// Returns false for image rollovers or intervening producers.
+    pub fn retry(self) -> bool {
+        let mut core = self.atlas.inner.core.lock();
+        if core.epoch != self.epoch
+            || self.kind.is_none()
+            || core.rollover != Some((std::thread::current().id(), self.kind))
+            || self.atlas.submissions() != self.submissions
+        {
+            return false;
+        }
+        self.atlas.inner.new_epoch(&mut core, None);
+        drop(core);
+        self.atlas.notify_reset();
+        true
+    }
 }
 
 impl Default for Atlas {
@@ -445,7 +480,8 @@ impl Atlas {
                 core: Mutex::new(Core::default()),
                 pool: Mutex::new(Vec::new()),
                 spent: Mutex::new(Vec::new()),
-                submissions: AtomicU64::new(0),
+                misses: AtomicU64::new(0),
+                images: AtomicU64::new(0),
             }),
         }
     }
@@ -457,12 +493,26 @@ impl Atlas {
         self.inner.epoch.load(Ordering::Acquire)
     }
 
-    /// count of image submissions and rasterizations that reached the
-    /// packer, including work discarded by a reset. a foreground painter
-    /// can subtract its own work to detect contention across retries
-    /// without locking the atlas. hits and pending probes do not count.
-    pub fn submissions(&self) -> u64 {
-        self.inner.submissions.load(Ordering::Relaxed)
+    /// Counts of glyph rasterizations and image uploads that reached
+    /// the packer, including stale work. Images share color pages only.
+    pub fn submissions(&self) -> (u64, u64) {
+        (
+            self.inner.misses.load(Ordering::Relaxed),
+            self.inner.images.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Observe an overflow caused by the calling thread. A worker that
+    /// displaced a late frame must not count against this thread's retries.
+    pub fn local_rollover(&self, epoch: u64) -> Option<GlyphRollover<'_>> {
+        let core = self.inner.core.lock();
+        let (owner, kind) = core.rollover?;
+        (core.epoch == epoch && owner == std::thread::current().id()).then(|| GlyphRollover {
+            atlas: self,
+            epoch,
+            kind,
+            submissions: self.submissions(),
+        })
     }
 
     /// Whether a draw from `epoch` with slots below `needed` can reuse
@@ -522,7 +572,7 @@ impl Atlas {
         let complete = rgba.len() >= usize::from(width) * usize::from(height) * 4;
         debug_assert!(complete, "image buffer is shorter than its size");
         let mut core = self.inner.core.lock();
-        self.inner.submissions.fetch_add(1, Ordering::Relaxed);
+        self.inner.images.fetch_add(1, Ordering::Relaxed);
         let epoch = core.epoch;
         let entry = if complete {
             let bitmap = Placed {
@@ -708,7 +758,7 @@ impl Atlas {
         AtlasStats {
             pages: u32::try_from(core.pages.len()).unwrap_or(u32::MAX),
             slots: u32::try_from(core.entries.len()).unwrap_or(u32::MAX),
-            misses: core.misses,
+            misses: self.inner.misses.load(Ordering::Relaxed),
             page_bytes: core
                 .pages
                 .iter()
@@ -746,8 +796,7 @@ impl Inner {
         debug_assert!(bitmap.is_complete(), "rasterizer left too few pixels");
         let kind = if bitmap.color { COLOR } else { MASK };
         let mut core = self.core.lock();
-        self.submissions.fetch_add(1, Ordering::Relaxed);
-        core.misses += 1;
+        self.misses.fetch_add(1, Ordering::Relaxed);
         if !producer.current(core.epoch) {
             // a late bitmap must not displace a new epoch's pixels.
             drop(core);
@@ -817,7 +866,7 @@ impl Inner {
         if let Some(entry) = core.place(self.page_size, self.max_pages, bitmap) {
             return entry;
         }
-        self.new_epoch(core, producer);
+        self.new_epoch(core, producer.map(|key| (key, bitmap.kind)));
         // an empty page takes any bitmap that fits one
         core.place(self.page_size, self.max_pages, bitmap)
             .unwrap_or_default()
@@ -844,7 +893,8 @@ impl Inner {
     /// the core lock: the key map goes first and the epoch last, so a
     /// reader that sees the new epoch finds no key of the old one, and a
     /// reader that still sees the old one is stale by the time it is done.
-    fn new_epoch(&self, core: &mut Core, producer: Option<GlyphKey>) {
+    fn new_epoch(&self, core: &mut Core, first: Option<(GlyphKey, u16)>) {
+        let producer = first.map(|(key, _)| key);
         for (i, shard) in self.shards.iter().enumerate() {
             let mut cells = shard.cells.write();
             if let Some(first) = producer.filter(|k| shard_of(k) == i) {
@@ -865,6 +915,7 @@ impl Inner {
         let mut open = std::mem::take(&mut core.open);
         open.clear();
         core.epoch += 1;
+        core.rollover = Some((std::thread::current().id(), first.map(|(_, kind)| kind)));
         open.reset = true;
         open.epoch = core.epoch;
         open.slot_base = core.base;
