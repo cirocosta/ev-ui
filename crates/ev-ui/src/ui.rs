@@ -669,8 +669,10 @@ impl Ui<'_> {
     /// adds no node or scope.
     ///
     /// Only ranges visited this frame can be reused next frame. Copying
-    /// an outer range skips its nested calls. Logical pages must declare
-    /// their metadata each frame, so cache blocks inside the page.
+    /// an outer range skips its nested calls. A range containing a text
+    /// field with unfinished wrapping rebuilds until the field catches up.
+    /// Logical pages must declare their metadata each frame, so cache
+    /// blocks inside the page.
     ///
     /// Contract: `key` must change whenever anything `children` reads
     /// changes (data, theme, anything of the application). The responses

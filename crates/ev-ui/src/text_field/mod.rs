@@ -33,12 +33,21 @@
 //!
 //! # Layout
 //!
-//! The wrap width is the viewport's width on the frame on screen. The
-//! first frame, and a frame after the width changed, wrap for the old
-//! width, and the painter asks for one more frame to wrap for the new
-//! one (`Interaction::refresh`). The height is declared from the lines,
-//! between `min_lines` and `max_lines`, so a field that grows needs no
-//! extra frame. The field takes the width of its parent.
+//! A field fills its parent. In columns sized independently of their
+//! contents, the field can wrap to this frame's snapped viewport before
+//! declaring its height and paragraphs. Where the width depends on later
+//! layout, the field uses the previous viewport and `Interaction::refresh`
+//! requests another frame if needed. Input always targets the last drawn
+//! lines. The height grows between `min_lines` and `max_lines`.
+//!
+//! Long drafts rewrap the viewport and selection first. Offscreen
+//! paragraphs retain their previous heights until later frames update
+//! them. Once a paragraph has a wrap width, a change of width for
+//! more than 65,536 glyphs takes several frames. Painting, input and
+//! the input method use the same previous lines until the new ones are
+//! complete. The scroll offset tracks a visible text position through
+//! the change. Initial layout and edits still shape and wrap the whole
+//! affected paragraph.
 //!
 //! # Input method
 //!
@@ -126,10 +135,6 @@ pub(crate) fn starts_line(x: f32) -> bool {
     x < 0.5
 }
 
-/// The left of the caret drawn for an insertion point at `x`.
-pub(crate) fn caret_left(x: f32) -> f32 {
-    if starts_line(x) { x - CARET } else { x }
-}
 /// The room after the text of a single-line field, for the caret.
 const CARET_ROOM: f32 = 2.0;
 
@@ -154,7 +159,8 @@ pub enum Submit {
 /// How a field looks and what its keys do.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct TextFieldStyle {
-    /// The text.
+    /// The text. A nonpositive or nonfinite line height defaults to
+    /// 1.2 times the font size, or one pixel if that is also invalid.
     pub text: TextStyle,
     /// The placeholder, shown while the field is empty.
     pub placeholder: TextStyle,
@@ -223,6 +229,29 @@ impl TextFieldStyle {
             ..self
         }
     }
+
+    fn outer(&self, focused: bool) -> Style {
+        // the text does not move when focus changes the border
+        let border = self.border.map_or(0.0, |(w, _)| w);
+        Style {
+            width: Sizing::GROW,
+            direction: Direction::Column,
+            padding: Edges {
+                left: self.padding.left + border,
+                top: self.padding.top + border,
+                right: self.padding.right + border,
+                bottom: self.padding.bottom + border,
+            },
+            fill: self.fill,
+            radius: self.radius,
+            border: match self.focus_border {
+                Some(own) if focused => Some(own),
+                _ => self.border,
+            },
+            cursor: Some(Cursor::IBeam),
+            ..Style::default()
+        }
+    }
 }
 
 /// What `text_field` reports for a frame.
@@ -289,6 +318,8 @@ pub struct TextFieldState {
     affinity: Affinity,
     preferred_x: Option<f32>,
     scroll: f32,
+    /// rows in the last declared viewport, for queued page keys
+    page_lines: usize,
     layout: Layout,
     /// The caret moved or the text changed: scroll to show it.
     reveal: bool,
@@ -368,8 +399,7 @@ impl TextFieldState {
         if !self.fits(self.buf.len(), text.len()) {
             return;
         }
-        self.buf.text.clear();
-        self.buf.text.push_str(text);
+        self.buf.splice(0..self.buf.len(), text);
         self.buf.comp = None;
         self.composition = None;
         self.buf.anchor = self.buf.len();
@@ -389,6 +419,7 @@ impl TextFieldState {
     /// cluster moves to the start of the cluster, and one past the end to
     /// the end.
     pub fn select(&mut self, anchor: usize, head: usize) {
+        self.layout.forget_anchor();
         self.buf.anchor = anchor;
         self.buf.head = head;
         self.buf.snap_selection();
@@ -527,8 +558,9 @@ impl TextFieldState {
         self.buf.comp.as_ref().map(|c| (c.start, c.end))
     }
 
-    /// How far the content is scrolled, in pixels: down for a field of
-    /// several lines, to the left for a single line.
+    /// Distance scrolled in pixels, down for a multiline field or left for
+    /// a single line. During a resize this can change while the first
+    /// visible line stays in place as earlier paragraphs rewrap.
     pub fn scroll_offset(&self) -> f32 {
         self.scroll
     }
@@ -832,15 +864,27 @@ impl Ui<'_> {
         let viewport = Id::within(full, VIEWPORT);
         let now = self.core.input.time;
         state.clock = now;
-        let rect = self.core.prev.rect_of(viewport);
+        let previous_view = self.core.prev.find(viewport);
+        let rect = previous_view.map(|i| self.core.prev.rect(i));
         let single = style.single_line;
         let focused = self.core.inter.focus == Some(full);
-        let lh = if style.text.line_height > 0.0 {
-            style.text.line_height
+        // use the same positive height for sizing, wrapping and paging.
+        // zero-height paragraphs could never fill a viewport on resize.
+        let mut fallback;
+        let style = if style.text.line_height.is_finite() && style.text.line_height > 0.0 {
+            style
         } else {
-            style.text.size * 1.2
+            fallback = *style;
+            let natural = style.text.size * 1.2;
+            fallback.text.line_height = if natural.is_finite() && natural > 0.0 {
+                natural
+            } else {
+                1.0
+            };
+            &fallback
         };
-        let wrap_to = if single {
+        let lh = style.text.line_height;
+        let previous = if single {
             None
         } else {
             rect.map(|r| r.w.max(0.0))
@@ -870,11 +914,14 @@ impl Ui<'_> {
 
         // the frame's events
         let revision = state.revision;
-        let page = rect.map_or(lh, |r| r.h);
+        // compare logical heights. rounding the previous page to pixels
+        // can make an unchanged line limit look like a shorter viewport.
+        let page = previous_view.map_or(lh, |i| self.core.prev.xsize[i][1]);
         let mut out = Out::default();
         let mut ended_composition = false;
         let mut earlier_copy: Option<String> = None;
         let events = std::mem::take(&mut self.core.events);
+        let input_width = state.layout.input_width(previous);
         let rules = keys::Rules {
             submit: style.submit,
             single_line: single,
@@ -899,7 +946,7 @@ impl Ui<'_> {
             let cx = Cx {
                 shaper: self.shaper,
                 style,
-                width: wrap_to,
+                width: input_width,
                 now,
                 page,
                 clipboard: earlier_copy
@@ -986,10 +1033,10 @@ impl Ui<'_> {
         }
         state.press_epoch = self.core.press_epoch;
 
-        let cx = Cx {
+        let mut cx = Cx {
             shaper: self.shaper,
             style,
-            width: wrap_to,
+            width: input_width,
             now,
             page,
             clipboard: None,
@@ -997,7 +1044,6 @@ impl Ui<'_> {
         if single {
             state.flatten();
         }
-        state.ensure_layout(&cx);
 
         // a drag past the edge scrolls, and keeps asking for frames
         let pointer = self.core.input.pointer;
@@ -1008,22 +1054,42 @@ impl Ui<'_> {
             self.request_frame();
         }
 
+        // queued input belonged to the previous frame. resolve the new
+        // width only for the lines and geometry we are about to publish.
+        let outer = style.outer(focused);
+        let wrap_to = if single {
+            None
+        } else {
+            self.core.column_width(&outer).or(previous)
+        };
+        let (min_lines, max_lines) = if single {
+            (1, 1)
+        } else {
+            let min = style.min_lines.max(1);
+            (min, style.max_lines.max(min))
+        };
+        let min_h = lines_of(min_lines) * lh;
+        let max_h = lines_of(max_lines) * lh;
+        cx.width = wrap_to;
+        state.ensure_view(&cx, max_h);
+        // a frame already requested before the window hid can still run.
+        let can_refine = self.core.presentation_visible && self.core.window_visible;
+        if state.layout.pending() && can_refine {
+            state.work.wrapped += state.layout.refine(&mut state.scroll, max_h);
+        }
+        if state.layout.pending() {
+            let field = self.core.table.len();
+            self.core.table.cached.pending_fields.push(field);
+            if can_refine {
+                self.request_frame();
+            }
+        }
+
         // size
         let content = state.layout.height().max(lh);
-        let min_h = lines_of(style.min_lines.max(1)) * lh;
-        let max_h = (lines_of(style.max_lines.max(style.min_lines).max(1)) * lh).max(min_h);
-        let height = if single {
-            lh
-        } else {
-            content.clamp(min_h, max_h)
-        };
+        let height = content.clamp(min_h, max_h);
         let extent = if single {
-            state
-                .layout
-                .paras()
-                .first()
-                .map_or(0.0, |p| p.shaped.width())
-                + CARET_ROOM
+            state.layout.para(0).shaped.width() + CARET_ROOM
         } else {
             content
         };
@@ -1037,7 +1103,10 @@ impl Ui<'_> {
         }
         state.scroll = state.scroll.clamp(0.0, (extent - room).max(0.0));
 
-        self.declare(id, state, placeholder, style, height, lh);
+        // a wrapped paragraph sums its line heights. that sum can differ
+        // from the product used for the viewport, so keep the row count.
+        let rows = self.declare(id, state, placeholder, style, height, outer);
+        state.page_lines = rows.clamp(min_lines as usize, max_lines as usize);
 
         // what the painter and the input method need
         let changed = state.revision != revision;
@@ -1055,36 +1124,22 @@ impl Ui<'_> {
             if wants_tabs {
                 self.core.inter.tabs_in = Some(full);
             }
-            let frames = self.core.stats.frames;
-            let local = self.core.in_flow();
-            if local || rect.is_some() {
-                let caret = state.caret_rect();
-                // where the caret is drawn
-                let at = if local {
-                    self.core.table.text_claim = Some(crate::logical_flow::TextClaim {
-                        owner: full,
-                        viewport,
-                        caret,
-                        secret: state.secret,
-                        collapsed: state.buf.anchor == state.buf.head,
-                        epoch: state.epoch,
-                        wants_tabs,
-                        presentation_visible: self.core.presentation_visible,
-                    });
-                    caret
-                } else {
-                    let vp = rect.expect("previous viewport");
-                    Rect::new(
-                        vp.x + caret_left(caret.x) - if single { state.scroll } else { 0.0 },
-                        vp.y + caret.y - if single { 0.0 } else { state.scroll },
-                        CARET,
-                        caret.h,
-                    )
-                };
-                match state.publish(at, frames) {
-                    ime::Publish::Keep => self.core.text_input_keep = Some(full),
-                    ime::Publish::New(input) => self.core.text_input = Some((full, input)),
-                }
+            // placement can move the field even when the local caret
+            // stays put. project through the same slot as the painter.
+            let caret = state.caret_rect();
+            self.core.table.text_claim = Some(crate::logical_flow::TextClaim {
+                owner: full,
+                viewport,
+                caret,
+                secret: state.secret,
+                collapsed: state.buf.anchor == state.buf.head,
+                epoch: state.epoch,
+                wants_tabs,
+                presentation_visible: self.core.presentation_visible,
+            });
+            match state.publish(caret, self.core.stats.frames) {
+                ime::Publish::Keep => self.core.text_input_keep = Some(full),
+                ime::Publish::New(input) => self.core.text_input = Some((full, input)),
             }
         } else {
             state.published = None;
@@ -1104,7 +1159,7 @@ impl Ui<'_> {
         }
     }
 
-    /// Declares the field's nodes.
+    /// Declares the field's nodes and counts the rows of its visible paragraphs.
     // one declaration, top to bottom
     #[allow(clippy::too_many_arguments)]
     fn declare(
@@ -1114,32 +1169,10 @@ impl Ui<'_> {
         placeholder: &str,
         style: &TextFieldStyle,
         height: f32,
-        lh: f32,
-    ) {
+        mut outer: Style,
+    ) -> usize {
         let single = style.single_line;
-        // the text does not move when focus changes the border
-        let border = style.border.map_or(0.0, |(w, _)| w);
-        let drawn = match style.focus_border {
-            Some(own) if state.focused => Some(own),
-            _ => style.border,
-        };
-        let pad = Edges {
-            left: style.padding.left + border,
-            top: style.padding.top + border,
-            right: style.padding.right + border,
-            bottom: style.padding.bottom + border,
-        };
-        let outer = Style {
-            width: Sizing::GROW,
-            height: Sizing::Fixed(height + pad.top + pad.bottom),
-            direction: Direction::Column,
-            padding: pad,
-            fill: style.fill,
-            radius: style.radius,
-            border: drawn,
-            cursor: Some(Cursor::IBeam),
-            ..Style::default()
-        };
+        outer.height = Sizing::Fixed(height + outer.padding.top + outer.padding.bottom);
         self.core.open(&Spec {
             id,
             // a screen reader is told it is secure text, and no value
@@ -1187,27 +1220,23 @@ impl Ui<'_> {
         if let Some(s) = self.core.table.scroll_of_mut(at) {
             s.logical = f64::from(state.scroll);
         }
+        let mut rows = 0;
         let empty = state.buf.text.is_empty() && state.buf.comp.is_none();
         if empty {
             if !placeholder.is_empty() {
                 self.label(PLACEHOLDER, placeholder, &style.placeholder, !single);
             }
         } else if single {
-            if let Some(p) = state.layout.paras().first() {
-                self.paragraph(0, p);
-            }
+            rows = self.paragraph(0, &state.layout.para(0));
         } else {
             let from = state.scroll;
-            let visible = state.layout.visible(from, height.max(lh));
-            let paras = state.layout.paras();
-            let top = paras.get(visible.start).map_or(0.0, |p| p.top);
-            let after = paras
-                .get(visible.end.saturating_sub(1))
-                .map_or(0.0, |p| p.top + p.height);
+            let visible = state.layout.visible(from, height);
+            let top = state.layout.para(visible.start).top;
+            let last = state.layout.para(visible.end - 1);
+            let after = last.top + last.height;
             self.spacer_of(TOP, top);
-            let mut rows = 0;
-            for k in visible.clone() {
-                rows += self.paragraph(k, &paras[k]);
+            for k in visible {
+                rows += self.paragraph(k, &state.layout.para(k));
             }
             let t = &mut self.core.table;
             let unit = &mut t.units[t.decl[at].unit as usize];
@@ -1218,6 +1247,7 @@ impl Ui<'_> {
         }
         self.core.close();
         self.core.close();
+        rows
     }
 
     /// A fixed vertical space, when it is more than nothing.
@@ -1264,15 +1294,12 @@ impl Ui<'_> {
             .map(|d| c.prev.labels[d.label as usize].slot);
         let sizes = c
             .texts
-            .external(full, hint, &p.shaped, &p.lines, p.generation);
+            .external(full, hint, &p.shaped, p.lines.shared(), p.generation);
         let t = &mut c.table;
         t.decl[at].label = u32::try_from(t.labels.len()).unwrap_or(NONE);
         t.hot[at].flags |= flag::TEXT;
         let lines = &p.lines.lines;
-        if lines.len() > BLOCK_LINES
-            || (lines.len() == 1 && p.shaped.index_positions())
-            || lines.iter().any(|line| line.glyphs.len() > BLOCK_GLYPHS)
-        {
+        if lines.len() > BLOCK_LINES || lines.iter().any(|line| line.glyphs.len() > BLOCK_GLYPHS) {
             t.units[t.decl[at].unit as usize].kind = UnitKind::Field;
         }
         t.labels.push(Label {
@@ -1300,7 +1327,7 @@ impl Ui<'_> {
     ) {
         let single = style.single_line;
         let visible = if single {
-            0..1.min(state.layout.paras().len())
+            0..1
         } else {
             state.layout.visible(state.scroll, height)
         };
@@ -1309,14 +1336,9 @@ impl Ui<'_> {
         let bleed = (style.text.size * 0.15).min(3.0);
         // only the marks on the paragraphs in view cost geometry and an
         // overlay, however long the draft
-        let paras = state.layout.paras();
-        let shown = match (
-            paras.get(visible.start),
-            paras.get(visible.end.saturating_sub(1)),
-        ) {
-            (Some(first), Some(last)) => first.start..last.start + last.len + 1,
-            _ => 0..0,
-        };
+        let first = state.layout.para(visible.start);
+        let last = state.layout.para(visible.end - 1);
+        let shown = first.start..last.start + last.len + 1;
         for at in 0..state.marks.len() {
             let (mark, paint) = state.marks[at].clone();
             let end = mark.end.min(state.buf.len());
@@ -1425,16 +1447,33 @@ fn unpress(keys: &mut Vec<KeyPress>, k: &KeyEvent) {
 impl TextFieldState {
     /// Brings the layout up to date and counts what it did.
     fn ensure_layout(&mut self, cx: &Cx) {
+        self.ensure_view(cx, cx.page);
+    }
+
+    // input needs the existing page. a new declaration can grow until
+    // it runs out of paragraphs or reaches the current line limit.
+    fn ensure_view(&mut self, cx: &Cx, height: f32) {
+        let mask = self.mask();
         let w = self.layout.ensure(
-            &self.buf,
+            &mut self.buf,
             self.revision,
             &cx.style.text,
             cx.width,
             cx.shaper,
-            self.mask(),
+            mask,
         );
         self.work.shaped += w.shaped;
         self.work.wrapped += w.wrapped;
+        if self.layout.pending() {
+            self.work.wrapped += self.layout.prepare(
+                &self.buf,
+                self.affinity,
+                &mut self.scroll,
+                cx.page,
+                height,
+                self.reveal,
+            );
+        }
     }
 
     /// The caret rectangle in text coordinates: the head, on its side of
@@ -1460,11 +1499,12 @@ impl TextFieldState {
     /// pixels.
     fn reveal(&mut self, room: f32, single: bool) {
         self.reveal = false;
-        let c = self.caret_rect();
         let (lo, hi) = if single {
-            (c.x, c.x + CARET_ROOM)
+            let x = self.caret_rect().x;
+            (x, x + CARET_ROOM)
         } else {
-            (c.y, c.y + c.h)
+            let (y, height) = self.layout.line_metrics(self.buf.head, self.affinity);
+            (y, y + height)
         };
         if lo < self.scroll {
             self.scroll = lo;
@@ -1611,6 +1651,7 @@ impl TextFieldState {
         // from running away meanwhile
         self.scroll = self.scroll.max(0.0);
         if (self.scroll - before).abs() > f32::EPSILON || dt == 0.0 {
+            self.layout.forget_anchor();
             self.ensure_layout(cx);
             let at = self.text_point((p.x, p.y), vp, single);
             self.drag_to(at);
@@ -1637,11 +1678,7 @@ impl TextFieldState {
         let delta = if along.is_finite() { along * unit } else { 0.0 };
         self.ensure_layout(cx);
         let extent = if single {
-            self.layout
-                .paras()
-                .first()
-                .map_or(0.0, |p| p.shaped.width())
-                + CARET_ROOM
+            self.layout.para(0).shaped.width() + CARET_ROOM
         } else {
             self.layout.height()
         };
@@ -1649,6 +1686,9 @@ impl TextFieldState {
         let max = (extent - room).max(0.0);
         let next = (self.scroll - delta).clamp(0.0, max);
         let moved = (next - self.scroll).abs() > 1e-3;
+        if moved {
+            self.layout.forget_anchor();
+        }
         self.scroll = next;
         // a field with nothing to scroll leaves the wheel to its owner
         max > 0.0 || moved
@@ -1663,6 +1703,7 @@ impl TextFieldState {
         }
         // a newline and a space are one byte: no offset moves
         self.buf.text = self.buf.text.replace('\n', " ");
+        self.buf.unchanged = Some(buffer::Unchanged::default());
         self.revision += 1;
         self.clean_at = self.revision;
     }

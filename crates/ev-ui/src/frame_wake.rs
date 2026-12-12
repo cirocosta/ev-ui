@@ -40,6 +40,10 @@ impl FrameWakes {
         self.invalidate();
     }
 
+    pub(crate) fn visible(&self) -> bool {
+        !self.hidden
+    }
+
     fn invalidate(&self) -> u64 {
         let next = (self.owner.load(Ordering::Relaxed) & !1).wrapping_add(2);
         self.owner.store(next, Ordering::Release);
