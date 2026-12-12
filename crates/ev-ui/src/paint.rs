@@ -510,6 +510,7 @@ pub(crate) fn snap_caret(c: Rect, origin: Point, scale: f32) -> Rect {
 /// What the application's `paint` can use: this frame's rectangles and
 /// the frame to draw into.
 pub struct PaintCx<'f> {
+    pub(crate) frame_wake: &'f crate::frame_wake::FrameWake,
     pub(crate) table: &'f Table,
     pub(crate) frame: &'f mut Frame,
     pub(crate) scale: Scale,

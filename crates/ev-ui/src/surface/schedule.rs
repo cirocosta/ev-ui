@@ -22,15 +22,19 @@
 //! every new job to queue, the chunks to free), which takes the pool's
 //! queue lock once for each 256 operations, so a resize that makes
 //! hundreds of jobs stale does not take it hundreds of times; absorbing
-//! takes the result lock once. Both are held for pushes and pops only.
+//! takes the result lock once. a visible wait checks the same queue under
+//! that lock before parking. callbacks run after unlocking.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ev_draw::geom::Scale;
+use rustc_hash::FxHashSet;
+
+use crate::frame_wake::FrameWake;
 
 use super::index::{Cursor, HeightIndex};
-use super::pool::{Batch, NO_HANDLE, Submission, Target, Worker};
+use super::pool::{Batch, NO_HANDLE, PoolWake, Submission, Target, Worker};
 use super::state::{Entry, Held, HeldBox, JobKey, Out, Planned, Surface};
 use super::{Prepare, PrepareCx, Row, RowList};
 
@@ -45,40 +49,77 @@ pub(super) const WARM_PRIO: u32 = 1 << 24;
 /// worker boxes the chunk, so installing it allocates nothing.
 pub(super) struct Done {
     pub key: JobKey,
-    pub height: f32,
-    pub held: HeldBox,
+    /// absent if the prepare unwound
+    pub prepared: Option<(f32, HeldBox)>,
 }
 
 /// The queue of finished prepares of one surface.
 #[derive(Default)]
 pub(super) struct Results {
-    queue: Mutex<Vec<Done>>,
+    queue: Mutex<ResultQueue>,
     ready: AtomicBool,
     closed: AtomicBool,
 }
 
+#[derive(Default)]
+struct ResultQueue {
+    done: Vec<Done>,
+    watched: FxHashSet<JobKey>,
+    wake: Option<FrameWake>,
+}
+
 impl Results {
-    /// Queues a result; calls `wake` only when the queue was empty.
-    pub fn push(&self, done: Done, wake: &(dyn Fn() + Send + Sync)) {
-        let first = {
+    /// a stale or offscreen job can arrive first. the pool callback still
+    /// sees each empty-to-nonempty transition, but the view's wake belongs
+    /// to the first *matching* job, even if that queue is already nonempty.
+    pub fn push(&self, done: Done, wake: &PoolWake) {
+        let (first, frame) = {
             let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
             if self.closed.load(Ordering::Relaxed) {
                 return;
             }
-            q.push(done);
+            let frame = if q.wake.is_some() && q.watched.contains(&done.key) {
+                q.wake.take()
+            } else {
+                None
+            };
+            q.done.push(done);
             self.ready.store(true, Ordering::Release);
-            q.len() == 1
+            (q.done.len() == 1, frame)
         };
+        if let Some(frame) = &frame
+            && !self.closed.load(Ordering::Acquire)
+        {
+            frame.wake();
+        }
         if first && !self.closed.load(Ordering::Acquire) {
-            wake();
+            wake.first_result(frame.is_some());
+        }
+    }
+
+    /// a result can arrive between layout's absorb and the decision to
+    /// park. check for it while excluding concurrent pushes.
+    pub fn watch(&self, keys: &[JobKey], frame: &FrameWake) {
+        let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        q.watched.clear();
+        q.watched.extend(keys);
+        if q.done.iter().any(|done| q.watched.contains(&done.key)) {
+            q.wake = None;
+            drop(q);
+            frame.wake();
+        } else {
+            q.wake = Some(frame.clone());
         }
     }
 
     /// stop delivery before cancellation and take the unabsorbed results.
     pub fn close(&self) -> Vec<Done> {
         self.closed.store(true, Ordering::Release);
-        let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        std::mem::take(&mut *q)
+        let pending = {
+            let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *q)
+        };
+        pending.done
     }
 
     /// Moves the results into `into` (which must be empty), without a lock
@@ -90,7 +131,7 @@ impl Results {
         }
         let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         self.ready.store(false, Ordering::Relaxed);
-        std::mem::swap(&mut *q, into);
+        std::mem::swap(&mut q.done, into);
     }
 }
 
@@ -133,6 +174,17 @@ impl<R, P> Exchange<R, P> {
     }
 }
 
+impl<R: Row, P: Prepare<Row = R>> Exchange<R, P> {
+    /// consult the application outside the exchange lock. a parked row
+    /// may already belong to a worker, so the caller also checks its handle.
+    pub fn allows_inline(&self, token: u32) -> bool {
+        let parked = self.parked.lock().unwrap_or_else(PoisonError::into_inner);
+        let row = parked[token as usize].as_ref().map(|(row, _)| row.clone());
+        drop(parked);
+        row.is_some_and(|row| self.prepare.allow_inline(&row))
+    }
+}
+
 impl<R: Row, P: Prepare<Row = R>> Target for Exchange<R, P> {
     fn run(&self, token: u32, w: &mut Worker<'_>) {
         if self.results.closed.load(Ordering::Acquire) {
@@ -153,14 +205,14 @@ impl<R: Row, P: Prepare<Row = R>> Target for Exchange<R, P> {
             scale: Scale(f32::from_bits(key.scale)),
             width: f32::from_bits(key.width),
         };
-        let prepared = self.prepare.prepare(&row, &mut cx);
-        let held = Held::wrap(prepared.chunk, key.rev, key.width, key.scale);
-        let done = Done {
-            key,
-            height: prepared.height,
-            held,
-        };
-        self.results.push(done, w.wake);
+        // a failed job must release its token and wake the UI just like a success.
+        let prepared = cx.run(&*self.prepare, &row).map(|row| {
+            (
+                row.height,
+                Held::wrap(row.chunk, key.rev, key.width, key.scale),
+            )
+        });
+        self.results.push(Done { key, prepared }, w.wake);
     }
 }
 
@@ -201,6 +253,7 @@ struct Planner<'a, L: RowList, P: Prepare<Row = L::Row>> {
     index: &'a HeightIndex<Entry>,
     exchange: &'a Arc<Exchange<L::Row, P>>,
     outstanding: &'a mut rustc_hash::FxHashMap<JobKey, Out>,
+    failed: &'a mut rustc_hash::FxHashMap<JobKey, u32>,
     tokens: &'a mut Vec<u32>,
     batch: &'a mut Batch,
     planned: &'a mut Vec<Planned>,
@@ -223,6 +276,10 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
             width: self.width,
             scale: self.scale,
         };
+        if let Some(seen) = self.failed.get_mut(&key) {
+            *seen = self.pass;
+            return;
+        }
         let mut moving = None;
         if let Some(out) = self.outstanding.get_mut(&key) {
             out.seen = self.pass;
@@ -294,6 +351,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
                 index: &self.index,
                 exchange: &self.exchange,
                 outstanding: &mut self.outstanding,
+                failed: &mut self.failed,
                 tokens: &mut self.tokens,
                 batch: &mut self.batch,
                 planned: &mut self.planned,
@@ -345,6 +403,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             }
         }
         // jobs the walk did not meet are stale
+        self.failed.retain(|_, seen| *seen == self.pass);
         for (key, out) in &self.outstanding {
             if out.seen != self.pass {
                 self.batch.cancels.push(out.handle);
@@ -463,13 +522,65 @@ mod tests {
     }
 
     #[test]
+    fn a_window_pool_signals_once_even_if_the_host_drains_immediately() {
+        use crate::frame_wake::FrameWakes;
+        use crate::surface::Pool;
+        use ev_draw::atlas::Atlas;
+        use ev_draw::text::FixedShaper;
+        use ev_host::Waker;
+
+        let pending = Arc::new(AtomicBool::new(false));
+        let signals = Arc::new(AtomicUsize::new(0));
+        let count = signals.clone();
+        let host = Waker::new(
+            pending.clone(),
+            Arc::new(move || {
+                count.fetch_add(1, Ordering::Relaxed);
+                // model the UI thread consuming the wake between two calls.
+                pending.store(false, Ordering::Release);
+            }),
+        );
+        let key = JobKey {
+            id: 1,
+            rev: 0,
+            width: 0,
+            scale: 0,
+        };
+        let done = || Done {
+            key,
+            prepared: None,
+        };
+        let driver = FrameWakes::default();
+        let frame = driver.begin(host.clone());
+        let pool = Pool::try_for_window(
+            0,
+            Arc::new(FixedShaper),
+            Atlas::default(),
+            Arena::new(Arc::new(HeapBlocks::new()), 16),
+            host,
+        )
+        .unwrap();
+        let results = Results::default();
+        results.watch(&[key], &frame);
+        results.push(done(), &pool.shared().wake);
+        assert!(driver.take());
+        assert_eq!(signals.load(Ordering::Relaxed), 1);
+        // without a waiting frame the window pool still wakes the host.
+        let background = Results::default();
+        background.push(done(), &pool.shared().wake);
+        assert!(!driver.take());
+        assert_eq!(signals.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
     fn a_burst_of_results_wakes_once() {
         let arena = Arena::new(Arc::new(HeapBlocks::new()), 16);
         let results = Results::default();
-        let wakes = AtomicUsize::new(0);
-        let wake = || {
-            wakes.fetch_add(1, Ordering::SeqCst);
-        };
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let count = wakes.clone();
+        let wake = PoolWake::Callback(Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        }));
         let done = |id| Done {
             key: JobKey {
                 id,
@@ -477,17 +588,27 @@ mod tests {
                 width: 0,
                 scale: 0,
             },
-            height: 1.0,
-            held: Held::wrap(
-                ChunkBuilder::new().finish(Size::new(1.0, 1.0), &arena),
-                0,
-                0,
-                0,
-            ),
+            prepared: Some((
+                1.0,
+                Held::wrap(
+                    ChunkBuilder::new().finish(Size::new(1.0, 1.0), &arena),
+                    0,
+                    0,
+                    0,
+                ),
+            )),
         };
-        for id in 0..5 {
+        // a custom pool callback is independent of the driver's wake.
+        let driver = crate::frame_wake::FrameWakes::default();
+        let host = ev_host::Waker::new(Arc::default(), Arc::new(|| {}));
+        let frame = driver.begin(host);
+        let first = done(0);
+        results.watch(&[first.key], &frame);
+        results.push(first, &wake);
+        for id in 1..5 {
             results.push(done(id), &wake);
         }
+        assert!(driver.take());
         assert_eq!(wakes.load(Ordering::SeqCst), 1);
         let mut taken = Vec::new();
         results.take(&mut taken);

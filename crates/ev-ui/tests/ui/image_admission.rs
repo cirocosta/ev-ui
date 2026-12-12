@@ -17,16 +17,24 @@ const WAIT: Duration = Duration::from_secs(15);
 const KEY: ImageKey = ImageKey(2);
 const FALLBACK: ImageKey = ImageKey(3);
 
-struct Tile(f32);
+struct Tile {
+    x: f32,
+    wakes: usize,
+}
 
 impl App for Tile {
     fn build(&mut self, _: &mut Ui) {}
+
+    fn host_wake(&mut self, _: &mut dyn Host) -> bool {
+        self.wakes += 1;
+        false
+    }
 
     fn paint(&mut self, cx: &mut PaintCx) {
         let frame = cx.frame();
         let slot = frame.slot(Slot::new(Point::default(), Rect::default(), 1.));
         frame.image(
-            ImageDraw::new(Rect::new(self.0, 0., 4., 4.), KEY).fallback(FALLBACK),
+            ImageDraw::new(Rect::new(self.x, 0., 4., 4.), KEY).fallback(FALLBACK),
             slot,
         );
     }
@@ -60,6 +68,7 @@ impl Presenter for Draw {
 #[derive(Clone, Copy)]
 enum Next {
     Idle,
+    Hide,
     Withdraw,
     MissDrawables,
 }
@@ -87,7 +96,7 @@ fn trial(x: f32, next: Next, retry: bool) {
         NullRenderer::new(arena.clone(), heap, atlas.clone()).with_images(store.clone()),
     );
     let mut script = Script::new(Driver::new(
-        Tile(x),
+        Tile { x, wakes: 0 },
         Draw(presenter, false),
         Arc::new(FixedShaper),
         atlas,
@@ -106,8 +115,9 @@ fn trial(x: f32, next: Next, retry: bool) {
     assert!(script.wake_pending());
     assert!(!script.frame(window));
     match next {
+        Next::Hide => script.send(window, Event::Visibility(false)),
         Next::Withdraw => {
-            script.handler_mut().app_mut().0 = -1000.;
+            script.handler_mut().app_mut().x = -1000.;
             script.send(window, Event::Visibility(true));
             assert!(script.frame(window));
         }
@@ -123,6 +133,7 @@ fn trial(x: f32, next: Next, retry: bool) {
     }
     store.remove(ImageKey(10));
     assert!(script.wake_pending());
+    assert_eq!(script.handler().app().wakes, 2);
     assert_eq!(script.frame(window), retry);
     assert_eq!(store.stats().pending, 1024 + usize::from(retry));
     assert!(!script.frame(window));
@@ -135,6 +146,11 @@ fn trial(x: f32, next: Next, retry: bool) {
 fn capacity_retries_a_visible_image_even_while_a_fallback_draws() {
     trial(0., Next::Idle, true);
     trial(0., Next::MissDrawables, true);
+}
+
+#[test]
+fn a_hidden_image_retry_reaches_the_app_without_requesting_a_frame() {
+    trial(0., Next::Hide, false);
 }
 
 #[test]
