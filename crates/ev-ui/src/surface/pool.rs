@@ -753,8 +753,9 @@ impl Pool {
         Self::new(0, shaper, atlas, arena, Arc::new(|| {}))
     }
 
-    /// Runs up to `max` queued jobs on the calling thread, in priority
-    /// order, and returns how many ran.
+    /// Runs up to `max` jobs on the calling thread and returns how many ran.
+    /// Surface jobs run in priority order before text field draft steps.
+    /// Each step counts once, even if it only observes cancellation.
     pub fn run_pending(&self, max: usize) -> usize {
         let mut ran = 0;
         self.shared.free_spent();
@@ -797,7 +798,10 @@ impl Pool {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Jobs waiting to run, not counting cancelled ones.
+    /// Number of surface jobs and text field draft steps waiting to run.
+    /// Cancellation removes a queued surface job immediately. A cancelled
+    /// draft step stays in the count until a worker or [`Pool::run_pending`]
+    /// takes it.
     pub fn queued(&self) -> usize {
         let q = locked(&self.shared.queue);
         q.heap.len() + q.drafts.len()
