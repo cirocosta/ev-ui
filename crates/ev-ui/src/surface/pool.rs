@@ -36,7 +36,7 @@ use ev_draw::atlas::Atlas;
 use ev_draw::chunk::ChunkBuilder;
 use ev_draw::text::Shaper;
 
-use super::state::HeldBox;
+use super::state::{HeldBox, Retired};
 
 pub(super) enum PoolWake {
     Callback(Arc<dyn Fn() + Send + Sync>),
@@ -160,6 +160,8 @@ struct Queue {
     shutdown: bool,
     /// Chunks the UI thread is done with: workers free them.
     grave: Vec<HeldBox>,
+    // one closed surface can wait for an idle worker
+    retired: Option<Retired>,
 }
 
 impl Queue {
@@ -173,6 +175,7 @@ impl Queue {
             shutdown: false,
             // a sweep step retires about this many chunks: room for a few
             grave: Vec::with_capacity(4096),
+            retired: None,
         }
     }
 
@@ -394,6 +397,17 @@ impl Shared {
         }
     }
 
+    // if the slot is busy, the caller drops the chunks after unlocking
+    pub fn retire(&self, closed: Retired) {
+        let mut q = self.ui_locked();
+        if q.retired.is_some() {
+            return;
+        }
+        q.retired = Some(closed);
+        drop(q);
+        self.wake_workers.notify_one();
+    }
+
     fn run(&self, target: &dyn Target, token: u32, builder: &mut ChunkBuilder) {
         let mut worker = Worker {
             builder,
@@ -416,13 +430,20 @@ impl Shared {
                         // take the last batch even if shutdown won the race
                         // with a wake. free the chunks outside the lock.
                         let grave = std::mem::take(&mut q.grave);
+                        let retired = q.retired.take();
                         drop(q);
                         drop(grave);
+                        drop(retired);
                         return;
                     }
                     spent.append(&mut q.grave);
                     if let Some(job) = q.pop() {
                         break Some(job);
+                    }
+                    if let Some(retired) = q.retired.take() {
+                        drop(q);
+                        drop(retired);
+                        break None;
                     }
                     if !spent.is_empty() {
                         break None;
@@ -507,6 +528,10 @@ impl Drop for WorkerSlots {
 /// Surfaces keep the pool running after its handle is dropped. Dropping a
 /// surface cancels its queued jobs and discards late results without waking
 /// the UI. A wake already in progress can finish.
+///
+/// A threaded pool can hold one closed surface's retained index and
+/// pending chunks for an idle worker to free. If that slot is occupied,
+/// the caller releases them. Inline pools always release them on the caller.
 ///
 /// Dropping the last owner signals shutdown without joining workers or
 /// queuing the pool for cleanup. Each worker can finish one in-flight job,

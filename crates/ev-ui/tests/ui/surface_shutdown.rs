@@ -57,6 +57,11 @@ struct Gate {
 fn held_window() -> (Pool, Rig, Gate) {
     let (wake, wakes) = mpsc::channel();
     let pool = surface_support::Rig::new().thread_pool(1, Arc::new(move || wake.send(()).unwrap()));
+    let (window, gate) = hold_worker(&pool, wakes);
+    (pool, window, gate)
+}
+
+fn hold_worker(pool: &Pool, wakes: Receiver<()>) -> (Rig, Gate) {
     let (report, progress) = mpsc::channel();
     let (release, wait) = mpsc::channel();
     let mut surface = Surface::new(
@@ -64,7 +69,7 @@ fn held_window() -> (Pool, Rig, Gate) {
             progress: report,
             release: Mutex::new(wait),
         }),
-        &pool,
+        pool,
     );
     // one job runs and one must stay queued until it is cancelled
     let list = rows(2);
@@ -75,7 +80,6 @@ fn held_window() -> (Pool, Rig, Gate) {
     assert_eq!(progress.recv_timeout(TIMEOUT), Ok(Stage::Started));
     assert_eq!(pool.queued(), 1);
     (
-        pool,
         window,
         Gate {
             progress,
@@ -198,24 +202,56 @@ impl Prepare for Image {
     }
 }
 
-fn inline_image() -> (
-    Arc<Pool>,
-    Surface<surface_support::TestList, Image>,
-    Receiver<usize>,
-) {
-    let pool = Arc::new(surface_support::Rig::new().inline_pool());
+fn queued_image(pool: &Arc<Pool>) -> (Surface<surface_support::TestList, Image>, Receiver<usize>) {
     let (tx, rx) = mpsc::channel();
-    let mut surface = Surface::new(Arc::new(Image(Arc::downgrade(&pool), tx)), &pool);
+    let mut surface = Surface::new(Arc::new(Image(Arc::downgrade(pool), tx)), pool);
     let list = rows(1);
     surface.set_rows(list.clone(), &everything(&list));
     surface.layout(VIEW, Scale(2.0), Duration::ZERO);
+    (surface, rx)
+}
+
+fn prepared_image(
+    pool: &Arc<Pool>,
+) -> (Surface<surface_support::TestList, Image>, Receiver<usize>) {
+    let image = queued_image(pool);
     assert_eq!(pool.run_pending(1), 1);
-    (pool, surface, rx)
+    image
+}
+
+#[test]
+fn unabsorbed_results_share_one_retirement_slot_until_shutdown() {
+    let (wake, wakes) = mpsc::channel();
+    let pool = Arc::new(
+        surface_support::Rig::new().thread_pool(1, Arc::new(move || wake.send(()).unwrap())),
+    );
+    // finish three surfaces on the worker before blocking it on a fourth
+    let [(first, waiting), overflow @ ..] = [(); 3].map(|()| {
+        let image = queued_image(&pool);
+        assert_eq!(wakes.recv_timeout(TIMEOUT), Ok(()));
+        image
+    });
+    let (closing, gate) = hold_worker(&pool, wakes);
+    drop(closing);
+    drop(first);
+    let released = overflow.map(|(surface, released)| {
+        drop(surface);
+        released.try_recv()
+    });
+    assert_eq!(waiting.try_recv(), Err(TryRecvError::Empty));
+    drop(pool);
+    gate.finish();
+    assert_eq!(
+        waiting.recv_timeout(TIMEOUT),
+        Err(RecvTimeoutError::Disconnected)
+    );
+    assert_eq!(released, [Ok(0), Ok(0)]);
 }
 
 #[test]
 fn a_closed_inline_surface_releases_unabsorbed_results_immediately() {
-    let (pool, surface, released) = inline_image();
+    let pool = Arc::new(surface_support::Rig::new().inline_pool());
+    let (surface, released) = prepared_image(&pool);
     drop(surface);
     assert_eq!(released.try_recv(), Ok(0));
     assert_eq!(pool.run_pending(0), 0);
@@ -223,7 +259,8 @@ fn a_closed_inline_surface_releases_unabsorbed_results_immediately() {
 
 #[test]
 fn inline_cleanup_can_inspect_the_queue() {
-    let (pool, mut surface, released) = inline_image();
+    let pool = Arc::new(surface_support::Rig::new().inline_pool());
+    let (mut surface, released) = prepared_image(&pool);
     // make the unabsorbed result stale and put its chunk on the grave
     surface.set_rows(
         rows(0),
@@ -238,4 +275,52 @@ fn inline_cleanup_can_inspect_the_queue() {
     let cleanup = std::thread::spawn(move || pool.run_pending(0));
     assert_eq!(released.recv_timeout(TIMEOUT), Ok(0));
     assert_eq!(cleanup.join().unwrap(), 0);
+}
+
+// keep the only worker behind a gate while the caller installs an image
+// in another surface's index and then closes that surface.
+fn retire_image(pool: &Arc<Pool>, gate: &Gate) -> Receiver<usize> {
+    let (mut surface, released) = prepared_image(pool);
+    assert_eq!(gate.wakes.try_recv(), Ok(()));
+    surface.layout(VIEW, Scale(2.0), Duration::ZERO);
+    assert_eq!(surface.stats().chunks_retained, 1);
+    drop(surface);
+    released
+}
+
+#[test]
+fn one_retired_index_waits_for_a_busy_worker_and_cleanup_can_inspect_the_queue() {
+    let (pool, closing, gate) = held_window();
+    let pool = Arc::new(pool);
+    drop(closing);
+    let first = retire_image(&pool, &gate);
+    assert_eq!(first.try_recv(), Err(TryRecvError::Empty));
+    // no unbounded backlog when several surfaces close together
+    let second = retire_image(&pool, &gate);
+    assert_eq!(second.try_recv(), Ok(0));
+    // the waiting index also fills the slot for unabsorbed results
+    let (pending, released) = prepared_image(&pool);
+    assert_eq!(gate.wakes.try_recv(), Ok(()));
+    drop(pending);
+    assert_eq!(released.try_recv(), Ok(0));
+    gate.release();
+    assert_eq!(first.recv_timeout(TIMEOUT), Ok(0));
+    assert_eq!(gate.wakes.try_recv(), Err(TryRecvError::Empty));
+}
+
+#[test]
+fn a_retired_index_is_released_when_the_last_owner_closes() {
+    let (pool, closing, gate) = held_window();
+    let pool = Arc::new(pool);
+    drop(closing);
+    let released = retire_image(&pool, &gate);
+    drop(pool);
+    assert_eq!(released.try_recv(), Err(TryRecvError::Empty));
+    gate.finish();
+    // the layout holds only a weak reference to the pool, so on shutdown
+    // its destructor closes the channel without sending a queue length
+    assert_eq!(
+        released.recv_timeout(TIMEOUT),
+        Err(RecvTimeoutError::Disconnected)
+    );
 }
