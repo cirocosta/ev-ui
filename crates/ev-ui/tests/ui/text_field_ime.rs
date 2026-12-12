@@ -574,3 +574,17 @@ fn an_accepted_mark_cannot_update_another_state_under_the_same_id() {
     assert_eq!(composition_ends(&f), before + 1);
     assert_eq!(host_mark(&f), None);
 }
+
+#[test]
+fn a_mark_before_another_edited_paragraph_keeps_its_own_offsets() {
+    let mut f = field("大阪\n雨", 0, 0);
+    f.rig.send(commit_replacing("雪", (3, 4)));
+    f.rig.send(compose("きょうと", (4, 4), Some((0, 2))));
+    f.rig.settle();
+    assert_eq!(f.text(), "きょうと\n雪");
+    assert_eq!(host_mark(&f), Some((0, 4)));
+    f.type_text("京都");
+    assert_eq!(f.text(), "京都\n雪");
+    f.shortcut('z', META);
+    assert_eq!(f.text(), "大阪\n雪");
+}

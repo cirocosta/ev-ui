@@ -319,7 +319,7 @@ impl Layout {
         for line in text.split('\n') {
             let rel = comp.as_ref().and_then(|c| {
                 let (lo, hi) = (c.start.max(start), c.end.min(start + line.len()));
-                (lo < hi).then_some((lo - start, hi - start))
+                (lo < hi).then(|| (lo - start, hi - start))
             });
             self.splits.push((start, line.len(), key_of(line, rel)));
             start += line.len() + 1;
@@ -350,7 +350,7 @@ impl Layout {
             let body = &text[start..start + len];
             let rel = comp.as_ref().and_then(|c| {
                 let (lo, hi) = (c.start.max(start), c.end.min(start + len));
-                (lo < hi).then_some((lo - start, hi - start))
+                (lo < hi).then(|| (lo - start, hi - start))
             });
             let (glyphs, map, shown) = Self::shape_body(shaper, body, rel, style, mask);
             let mut lines = Lines::default();
