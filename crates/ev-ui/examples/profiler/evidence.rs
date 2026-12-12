@@ -5,8 +5,11 @@ use std::fmt::Write;
 use std::ops::Range;
 
 mod changes;
+mod frames;
 #[cfg(test)]
 mod tests;
+
+pub use frames::frames;
 
 #[derive(Clone, Copy)]
 pub struct Query<'a> {
