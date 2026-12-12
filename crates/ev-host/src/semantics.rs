@@ -44,8 +44,9 @@ pub enum SemanticAction {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SemanticNode {
     /// unique within the window and stable for the life of what it names.
-    /// removal, clearing the snapshot or changing role ends that lifetime.
-    /// retained actions cannot be redirected by reusing a removed key.
+    /// the host retires the old element when it publishes a removal, a
+    /// clear or a role change. use a fresh key for a different control if
+    /// the intervening snapshot might be skipped or superseded.
     pub key: u64,
     pub role: SemanticRole,
     /// The index of the parent in [`Semantics::nodes`]; `None` for an
