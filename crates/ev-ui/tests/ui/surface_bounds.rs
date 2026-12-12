@@ -227,7 +227,7 @@ fn a_full_view_or_skipped_estimates_wait_for_each_worker_batch() {
 mod logical_measurement {
     use super::*;
     use ev_draw::text::FixedShaper;
-    use ev_host::{Event, Script, WindowOptions};
+    use ev_host::{Event, Script, Window, WindowOptions};
     use ev_ui::{
         App, Driver, Id, LogicalFlow, LogicalLayoutCx, NullPresenter, PaintCx, Role, Style,
         SurfaceView, Theme, Ui,
@@ -275,6 +275,15 @@ mod logical_measurement {
     }
 
     fn page(middle: f32) -> (ev_ui::surface::Pool, Script<Driver<Page, NullPresenter>>) {
+        let rows = TestList(Arc::new((1..=257).map(|id| row(id, 1)).collect()));
+        let (rows, _) = grow(&rows, 256, 1);
+        page_with_rows(middle, rows)
+    }
+
+    fn page_with_rows(
+        middle: f32,
+        rows: TestList,
+    ) -> (ev_ui::surface::Pool, Script<Driver<Page, NullPresenter>>) {
         let rig = Rig::new();
         let pool = rig.inline_pool();
         let mut surface = Surface::new(
@@ -284,9 +293,8 @@ mod logical_measurement {
             }),
             &pool,
         );
-        let rows = TestList(Arc::new((1..=257).map(|id| row(id, 1)).collect()));
-        let (rows, _) = grow(&rows, 256, 1);
-        surface.set_rows(rows.clone(), &crate::surface_support::everything(&rows));
+        let changes = crate::surface_support::everything(&rows);
+        surface.set_rows(rows, &changes);
         let app = Page {
             flow: LogicalFlow::new(&[PREFIX, FEED]),
             view: SurfaceView::new(FEED, surface),
@@ -307,6 +315,86 @@ mod logical_measurement {
             Theme::dark(&FixedShaper),
         ));
         (pool, script)
+    }
+
+    #[test]
+    fn partial_exposure_can_reach_a_zero_beyond_the_last_overscan_row() {
+        for warm in [false, true] {
+            let rows = TestList(Arc::new(vec![row(1, 0), row(2, 0), row(3, 1)]));
+            let (rows, _) = grow(&rows, 2, 1);
+            let (pool, mut script) = page_with_rows(0.0, rows);
+            let id = script.windows()[0];
+            let scale = Scale(script.window(id).unwrap().scale());
+            let app = script.handler_mut().app_mut();
+            app.prefix = 64.0;
+            app.resolved_prefix = Some(12.0);
+            if warm {
+                let surface = app.view.surface_mut();
+                surface.scroll_to_top();
+                let view = Rect { h: 32.0, ..VIEW };
+                surface.layout(view, scale, BUDGET);
+                assert_eq!(pool.run_pending(usize::MAX), 2);
+                assert!(!surface.layout(view, scale, BUDGET).needs_frame);
+            }
+            assert!(script.frame(id));
+            if !warm {
+                assert_eq!(pool.run_pending(usize::MAX), 2);
+                assert!(script.wake_pending());
+            }
+            assert!(script.frame(id));
+            assert!(!script.frame(id), "the worker owns the next step");
+            assert_eq!(pool.run_pending(usize::MAX), 1);
+            assert!(script.wake_pending());
+            assert!(script.frame(id));
+            let view = &script.handler().app().view;
+            assert_eq!(
+                view.surface().hit(Point::new(4.0, 78.0)).unwrap().hit,
+                Some(3)
+            );
+            assert!(!view.layout().unwrap().needs_frame);
+            assert!(!script.frame(id));
+        }
+    }
+
+    #[test]
+    fn repeated_partial_exposure_admits_positive_rows_past_overscan() {
+        let rows = TestList(Arc::new((1..=84).map(|id| row(id, 1)).collect()));
+        let (pool, mut script) = page_with_rows(1.0, rows);
+        let id = script.windows()[0];
+        let app = script.handler_mut().app_mut();
+        app.prefix = 95.0;
+        app.resolved_prefix = Some(12.0);
+        assert!(script.frame(id));
+        assert!(pool.queued() < 84);
+        assert!(script.frame(id));
+        assert_eq!(pool.queued(), 84);
+        assert!(!script.frame(id));
+        assert_eq!(pool.run_pending(usize::MAX), 84);
+        assert!(script.wake_pending());
+        assert!(script.frame(id));
+        assert!(!script.frame(id));
+        let view = &script.handler().app().view;
+        assert_eq!(
+            view.surface().hit(Point::new(4.0, 95.5)).unwrap().hit,
+            Some(84)
+        );
+        let app = script.handler_mut().app_mut();
+        app.prefix = f64::from(VIEW.h);
+        app.resolved_prefix = None;
+        script.send(id, Event::Visibility(true));
+        assert!(script.frame(id));
+        assert!(
+            script
+                .handler()
+                .app()
+                .view
+                .surface()
+                .shown_rows()
+                .next()
+                .is_none()
+        );
+        assert_eq!(pool.queued(), 0);
+        assert!(!script.frame(id));
     }
 
     #[test]

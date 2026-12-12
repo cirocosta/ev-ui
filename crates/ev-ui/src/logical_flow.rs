@@ -390,6 +390,7 @@ impl LogicalLayoutCx<'_> {
         Some(crate::surface::SurfaceWorkArea {
             width: crate::layout::snap_rect(root_rect, self.env.scale).w,
             scale: ev_draw::geom::Scale(self.env.scale),
+            y: clip.y,
             height: clip.h,
             offset: if clip.is_empty() {
                 0.0

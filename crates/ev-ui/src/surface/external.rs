@@ -25,9 +25,8 @@ pub(super) struct External {
     work: u64,
     index: u64,
     placed: Option<Stamp>,
-    // final height and offset if the preceding work window was offscreen
-    // but a sibling exposed this span during resolution.
-    exposed: Option<(f32, f64)>,
+    // declaration and resolved exposure when sibling work moved the span.
+    exposed: Option<(SurfaceWorkArea, SurfaceWorkArea)>,
 }
 
 impl External {
@@ -60,7 +59,7 @@ impl External {
 pub struct SurfaceWork {
     stamp: Stamp,
     claimed: bool,
-    visible: bool,
+    declared: SurfaceWorkArea,
 }
 
 /// Work no longer matches this surface, atlas or final shaping geometry.
@@ -70,9 +69,11 @@ pub struct ExternalStale;
 /// A bounded prepare window chosen before final page resolution.
 /// No rectangle or paint/hit capability is exposed. Placement may expose
 /// different rows after prepares update the index's exact heights.
+#[derive(Clone, Copy, PartialEq)]
 pub struct SurfaceWorkArea {
     pub(crate) width: f32,
     pub(crate) scale: Scale,
+    pub(crate) y: f32,
     pub(crate) height: f32,
     pub(crate) offset: f64,
     pub(crate) visible: bool,
@@ -121,25 +122,25 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     pub fn work_external(&mut self, area: &SurfaceWorkArea, budget: Duration) -> SurfaceWork {
         // a sibling can repeat the same provisional estimate every frame.
         // consume the last exposure once so a retry actually admits work.
-        let exposed = self
+        let declared = *area;
+        let area = self
             .external
             .exposed
-            .filter(|_| !area.visible && area.width > 0.0);
-        let (height, offset) = exposed.unwrap_or((area.height, area.offset));
-        let visible = area.visible || exposed.is_some();
+            .filter(|(previous, _)| *previous == declared)
+            .map_or(declared, |(_, resolved)| resolved);
         self.external.invalidate_work();
-        self.viewport = Rect::new(0.0, 0.0, area.width, height);
+        self.viewport = Rect::new(0.0, area.y, area.width, area.height);
         self.scale = area.scale;
         self.epoch = self.atlas_epoch();
         self.absorb();
-        self.set_external_offset(offset);
+        self.set_external_offset(area.offset);
         let scroll = self.settle();
-        let claimed = if visible && height > 0.0 {
+        let claimed = if area.visible && area.height > 0.0 {
             self.prepare_visible(scroll, budget).1
         } else {
             self.view.clear();
             self.view.scroll = scroll;
-            if visible {
+            if area.visible {
                 // the span can grow before any row has a pixel to draw.
                 self.view.measure = 0..self.index.len();
             }
@@ -152,7 +153,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         SurfaceWork {
             stamp: self.external_stamp(),
             claimed,
-            visible: area.visible,
+            declared,
         }
     }
 
@@ -182,18 +183,21 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             self.collapse();
             false
         } else {
-            if !span.clip.is_empty() {
-                self.pick_view(scroll);
-            } else if !work.visible && self.view.measure.is_empty() && self.view.rows.is_empty() {
-                // a sibling shrank during work. no placeholder can signal
-                // that this newly exposed span still needs measurement.
-                self.replan = self.index.unmeasured(0, self.keys()).is_some();
+            self.pick_view(scroll);
+            if span.clip.is_empty() {
+                self.view.measure = 0..self.index.len();
             }
             let (_, _, immediate) = self.frame_demand(work.claimed);
-            if span.clip.is_empty() {
-                // keep the work wait, never expose provisional rectangles.
-                self.view.clear();
-            }
+            // placement can expose a skipped estimate beyond the work
+            // interval. it has no placeholder to report the missing job.
+            let measure = &self.view.measure;
+            let immediate = immediate
+                || (self.waiting.is_empty()
+                    && !measure.is_empty()
+                    && self
+                        .index
+                        .unmeasured(measure.start, self.keys())
+                        .is_some_and(|at| at.index() < measure.end));
             self.present_external();
             self.shown_view = span.clip;
             immediate
@@ -212,8 +216,16 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         self.dirty = true; // normal layout must not reuse external geometry
         self.last = layout.clone();
         self.external.placed = Some(work.stamp);
-        if !work.visible && layout.needs_frame {
-            self.external.exposed = Some((span.clip.h, span.content_offset));
+        let resolved = SurfaceWorkArea {
+            width: span.full_width,
+            scale,
+            y: span.clip.y,
+            height: span.clip.h,
+            visible: span.clip.w > 0.0,
+            offset: span.content_offset,
+        };
+        if resolved.visible && work.declared != resolved {
+            self.external.exposed = Some((work.declared, resolved));
         }
         self.pool.apply(&mut self.batch);
         Ok(layout)
