@@ -206,6 +206,65 @@ fn a_logical_span_waits_for_the_current_width_without_polling() {
 }
 
 #[test]
+fn replacing_a_surface_retires_its_wait_before_the_next_paint() {
+    let (started, jobs) = channel();
+    let heap = Arc::new(HeapBlocks::new());
+    let arena = Arena::new(heap.clone(), 1 << 14);
+    let atlas = Atlas::default();
+    let pool = Pool::new(
+        1,
+        Arc::new(FixedShaper),
+        atlas.clone(),
+        arena.clone(),
+        Arc::new(|| {}),
+    );
+    let prepare = Arc::new(Held {
+        started,
+        inline: false,
+    });
+    let make = || {
+        let mut surface = Surface::new(prepare.clone(), &pool);
+        surface.set_rows(
+            List(Arc::new(vec![R(1, 0)])),
+            &[Change {
+                old: 0..0,
+                new: 0..1,
+            }],
+        );
+        surface
+    };
+    let view = Rc::new(RefCell::new(SurfaceView::new(VIEW, make())));
+    let build = view.clone();
+    let mut rig = Rig::with_parts(320., 200., 1., (atlas, arena, heap), move |ui| {
+        build.borrow_mut().declare(ui);
+    });
+    let painted = view.clone();
+    rig.app().paint = Some(Box::new(move |cx| {
+        painted.borrow_mut().paint(cx);
+    }));
+    rig.send(Event::Visibility(true));
+    assert!(rig.frame());
+    let (_, release) = jobs.recv_timeout(TIMEOUT).unwrap();
+    assert!(view.borrow().layout().unwrap().awaiting_worker);
+    *view.borrow_mut().surface_mut() = make();
+    // queue a sentinel without painting. once it starts, the same worker
+    // has already finished publishing the old result.
+    view.borrow_mut().surface_mut().layout(
+        Rect::new(0., 0., 320., 200.),
+        ev_draw::geom::Scale(1.),
+        Duration::ZERO,
+    );
+    release.send(()).unwrap();
+    let (_, next) = jobs.recv_timeout(TIMEOUT).unwrap();
+    next.send(()).unwrap();
+    assert!(
+        !rig.script.wake_pending(),
+        "dropped surface woke its driver"
+    );
+    assert!(!rig.wants_frame());
+}
+
+#[test]
 fn a_running_inline_eligible_job_cannot_be_claimed_by_another_frame() {
     let (started, jobs) = channel();
     let rig = crate::surface_support::Rig::new();

@@ -59,6 +59,7 @@ pub(super) struct Done {
 pub(super) struct Results {
     queue: Mutex<ResultQueue>,
     ready: AtomicBool,
+    closed: AtomicBool,
 }
 
 #[derive(Default)]
@@ -75,6 +76,9 @@ impl Results {
     pub fn push(&self, done: Done, wake: &(dyn Fn() + Send + Sync)) {
         let (first, frame) = {
             let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.closed.load(Ordering::Relaxed) {
+                return;
+            }
             let frame = if q.wake.is_some() && q.watched.contains(&done.key) {
                 q.wake.take()
             } else {
@@ -84,10 +88,12 @@ impl Results {
             self.ready.store(true, Ordering::Release);
             (q.done.len() == 1, frame)
         };
-        if let Some(frame) = frame {
+        if let Some(frame) = frame
+            && !self.closed.load(Ordering::Acquire)
+        {
             frame.wake();
         }
-        if first {
+        if first && !self.closed.load(Ordering::Acquire) {
             wake();
         }
     }
@@ -105,6 +111,22 @@ impl Results {
         } else {
             q.wake = Some(frame.clone());
         }
+    }
+
+    /// stop delivery before cancellation. hand completions already in
+    /// the queue to a worker with the surface's last batch of chunks.
+    pub fn close(&self, spent: &mut Vec<HeldBox>) {
+        self.closed.store(true, Ordering::Release);
+        let pending = {
+            let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *q)
+        };
+        spent.extend(
+            pending
+                .done
+                .into_iter()
+                .filter_map(|done| done.prepared.map(|(_, held)| held)),
+        );
     }
 
     /// Moves the results into `into` (which must be empty), without a lock
@@ -172,6 +194,9 @@ impl<R: Row, P: Prepare<Row = R>> Exchange<R, P> {
 
 impl<R: Row, P: Prepare<Row = R>> Target for Exchange<R, P> {
     fn run(&self, token: u32, w: &mut Worker<'_>) {
+        if self.results.closed.load(Ordering::Acquire) {
+            return;
+        }
         let parked = {
             let mut parked = self.parked.lock().unwrap_or_else(PoisonError::into_inner);
             parked[token as usize].take()

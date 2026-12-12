@@ -350,6 +350,11 @@ impl WindowConfig {
     /// the application on an unhandled close. Call [`Driver::cancel_frame_timer`]
     /// before parking the driver or closing the window.
     /// Each factory runs once, after font registration and scale discovery.
+    ///
+    /// # Errors
+    /// Returns a startup error before opening the window or invoking either
+    /// factory if Metal or the [`Pool`] cannot start. Workers still finishing
+    /// jobs for closed windows count toward the process limit.
     pub fn open<A: App>(
         self,
         host: &mut dyn Host,
@@ -372,13 +377,16 @@ impl WindowConfig {
         let cache = Arc::new(ShapeCache::new(DEFAULT_CACHE_BYTES));
         let waker = host.waker();
         let wake = waker.clone();
-        let pool = Arc::new(Pool::new(
-            prepare_threads.get(),
-            Arc::clone(&shaper),
-            atlas.clone(),
-            arena.clone(),
-            Arc::new(move || wake.wake()),
-        ));
+        let pool = Arc::new(
+            Pool::try_new(
+                prepare_threads.get(),
+                Arc::clone(&shaper),
+                atlas.clone(),
+                arena.clone(),
+                Arc::new(move || wake.wake()),
+            )
+            .map_err(|e| format!("unable to start surface preparation workers ({e})"))?,
+        );
         let mut renderer = MetalRenderer::new(device.clone(), arena.clone(), blocks, atlas.clone())
             .map_err(|e| e.to_string())?;
         // images: the renderer draws and makes textures for the process's
