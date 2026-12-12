@@ -199,6 +199,21 @@ fn drain(pool: &ev_ui::surface::Pool, surface: &mut List, viewport: Rect) {
 }
 
 #[test]
+fn a_bulk_removal_hands_off_its_chunks_before_the_next_layout() {
+    let (pool, mut surface, list) = fixture(5000, TINY, true);
+    drain(&pool, &mut surface, VIEW);
+    assert!(surface.stats().chunks_retained > 4096);
+    let (empty, changes) = crate::surface_support::remove(&list.0, 0..list.len());
+    surface.set_rows(Counted(empty, list.1), &changes);
+    assert_eq!(surface.spent_waiting(), 0);
+    // even after the pool releases the removed chunks, the last frame
+    // still owns its presentation until layout replaces it.
+    pool.run_pending(0);
+    assert_eq!(surface.hit(Point::new(4.0, 1.0)).unwrap().id, 1);
+    assert_eq!(surface.layout(VIEW, Scale(1.0), BUDGET).visible_rows, 0);
+}
+
+#[test]
 fn an_all_zero_estimate_can_grow_after_measurement_revision_or_resize() {
     let (pool, mut surface, list) = fixture(5000, 0.0, false);
     drain(&pool, &mut surface, VIEW);

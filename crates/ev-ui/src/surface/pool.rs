@@ -65,10 +65,9 @@ pub(super) struct Submission {
     pub replaces: Option<u32>,
 }
 
-/// The most operations (cancels and submissions) one acquisition of the
-/// queue lock covers. A batch longer than this takes the lock again, so
-/// that the workers, which pop under the same lock, get in between and
-/// a hold stays short. each cancel or submission repairs one heap path.
+/// each hold covers at most this many cancels, submissions and chunk
+/// transfers, counting a whole buffer swap as one. workers can pop
+/// between holds. each cancel or submission repairs one heap path.
 pub(super) const BATCH_OPS: usize = 256;
 
 /// What a surface asks of the pool in one layout: the jobs to cancel, the
@@ -307,7 +306,6 @@ impl Shared {
             #[cfg(feature = "perf")]
             let held = std::time::Instant::now();
             let q = &mut *guard;
-            q.grave.append(&mut batch.spent);
             let mut budget = BATCH_OPS;
             while budget > 0
                 && let Some(handle) = cancels.next()
@@ -327,7 +325,19 @@ impl Shared {
                     .push(if skipped { NO_HANDLE } else { q.push(job) });
                 budget -= 1;
             }
-            let done = cancels.peek().is_none() && jobs.peek().is_none();
+            // a bulk removal hands off the whole buffer when possible.
+            // with a backlog, move only a bounded tail per hold. as with
+            // the job vectors, growth costs are amortized. publishing a
+            // bulk edit remains proportional to the edit, outside layout.
+            if budget > 0 && !batch.spent.is_empty() {
+                if q.grave.is_empty() && batch.spent.len() > BATCH_OPS {
+                    std::mem::swap(&mut q.grave, &mut batch.spent);
+                } else {
+                    let start = batch.spent.len().saturating_sub(budget);
+                    q.grave.extend(batch.spent.drain(start..));
+                }
+            }
+            let done = cancels.peek().is_none() && jobs.peek().is_none() && batch.spent.is_empty();
             #[cfg(feature = "perf")]
             self.ui_lock.note_hold(held.elapsed());
             drop(guard);
@@ -346,6 +356,22 @@ impl Shared {
     /// ran): its result will arrive.
     pub fn cancel(&self, handle: Handle) -> bool {
         self.ui_locked().cancel(handle)
+    }
+
+    // a chunk can own application data whose destructor calls back into
+    // the pool. keep the buffer for the next batch when it is still free.
+    fn free_spent(&self) {
+        let mut q = locked(&self.queue);
+        if q.grave.is_empty() {
+            return;
+        }
+        let mut spent = std::mem::take(&mut q.grave);
+        drop(q);
+        spent.clear();
+        let mut q = locked(&self.queue);
+        if q.grave.is_empty() && q.grave.capacity() < spent.capacity() {
+            q.grave = spent;
+        }
     }
 
     fn run(&self, target: &dyn Target, token: u32, builder: &mut ChunkBuilder) {
@@ -369,7 +395,9 @@ impl Shared {
                     if q.shutdown {
                         return;
                     }
-                    spent.append(&mut q.grave);
+                    if !q.grave.is_empty() {
+                        std::mem::swap(&mut spent, &mut q.grave);
+                    }
                     if let Some(job) = q.pop() {
                         break Some(job);
                     }
@@ -461,7 +489,7 @@ impl Pool {
     /// order, and returns how many ran.
     pub fn run_pending(&self, max: usize) -> usize {
         let mut ran = 0;
-        locked(&self.shared.queue).grave.clear();
+        self.shared.free_spent();
         while ran < max {
             let Some((target, token)) = locked(&self.shared.queue).pop() else {
                 break;
@@ -552,6 +580,31 @@ mod tests {
         pool.shared().apply(&mut batch);
         assert!(batch.jobs.is_empty());
         batch.handles
+    }
+
+    #[test]
+    fn retire_bulk_by_buffer_then_bound_backlogged_transfers() {
+        let (s, a, r) = parts();
+        let chunk = ChunkBuilder::new().finish(ev_draw::geom::Size::new(1., 1.), &r);
+        let held = super::super::state::Held::wrap(chunk, 0, 0, 0);
+        let pool = Pool::inline(s, a, r);
+        let mut batch = Batch {
+            spent: vec![Arc::clone(&held); BATCH_OPS * 32],
+            ..Batch::default()
+        };
+        let ptr = batch.spent.as_ptr();
+        pool.shared().apply(&mut batch);
+        assert!(batch.spent.is_empty());
+        assert_eq!(locked(&pool.shared().queue).grave.as_ptr(), ptr);
+
+        batch.spent.resize(BATCH_OPS + 1, Arc::clone(&held));
+        pool.shared().apply(&mut batch);
+        assert!(batch.spent.is_empty());
+        #[cfg(feature = "perf")]
+        assert_eq!(pool.ui_lock_counts().0, 3);
+        assert_eq!(Arc::strong_count(&held), BATCH_OPS * 33 + 2);
+        pool.run_pending(0);
+        assert_eq!(Arc::strong_count(&held), 1);
     }
 
     #[test]

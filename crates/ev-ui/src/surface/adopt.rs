@@ -113,6 +113,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         self.bounds.clear();
         self.sweep.restart();
         self.fix_anchor(before, changes, scroll_before);
+        self.retire_bulk();
         self.touch();
     }
 

@@ -17,7 +17,7 @@ use ev_draw::geom::{Rect, Scale};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::index::{Cursor, HeightIndex, NewRow, Removed};
-use super::pool::{Batch, Handle, Lifeline, Pool, Shared};
+use super::pool::{BATCH_OPS, Batch, Handle, Lifeline, Pool, Shared};
 use super::schedule::{Done, Exchange};
 use super::{Anchor, Change, Prepare, RowList, SurfaceLayout, SurfaceStats};
 use super::{Row, schedule::Sweep};
@@ -497,7 +497,16 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         // table, which holds what the reader saw
         self.resume_sweep(sweep_row, changes);
         self.fix_anchor(before, changes, scroll_before);
+        self.retire_bulk();
         self.touch();
+    }
+
+    /// charge a bulk removal to the edit that caused it. small edits
+    /// can still share the next layout's queue acquisition.
+    pub(super) fn retire_bulk(&mut self) {
+        if self.batch.spent.len() > BATCH_OPS {
+            self.pool.apply(&mut self.batch);
+        }
     }
 
     /// Keeps the retention sweep at the row it had reached, moved by the
