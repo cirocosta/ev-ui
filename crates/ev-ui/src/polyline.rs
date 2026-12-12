@@ -29,7 +29,7 @@ impl Polyline {
     /// Lays the line through `points` (see [`ev_draw::stroke::polyline`])
     /// in a box of `size`, `width` thick, at device `scale`, unless the
     /// cached quads have the same revision, box, width and scale.
-    /// Returns whether the geometry changed.
+    /// Returns whether the quads were rebuilt.
     pub fn update(
         &mut self,
         (rev, points): (u64, &[[f32; 2]]),
