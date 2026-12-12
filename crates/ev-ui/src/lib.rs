@@ -86,7 +86,7 @@ pub use logical_flow::{FlowAnchor, LogicalFlow, LogicalLayoutCx, SpanViewport};
 #[cfg(target_os = "macos")]
 pub use mac::{MetalPresenter, WindowConfig, run, run_with_fonts};
 pub use paint::PaintCx;
-pub use present::{Capture, NullPresenter, Presenter};
+pub use present::{Capture, NullPresenter, Presentation, Presenter};
 pub use style::{Align, Anchor, Direction, Edges, Role, Shadow, Side, Sizing, Style, Truncate};
 pub use text_field::{
     ClipboardRequest, Submit, TextFieldHook, TextFieldResponse, TextFieldState, TextFieldStyle,

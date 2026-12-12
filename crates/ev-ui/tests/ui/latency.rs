@@ -1,5 +1,5 @@
-//! Input-to-present accounting through the driver, with a presenter that
-//! reports a presented time for every frame it was given.
+//! Input-to-present accounting through the driver, with control over
+//! submission attempts and the arrival of presentation reports.
 
 use crate::common;
 
@@ -7,21 +7,23 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::TestApp;
-use common::events::{at, pointer_move};
+use common::events::{at, pointer_move, right_down};
 use ev_draw::arena::{Arena, HeapBlocks};
 use ev_draw::atlas::Atlas;
-use ev_draw::color::Palette;
+use ev_draw::color::{Paint, Palette, Rgba};
 use ev_draw::frame::Frame;
 use ev_draw::render::{NullRenderer, RenderStats, Renderer};
 use ev_draw::text::FixedShaper;
-use ev_host::{FrameTime, Script, Time, Window, WindowOptions};
-use ev_ui::{Driver, Id, Presenter, Role, Sizing, Style, Theme, Ui};
+use ev_host::{Command, Event, FrameKind, FrameTime, Script, Time, Window, WindowOptions};
+use ev_ui::{Driver, Id, Presentation, Presenter, Role, Sizing, Style, Theme, Ui};
 
 /// Frame `n` is presented at `n` seconds, so a latency is easy to read.
 struct Tracking {
     inner: NullRenderer,
     serial: u64,
-    skip_next: bool,
+    next: Presentation,
+    last: Presentation,
+    reports_through: u64,
 }
 
 impl Presenter for Tracking {
@@ -29,10 +31,15 @@ impl Presenter for Tracking {
         &mut self,
         frame: &Frame,
         palette: &Palette,
-        _window: &mut dyn Window,
-        _time: &FrameTime,
+        window: &mut dyn Window,
+        time: &FrameTime,
     ) -> RenderStats {
-        if std::mem::take(&mut self.skip_next) {
+        self.last = if time.kind == FrameKind::Resize || window.is_visible() {
+            std::mem::replace(&mut self.next, Presentation::Submitted)
+        } else {
+            Presentation::Covered
+        };
+        if self.last != Presentation::Submitted {
             return RenderStats {
                 skipped: true,
                 ..RenderStats::default()
@@ -42,12 +49,17 @@ impl Presenter for Tracking {
         self.inner.render(frame, palette)
     }
 
+    fn disposition(&self, _stats: &RenderStats) -> Presentation {
+        self.last
+    }
+
     fn serial(&self) -> u64 {
         self.serial
     }
 
     fn presented_at(&self, serial: u64) -> Option<Time> {
-        (serial > 0 && serial <= self.serial).then(|| Time::from_nanos(serial * 1_000_000_000))
+        (serial > 0 && serial <= self.serial && serial <= self.reports_through)
+            .then(|| Time::from_nanos(serial * 1_000_000_000))
     }
 }
 
@@ -58,7 +70,9 @@ fn script() -> Script<Driver<TestApp, Tracking>> {
     let presenter = Tracking {
         inner: NullRenderer::new(arena.clone(), heap, atlas.clone()),
         serial: 0,
-        skip_next: false,
+        next: Presentation::Submitted,
+        last: Presentation::Submitted,
+        reports_through: u64::MAX,
     };
     let shaper = Arc::new(FixedShaper);
     let theme = Theme::dark(&*shaper);
@@ -129,11 +143,216 @@ fn a_skipped_frame_cannot_reuse_the_previous_presentation_time() {
     let window = script.windows()[0];
     while script.frame(window) {}
     let serial = script.handler().presenter().serial();
-    script.handler_mut().presenter_mut().skip_next = true;
+    script.handler_mut().presenter_mut().next = Presentation::Unavailable;
+    script.handler_mut().presenter_mut().reports_through = serial;
 
     script.send(window, at(pointer_move(50.0, 20.0), 1_500_000_000));
     assert!(script.frame(window));
     assert!(script.handler().stats().render.skipped);
     assert_eq!(script.handler().presenter().serial(), serial);
     assert_eq!(script.handler().latency().samples, 0);
+    assert!(script.frame(window));
+    assert_eq!(script.handler().presenter().serial(), serial + 1);
+    assert_eq!(script.handler().latency().samples, 0);
+    assert!(!script.frame(window));
+
+    // a later draw can collect the delayed report without crediting its own serial
+    script.handler_mut().presenter_mut().reports_through = serial + 1;
+    script.send(window, Event::Visibility(true));
+    assert!(script.frame(window));
+    assert_eq!(script.handler().latency().samples, 1);
+    assert_eq!(script.handler().latency().max, Duration::from_millis(500));
+}
+
+#[test]
+fn retry_a_visible_skipped_scene() {
+    let mut script = script();
+    let window = script.windows()[0];
+    while script.frame(window) {}
+    let serial = script.handler().presenter().serial();
+
+    script.handler_mut().app_mut().build = Box::new(|ui| {
+        let style = Style::row().size(Sizing::Fixed(100.0), Sizing::Fixed(40.0));
+        ui.clickable(Id::new("b"), Role::Button, "changed", &style, |_, _| {});
+    });
+    script.handler_mut().presenter_mut().next = Presentation::Unavailable;
+    script.send(window, Event::Visibility(true));
+    assert!(script.frame(window));
+    assert!(script.handler().stats().render.skipped);
+    assert_eq!(script.handler().presenter().serial(), serial);
+    assert!(script.frame(window), "the new scene is stranded");
+    assert_eq!(script.handler().presenter().serial(), serial + 1);
+    assert_eq!(script.handler().stats().cause.kind, "retry");
+    assert!(!script.frame(window));
+}
+
+#[test]
+fn a_newer_scene_replaces_a_miss_and_carries_the_oldest_input_once() {
+    let mut script = script();
+    let window = script.windows()[0];
+    while script.frame(window) {}
+    script.handler_mut().presenter_mut().next = Presentation::Unavailable;
+    script.send(window, at(right_down(50.0, 20.0), 1_500_000_000));
+    assert!(script.frame(window));
+    assert_eq!(script.handler().app().events.len(), 1);
+    assert_eq!(script.handler().latency().samples, 0);
+
+    let fill = Rgba::new(10, 20, 30, 255);
+    script.handler_mut().app_mut().build = Box::new(move |ui| {
+        let style = Style::row()
+            .size(Sizing::Fixed(100.0), Sizing::Fixed(40.0))
+            .fill(fill);
+        ui.clickable(Id::new("b"), Role::Button, "new", &style, |_, _| {});
+    });
+    script.send(window, at(pointer_move(500.0, 500.0), 1_750_000_000));
+    assert!(script.frame(window));
+    let driver = script.handler();
+    assert!(
+        driver
+            .presenter()
+            .inner
+            .resolved()
+            .any(|(instance, _)| instance.fill_paint() == Paint::Literal(fill))
+    );
+    assert_eq!(
+        driver.app().events.len(),
+        1,
+        "the click was delivered twice"
+    );
+    assert_eq!(driver.latency().samples, 1);
+    assert_eq!(driver.latency().max, Duration::from_millis(500));
+    assert_eq!(
+        driver.stats().oldest_input,
+        Some(Time::from_nanos(1_500_000_000))
+    );
+    script.send(window, Event::Visibility(true));
+    assert!(script.frame(window));
+    assert_eq!(script.handler().latency().samples, 1);
+    assert_eq!(script.handler().stats().oldest_input, None);
+    assert!(!script.frame(window));
+}
+
+#[test]
+fn presentation_history_leaves_holes_for_missed_attempts() {
+    let mut script = script();
+    let window = script.windows()[0];
+    while script.frame(window) {}
+    let first = Some(Time::from_nanos(1_000_000_000));
+    script.handler_mut().presenter_mut().next = Presentation::Unavailable;
+    script.send(window, Event::Visibility(true));
+    assert!(script.frame(window));
+    assert_eq!(script.handler().stats().presented[0], first);
+
+    // a separate offscreen capture advances the serial between screen attempts
+    script.handler_mut().presenter_mut().serial += 1;
+    script.send(window, Event::Visibility(true));
+    assert!(script.frame(window));
+    assert_eq!(&script.handler().stats().presented[..2], &[None, first]);
+}
+
+#[test]
+fn repeated_misses_park_until_new_demand() {
+    let mut script = script();
+    let window = script.windows()[0];
+    while script.frame(window) {}
+    let serial = script.handler().presenter().serial();
+    script.send(window, Event::Visibility(true));
+    for _ in 0..2 {
+        script.handler_mut().presenter_mut().next = Presentation::Unavailable;
+        assert!(script.frame(window));
+        assert_eq!(script.handler().presenter().serial(), serial);
+    }
+    assert!(!script.frame(window));
+    assert!(script.next_timer_delay().is_none());
+    // an unrelated update still gets its own draw, without restarting a loop
+    script.command(Command::Menu(1));
+    script.handler_mut().presenter_mut().next = Presentation::Unavailable;
+    assert!(script.frame(window));
+    assert!(!script.frame(window));
+
+    script.send(window, Event::Visibility(true));
+    script.handler_mut().presenter_mut().next = Presentation::Unavailable;
+    assert!(script.frame(window));
+    assert!(script.frame(window));
+    assert_eq!(script.handler().presenter().serial(), serial + 1);
+    assert!(!script.frame(window));
+}
+
+#[test]
+fn covered_updates_park_until_reveal_without_losing_pending_input() {
+    let mut script = script();
+    let window = script.windows()[0];
+    while script.frame(window) {}
+    let serial = script.handler().presenter().serial();
+    script.handler_mut().presenter_mut().next = Presentation::Unavailable;
+    script.send(window, at(pointer_move(50.0, 20.0), 1_500_000_000));
+    assert!(script.frame(window));
+    script.send(window, Event::Visibility(false));
+    // the already requested retry now sees a covered window
+    assert!(script.frame(window));
+    assert!(!script.frame(window));
+    script.command(Command::Menu(1));
+    assert!(script.frame(window));
+    assert!(script.handler().stats().render.skipped);
+    assert_eq!(script.handler().presenter().serial(), serial);
+    assert_eq!(script.handler().latency().samples, 0);
+    assert!(!script.frame(window));
+
+    script.send(window, Event::Visibility(true));
+    assert!(script.frame(window));
+    assert_eq!(script.handler().presenter().serial(), serial + 1);
+    assert_eq!(script.handler().latency().samples, 1);
+    assert_eq!(script.handler().latency().max, Duration::from_millis(500));
+    assert!(!script.frame(window));
+}
+
+#[test]
+fn a_covered_resize_submits_pending_input_once_and_stays_idle() {
+    let mut script = script();
+    let window = script.windows()[0];
+    while script.frame(window) {}
+    let serial = script.handler().presenter().serial();
+    script.handler_mut().presenter_mut().reports_through = serial;
+    script.send(window, at(pointer_move(50.0, 20.0), 1_500_000_000));
+    script.send(window, Event::Visibility(false));
+    assert!(script.frame(window));
+    assert_eq!(script.handler().presenter().last, Presentation::Covered);
+    assert!(!script.frame(window));
+
+    // only the resize transaction draws while the window is covered
+    assert!(script.resize(window, (500.0, 400.0), 2.0));
+    assert_eq!(script.handler().presenter().serial(), serial + 1);
+    assert_eq!(script.handler().latency().samples, 0);
+    assert!(!script.frame(window));
+    script.command(Command::Menu(1));
+    assert!(script.frame(window));
+    assert_eq!(script.handler().presenter().last, Presentation::Covered);
+    assert_eq!(script.handler().presenter().serial(), serial + 1);
+    assert!(!script.frame(window));
+    assert!(script.next_timer_delay().is_none());
+
+    // the delayed resize report owns the input even after a fresh reveal
+    script.handler_mut().presenter_mut().reports_through = u64::MAX;
+    script.send(window, Event::Visibility(true));
+    assert!(script.frame(window));
+    assert_eq!(script.handler().presenter().serial(), serial + 2);
+    assert_eq!(script.handler().stats().oldest_input, None);
+    assert_eq!(script.handler().latency().samples, 1);
+    assert_eq!(script.handler().latency().max, Duration::from_millis(500));
+    assert!(!script.frame(window));
+}
+
+#[test]
+fn terminal_failure_abandons_the_receipt() {
+    let mut script = script();
+    let window = script.windows()[0];
+    while script.frame(window) {}
+    script.handler_mut().presenter_mut().next = Presentation::Failed;
+    script.send(window, at(pointer_move(50.0, 20.0), 1_500_000_000));
+    assert!(script.frame(window));
+    assert!(!script.frame(window));
+    script.send(window, Event::Visibility(true));
+    assert!(script.frame(window));
+    assert_eq!(script.handler().latency().samples, 0);
+    assert_eq!(script.handler().stats().oldest_input, None);
 }
