@@ -271,7 +271,8 @@ mod tests {
             Budget::new(background),
             batches,
         );
-        assert!(batches.iter().map(UploadBatch::pixels).sum::<usize>() <= PIXEL_BUDGET);
+        let admitted = batches.iter().map(|b| b.pixels().min(PIXEL_BUDGET));
+        assert!(admitted.sum::<usize>() <= PIXEL_BUDGET);
         checkout.pending
     }
 
@@ -327,6 +328,35 @@ mod tests {
         assert!(!checkout(&mut demand, &atlas, &[small], 0, &mut out));
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].pixels(), 1024);
+    }
+
+    #[test]
+    fn a_partial_batch_can_yield_and_resume_without_repeating_rows() {
+        let atlas = Atlas::new(512);
+        let mut demand = Demand::default();
+        let mut out = Vec::new();
+        let large = atlas.image(512, 512, &vec![1; 512 * 512 * 4]);
+        let small = atlas.image(16, 16, &[2; 1024]);
+        for step in 0..4 {
+            assert_eq!(
+                checkout(&mut demand, &atlas, &[large], 0, &mut out),
+                step < 3
+            );
+            let mut batch = out.pop().unwrap();
+            let complete = batch
+                .transfer(|rect, _| {
+                    assert_eq!((rect.y, rect.h), (128 * step, 128));
+                    Ok::<_, ()>(())
+                })
+                .unwrap();
+            assert_eq!(complete, step == 3);
+            if !complete {
+                demand.defer(batch);
+            }
+            assert!(!checkout(&mut demand, &atlas, &[small], 0, &mut out));
+            assert_eq!(out.len(), usize::from(step == 0));
+            atlas.recycle(&mut out);
+        }
     }
 
     #[test]
