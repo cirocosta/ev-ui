@@ -2,6 +2,7 @@
 //! available memory, so the same bound applies on either side of the decoder.
 
 pub mod instruments;
+pub mod stacks;
 
 use flate2::read::MultiGzDecoder;
 use std::io::{BufRead, Read};
