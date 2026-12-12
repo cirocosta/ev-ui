@@ -307,11 +307,7 @@ impl Painter {
                 );
             }
         });
-        b.finish_at_scale(
-            Size::new(t.size[root][0], t.size[root][1]),
-            env.arena,
-            Scale(env.scale),
-        )
+        b.finish(Size::new(t.size[root][0], t.size[root][1]), env.arena)
     }
 
     /// Drops chunks of units that no frame used since the last sweep.

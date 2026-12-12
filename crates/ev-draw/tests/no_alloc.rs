@@ -107,47 +107,6 @@ fn a_scrolling_frame_allocates_nothing() {
 }
 
 #[test]
-fn late_card_clips_reuse_span_storage_and_invalidate_only_changed_lists() {
-    let heap = Arc::new(HeapBlocks::new());
-    let arena = Arena::new(heap.clone(), 64);
-    let mut renderer = NullRenderer::new(arena.clone(), heap, Atlas::default());
-    let mut frame = Frame::new();
-    let size = Size::new(330.0, 130.0);
-    let mut builder = ChunkBuilder::new();
-    builder.back(Instance::quad(Rect::new(4.0, 3.0, 320.0, 110.0), Paint::indexed(1)).radius(6.0));
-    let chunk = builder.finish_at_scale(size, &arena, Scale(2.0));
-    let mut render = |offset: f32, clipped: bool| {
-        frame.begin(size, Scale(2.0), Rgba::TRANSPARENT);
-        for _ in 0..16 {
-            let slot = frame.slot(Slot::new(Point::default(), Rect::default(), 1.0));
-            frame.draw(&chunk, slot);
-        }
-        for i in 0..16 {
-            let slot = frame.slot_mut(SlotId(i));
-            slot.offset[1] = offset;
-            if clipped && i % 2 == 0 {
-                slot.clip = [0.0, 8.104, 330.0, 129.0];
-            }
-        }
-        renderer.render(&frame, &Palette::default())
-    };
-    assert_eq!(render(0.0, false).instances, 48);
-    assert!(render(1.0, false).index_list_reused);
-    let changed = render(2.0, true);
-    assert_eq!(changed.instances, 32);
-    assert!(!changed.index_list_reused);
-    assert!(render(3.0, true).index_list_reused);
-    let (count, ()) = allocations(|| {
-        for tick in 4..50 {
-            let stats = render(tick as f32, tick % 2 == 1);
-            assert!(!stats.index_list_reused);
-            assert_eq!(stats.instances, if tick % 2 == 1 { 32 } else { 48 });
-        }
-    });
-    assert_eq!(count, 0);
-}
-
-#[test]
 fn repeated_demand_for_a_resident_image_allocates_nothing() {
     let store = ImageStore::new();
     let key = ImageKey(1);

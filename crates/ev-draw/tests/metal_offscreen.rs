@@ -5,10 +5,10 @@
 
 mod support;
 
+use ev_draw::arena::Arena;
 use ev_draw::chunk::{Chunk, ChunkBuilder};
 use ev_draw::color::{Paint, Palette, PaletteIndex, Rgba};
-use ev_draw::frame::Slot;
-use ev_draw::geom::{Point, Rect, Scale, Size};
+use ev_draw::geom::{Rect, Size};
 use ev_draw::instance::Instance;
 use ev_draw::metal::{Present, Target};
 use support::{BLUE, RED, WHITE, env};
@@ -91,81 +91,98 @@ fn two_renders_then_a_read_return_the_second() {
     }
 }
 
-#[test]
-fn card_caps_match_one_rounded_fill_at_every_edge_and_join() {
-    let Some(mut env) = env(128, 64) else { return };
-    let size = Size::new(340.0, 140.0);
-    let mut palette = Palette::default();
-    palette.set(PaletteIndex(1), Rgba::hex(0x45a5_deef));
+// a border of the same paint forces the full distance calculation while
+// keeping the outer geometry, vertex interpolation and fill unchanged.
+fn cards(rects: &[Rect], paint: Paint, size: Size, arena: &Arena) -> (Chunk, Chunk) {
     let mut builder = ChunkBuilder::new();
-    for rect in [
-        Rect::new(4.0, 4.0, 320.0, 110.0),
-        Rect::new(4.25, 3.5, 320.25, 110.5),
-    ] {
-        for paint in [Paint::indexed(1), RED.into()] {
+    let mut prepare = |reference| {
+        for &rect in rects {
             let card = Instance::quad(rect, paint).radius(6.0);
-            builder.back(card);
-            let original = builder.finish(size, &env.arena);
-            for prepared in [1.0, 1.5, 2.0] {
-                builder.back(card);
-                let split = builder.finish_at_scale(size, &env.arena, Scale(prepared));
-                assert_eq!(split.back().len, 3, "{rect:?} at {prepared}");
-                for (scale, clip, opacity, count) in [
-                    (prepared, Rect::default(), 1.0, 3),
-                    (prepared, Rect::new(5.25, 7.25, 318.5, 102.5), 0.85, 3),
-                    (prepared, Rect::new(0.0, 8.104, 330.0, 129.0), 0.85, 1),
-                    (1.3, Rect::default(), 0.85, 1),
-                ] {
-                    let mut capture = |chunk: &Chunk| {
-                        env.begin(size.w, size.h, scale, Rgba::hex(0x1010_11ff));
-                        let slot = env
-                            .frame
-                            .slot(Slot::new(Point::new(0.25, 1.7), clip, opacity));
-                        env.frame.draw(chunk, slot);
-                        env.render(&palette)
-                    };
-                    let (expected, _) = capture(&original);
-                    let (actual, stats) = capture(&split);
-                    assert_eq!(stats.instances, count);
-                    actual.assert_same(&expected, &format!("{rect:?} at {scale} with {clip:?}"));
-                }
+            builder.back(if reference {
+                card.border(1.0, paint)
+            } else {
+                card
+            });
+        }
+        builder.finish(size, arena)
+    };
+    (prepare(true), prepare(false))
+}
+
+#[test]
+fn wide_cards_keep_both_edges_with_palette_and_slot_changes() {
+    let Some(mut env) = env(128, 64) else { return };
+    let size = Size::new(1512.0, 982.0);
+    let mut palette = Palette::default();
+    let rects = [
+        Rect::new(156.25, 16.5, 1200.25, 110.5),
+        Rect::new(156.0, 136.0, 1200.25, 110.0),
+        Rect::new(156.25, 256.0, 1199.75, 110.0),
+        Rect::new(156.0, 376.25, 1200.0, 109.75),
+        Rect::new(156.0, 496.0, 1200.0, 110.25),
+        Rect::new(156.0, 616.0, 1200.0, 110.0),
+    ];
+    let (reference, cards) = cards(&rects, Paint::indexed(2), size, &env.arena);
+    for (s, w, h) in [(1.0, 1512, 982), (1.5, 2268, 1473), (2.0, 3024, 1964)] {
+        let mut target = env.target(w, h);
+        for (offset, clip, color, opacity) in [
+            ([0.0, 0.0], [0.0; 4], 0x3a70_afff, 1.0),
+            ([0.25, 1.7], [0.0; 4], 0x3a70_af7b, 1.0),
+            ([-11.25, -9.375], [0.0; 4], 0x3a70_afff, 0.5),
+            ([1.0, 0.0], [152.0, 28.0, 1198.0, 904.0], 0x3a70_af7b, 1.0),
+            ([0.0, 0.0], [154.1, 617.1, 1206.0, 108.1], 0x3a70_afff, 1.0),
+        ] {
+            palette.set(PaletteIndex(2), Rgba::hex(color));
+            let mut capture = |chunk: &Chunk| {
+                env.begin(size.w, size.h, s, Rgba::TRANSPARENT);
+                let slot = env.slot(0.0, 0.0);
+                env.frame.draw(chunk, slot);
+                let slot = env.frame.slot_mut(slot);
+                slot.offset = offset;
+                slot.clip = clip;
+                slot.opacity = opacity;
+                let stats = env.render_into(&mut target, &palette);
+                assert_eq!(stats.instances, 6);
+                target.read().unwrap()
+            };
+            let expected = capture(&reference);
+            let actual = capture(&cards);
+            if expected != actual {
+                let i = expected
+                    .iter()
+                    .zip(&actual)
+                    .position(|(a, b)| a != b)
+                    .unwrap();
+                let (x, y) = (i / 4 % w, i / 4 / w);
+                panic!(
+                    "{s}x offset {offset:?} clip {clip:?} at ({x}, {y}) expected {} got {}",
+                    expected[i], actual[i]
+                );
             }
         }
     }
 }
 
 #[test]
-fn late_card_clips_and_offsets_match_one_rounded_fill() {
+fn late_card_clips_and_offsets_keep_the_full_rounded_fill() {
     let Some(mut env) = env(128, 64) else { return };
     let size = Size::new(330.0, 130.0);
-    let card = Instance::quad(
-        Rect::new(4.25, 3.0, 320.25, 110.5),
-        Rgba::hex(0x45a5_defd).into(),
-    )
-    .radius(6.0);
-    let mut builder = ChunkBuilder::new();
-    builder.back(card);
-    let original = builder.finish(size, &env.arena);
-    for (s, width) in [(1.0, 350.0), (2.0, 330.0)] {
-        builder.back(card);
-        let split = builder.finish_at_scale(size, &env.arena, Scale(s));
-        let mut capture = |chunk: &Chunk, clip: [f32; 4]| {
-            env.begin(size.w, size.h, s, Rgba::hex(0x0000_11ff));
-            let slot = env
-                .frame
-                .slot(Slot::new(Point::default(), Rect::default(), 0.85));
-            env.frame.draw(chunk, slot);
-            env.frame.slot_mut(slot).offset = [0.25, 1.7];
-            if clip[2] > 0.0 {
-                env.frame.slot_mut(slot).clip = clip;
-            }
-            env.render(&Palette::default())
-        };
-        for (clip, count) in [([0.0; 4], 3), ([0.0, 8.104, width, 129.0], 1)] {
-            let (expected, _) = capture(&original, clip);
-            let (actual, stats) = capture(&split, clip);
-            actual.assert_same(&expected, &format!("scale {s} with late clip {clip:?}"));
-            assert_eq!(stats.instances, count);
+    let rect = Rect::new(4.25, 3.0, 320.25, 110.5);
+    let (reference, card) = cards(&[rect], Rgba::hex(0x45a5_defd).into(), size, &env.arena);
+    for (s, width) in [(1.0, 350.0), (1.5, 330.0), (2.0, 330.0)] {
+        for clip in [[0.0; 4], [0.0, 8.104, width, 129.0]] {
+            let mut capture = |chunk: &Chunk| {
+                env.begin(size.w, size.h, s, Rgba::hex(0x0000_11ff));
+                let slot = env.slot(0.0, 0.0);
+                env.frame.draw(chunk, slot);
+                let slot = env.frame.slot_mut(slot);
+                slot.offset = [0.25, 1.7];
+                slot.opacity = 0.85;
+                slot.clip = clip;
+                env.render(&Palette::default()).0
+            };
+            let expected = capture(&reference);
+            capture(&card).assert_same(&expected, &format!("scale {s} with late clip {clip:?}"));
         }
     }
 }
@@ -174,22 +191,16 @@ fn late_card_clips_and_offsets_match_one_rounded_fill() {
 fn scrolled_cards_keep_the_full_extent_at_large_local_coordinates() {
     let Some(mut env) = env(128, 64) else { return };
     let size = Size::new(330.0, 130.0);
-    let mut builder = ChunkBuilder::new();
     for (y, h) in [(1_048_576.0, 110.0625), (16_777_216.0, 111.0)] {
-        let card = Instance::quad(Rect::new(4.0, y, 320.0, h), RED.into()).radius(6.0);
-        builder.back(card);
-        let original = builder.finish(size, &env.arena);
-        builder.back(card);
-        let prepared = builder.finish_at_scale(size, &env.arena, Scale(1.0));
+        let rect = Rect::new(4.0, y, 320.0, h);
+        let (reference, card) = cards(&[rect], RED.into(), size, &env.arena);
         let mut capture = |chunk: &Chunk| {
             env.begin(size.w, size.h, 1.0, WHITE);
             let slot = env.slot(0.0, -y);
             env.frame.draw(chunk, slot);
-            env.render(&Palette::default())
+            env.render(&Palette::default()).0
         };
-        let (expected, _) = capture(&original);
-        let (actual, stats) = capture(&prepared);
-        actual.assert_same(&expected, &format!("scrolled from {y} with height {h}"));
-        assert_eq!(stats.instances, 1);
+        let expected = capture(&reference);
+        capture(&card).assert_same(&expected, &format!("scrolled from {y} with height {h}"));
     }
 }

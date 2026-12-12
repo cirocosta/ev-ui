@@ -399,12 +399,12 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         stats.chunks_retained = stats.chunks_retained.saturating_sub(1);
         stats.bytes_retained = stats
             .bytes_retained
-            .saturating_sub(held.chunk.instance_bytes());
+            .saturating_sub(u64::from(held.chunk.instance_count()) * 32);
     }
 
     pub(super) fn retain(stats: &mut SurfaceStats, held: &Held) {
         stats.chunks_retained += 1;
-        stats.bytes_retained += held.chunk.instance_bytes();
+        stats.bytes_retained += u64::from(held.chunk.instance_count()) * 32;
     }
 
     /// Installs a new snapshot. `changes` lists what differs from the

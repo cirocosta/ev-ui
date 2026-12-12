@@ -62,13 +62,14 @@ constant uint MODE_ROUND = 1;  // signed distance: rounded corners and/or border
 constant uint MODE_MASK = 2;   // glyph coverage from an R8 page, tinted by fill
 constant uint MODE_COLOR = 3;  // premultiplied RGBA8 page, paint ignored
 constant uint MODE_SEGMENT = MODE_ROUND | (2u << 2);
+constant uint MODE_CARD = MODE_ROUND | (4u << 2);
 constant uint MODE_IMAGE_GLYPH = 1u << 31;
 
 struct VertexOut {
   float4 position [[position]];
   float2 local;           // device pixels from the rectangle's center
   float4 fill [[flat]];   // premultiplied, opacity applied
-  float4 border [[flat]]; // border paint, or the segment's device-space clip
+  float4 border [[flat]]; // border paint, segment clip, or card interior half-size
   float4 geometry [[flat]];  // half width, half height, radius, border width
   uint4 texels [[flat]];     // glyph x, y, w, h in its page
   uint mode [[flat]];        // mode, page layer, and image-glyph bit
@@ -214,8 +215,16 @@ vertex VertexOut quad_vertex(uint vertex_id [[vertex_id]],
     out.geometry.w = blur;
     out.mode = MODE_ROUND | (1u << 2);
   } else if (radius > 0.0 || border_width > 0.0) {
-    out.border = paint(in.border, (in.shape & BORDER_INDEXED) != 0, palette) * slot.opacity;
     out.mode = MODE_ROUND | (in.shape & (SQUARE_TOP | SQUARE_BOTTOM));
+    // on M6 the interior shortcut paid off from 80x80 device pixels.
+    // keep a single quad so clipping and edge interpolation never change.
+    if (out.mode == MODE_ROUND && border_width == 0.0 &&
+        all(size > 4.0 * radius) && size.x * size.y >= 6400.0) {
+      out.mode = MODE_CARD;
+      out.border.xy = half_size - max(radius, 1.0);
+    } else {
+      out.border = paint(in.border, (in.shape & BORDER_INDEXED) != 0, palette) * slot.opacity;
+    }
   } else {
     out.mode = MODE_PLAIN;
   }
@@ -236,6 +245,11 @@ fragment float4 quad_fragment(VertexOut in [[stage_in]],
     // the exact area of a pixel under an axis-aligned edge
     float2 reach = saturate(in.geometry.xy - abs(in.local) + 0.5);
     return in.fill * (reach.x * reach.y);
+  }
+  // beyond both corner arcs and a full pixel inside the straight edges,
+  // the signed distance is at most -1. shade the edges as usual below.
+  if (in.mode == MODE_CARD && all(abs(in.local) < in.border.xy)) {
+    return in.fill;
   }
   if (mode == MODE_ROUND) {
     float2 half_size = in.geometry.xy;

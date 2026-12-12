@@ -309,9 +309,7 @@ impl Prepare for FeedPrepare {
             Kind::Code => self.code(row, cx),
         };
         let height = height.ceil();
-        let chunk = cx
-            .builder
-            .finish_at_scale(Size::new(cx.width, height), cx.arena, cx.scale);
+        let chunk = cx.builder.finish(Size::new(cx.width, height), cx.arena);
         Prepared { height, chunk }
     }
 }

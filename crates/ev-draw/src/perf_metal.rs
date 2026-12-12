@@ -371,8 +371,8 @@ fn frame_instances(scene: &Scene) -> f64 {
     (scene.in_view * 80 + 2) as f64
 }
 
-/// Eight rounded cards over a full window. The control keeps one quad per card.
-pub fn cards<const CAPS: bool>(run: &mut Run) {
+/// Eight rounded cards over a full window, one quad per card.
+pub fn cards(run: &mut Run) {
     let Some(world) = WORLD.with(Clone::clone) else {
         println!("draw.metal: skipped, no Metal device");
         run.record(Sample::default());
@@ -389,11 +389,7 @@ pub fn cards<const CAPS: bool>(run: &mut Run) {
         let rect = Rect::new(156.0, 16.0 + f32::from(row) * 120.0, 1200.0, 110.0);
         builder.back(Instance::quad(rect, Paint::indexed(2)).radius(6.0));
     }
-    let chunk = if CAPS {
-        builder.finish_at_scale(size, &world.arena, scale)
-    } else {
-        builder.finish(size, &world.arena)
-    };
+    let chunk = builder.finish(size, &world.arena);
     let palette = palette();
     let mut frame = Frame::new();
     frame.begin(size, scale, Rgba::TRANSPARENT);
@@ -406,7 +402,7 @@ pub fn cards<const CAPS: bool>(run: &mut Run) {
     let mut stats = RenderStats::default();
     for time in &mut gpu {
         stats = submit(&world, &frame, &palette, Some(run));
-        assert_eq!(stats.instances, if CAPS { 25 } else { 9 });
+        assert_eq!(stats.instances, 9);
         *time = world
             .renderer
             .borrow()
@@ -419,7 +415,6 @@ pub fn cards<const CAPS: bool>(run: &mut Run) {
     run.note("gpu_p50_us", spread(&mut gpu).0);
     run.note("draw_calls", f64::from(stats.draw_calls));
     run.note("instances", f64::from(stats.instances));
-    run.note("retained_bytes", chunk.instance_bytes() as f64);
 }
 
 /// 200 chunks in view, unchanged spans, slot offsets that change.

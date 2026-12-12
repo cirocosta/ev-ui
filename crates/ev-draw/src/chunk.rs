@@ -25,7 +25,7 @@ use crate::arena::{Arena, Lease, Range};
 use crate::atlas::{Atlas, GlyphKey};
 use crate::geom::{Point, Rect, Scale, Size};
 use crate::image::{ImageDraw, ImageKey, ImageRegistration};
-use crate::instance::{FILL_INDEXED, Instance};
+use crate::instance::Instance;
 use crate::text::{Lines, Shaped, Shaper};
 
 /// A region that answers pointer input with an id.
@@ -104,10 +104,6 @@ pub struct Chunk {
     // each lease releases its range when the chunk drops
     back: Lease,
     fore: Lease,
-    // when a background was split, the same lease starts with the
-    // original list for draws at a different device scale.
-    original_len: u32,
-    split_scale: Scale,
     size: Size,
     hits: Box<[Hit]>,
     texts: Box<[PlacedText]>,
@@ -124,20 +120,8 @@ pub struct Chunk {
 }
 
 impl Chunk {
-    /// Background instances prepared for the chunk's original scale.
     pub fn back(&self) -> Range {
-        let mut range = self.back.range();
-        range.start += self.original_len;
-        range.len -= self.original_len;
-        range
-    }
-
-    pub(crate) fn original_back(&self) -> Option<(Scale, Range)> {
-        (self.original_len != 0).then(|| {
-            let mut range = self.back.range();
-            range.len = self.original_len;
-            (self.split_scale, range)
-        })
+        self.back.range()
     }
 
     pub fn fore(&self) -> Range {
@@ -216,73 +200,10 @@ impl Chunk {
         self.epoch.is_some_and(|epoch| epoch != atlas.epoch())
     }
 
-    /// Instances in both sublayers at the preparation scale.
+    /// Instances in both sublayers.
     pub fn instance_count(&self) -> u32 {
-        self.back().len + self.fore.range().len
+        self.back.range().len + self.fore.range().len
     }
-
-    /// Retained instance storage, including any original backgrounds.
-    pub fn instance_bytes(&self) -> u64 {
-        (u64::from(self.back.range().len) + u64::from(self.fore.range().len))
-            * size_of::<Instance>() as u64
-    }
-}
-
-// off-grid outer edges and clips can round differently when the GPU
-// interpolates over shorter quads. keep the original in that case.
-pub(crate) fn on_grid(rect: [f32; 4], scale: Scale) -> bool {
-    rect.into_iter()
-        .all(|v| (v * scale.0 * 16.0).fract() == 0.0)
-}
-
-#[allow(clippy::float_cmp)] // the joins must be exact in device pixels
-fn card_parts(card: Instance, scale: Scale) -> Option<[Instance; 3]> {
-    if card.glyph != 0 || card.flags() & !FILL_INDEXED != 0 || card.border_width() != 0.0 {
-        return None;
-    }
-    let radius = card.corner_radius();
-    let [_, y, width, height] = card.rect;
-    if radius == 0.0 || height <= 4.0 * radius || !on_grid(card.rect, scale) {
-        return None;
-    }
-    // the shader clamps radius to half the height. move each join
-    // inward to a whole pixel so even translucent pieces never overlap.
-    let s = scale.0;
-    let low = y * s;
-    let extent = height * s;
-    // the shader adds the scroll offset before the height. outside
-    // this range f32 can lose sixteenths when we add the height first.
-    if low.abs() + extent >= 1_048_576.0 {
-        return None;
-    }
-    let high = low + extent;
-    let cap = 2.0 * radius * s;
-    let first = (low + cap).ceil();
-    let last = (high - cap).floor();
-    let rows = last - first;
-    // on Apple M6 the extra vertices lose for very short strips, even
-    // wide ones. tiled cards first won consistently at 4096 middle pixels.
-    if rows < 24.0 || width * s * rows < 4096.0 {
-        return None;
-    }
-    let mut top = card.round_ends(radius, true, false);
-    let mut middle = card.radius(0.0);
-    let mut bottom = card.round_ends(radius, false, true);
-    top.rect[3] = (first - low) / s;
-    middle.rect[1] = first / s;
-    middle.rect[3] = rows / s;
-    bottom.rect[1] = last / s;
-    bottom.rect[3] = (high - last) / s;
-    // the vertex stage scales origins and extents separately. reject
-    // unrepresentable joins and any change to the original bottom.
-    (top.rect[3] >= 2.0 * radius
-        && bottom.rect[3] >= 2.0 * radius
-        && top.rect[3] * s == first - low
-        && middle.rect[1] * s == first
-        && middle.rect[3] * s == rows
-        && bottom.rect[1] * s == last
-        && bottom.rect[3] * s == high - last)
-        .then_some([top, middle, bottom])
 }
 
 /// Where one line of text sits in the chunk, in chunk-local logical pixels.
@@ -618,59 +539,6 @@ impl ChunkBuilder {
     /// Uploads the instances to `arena`, returns the chunk, and resets the
     /// builder for the next one, keeping its capacity.
     pub fn finish(&mut self, size: Size, arena: &Arena) -> Chunk {
-        self.upload(size, arena, None)
-    }
-
-    /// Like [`Self::finish`], with a known display scale. Large rounded
-    /// backgrounds can use two caps and a cheaper plain middle. A frame
-    /// at a different scale or with an off-grid clip draws the original
-    /// backgrounds instead. Both lists share one arena block. The builder
-    /// keeps only the original when the extra storage is too costly.
-    pub fn finish_at_scale(&mut self, size: Size, arena: &Arena, scale: Scale) -> Chunk {
-        self.upload(size, arena, Some(scale))
-    }
-
-    // append a second list only on the first split. both lists must fit
-    // one lease, and each draw still needs only one contiguous range.
-    fn split_cards(&mut self, scale: Scale, capacity: usize) -> u32 {
-        let len = self.back.len();
-        let mut available = capacity.saturating_sub(2 * len) / 2;
-        // bound the original list to 256 bytes per split. one card
-        // among hundreds of rules should not double the retained bytes.
-        let required = len.div_ceil(8);
-        if available < required || !(scale.0.is_finite() && scale.0 > 0.0) {
-            return 0;
-        }
-        if required > 1
-            && self
-                .back
-                .iter()
-                .filter_map(|&card| card_parts(card, scale))
-                .nth(required - 1)
-                .is_none()
-        {
-            return 0;
-        }
-        let mut start = 0;
-        for i in 0..len {
-            if let Some(parts) = card_parts(self.back[i], scale) {
-                self.back.extend_from_within(start..i);
-                self.back.extend_from_slice(&parts);
-                start = i + 1;
-                available -= 1;
-                if available == 0 {
-                    break;
-                }
-            }
-        }
-        if start == 0 {
-            return 0;
-        }
-        self.back.extend_from_within(start..len);
-        u32::try_from(len).expect("original backgrounds fit in a block")
-    }
-
-    fn upload(&mut self, size: Size, arena: &Arena, scale: Option<Scale>) -> Chunk {
         let glyphs = self.back.iter().chain(&self.fore).map(|item| item.glyph);
         #[cfg(not(all(target_os = "linux", feature = "linux-preview")))]
         let slot_limit = glyphs.max().unwrap_or(0);
@@ -681,8 +549,6 @@ impl ChunkBuilder {
                 .fold((u32::MAX, 0), |(lo, hi), id| (lo.min(id), hi.max(id)));
             (if hi == 0 { 0 } else { lo }, hi)
         };
-        let original_len =
-            scale.map_or(0, |s| self.split_cards(s, arena.block_capacity() as usize));
         let back = arena.upload(&self.back);
         let fore = arena.upload(&self.fore);
         self.back.clear();
@@ -698,8 +564,6 @@ impl ChunkBuilder {
         Chunk {
             back,
             fore,
-            original_len,
-            split_scale: scale.unwrap_or_default(),
             size,
             hits,
             texts,

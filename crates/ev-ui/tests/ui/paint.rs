@@ -68,7 +68,7 @@ fn a_filled_box_is_one_quad_at_its_window_position() {
 }
 
 #[test]
-fn a_large_rounded_button_has_one_hit_box_and_three_background_pieces() {
+fn a_large_rounded_button_keeps_one_hit_box_and_one_background() {
     let rig = Rig::new(400.0, 300.0, 1.5, |ui| {
         let style = Style::row()
             .size(Sizing::Fixed(320.0), Sizing::Fixed(110.0))
@@ -77,9 +77,9 @@ fn a_large_rounded_button_has_one_hit_box_and_three_background_pieces() {
         ui.clickable(BOX, Role::Button, "card", &style, |_, _| {});
     });
     let all = drawn(&rig);
-    assert_eq!(all.len(), 3);
-    assert_eq!(window_rect(&all[1].0, &all[1].1), [0.0, 12.0, 320.0, 86.0]);
-    assert_eq!(all[1].0.corner_radius(), 0.0);
+    assert_eq!(all.len(), 1);
+    assert_eq!(window_rect(&all[0].0, &all[0].1), [0.0, 0.0, 320.0, 110.0]);
+    assert_eq!(all[0].0.corner_radius(), 6.0);
     assert_eq!(rig.rect(BOX), Some(Rect::new(0.0, 0.0, 320.0, 110.0)));
     let geometry = rig.driver().geometry();
     for y in [5.0, 50.0, 105.0] {
