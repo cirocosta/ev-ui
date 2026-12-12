@@ -923,6 +923,56 @@ mod tests {
     }
 
     #[test]
+    fn a_displaced_mark_ends_before_a_late_cancel() {
+        use super::super::inbox::Inbox;
+        use crate::WindowId;
+
+        let window = WindowId(1);
+        for (replacement, displaced) in [
+            (NSRange::new(0, 1), true),
+            (NSRange::new(1, 1), false),
+            (not_found(), false),
+        ] {
+            let mut inbox = Inbox::new();
+            assert!(inbox.offer(Queued::Start, true).is_some());
+            let mark = Marked {
+                text: "k".into(),
+                range: (1, 2),
+                selection: (2, 2),
+                provisional: false,
+            };
+            let (update, mut current) = text_event(
+                "n".into(),
+                Some(NSRange::new(1, 0)),
+                replacement,
+                Some(&mark),
+                None,
+            )
+            .unwrap();
+            let opener = Queued::Mark(window, update, Time::default(), Some(mark));
+            assert!(inbox.offer(opener, false).is_none());
+            assert!(inbox.offer(Queued::Wake, false).is_none());
+            inbox.retire_text(window, &mut current, true);
+            let mut next = inbox.finished(true);
+            if displaced {
+                assert!(
+                    current.is_none(),
+                    "a late cancel must not find the old mark"
+                );
+                assert!(matches!(
+                    next,
+                    Some(Queued::EndMark { window: id, cancel: None }) if id == window
+                ));
+                next = inbox.finished(false);
+            } else {
+                assert_eq!(current.unwrap().text, "k");
+            }
+            assert!(matches!(next, Some(Queued::Wake)));
+            assert!(inbox.finished(false).is_none());
+        }
+    }
+
+    #[test]
     fn a_new_owner_does_not_inherit_an_undelivered_end() {
         use super::super::inbox::Inbox;
         use crate::WindowId;

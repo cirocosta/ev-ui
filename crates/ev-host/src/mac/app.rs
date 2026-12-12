@@ -145,34 +145,31 @@ impl Inbox<Queued> {
         use crate::TextEvent;
 
         let mut restored = false;
-        let mut same_mark = true;
         self.retain_mut(|item| match item {
             Queued::Event(id, Event::Text(TextEvent::CommitReplacing { .. }, _)) => *id != window,
             Queued::EndMark { window: id, .. } if *id == window => keep_mark,
             Queued::Mark(id, text, time, previous) if *id == window => {
-                // cancelling a new composition elsewhere must not delete
-                // the earlier mark that we kept as typed.
-                if let TextEvent::Compose {
-                    replacement: Some(range),
-                    ..
-                } = text
-                {
-                    same_mark &= previous.as_ref().is_some_and(|m| m.range == *range);
-                }
+                // naming another range ends the old mark at this callback.
+                // a later cancel belongs to the discarded new mark, even
+                // when it arrives after the inbox drains.
+                let continues = match text {
+                    TextEvent::Compose {
+                        replacement: Some(range),
+                        ..
+                    } => previous.as_ref().is_some_and(|m| m.range == *range),
+                    TextEvent::Compose { .. } => true,
+                    _ => false,
+                };
                 if !restored {
                     *marked = previous.take();
                     restored = true;
                 }
                 // only the first terminal can close a mark the handler
                 // saw. later marks in this queue were never delivered.
-                if matches!(text, TextEvent::Compose { .. })
-                    || !keep_mark
-                    || marked.take().is_none()
-                {
+                if continues || !keep_mark || marked.take().is_none() {
                     return false;
                 }
-                let cancel =
-                    (same_mark && matches!(text, TextEvent::CancelCompose)).then_some(*time);
+                let cancel = matches!(text, TextEvent::CancelCompose).then_some(*time);
                 *item = Queued::EndMark { window, cancel };
                 true
             }
