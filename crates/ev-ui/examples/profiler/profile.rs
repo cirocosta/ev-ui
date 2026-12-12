@@ -9,6 +9,7 @@ pub mod graph;
 mod report;
 #[cfg(test)]
 mod tests;
+pub mod timeline;
 
 pub use builder::Builder;
 
