@@ -326,3 +326,32 @@ pub fn select_drag(run: &mut Run) {
         run.sample(|| step(&mut script, window, to(n)));
     }
 }
+
+/// alternate the viewport between 560 and 480 points, one scripted frame
+/// per change. start at 480 so the first sample also changes the width.
+pub fn resize<const PARAGRAPHS: usize>(run: &mut Run) {
+    let text = if PARAGRAPHS == 1 {
+        draft(64 * 1024, 128 * 1024)
+    } else {
+        // 63 bytes per hard line plus the final empty paragraph
+        "alpha beta gamma delta epsilon alpha beta gamma delta epsilon \n".repeat(PARAGRAPHS)
+    };
+    let middle = text.len() / 2;
+    let (mut script, window) = bench(&text, middle);
+    let style = script.handler().app().style;
+    let inset =
+        style.padding.left + style.padding.right + style.border.map_or(0.0, |(w, _)| w * 2.0);
+    script.handler_mut().app_mut().state.select(middle, middle);
+    let resize = |width| Event::Resized {
+        size: (width + inset, HEIGHT),
+        scale: 2.0,
+    };
+    step(&mut script, window, resize(480.0));
+    let mut peak = 0;
+    for i in 0..SAMPLES {
+        let width = if i.is_multiple_of(2) { 560.0 } else { 480.0 };
+        run.sample(|| step(&mut script, window, resize(width)));
+        peak = peak.max(script.handler().stats().texts_wrapped);
+    }
+    run.note("wrapped_max", f64::from(peak));
+}
