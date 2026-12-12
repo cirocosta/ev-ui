@@ -105,6 +105,8 @@ pub(crate) struct Core {
     pub input: Input,
     pub input_suppressed: bool,
     pub focus_requests_suppressed: bool,
+    /// host visibility persists across frames, independent of subtree hints.
+    pub window_visible: bool,
     pub presentation_visible: bool,
     pub press_epoch: u64,
     pub theme: Theme,
@@ -184,6 +186,7 @@ impl Core {
             input: Input::default(),
             input_suppressed: false,
             focus_requests_suppressed: false,
+            window_visible: true,
             presentation_visible: true,
             press_epoch: 0,
             theme,

@@ -614,10 +614,22 @@ fn a_deferred_resize_keeps_clicks_on_the_painted_text_and_parks_when_hidden() {
     assert_eq!(f.selection(), (50, 50), "seven words on the old line");
 
     f.rig.send(Event::Visibility(false));
-    assert!(f.rig.settle() <= 1);
+    assert!(f.rig.frame(), "the resize already requested a frame");
+    assert_eq!(
+        f.rig.stats().texts_wrapped,
+        0,
+        "no publication while hidden"
+    );
     assert!(!f.rig.wants_frame());
     f.rig.send(Event::Visibility(true));
-    assert!(f.rig.settle() < 10);
+    let mut wraps = 0;
+    let mut frames = 0;
+    while f.rig.frame() {
+        frames += 1;
+        wraps += f.rig.stats().texts_wrapped;
+        assert!(frames < 10);
+    }
+    assert_eq!(wraps, 1, "finish the pending wrap on reveal");
     assert_eq!(f.state.borrow().multiline_caret().unwrap().y, LINE);
     f.click_at(Field::x_of(1), Field::y_of(1));
     assert_eq!(f.selection(), (29, 29), "four words on the new line");

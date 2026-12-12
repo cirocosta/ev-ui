@@ -966,7 +966,8 @@ impl Ui<'_> {
             state.flatten();
         }
         state.ensure_layout(&cx);
-        if state.layout.pending() && self.core.presentation_visible {
+        // a frame already requested before the window hid can still run.
+        if state.layout.pending() && self.core.presentation_visible && self.core.window_visible {
             state.work.wrapped += state.layout.refine(&mut state.scroll, page);
             if state.layout.pending() {
                 self.request_frame();
