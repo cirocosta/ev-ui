@@ -32,7 +32,7 @@ use ev_host::{
 };
 
 use crate::context::Context;
-use crate::present::{Capture, Presenter};
+use crate::present::{Capture, Presentation, Presenter};
 use crate::surface::Pool;
 use crate::{App, Driver, Theme};
 
@@ -53,7 +53,7 @@ pub struct MetalPresenter {
     offscreen: Option<OffscreenTarget>,
     /// The target `capture` reads back, kept while the size holds.
     scratch: Option<OffscreenTarget>,
-    covered: bool,
+    disposition: Presentation,
 }
 
 impl MetalPresenter {
@@ -66,7 +66,7 @@ impl MetalPresenter {
             layer: None,
             offscreen: None,
             scratch: None,
-            covered: false,
+            disposition: Presentation::Failed,
         }
     }
 
@@ -115,7 +115,7 @@ impl MetalPresenter {
         time: &FrameTime,
         #[cfg(feature = "perf")] timing: Option<&mut RenderTiming>,
     ) -> RenderStats {
-        self.covered = false;
+        self.disposition = Presentation::Failed;
         let present = if time.kind == FrameKind::Resize {
             Present::InTransaction
         } else {
@@ -126,7 +126,7 @@ impl MetalPresenter {
             (Target::Offscreen(target), Present::Now)
         } else {
             if time.kind != FrameKind::Resize && is_confirmed_occluded(window) {
-                self.covered = true;
+                self.disposition = Presentation::Covered;
                 return RenderStats {
                     skipped: true,
                     ..RenderStats::default()
@@ -143,6 +143,7 @@ impl MetalPresenter {
             }
             (Target::Layer(&layer), present)
         };
+        let previous = self.renderer.submitted_serial();
         #[cfg(feature = "perf")]
         let stats = if let Some(timing) = timing {
             let (stats, report) = self
@@ -155,8 +156,12 @@ impl MetalPresenter {
         };
         #[cfg(not(feature = "perf"))]
         let stats = self.renderer.render_to(frame, palette, target, present);
+        if stats.skipped {
+            self.disposition = Presentation::Unavailable;
+        } else if self.renderer.submitted_serial() != previous {
+            self.disposition = Presentation::Submitted;
+        }
         if let Some(error) = self.renderer.take_error() {
-            // nothing above the presenter can act on it, and a frame is lost
             eprintln!("ev-ui: Metal skipped a frame: {error}");
         }
         stats
@@ -164,8 +169,12 @@ impl MetalPresenter {
 }
 
 impl Presenter for MetalPresenter {
+    fn disposition(&self, _stats: &RenderStats) -> Presentation {
+        self.disposition
+    }
+
     fn finish_frame(&mut self, frame: &mut Frame) {
-        if self.covered {
+        if self.disposition != Presentation::Submitted {
             self.renderer.discard_frame(frame);
         }
     }
