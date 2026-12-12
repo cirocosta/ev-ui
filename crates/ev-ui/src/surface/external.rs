@@ -194,7 +194,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
                     && !measure.is_empty()
                     // zero budget only checks the new edges for expired
                     // attempts. retry work belongs to the next work pass.
-                    && (self.index.enter_measurements(&mut self.measurement_window, measure, 0)
+                    && (self.index.enter_measurements(&mut self.measurement_window, measure, 0, |_| false)
                         || self
                             .index
                             .unmeasured(measure.start, self.keys())

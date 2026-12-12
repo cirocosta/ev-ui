@@ -574,14 +574,15 @@ impl<T> HeightIndex<T> {
         !chunk.retry && chunk.core[at.at].measured == (width | FAILED, scale)
     }
 
-    /// preserve failures only in the overlap. expand that interval outwards
-    /// across newly eligible rows, skipping whole subtrees without failures.
-    /// a budgeted retry can continue at either edge on the next pass.
+    /// expand the overlap across newly eligible rows, skipping subtrees
+    /// without failures. only expire old attempts. a row can have just
+    /// failed inline or moved here from the bounded overscan walk.
     pub(super) fn enter_measurements(
         &mut self,
         active: &mut Range<usize>,
         span: &Range<usize>,
         mut budget: usize,
+        current: impl Fn(RowRef<'_, T>) -> bool,
     ) -> bool {
         if !self.tree.root().failed || span.is_empty() {
             *active = span.clone();
@@ -608,11 +609,13 @@ impl<T> HeightIndex<T> {
                 }
                 continue;
             }
-            if budget == 0 {
-                return true;
+            if !current(self.row(&at)) {
+                if budget == 0 {
+                    return true;
+                }
+                budget -= 1;
+                self.edit(&at, None, None);
             }
-            budget -= 1;
-            self.edit(&at, None, None);
             if before {
                 active.start = at.index;
             } else {

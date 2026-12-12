@@ -284,7 +284,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
         let index = at.index();
         let row = self.index.row(at);
         let (id, entry) = (row.id, row.data);
-        if self.wanted >= JOBS || entry.ready(self.width, self.scale, self.epoch) {
+        if entry.ready(self.width, self.scale, self.epoch) {
             return None;
         }
         let key = JobKey {
@@ -295,8 +295,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
         };
         if let Some(seen) = self.failed.get_mut(&key) {
             *seen = self.pass;
-            // entering the window can expire an old measurement after
-            // an inline attempt has already failed for this same key.
+            // a revision flip can restore a failed key without its stamp.
             self.index.mark_failed(at, (self.width, self.scale));
             return None;
         }
@@ -307,6 +306,9 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
             .failed_in(at, &self.previous_measurements, (self.width, self.scale))
         {
             self.failed.insert(key, self.pass);
+            return None;
+        }
+        if self.wanted >= JOBS {
             return None;
         }
         let mut moving = None;
@@ -500,6 +502,14 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
                 &mut self.measurement_window,
                 &eligible,
                 MEASURE_ROWS,
+                |row| {
+                    self.failed.contains_key(&JobKey {
+                        id: row.id,
+                        rev: row.data.rev,
+                        width,
+                        scale,
+                    })
+                },
             );
             let mut planner = Planner {
                 rows,
@@ -525,7 +535,9 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             let up_px = pixels(reach.above + if down { 0.0 } else { reach.bonus });
             let down_px = pixels(reach.below + if down { reach.bonus } else { 0.0 });
             for pick in &self.view.rows {
-                if planner.wanted >= JOBS {
+                // a full queue limits admission, not the lifetime of a
+                // current failure beyond the last admitted row.
+                if planner.wanted >= JOBS && planner.failed.is_empty() {
                     break;
                 }
                 planner.consider(&pick.cursor, base);

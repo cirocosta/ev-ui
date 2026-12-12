@@ -990,6 +990,94 @@ fn a_failed_last_attempt_leaves_room_on_the_next_pass() {
 }
 
 #[test]
+fn a_full_resize_batch_cannot_forget_a_failed_inline_row() {
+    struct Tail;
+    impl Prepare for Tail {
+        type Row = R;
+
+        fn estimate(&self, _: &R, _: f32) -> f32 {
+            1.0
+        }
+
+        fn allow_inline(&self, row: &R) -> bool {
+            row.id > 512
+        }
+
+        fn prepare(&self, row: &R, cx: &mut PrepareCx<'_>) -> Prepared {
+            assert!(row.id <= 512, "deliberate inline failure");
+            let chunk = cx.builder.finish(Size::new(cx.width, 1.0), cx.arena);
+            Prepared { height: 1.0, chunk }
+        }
+    }
+
+    for tail in [1_u16, 129] {
+        let (pool, _, list) = fixture(512 + usize::from(tail), 1.0, false);
+        let mut surface = Surface::new(Arc::new(Tail), &pool);
+        surface.set_rows(list.0.clone(), &crate::surface_support::everything(&list.0));
+        surface.set_clock(Arc::new(|| Duration::ZERO));
+        surface.set_reach(0.0, 0.0, 0.0);
+        surface.scroll_to_top();
+        let original = Rect { h: 512.0, ..VIEW };
+        drain(&pool, &mut surface, original);
+        let resized = Rect {
+            w: 801.0,
+            h: 512.0 + f32::from(tail),
+            ..VIEW
+        };
+        surface.layout(resized, Scale(1.0), BUDGET);
+        assert_eq!(pool.queued(), 512);
+        assert_eq!(surface.stats().failed_prepares, u64::from(tail));
+        surface.layout(resized, Scale(1.0), BUDGET);
+        assert_eq!(surface.stats().failed_prepares, u64::from(tail));
+        drain(&pool, &mut surface, resized);
+        let layout = surface.layout(resized, Scale(1.0), BUDGET);
+        assert!(!layout.needs_frame);
+        assert_eq!(layout.placeholders, u32::from(tail));
+        assert_eq!(surface.stats().failed_prepares, u64::from(tail));
+        drain(
+            &pool,
+            &mut surface,
+            Rect {
+                h: 512.0,
+                ..resized
+            },
+        );
+        drain(&pool, &mut surface, resized);
+        assert_eq!(surface.stats().failed_prepares, 2 * u64::from(tail));
+    }
+}
+
+#[test]
+fn a_failed_inline_row_can_leave_the_sample_before_scheduling() {
+    struct Shift;
+    impl Prepare for Shift {
+        type Row = R;
+        fn estimate(&self, _: &R, _: f32) -> f32 {
+            0.125
+        }
+        fn allow_inline(&self, row: &R) -> bool {
+            matches!(row.id, 5 | 509)
+        }
+        fn prepare(&self, row: &R, cx: &mut PrepareCx<'_>) -> Prepared {
+            assert_ne!(row.id, 509, "deliberate failed sample");
+            let height = if row.id == 5 { 0.25 } else { 0.125 };
+            let chunk = cx.builder.finish(Size::new(cx.width, height), cx.arena);
+            Prepared { height, chunk }
+        }
+    }
+    let (pool, _, list) = fixture(768, 0.125, false);
+    let mut surface = Surface::new(Arc::new(Shift), &pool);
+    surface.set_rows(list.0.clone(), &crate::surface_support::everything(&list.0));
+    surface.set_clock(Arc::new(|| Duration::ZERO));
+    surface.scroll_to_top();
+    surface.layout(VIEW, Scale(1.0), BUDGET);
+    assert_eq!(surface.stats().failed_prepares, 1);
+    assert!(!surface.shown_rows().any(|row| row.id == 509));
+    drain(&pool, &mut surface, VIEW);
+    assert_eq!(surface.stats().failed_prepares, 1);
+}
+
+#[test]
 fn a_full_batch_of_worker_only_blanks_parks_before_a_stale_chunk() {
     let (pool, _, list) = fixture(513, 1.0, false);
     let mut surface = Surface::new(Arc::new(Mixed { fail: false }), &pool);
@@ -1376,18 +1464,12 @@ impl Prepare for Labels {
 #[test]
 fn expanding_the_view_keeps_a_failed_row_beyond_the_first_measurement_batch() {
     use crate::surface_support::{everything, rows};
-    for inline in [false, true] {
+    for (inline, failed, reach) in [(false, 250, 0.0), (true, 250, 0.0), (false, 314, 1.0)] {
         let pool = Rig::new().inline_pool();
-        let mut surface = Surface::new(
-            Arc::new(Labels {
-                inline,
-                failed: 250,
-            }),
-            &pool,
-        );
+        let mut surface = Surface::new(Arc::new(Labels { inline, failed }), &pool);
         let list = rows(768);
         surface.set_rows(list.clone(), &everything(&list));
-        surface.set_reach(0.0, 0.0, 0.0);
+        surface.set_reach(0.0, reach, reach);
         let anchor = Anchor::Row {
             id: 249,
             offset: 0.0,
