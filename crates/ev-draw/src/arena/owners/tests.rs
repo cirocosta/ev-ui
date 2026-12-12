@@ -1,8 +1,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::{Arena, COLLECT_BATCH, Frame, Lease, Owner, REPLAY_HANDOFF};
-use crate::arena::{Completed, FrameReclaims, HeapBlocks, Range};
+use super::{Arena, COLLECT_BATCH, Frame, REPLAY_HANDOFF};
+use crate::arena::{Completed, FrameReclaims, HeapBlocks};
 use crate::chunk::{Chunk, ChunkBuilder};
 use crate::frame::Slot;
 use crate::geom::Size;
@@ -25,8 +25,12 @@ fn draw(chunks: &[Chunk]) -> Frame {
     frame
 }
 
+#[cfg(target_pointer_width = "64")]
 #[test]
 fn tickets_fit_the_existing_lease_and_release_entry_padding() {
+    use super::{Lease, Owner};
+    use crate::arena::Range;
+
     assert_eq!(size_of::<Lease>(), size_of::<(Arena, Range)>());
     assert_eq!(size_of::<(u64, Range, u32)>(), size_of::<(u64, Range)>());
     assert_eq!(size_of::<Owner>(), 16);
