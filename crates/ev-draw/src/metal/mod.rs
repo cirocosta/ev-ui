@@ -855,9 +855,7 @@ impl MetalRenderer {
         if let Some(depth) = depth {
             encoder.setRenderPipelineState(&depth.opaque);
             encoder.setDepthStencilState(Some(&depth.write));
-            for runs in &self.lists.layers {
-                self.draw_spans(&mut draws, list_buffer, &self.lists.runs[runs.back.clone()]);
-            }
+            self.draw_spans(&mut draws, list_buffer, self.lists.opaque_runs());
             encoder.setDepthStencilState(Some(&depth.read));
         }
         encoder.setRenderPipelineState(&blended.quad);
@@ -883,12 +881,12 @@ impl MetalRenderer {
         let mut next = 0;
         for (n, (layer, runs)) in frame.layers().zip(&self.lists.layers).enumerate() {
             let back = &self.lists.runs[runs.back.clone()];
-            self.draw_spans(draws, list, back);
+            self.draw_spans(draws, list, back.iter().copied());
             self.draw_images(draws, n, frame.scale().0, viewport);
             let mid = Transients::new(&mut next, layer.mid.len());
             draw_transients(draws, buffer, layout, &mid);
             let fore = &self.lists.runs[runs.fore.clone()];
-            self.draw_spans(draws, list, fore);
+            self.draw_spans(draws, list, fore.iter().copied());
             let over = Transients::new(&mut next, layer.over.len());
             draw_transients(draws, buffer, layout, &over);
         }
@@ -909,7 +907,12 @@ impl MetalRenderer {
         }
     }
 
-    fn draw_spans(&self, draws: &mut Draws<'_>, list: Option<&Buffer>, runs: &[Run]) {
+    fn draw_spans(
+        &self,
+        draws: &mut Draws<'_>,
+        list: Option<&Buffer>,
+        runs: impl Iterator<Item = Run>,
+    ) {
         let Some(list) = list else {
             return;
         };

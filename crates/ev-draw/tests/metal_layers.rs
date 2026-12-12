@@ -169,6 +169,30 @@ fn the_index_list_is_reused_for_slot_changes_only() {
 }
 
 #[test]
+fn contiguous_back_entries_share_one_opaque_draw_across_layers() {
+    let Some(mut env) = env(64, 64) else {
+        return;
+    };
+    let base = env.quads(&[(Rect::new(0.0, 0.0, 30.0, 8.0), RED)]);
+    let panel = env.quads(&[(Rect::new(10.0, 0.0, 10.0, 8.0), GREEN)]);
+    env.begin(30.0, 8.0, 1.0, WHITE);
+    let slot = env.slot(0.0, 0.0);
+    env.frame.draw(&base, slot);
+    env.frame.over(quad(5.0, 0.0, 20.0, 8.0, BLUE), slot);
+    env.frame.layer();
+    env.frame.draw(&panel, slot);
+    let (pixels, stats) = env.render(&Palette::default());
+    for (x, color) in [(2, RED), (7, BLUE), (12, GREEN), (22, BLUE), (27, RED)] {
+        assert_eq!(pixels.at(x, 4), color);
+    }
+    assert_eq!(stats.instances, 3);
+    assert_eq!(
+        stats.draw_calls, 4,
+        "one opaque run and three blended draws"
+    );
+}
+
+#[test]
 fn an_empty_layer_draws_nothing_and_changes_nothing() {
     let Some(mut env) = env(1 << 12, 64) else {
         return;

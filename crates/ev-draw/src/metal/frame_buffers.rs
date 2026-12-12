@@ -230,6 +230,27 @@ fn push_runs(
 }
 
 impl IndexLists {
+    /// Images and transients occupy no retained entries. Consecutive
+    /// backs on either side of them can share the opaque draw, even
+    /// across layers. A fore entry or a block switch breaks the run.
+    pub(super) fn opaque_runs(&self) -> impl Iterator<Item = Run> {
+        let mut runs = self
+            .layers
+            .iter()
+            .flat_map(|layer| &self.runs[layer.back.clone()])
+            .copied()
+            .peekable();
+        std::iter::from_fn(move || {
+            let mut run = runs.next()?;
+            while let Some(next) =
+                runs.next_if(|next| next.block == run.block && next.first == run.first + run.count)
+            {
+                run.count += next.count;
+            }
+            Some(run)
+        })
+    }
+
     /// Number of retained entries preceding a run boundary, across all
     /// layers. Empty segments leave the boundary where it was.
     pub(super) fn entries_before(&self, end: usize) -> u32 {
