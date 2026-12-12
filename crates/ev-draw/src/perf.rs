@@ -25,14 +25,39 @@ use crate::instance::Instance;
 use crate::render::{NullRenderer, Renderer};
 use crate::text::{FixedShaper, FontId, Lines, ShapeCache, Shaped, StyleRun, TextStyle, shape};
 
+mod interests;
+
 /// The cases of this crate, with p95 budgets in microseconds.
 pub const CASES: &[Case] = &[
     Case::new("draw.frame.steady", 50, frame_steady).zero_alloc(),
     Case::new("draw.frame.scroll", 100, frame_scroll).zero_alloc(),
     Case::new("draw.chunk.build", 200, chunk_build),
+    Case::new("draw.chunk.rebuild", 100, chunk_rebuild).zero_alloc(),
     Case::new("draw.text.shape", 500, text_shape),
     Case::new("draw.text.wrap", 100, text_wrap).zero_alloc(),
-    Case::new("draw.atlas.hit", 20, atlas_hit).zero_alloc(),
+    Case::new("draw.atlas.hit", 20, atlas_hit::<false>).zero_alloc(),
+    Case::new("draw.atlas.foreground.hit", 20, atlas_hit::<true>).zero_alloc(),
+    Case::new("draw.atlas.foreground.pending", 40, atlas_pending).zero_alloc(),
+    Case::new(
+        "draw.atlas.foreground.register",
+        0,
+        interests::windows::<false, false>,
+    )
+    .report_only(),
+    Case::new(
+        "draw.atlas.foreground.shared",
+        0,
+        interests::windows::<true, false>,
+    )
+    .report_only(),
+    Case::new(
+        "draw.atlas.foreground.unrelated",
+        0,
+        interests::windows::<false, true>,
+    )
+    .report_only(),
+    #[cfg(target_os = "macos")]
+    Case::new("draw.atlas.foreground.cold", 0, coretext::atlas_cold).report_only(),
     Case::new("draw.atlas.hit_mt", 400, atlas_hit_mt),
     Case::new("draw.text.cache_hit", 1, text_cache_hit).zero_alloc(),
     Case::new("draw.arena.churn", 5, arena_churn),
@@ -291,6 +316,40 @@ fn chunk_build(run: &mut Run) {
     run.note("glyphs", f64::from(shaped.glyphs().len() as u32));
 }
 
+// move retained labels and hit regions without shaping or wrapping again.
+fn chunk_rebuild(run: &mut Run) {
+    let text = "open";
+    let shaped = Arc::new(shape(&FixedShaper, text, &single_run(text)));
+    let mut lines = Lines::default();
+    shaped.wrap(None, &mut lines);
+    let lines = Arc::new(lines);
+    let arena = Arena::new(Arc::new(HeapBlocks::new()), 1 << 12);
+    let atlas = Atlas::default();
+    let mut builder = ChunkBuilder::new();
+    let mut build = |old, x| {
+        for row in 0..64u16 {
+            let y = f32::from(row) * 16.0;
+            builder.hit(Rect::new(x, y, 48.0, 16.0), u64::from(row));
+            builder.text(
+                Point::new(x, y),
+                &shaped,
+                &lines,
+                &FixedShaper,
+                &atlas,
+                Scale(2.0),
+            );
+        }
+        builder.finish_reusing(Size::new(64.0, 1024.0), &arena, old)
+    };
+    let mut chunk = build(None, 0.0);
+    for tick in 1..=1000u16 {
+        chunk = run.sample(|| build(Some(chunk), f32::from(tick % 16)));
+        let serial = arena.begin_frame();
+        arena.collect(Completed::new(serial));
+    }
+    run.note("labels", chunk.texts().len() as f64);
+}
+
 fn text_shape(run: &mut Run) {
     let text = sample_text(4096);
     let runs: Vec<StyleRun> = (0..8)
@@ -360,7 +419,7 @@ fn text_cache_hit(run: &mut Run) {
     run.note("hits", cache.stats().hits as f64);
 }
 
-fn atlas_hit(run: &mut Run) {
+fn atlas_hit<const FOREGROUND: bool>(run: &mut Run) {
     let atlas = Atlas::default();
     let keys: Vec<GlyphKey> = (0..1000u32)
         .map(|i| GlyphKey {
@@ -380,11 +439,53 @@ fn atlas_hit(run: &mut Run) {
         run.sample(|| {
             let mut sum = 0u32;
             for key in &keys {
-                sum = sum.wrapping_add(atlas.glyph(*key, &mut rasterize).0);
+                let slot = if FOREGROUND {
+                    let Ok((slot, _)) = atlas.try_glyph_entry(*key, &mut 0, &mut rasterize) else {
+                        unreachable!("warm key");
+                    };
+                    slot
+                } else {
+                    atlas.glyph(*key, &mut rasterize)
+                };
+                sum = sum.wrapping_add(slot.0);
             }
             std::hint::black_box(sum)
         });
     }
+}
+
+/// 1,000 foreground probes while the worker owns the same key.
+fn atlas_pending(run: &mut Run) {
+    let atlas = Atlas::default();
+    let key = GlyphKey {
+        font: FontId(0),
+        glyph: 65,
+        size_q: 40,
+        subpixel: 0,
+    };
+    let (entered, ready) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let worker = &atlas;
+        scope.spawn(move || {
+            worker.glyph(key, &mut |_| {
+                entered.send(()).unwrap();
+                resume
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap();
+            })
+        });
+        ready.recv().unwrap();
+        for _ in 0..300 {
+            run.sample(|| {
+                for _ in 0..1000 {
+                    let result = atlas.try_glyph_entry(key, &mut 1, &mut |_| unreachable!());
+                    assert!(matches!(result, Err(crate::atlas::GlyphMiss::Pending(_))));
+                }
+            });
+        }
+        release.send(()).unwrap();
+    });
 }
 
 /// 1,000 hits on the sample thread while 8 other threads hit the same
@@ -652,6 +753,25 @@ mod coretext {
                 subpixel: u8::try_from(n % 4).unwrap_or(0),
             };
             run.sample(|| shaper.rasterize(key, &mut bitmap));
+        }
+    }
+
+    /// one admitted 26 px CoreText glyph, including atlas placement.
+    pub fn atlas_cold(run: &mut Run) {
+        let atlas = Atlas::default();
+        let shaper = CoreTextShaper::new();
+        let font = shaper.font("system-ui", 400, false);
+        for glyph in 20..320 {
+            let key = GlyphKey {
+                font,
+                glyph,
+                size_q: 104,
+                subpixel: 0,
+            };
+            let result = run.sample(|| {
+                atlas.try_glyph_entry(key, &mut 1, &mut |bitmap| shaper.rasterize(key, bitmap))
+            });
+            assert!(result.is_ok());
         }
     }
 

@@ -45,6 +45,8 @@ pub(super) struct WindowShared {
     pub(super) input: RefCell<Option<TextInput>>,
     /// Composition in progress.
     pub(super) marked: RefCell<Option<Marked>>,
+    /// a discarded commit ended the last mark seen by the handler.
+    pub(super) composition_ended: Cell<bool>,
     /// An input method callback ran during the current `keyDown`.
     pub(super) touched: Cell<bool>,
     /// An input method callback issued a command during the current
@@ -86,6 +88,7 @@ impl WindowShared {
             clock: Clock::new(),
             input: RefCell::new(None),
             marked: RefCell::new(None),
+            composition_ended: Cell::new(false),
             touched: Cell::new(false),
             commanded: Cell::new(false),
             held: Cell::new(0),
@@ -106,6 +109,11 @@ impl WindowShared {
     /// Sends an event to the handler, now or after the running callback.
     pub(super) fn post(&self, event: Event) {
         post(Queued::Event(self.id, event));
+    }
+
+    pub(super) fn retire_composition(&self) {
+        self.composition_ended.set(true);
+        self.request_frame(|| false);
     }
 
     /// Reports a visibility change, if there is one.
@@ -493,6 +501,17 @@ impl Window for MacWindow {
         self.shared.programmatic.set(false);
     }
 
+    fn request_clock_frame(&mut self) {
+        // share the deferred frame and its hidden-view fallback with input.
+        self.shared.request_frame(|| {
+            self.shared.is_visible()
+                && try_appkit("clock display availability", || {
+                    self.view.display_link_can_tick()
+                })
+                .unwrap_or(false)
+        });
+    }
+
     fn request_frame(&mut self) {
         let wait = self.shared.clock.wheel_demand_waits();
         self.shared.request_frame(|| {
@@ -502,6 +521,10 @@ impl Window for MacWindow {
                 })
                 .unwrap_or(false)
         });
+    }
+
+    fn frame_requests_coalesced(&self) -> Option<bool> {
+        self.shared.clock.current_coalesced.get()
     }
 
     fn set_display_sync(&mut self, enabled: bool) {
@@ -524,8 +547,16 @@ impl Window for MacWindow {
         super::input::update(&self.view, &self.shared, input);
     }
 
+    fn set_text_input_with_mark(&mut self, input: TextInput, mark: Option<(usize, usize)>) {
+        input::update_field(&self.view, &self.shared, input, mark);
+    }
+
     fn end_composition(&mut self) {
         super::input::end_composition(&self.view, &self.shared);
+    }
+
+    fn take_composition_end(&mut self) -> bool {
+        self.shared.composition_ended.replace(false)
     }
 
     fn set_secure_input(&mut self, on: bool) {

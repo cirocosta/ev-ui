@@ -46,7 +46,7 @@ pub use cache::{CacheStats, DEFAULT_CACHE_BYTES, ShapeCache};
 #[cfg(target_os = "macos")]
 pub use coretext::CoreTextShaper;
 pub use fixed::FixedShaper;
-pub use lines::{Affinity, Align, Line, Lines};
+pub use lines::{Affinity, Align, IndexedLines, IndexedWrapCursor, Line, Lines, WrapCursor};
 pub use shaped::{Shaped, shape};
 
 /// A font a [`Shaper`] knows, by an id it chose.
@@ -206,6 +206,14 @@ pub trait Shaper: Send + Sync {
     fn glyph_bounds(&self, size_q: u16) -> Rect {
         let radius = f32::from(size_q) / 2.0 + 2.0;
         Rect::new(-radius, -radius, 2.0 * radius, 2.0 * radius)
+    }
+
+    /// A tighter bound for one bitmap at a clip edge, in the same
+    /// device coordinates as [`Self::glyph_bounds`]. Include bearings,
+    /// subpixel positioning and antialiasing. An empty rectangle means
+    /// the glyph draws nothing. The default keeps the size-wide bound.
+    fn glyph_ink_bounds(&self, key: GlyphKey) -> Rect {
+        self.glyph_bounds(key.size_q)
     }
 
     /// Draws one glyph into `out`, which arrives empty. Leaving it empty

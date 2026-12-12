@@ -15,6 +15,7 @@ pub type Hook = Box<dyn FnMut(&mut EventCx, Option<Id>, &Event)>;
 pub struct HookApp {
     pub build: super::Build,
     pub hook: Hook,
+    pub next_after_build: Option<super::StartFn>,
     pub events: Vec<Event>,
 }
 
@@ -25,6 +26,12 @@ impl App for HookApp {
 
     fn pre_input(&mut self, cx: &mut EventCx, target: Option<Id>, event: &Event) {
         (self.hook)(cx, target, event);
+    }
+
+    fn after_build(&mut self, cx: &mut EventCx) {
+        if let Some(mut action) = self.next_after_build.take() {
+            action(cx);
+        }
     }
 
     fn event(&mut self, _: &mut EventCx, _: Option<Id>, event: &Event) {
@@ -48,6 +55,7 @@ impl Rig {
         let app = HookApp {
             build: Box::new(build),
             hook,
+            next_after_build: None,
             events: Vec::new(),
         };
         let driver = Driver::new(

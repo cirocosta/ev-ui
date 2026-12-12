@@ -4,7 +4,7 @@
 use crate::common;
 
 use std::cell::Cell;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use common::TestApp;
@@ -18,6 +18,13 @@ use ev_draw::text::FixedShaper;
 use ev_host::{Command, Event, FrameKind, FrameTime, Host, Script, Time, Window, WindowOptions};
 use ev_ui::{Driver, Id, LatencyCounts, Presentation, Presenter, Role, Sizing, Style, Theme, Ui};
 
+#[derive(Clone, Copy)]
+enum DropAt {
+    Submit(Presentation),
+    Reuse,
+    Capture,
+}
+
 /// Frame `n` is presented at `n` seconds, so a latency is easy to read.
 struct Tracking {
     inner: NullRenderer,
@@ -27,14 +34,59 @@ struct Tracking {
     last: Presentation,
     reports_through: u64,
     capture_attempts: u32,
-    dropped: [u64; 2],
+    dropped: Cell<[u64; 2]>,
     repeat: bool,
     lookups: Cell<usize>,
+    drop_signal: Cell<Option<Weak<dyn Fn() + Send + Sync>>>,
+    drop_at: Option<DropAt>,
+    image_ready: std::rc::Rc<Cell<bool>>,
+}
+
+impl Tracking {
+    fn report_drop(&self, serial: u64) {
+        self.dropped.set([serial, self.dropped.get()[0]]);
+        if serial == self.serial
+            && let Some(signal) = self.drop_signal.take().and_then(|signal| signal.upgrade())
+        {
+            signal();
+        }
+    }
 }
 
 impl Presenter for Tracking {
+    fn wake_on_drop(&mut self, signal: Option<&Arc<dyn Fn() + Send + Sync>>) -> bool {
+        self.drop_signal.set(signal.map(Arc::downgrade));
+        signal.is_some()
+    }
+
     fn retains_output(&self) -> bool {
         self.retains
+    }
+
+    fn images_need_retry(&self) -> bool {
+        self.image_ready.get()
+    }
+
+    fn reuse_frame(&mut self, frame: &mut Frame, _: &mut dyn Window) -> bool {
+        if self.was_dropped(self.serial) {
+            return false;
+        }
+        // feedback can arrive just after the reuse decision.
+        if let Some(DropAt::Reuse) = self.drop_at {
+            self.drop_at = None;
+            self.report_drop(self.serial);
+        }
+        frame.image_draws().is_empty()
+    }
+
+    fn capture(&mut self, _: &Frame, _: &Palette) -> Option<ev_ui::Capture> {
+        self.capture_attempts += 1;
+        if let Some(DropAt::Capture) = self.drop_at {
+            self.drop_at = None;
+            self.report_drop(self.serial);
+            self.serial += 1;
+        }
+        None
     }
 
     fn present(
@@ -44,6 +96,7 @@ impl Presenter for Tracking {
         window: &mut dyn Window,
         time: &FrameTime,
     ) -> RenderStats {
+        self.image_ready.set(false);
         self.last = if time.kind == FrameKind::Resize || window.is_visible() {
             std::mem::replace(&mut self.next, Presentation::Submitted)
         } else {
@@ -59,6 +112,11 @@ impl Presenter for Tracking {
         if !self.repeat {
             self.serial += 1;
         }
+        if let Some(DropAt::Submit(next)) = self.drop_at {
+            self.drop_at = None;
+            self.report_drop(self.serial);
+            self.next = next;
+        }
         self.inner.render(frame, palette)
     }
 
@@ -68,11 +126,6 @@ impl Presenter for Tracking {
 
     fn serial(&self) -> u64 {
         self.serial
-    }
-
-    fn capture(&mut self, _: &Frame, _: &Palette) -> Option<ev_ui::Capture> {
-        self.capture_attempts += 1;
-        None
     }
 
     fn presented_at(&self, serial: u64) -> Option<Time> {
@@ -85,7 +138,7 @@ impl Presenter for Tracking {
     }
 
     fn was_dropped(&self, serial: u64) -> bool {
-        serial > 0 && self.dropped.contains(&serial)
+        serial > 0 && self.dropped.get().contains(&serial)
     }
 }
 
@@ -104,9 +157,12 @@ fn script_with(retains: bool, atlas: Atlas) -> Script<Driver<TestApp, Tracking>>
         last: Presentation::Submitted,
         reports_through: u64::MAX,
         capture_attempts: 0,
-        dropped: [0; 2],
+        dropped: Cell::new([0; 2]),
         repeat: false,
         lookups: Cell::new(0),
+        drop_signal: Cell::default(),
+        drop_at: None,
+        image_ready: std::rc::Rc::default(),
     };
     let shaper = Arc::new(FixedShaper);
     let theme = Theme::dark(&*shaper);
@@ -231,7 +287,7 @@ fn idle_collection_counts_out_of_order_displays_and_drops_once() {
     let frames = script.frames_delivered(window);
     let driver = script.handler_mut();
     assert_eq!(driver.latency_counts().pending, 4);
-    driver.presenter_mut().dropped = [first + 3, first + 1];
+    driver.presenter().dropped.set([first + 3, first + 1]);
     driver.presenter_mut().reports_through = first;
     let counts = driver.poll_latency();
     assert_eq!(
@@ -369,6 +425,30 @@ fn a_skipped_frame_cannot_reuse_the_previous_presentation_time() {
     assert!(script.frame(window));
     assert_eq!(script.handler().latency().samples, 1);
     assert_eq!(script.handler().latency().max, Duration::from_millis(500));
+}
+
+#[test]
+fn an_idle_drop_retries_the_latest_visible_submission_once_after_elision() {
+    let mut script = script_with(true, Atlas::default());
+    let window = script.windows()[0];
+    script.handler_mut().presenter_mut().reports_through = 0;
+    assert!(script.frame(window));
+    let first = script.handler().presenter().serial();
+    script.command(Command::Menu(1));
+    assert!(script.frame(window));
+    assert_eq!(script.handler().elided_frames(), 1);
+    assert!(!script.frame(window));
+
+    script.handler().presenter().report_drop(first);
+    assert!(script.wake_pending());
+    assert!(script.frame(window), "the dropped submission was left idle");
+    assert_eq!(script.handler().presenter().serial(), first + 1);
+    script.handler().presenter().report_drop(first + 1);
+    assert!(!script.wake_pending());
+    script.host().waker().wake();
+    assert!(script.wake_pending());
+    assert!(!script.frame(window));
+    assert!(script.next_timer_delay().is_none());
 }
 
 #[test]
@@ -677,6 +757,31 @@ fn a_failed_screen_attempt_cannot_start_a_second_upload_for_capture() {
         assert_eq!(script.handler().presenter().capture_attempts, 1);
         assert!(!script.frame(window));
     }
+}
+
+#[test]
+fn a_submission_after_atlas_progress_can_recover_from_a_drop() {
+    let mut script = script();
+    let window = script.windows()[0];
+    assert!(script.frame(window));
+    script.command(Command::Menu(1));
+    for _ in 0..3 {
+        script.handler_mut().presenter_mut().next = Presentation::Deferred;
+        assert!(script.frame(window));
+        assert_eq!(script.handler().presenter().serial(), 1);
+    }
+    assert!(script.frame(window));
+    assert_eq!(script.handler().stats().cause.kind, "atlas");
+    script.handler().presenter().report_drop(2);
+    assert!(
+        script.wake_pending(),
+        "the uploaded scene lost its drop watch"
+    );
+    assert!(script.frame(window));
+    assert_eq!(script.handler().presenter().serial(), 3);
+    script.handler().presenter().report_drop(3);
+    assert!(!script.wake_pending());
+    assert!(!script.frame(window));
 }
 
 #[test]
@@ -1137,4 +1242,5 @@ fn semantics_disclose_current_content_without_a_frame() {
     assert_eq!(host.announcements(), ["A", "Details available"]);
 }
 
+mod drops;
 mod elision;

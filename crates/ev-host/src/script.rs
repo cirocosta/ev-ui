@@ -11,10 +11,10 @@
 //! after the current callback returns, never inside it, and a `Resized`
 //! requests a frame.
 //!
-//! Frames follow the real host's clock: a frame requested while the clock
-//! is idle is [`FrameKind::Immediate`] and does not move the virtual
-//! clock; while frames keep being requested each one is a
-//! [`FrameKind::Clock`] frame one refresh interval later, with `target`
+//! A normal request while idle delivers a [`FrameKind::Immediate`] frame
+//! without moving the virtual clock. A visible window can start with a
+//! [`FrameKind::Clock`] frame via [`Window::request_clock_frame`]. It and
+//! each follow-up frame arrive one refresh interval later, with `target`
 //! one interval after `now`. [`Script::resize`] mimics a live resize. The
 //! script ignores `frame_lead` and `set_display_sync` beyond recording
 //! them.
@@ -47,15 +47,19 @@ pub struct ScriptWindow {
     title: String,
     cursor: Cursor,
     text_input: Option<TextInput>,
+    marked_range: Option<(usize, usize)>,
     text_input_sets: u32,
     semantics: Option<Arc<crate::Semantics>>,
     semantics_sets: u32,
     announcements: Vec<String>,
     composition_ends: u32,
+    composition_ended: bool,
     focused: bool,
     visible: bool,
     frame_requested: bool,
-    /// The clock runs: the last frame asked for another.
+    requests_coalesced: bool,
+    current_coalesced: Option<bool>,
+    /// The last frame asked for another or the window requested a tick.
     clock_running: bool,
     minimized: bool,
     fullscreen: bool,
@@ -131,6 +135,11 @@ impl ScriptWindow {
     /// The input method description the handler set, if enabled.
     pub fn text_input(&self) -> Option<&TextInput> {
         self.text_input.as_ref()
+    }
+
+    /// the accepted marked range in UTF-16 units of the current description.
+    pub fn marked_range(&self) -> Option<(usize, usize)> {
+        self.marked_range
     }
 
     /// The screen reader snapshot the handler last set.
@@ -221,7 +230,7 @@ impl Window for ScriptWindow {
         // the real window reports what the system made of the size; the
         // script takes it as it is
         self.size = (width.max(0.0), height.max(0.0));
-        self.frame_requested = true;
+        self.request_frame();
         self.outbox.push(Event::Resized {
             size: self.size,
             scale: self.scale,
@@ -229,7 +238,18 @@ impl Window for ScriptWindow {
     }
 
     fn request_frame(&mut self) {
-        self.frame_requested = true;
+        self.requests_coalesced = std::mem::replace(&mut self.frame_requested, true);
+    }
+
+    fn request_clock_frame(&mut self) {
+        if !self.frame_requested && self.is_visible() {
+            self.clock_running = true;
+        }
+        self.request_frame();
+    }
+
+    fn frame_requests_coalesced(&self) -> Option<bool> {
+        self.current_coalesced
     }
 
     fn set_cursor(&mut self, cursor: Cursor) {
@@ -238,7 +258,19 @@ impl Window for ScriptWindow {
 
     fn set_text_input(&mut self, input: Option<TextInput>) {
         self.text_input_sets += 1;
+        if input.is_none() {
+            self.composition_ended = false;
+        }
         self.text_input = input;
+        self.marked_range = None;
+    }
+
+    fn set_text_input_with_mark(&mut self, input: TextInput, mark: Option<(usize, usize)>) {
+        self.set_text_input(Some(input));
+        self.marked_range = mark;
+        if mark.is_none() {
+            self.composition_ended = false;
+        }
     }
 
     fn set_semantics(&mut self, semantics: Option<Arc<crate::Semantics>>) {
@@ -251,6 +283,12 @@ impl Window for ScriptWindow {
 
     fn end_composition(&mut self) {
         self.composition_ends += 1;
+        self.marked_range = None;
+        self.composition_ended = false;
+    }
+
+    fn take_composition_end(&mut self) -> bool {
+        std::mem::take(&mut self.composition_ended)
     }
 
     fn set_secure_input(&mut self, on: bool) {
@@ -301,7 +339,7 @@ impl Window for ScriptWindow {
         } else {
             self.size = self.windowed_size;
         }
-        self.frame_requested = true;
+        self.request_frame();
         self.outbox.push(Event::Resized {
             size: self.size,
             scale: self.scale,
@@ -480,11 +518,13 @@ impl Host for ScriptHost {
             title: options.title,
             cursor: Cursor::Arrow,
             text_input: None,
+            marked_range: None,
             text_input_sets: 0,
             semantics: None,
             semantics_sets: 0,
             announcements: Vec::new(),
             composition_ends: 0,
+            composition_ended: false,
             focused: true,
             secure_wanted: false,
             secure_on: false,
@@ -492,6 +532,8 @@ impl Host for ScriptHost {
             visible: true,
             // the first `Resized` asks for a frame, as on the real host.
             frame_requested: true,
+            requests_coalesced: false,
+            current_coalesced: None,
             clock_running: false,
             minimized: false,
             fullscreen: false,
@@ -723,7 +765,7 @@ impl<H: Handler> Script<H> {
             Event::Resized { size, scale } => {
                 w.size = *size;
                 w.scale = *scale;
-                w.frame_requested = true;
+                w.request_frame();
             }
             Event::Focus(focused) => {
                 w.focused = *focused;
@@ -744,6 +786,18 @@ impl<H: Handler> Script<H> {
         self.drain();
     }
 
+    /// Simulates a discarded native commit ending the published mark.
+    /// The next field input or frame can take the notification
+    /// through [`Window::take_composition_end`].
+    pub fn retire_composition(&mut self, window: WindowId) {
+        if let Some(w) = self.host.windows.get_mut(&window)
+            && w.marked_range.take().is_some()
+        {
+            w.composition_ended = true;
+            w.request_frame();
+        }
+    }
+
     /// Delivers a command, as a menu or the system would.
     pub fn command(&mut self, command: Command) {
         self.handler.command(&mut self.host, command);
@@ -759,10 +813,9 @@ impl<H: Handler> Script<H> {
     }
 
     /// Runs one refresh. If the window requested a frame, delivers
-    /// `Event::Frame` and returns true; otherwise changes nothing and
-    /// returns false. A frame requested while the clock was idle is
-    /// `Immediate` and leaves the clock where it is; every later one is a
-    /// `Clock` frame that first advances the clock by the refresh interval.
+    /// `Event::Frame` and returns true. Otherwise changes nothing and
+    /// returns false. A `Clock` frame advances time by one refresh interval
+    /// before delivery. An `Immediate` frame leaves the clock where it is.
     pub fn frame(&mut self, window: WindowId) -> bool {
         let Some(w) = self.host.windows.get(&window) else {
             return false;
@@ -824,6 +877,7 @@ impl<H: Handler> Script<H> {
             return false;
         };
         w.frame_requested = false;
+        w.current_coalesced = Some(std::mem::take(&mut w.requests_coalesced));
         w.frames += 1;
         let interval = self.host.interval;
         let now = self.host.now;
@@ -832,6 +886,7 @@ impl<H: Handler> Script<H> {
         self.handler
             .event(&mut self.host, window, Event::Frame(frame));
         if let Some(w) = self.host.windows.get_mut(&window) {
+            w.current_coalesced = None;
             w.clock_running = w.frame_requested;
         }
         self.drain();

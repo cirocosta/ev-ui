@@ -21,7 +21,14 @@
 //!   blended draws keep paint order, including the antialiased rims,
 //!   and skip covered fragments. They run alone without a plain candidate
 //!   or depth storage, or above 2^24 retained entries.
-//! - `render_to` never waits for the GPU. A completion handler on each
+//! - only a completed submission to the same owned offscreen target
+//!   permits partial redraw. drawables, transactions, images, atlas
+//!   updates, failed or skipped submissions and changes to the palette,
+//!   contrast, size, scale or clear color require a full pass. so does
+//!   damage that cannot be bounded within half the target.
+//!   in debug builds set `EV_DRAW_VERIFY_DAMAGE=1` to render a second full
+//!   pass and synchronously compare every pixel of each partial frame.
+//! - normal rendering never waits for GPU completion. a handler on each
 //!   command buffer records the finished serial. the next submission hands it to
 //!   `Arena::collect_frame` and picks buffers whose last frame is done.
 //! - `Target::Layer` asks for the drawable last, just before the render pass
@@ -54,6 +61,7 @@ mod atlas_pages;
 #[cfg(test)]
 mod atlas_retry;
 mod blocks;
+mod damage;
 mod depth;
 mod frame_buffers;
 mod images;
@@ -62,8 +70,8 @@ mod pipeline;
 mod presented;
 
 use std::ptr::NonNull;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use block2::RcBlock;
@@ -73,11 +81,10 @@ use objc2_metal::{
     MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
     MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice, MTLDrawable, MTLLoadAction,
     MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder,
-    MTLRenderPassColorAttachmentDescriptor, MTLRenderPassDescriptor, MTLStoreAction, MTLTexture,
+    MTLRenderPassColorAttachmentDescriptor, MTLRenderPassDescriptor, MTLScissorRect,
+    MTLStoreAction, MTLTexture,
 };
-#[cfg(feature = "perf")]
-use objc2_quartz_core::CACurrentMediaTime;
-use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
+use objc2_quartz_core::{CACurrentMediaTime, CAMetalDrawable, CAMetalLayer};
 
 use self::atlas_pages::AtlasPages;
 pub use self::blocks::MetalBlocks;
@@ -100,6 +107,22 @@ use crate::instance::Instance;
 use crate::render::RenderStats;
 #[cfg(feature = "perf")]
 use crate::render::{RenderInterval, RenderTiming};
+
+fn acquire_drawable(
+    layer: &CAMetalLayer,
+    wait: &mut Option<Duration>,
+    #[cfg(feature = "perf")] timing: Option<&mut RenderTiming>,
+) -> Option<Retained<ProtocolObject<dyn CAMetalDrawable>>> {
+    let begin = Duration::from_secs_f64(CACurrentMediaTime());
+    let drawable = layer.nextDrawable();
+    let end = Duration::from_secs_f64(CACurrentMediaTime());
+    *wait = Some(end.saturating_sub(begin));
+    #[cfg(feature = "perf")]
+    if let Some(timing) = timing {
+        timing.drawable = Some(RenderInterval { begin, end });
+    }
+    drawable
+}
 
 #[cfg(feature = "perf")]
 fn mark(timing: &Option<&mut RenderTiming>) -> Option<Duration> {
@@ -177,7 +200,10 @@ pub enum Target<'a> {
     /// nothing is presented. The renderer records the frame's command
     /// buffer in the target, which `OffscreenTarget::read` waits for. The
     /// exclusive borrow lasts for the call, so the frame cannot start
-    /// while a read is running.
+    /// while a read is running. the same queue may submit several frames
+    /// in flight. a different renderer on the same device can take over
+    /// once the last write finishes. earlier attempts return empty stats
+    /// and report a pending writer via [`MetalRenderer::take_error`].
     Offscreen(&'a mut OffscreenTarget),
 }
 
@@ -269,6 +295,7 @@ pub struct MetalRenderer {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     pipelines: Pipelines,
     depth: DepthTarget,
+    history: Option<Box<damage::History>>,
     store: Option<ImageStore>,
     images: FrameImages,
     pass: Retained<MTLRenderPassDescriptor>,
@@ -292,6 +319,8 @@ pub struct MetalRenderer {
     completion: Arc<Completion>,
     serial: u64,
     track_presented: bool,
+    drop_signal: Option<Weak<dyn Fn() + Send + Sync>>,
+    drawable_wait: Option<Duration>,
     text_contrast: f32,
     error: Option<MetalError>,
 }
@@ -420,6 +449,7 @@ impl MetalRenderer {
             queue,
             pipelines,
             depth: DepthTarget::new(&pass),
+            history: None,
             store: None,
             images: FrameImages::new(),
             pass,
@@ -446,7 +476,9 @@ impl MetalRenderer {
                 ring: Presented::default(),
             }),
             serial: 0,
+            drawable_wait: None,
             track_presented: false,
+            drop_signal: None,
             text_contrast: DEFAULT_TEXT_CONTRAST,
             error: None,
             device,
@@ -557,6 +589,17 @@ impl MetalRenderer {
     /// [`MetalRenderer::last_presented_time`]. Off by default.
     pub fn track_presentation(&mut self, on: bool) {
         self.track_presented = on;
+        if !on {
+            self.wake_on_drop(None);
+        }
+    }
+
+    /// signal once if the next tracked drawable is dropped. a new call
+    /// replaces the watch and `None` cancels it. keep the signal alive
+    /// while waiting. it runs on a Metal thread and must not block or panic.
+    pub fn wake_on_drop(&mut self, signal: Option<&Arc<dyn Fn() + Send + Sync>>) {
+        self.completion.ring.watch(0);
+        self.drop_signal = signal.map(Arc::downgrade);
     }
 
     /// When the most recent presented frame reached the screen, in seconds
@@ -594,6 +637,12 @@ impl MetalRenderer {
         self.serial
     }
 
+    /// time spent in `nextDrawable` on the last render, including a
+    /// failed acquisition. `None` if it did not acquire from a layer.
+    pub fn last_drawable_wait(&self) -> Option<Duration> {
+        self.drawable_wait
+    }
+
     /// The failure that made the last `render_to` skip its frame, if any.
     pub fn take_error(&mut self) -> Option<MetalError> {
         self.error.take()
@@ -622,10 +671,10 @@ impl MetalRenderer {
             .collect_after_discard(self.completion.claim.completed(completed), &frame.reclaims);
     }
 
-    /// Draws `frame` into `target`. Never waits for the GPU, except for
-    /// [`Present::InTransaction`], which waits until the work is
-    /// scheduled. A failure skips the frame, returns empty stats, and is
-    /// kept for [`MetalRenderer::take_error`].
+    /// draws `frame` into `target`. [`Present::InTransaction`] waits for
+    /// scheduling on a drawable. only the opt-in debug damage check waits
+    /// for GPU completion. a failure skips the frame, returns empty stats
+    /// and is kept for [`MetalRenderer::take_error`].
     pub fn render_to(
         &mut self,
         frame: &Frame,
@@ -665,6 +714,7 @@ impl MetalRenderer {
         present: Present,
         #[cfg(feature = "perf")] timing: Option<&mut RenderTiming>,
     ) -> RenderStats {
+        self.drawable_wait = None;
         autoreleasepool(|_| {
             match self.encode(
                 frame,
@@ -682,6 +732,7 @@ impl MetalRenderer {
                     stats
                 }
                 Err(error) => {
+                    self.history = None;
                     self.error = Some(error);
                     RenderStats::default()
                 }
@@ -836,6 +887,7 @@ impl MetalRenderer {
         present: Present,
         #[cfg(feature = "perf")] mut timing: Option<&mut RenderTiming>,
     ) -> Result<(RenderStats, Option<CommandBuffer>), MetalError> {
+        self.check_writer(target)?;
         let completed = self.completion.serial.load(Ordering::Acquire);
         self.sync_blocks();
 
@@ -850,8 +902,7 @@ impl MetalRenderer {
         let (reused, index_written) = self.update_lists(frame, completed)?;
 
         // the per-frame buffer: palette, uniforms, slots, transient entries
-        let (mid, over) = (frame.mid_instances(), frame.over_instances());
-        let transients = mid.len() + over.len();
+        let transients = frame.mid_instances().len() + frame.over_instances().len();
         let layout = Layout::new(frame.slots().len(), transients);
         let buffer = self.ring.take(&self.device, layout.total, completed)?;
         buffer.write(PALETTE_OFFSET, &palette.colors);
@@ -862,12 +913,13 @@ impl MetalRenderer {
 
         // as late as possible: the drawable is held only from here on
         let acquired = if let Target::Layer(layer) = &*target {
-            #[cfg(feature = "perf")]
-            let acquire = mark(&timing);
-            let drawable = layer.nextDrawable();
-            #[cfg(feature = "perf")]
-            record(&mut timing, |t| &mut t.drawable, acquire);
-            let Some(drawable) = drawable else {
+            let Some(drawable) = acquire_drawable(
+                layer,
+                &mut self.drawable_wait,
+                #[cfg(feature = "perf")]
+                timing.as_deref_mut(),
+            ) else {
+                self.history = None;
                 let skipped = RenderStats {
                     skipped: true,
                     ..RenderStats::default()
@@ -902,14 +954,19 @@ impl MetalRenderer {
         record(&mut timing, |t| &mut t.command_buffer, buffer_start);
         let command_buffer =
             command_buffer.ok_or_else(|| MetalError::new("creating a command buffer"))?;
+        let damage = self.damage(target, present, frame, palette, &command_buffer, reused);
+        let input = (&frame_buffer, &layout);
         let (draw_calls, instances, images_drawn) = self.encode_pass(
             &command_buffer,
             frame,
-            (&frame_buffer, &layout),
+            input,
             size,
+            damage,
             #[cfg(feature = "perf")]
             &mut timing,
         )?;
+        #[cfg(debug_assertions)]
+        let reference = self.reference(damage, &command_buffer, frame, input, size)?;
 
         self.reserve_submission(frame, completed)?;
         self.finish(
@@ -919,6 +976,10 @@ impl MetalRenderer {
             #[cfg(feature = "perf")]
             timing,
         );
+        #[cfg(debug_assertions)]
+        if let (Some(reference), Target::Offscreen(target)) = (reference, target) {
+            damage::compare(target, reference, &command_buffer);
+        }
         let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
         let (_, missing) = self.images.counts();
         let stats = RenderStats {
@@ -927,12 +988,11 @@ impl MetalRenderer {
             index_bytes: count(index_written + transients * 8),
             slot_bytes: count(size_of_val(frame.slots())),
             atlas_bytes: count(self.atlas_cost.uploaded_bytes),
-            atlas_pending: false,
             index_list_reused: reused,
             images: images_drawn,
             images_missing: missing,
             image_nanos: self.images.nanos(),
-            skipped: false,
+            ..RenderStats::default()
         };
         Ok((stats, Some(command_buffer)))
     }
@@ -959,6 +1019,7 @@ impl MetalRenderer {
         frame: &Frame,
         (buffer, layout): (&Buffer, &Layout),
         size: (usize, usize),
+        damage: Option<MTLScissorRect>,
         #[cfg(feature = "perf")] timing: &mut Option<&mut RenderTiming>,
     ) -> Result<(u32, u32, u32), MetalError> {
         let instances = self.lists.entries_before(self.lists.runs.len());
@@ -969,9 +1030,16 @@ impl MetalRenderer {
         };
         let attached = self.depth.attach(&self.device, size, entries);
         let depth = self.pipelines.depth.as_ref().filter(|_| attached);
-        let encoder = command_buffer
-            .renderCommandEncoderWithDescriptor(&self.pass)
-            .ok_or_else(|| MetalError::new("creating a render encoder"))?;
+        let blended = depth.map_or(&self.pipelines.color, |depth| &depth.blended);
+        let clear = damage.zip(blended.clear.as_ref());
+        if clear.is_some() {
+            self.attachment.setLoadAction(MTLLoadAction::Load);
+        }
+        let encoder = command_buffer.renderCommandEncoderWithDescriptor(&self.pass);
+        if clear.is_some() {
+            self.attachment.setLoadAction(MTLLoadAction::Clear);
+        }
+        let encoder = encoder.ok_or_else(|| MetalError::new("creating a render encoder"))?;
         #[cfg(feature = "perf")]
         let encode = mark(timing);
         // SAFETY: the frame buffer holds the slot table, palette, and
@@ -986,7 +1054,21 @@ impl MetalRenderer {
         }
         self.pages.bind(&encoder);
 
-        let blended = depth.map_or(&self.pipelines.color, |depth| &depth.blended);
+        if let Some((rect, pipeline)) = clear {
+            let rgba = frame.clear().pack();
+            encoder.setScissorRect(rect);
+            encoder.setRenderPipelineState(pipeline);
+            // SAFETY: clear_vertex reads one copied uint at binding zero
+            // and generates a fullscreen triangle using three vertex ids.
+            unsafe {
+                encoder.setVertexBytes_length_atIndex(
+                    NonNull::from(&rgba).cast(),
+                    size_of::<u32>(),
+                    0,
+                );
+                encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+            }
+        }
         let mut draws = Draws {
             encoder: &encoder,
             quads: &blended.quad,
@@ -994,7 +1076,7 @@ impl MetalRenderer {
             imaging: false,
             instances: None,
             index: None,
-            calls: 0,
+            calls: u32::from(clear.is_some()),
             images_drawn: 0,
         };
         let list = self.lists.current();
@@ -1075,7 +1157,7 @@ impl MetalRenderer {
 
     /// Registers the completion handler, presents, and commits.
     fn finish(
-        &self,
+        &mut self,
         command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
         drawable: Option<&ProtocolObject<dyn CAMetalDrawable>>,
         present: Present,
@@ -1098,6 +1180,10 @@ impl MetalRenderer {
         // touches the `Arc` it owns.
         unsafe { command_buffer.addCompletedHandler(RcBlock::as_ptr(&handler)) };
         if let (true, Some(drawable)) = (self.track_presented, drawable) {
+            let signal = self.drop_signal.take();
+            self.completion
+                .ring
+                .watch(if signal.is_some() { serial } else { 0 });
             // feedback can lag GPU completion. a retained drawable must
             // not keep the arena claimed for the old queue.
             let completion = Arc::downgrade(&self.completion);
@@ -1113,7 +1199,7 @@ impl MetalRenderer {
                         .presented
                         .store(seconds.to_bits(), Ordering::Release);
                     // a frame the system dropped reports no time
-                    completion.ring.publish(serial, seconds);
+                    completion.ring.report(serial, seconds, signal.as_ref());
                 });
             // SAFETY: Metal copies the block. it accesses the ring only
             // while it holds a strong reference to its owner.

@@ -12,8 +12,9 @@
 //! nothing) rather than failing.
 //!
 //! Epochs: when a bitmap fits a page but no page of its kind has room and
-//! the kind is at its limit, the atlas starts a new epoch: it drops every
-//! page and the key map and bumps [`Atlas::epoch`]. The invariant:
+//! the kind is at its limit, the atlas starts a new epoch. it drops all
+//! pages and old keys, preserving the glyph claim that triggered the
+//! reset, and bumps [`Atlas::epoch`].
 //!
 //! 1. Slot ids never repeat in the life of an atlas. Epoch `n` hands out
 //!    the ids from its base (the number of slots made before it) up, and
@@ -23,7 +24,7 @@
 //!    or above `base + count` was made after the last `take_updates` and
 //!    draws nothing either. [`Atlas::entry`] answers both with an empty
 //!    entry, never with another glyph's.
-//! 3. [`Atlas::epoch`] only grows, and changes after the key map and pages
+//! 3. [`Atlas::epoch`] only grows, and changes after the old keys and pages
 //!    were dropped. A chunk records the epoch it read before it asked for
 //!    its first slot (`ChunkBuilder::use_atlas`), so any bump during or
 //!    after its build makes `chunk.atlas_epoch() != atlas.epoch()`: the
@@ -64,24 +65,25 @@
 //!   keeps their buffers for the next batch, so steady frames allocate
 //!   nothing.
 //!
-//! Locking, so that nothing waits behind a rasterization:
+//! locking and publication
 //!
 //! - the key map is split in 16 shards, each a read-mostly lock padded to
 //!   128 bytes so that shards never share a cache line. A hit takes
 //!   one shard's read lock for a lookup and nothing else.
 //! - a miss inserts an empty once-cell under the shard's write lock, drops
-//!   the lock, and rasterizes inside the cell. Threads that ask for the same
-//!   key meanwhile wait on that cell (they need its result, and hold no
-//!   lock); threads that ask for other keys, and `take_updates`, never see
-//!   it, so one rasterization happens per key.
+//!   the lock, and rasterizes once. workers can wait on the cell. foreground
+//!   callers use [`Atlas::try_glyph_entry`] to get a receipt instead.
+//! - each shard keeps callbacks only for cells with interested windows.
+//!   publication takes that cell's callbacks, a reset invalidates the old
+//!   epoch's callbacks. both wake the windows after releasing all locks.
 //! - packing and copying into the open batch happen under one `core` mutex,
 //!   after the rasterizer has finished. That section stages one bitmap and
 //!   may widen an existing run. A renderer's own section is a handful of
 //!   pointer moves.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
@@ -89,12 +91,14 @@ use rustc_hash::FxHashMap;
 
 use crate::text::FontId;
 
+mod glyph;
 #[cfg(any(
     target_os = "macos",
     all(target_os = "linux", feature = "linux-preview"),
     test
 ))]
 pub(crate) mod upload;
+pub use glyph::{GlyphMiss, PendingGlyph};
 
 /// The default page edge, in pixels.
 pub const DEFAULT_PAGE_SIZE: u16 = 2048;
@@ -335,7 +339,11 @@ pub enum ReadyGlyph {
 /// Apple silicon) so that threads hitting different shards do not
 /// contend on a shared line.
 #[repr(align(128))]
-struct Shard(RwLock<FxHashMap<GlyphKey, Arc<OnceLock<Resolved>>>>);
+#[derive(Default)]
+struct Shard {
+    cells: RwLock<FxHashMap<GlyphKey, Arc<glyph::Cell>>>,
+    waiting: Mutex<FxHashMap<(usize, u64), glyph::Interests>>,
+}
 
 struct Shelf {
     y: u32,
@@ -346,6 +354,8 @@ struct Shelf {
 
 struct Page {
     kind: u16,
+    // a page shared by several writers cannot prove self-eviction.
+    owner: Option<std::thread::ThreadId>,
     shelves: Vec<Shelf>,
     next_y: u32,
 }
@@ -353,6 +363,8 @@ struct Page {
 #[derive(Default)]
 struct Core {
     pages: Vec<Page>,
+    // only the thread that ran out of room can retry that rollover.
+    rollover: Option<(std::thread::ThreadId, Option<u16>)>,
     /// The entries of the current epoch: slot id `base + i` is `entries[i]`.
     entries: Vec<SlotEntry>,
     /// The first slot id of the current epoch.
@@ -368,9 +380,11 @@ struct Inner {
     page_size: u16,
     max_pages: u16,
     /// A copy of `Core::epoch` that is readable without its lock. It is
-    /// stored last when an epoch starts, after the key map and pages were
+    /// stored last when an epoch starts, after the old keys and pages were
     /// dropped.
     epoch: AtomicU64,
+    // a later mask overflow can otherwise hide image pressure.
+    last_color_overflow: AtomicU64,
     shards: [Shard; SHARDS],
     core: Mutex<Core>,
     pool: Mutex<Vec<Bitmap>>,
@@ -378,12 +392,41 @@ struct Inner {
     /// while taking `core`, and only briefly under it.
     spent: Mutex<Vec<UploadBatch>>,
     misses: AtomicU64,
+    images: AtomicU64,
 }
 
 /// A shared glyph cache. Cloning shares it.
 #[derive(Clone)]
 pub struct Atlas {
     inner: Arc<Inner>,
+}
+
+/// A single opportunity to repack a rollover in the original glyph order.
+/// Another glyph or image arriving first invalidates the opportunity.
+pub struct GlyphRollover<'a> {
+    atlas: &'a Atlas,
+    epoch: u64,
+    kind: Option<u16>,
+    submissions: (u64, u64),
+}
+
+impl GlyphRollover<'_> {
+    /// Start fresh only if the same glyph rollover is still current.
+    /// Returns false for image rollovers or intervening producers.
+    pub fn retry(self) -> bool {
+        let mut core = self.atlas.inner.core.lock();
+        if core.epoch != self.epoch
+            || self.kind.is_none()
+            || core.rollover != Some((std::thread::current().id(), self.kind))
+            || self.atlas.submissions() != self.submissions
+        {
+            return false;
+        }
+        self.atlas.inner.new_epoch(&mut core, None, None);
+        drop(core);
+        self.atlas.notify_reset();
+        true
+    }
 }
 
 impl Default for Atlas {
@@ -434,11 +477,13 @@ impl Atlas {
                 page_size,
                 max_pages,
                 epoch: AtomicU64::new(0),
-                shards: std::array::from_fn(|_| Shard(RwLock::new(FxHashMap::default()))),
+                last_color_overflow: AtomicU64::new(0),
+                shards: std::array::from_fn(|_| Shard::default()),
                 core: Mutex::new(Core::default()),
                 pool: Mutex::new(Vec::new()),
                 spent: Mutex::new(Vec::new()),
                 misses: AtomicU64::new(0),
+                images: AtomicU64::new(0),
             }),
         }
     }
@@ -448,6 +493,35 @@ impl Atlas {
     /// nothing; see the module docs.
     pub fn epoch(&self) -> u64 {
         self.inner.epoch.load(Ordering::Acquire)
+    }
+
+    /// Whether a color page overflowed after `epoch`, even if a mask
+    /// page overflowed later. Only color pages compete with images.
+    pub fn color_overflow_since(&self, epoch: u64) -> bool {
+        self.inner.last_color_overflow.load(Ordering::Relaxed) > epoch
+    }
+
+    /// Counts of glyph rasterizations and image uploads that reached
+    /// the packer, including stale work. Images share color pages only.
+    pub fn submissions(&self) -> (u64, u64) {
+        (
+            self.inner.misses.load(Ordering::Relaxed),
+            self.inner.images.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Observe an overflow only if the calling thread filled every page
+    /// of the overflowing kind by itself. A worker can fill the remaining
+    /// space while the application paints, without rolling a page.
+    pub fn local_rollover(&self, epoch: u64) -> Option<GlyphRollover<'_>> {
+        let core = self.inner.core.lock();
+        let (owner, kind) = core.rollover?;
+        (core.epoch == epoch && owner == std::thread::current().id()).then(|| GlyphRollover {
+            atlas: self,
+            epoch,
+            kind,
+            submissions: self.submissions(),
+        })
     }
 
     /// Whether a draw from `epoch` with slots below `needed` can reuse
@@ -481,9 +555,9 @@ impl Atlas {
     /// Reads an already resolved glyph, including a resolved empty bitmap.
     /// Absent and in-flight slots return None without starting or waiting on
     /// rasterization.
+    #[inline]
     pub fn glyph_if_ready(&self, key: GlyphKey) -> Option<ReadyGlyph> {
-        let shard = self.inner.shards[shard_of(&key)].0.read();
-        let resolved = shard.get(&key)?.get()?;
+        let resolved = self.resolved(key)?;
         Some(if resolved.unplaceable {
             ReadyGlyph::Unplaceable
         } else {
@@ -492,36 +566,11 @@ impl Atlas {
     }
 
     /// The slot for `key`. On a miss `rasterize` runs once, outside every
-    /// lock, on the thread that got there first.
+    /// lock, on the thread that got there first. a reset that invalidates
+    /// the claim during rasterization yields a stale slot with no pixels.
+    #[inline]
     pub fn glyph(&self, key: GlyphKey, rasterize: &mut dyn FnMut(&mut Bitmap)) -> GlyphSlot {
         self.glyph_entry(key, rasterize).0
-    }
-
-    /// Like [`Atlas::glyph`], and also returns the slot's entry from the
-    /// same lookup, so a chunk builder pays one shard lock per glyph and
-    /// not a second one on the slot table.
-    pub fn glyph_entry(
-        &self,
-        key: GlyphKey,
-        rasterize: &mut dyn FnMut(&mut Bitmap),
-    ) -> (GlyphSlot, SlotEntry) {
-        let shard = &self.inner.shards[shard_of(&key)];
-        let pending = {
-            let map = shard.0.read();
-            match map.get(&key) {
-                Some(cell) => match cell.get() {
-                    Some(r) => return (r.slot, r.entry),
-                    None => Some(Arc::clone(cell)),
-                },
-                None => None,
-            }
-        };
-        let cell = pending.unwrap_or_else(|| {
-            let mut map = shard.0.write();
-            Arc::clone(map.entry(key).or_default())
-        });
-        let r = cell.get_or_init(|| self.inner.produce(key, &cell, rasterize));
-        (r.slot, r.entry)
     }
 
     /// Packs an RGBA8 image (an icon) and returns its slot. A buffer shorter
@@ -531,6 +580,8 @@ impl Atlas {
         let complete = rgba.len() >= usize::from(width) * usize::from(height) * 4;
         debug_assert!(complete, "image buffer is shorter than its size");
         let mut core = self.inner.core.lock();
+        self.inner.images.fetch_add(1, Ordering::Relaxed);
+        let epoch = core.epoch;
         let entry = if complete {
             let bitmap = Placed {
                 kind: COLOR,
@@ -540,7 +591,7 @@ impl Atlas {
                 top: 0,
                 data: rgba,
             };
-            self.inner.place(&mut core, &bitmap)
+            self.inner.place(&mut core, &bitmap, None)
         } else {
             SlotEntry {
                 kind: COLOR,
@@ -549,6 +600,10 @@ impl Atlas {
         };
         let slot = core.push_entry(entry);
         self.inner.seal_if_full(&mut core);
+        if epoch != core.epoch {
+            drop(core);
+            self.notify_reset();
+        }
         slot
     }
 
@@ -669,20 +724,33 @@ struct Placed<'a> {
 }
 
 impl Inner {
-    /// Rasterizes into a pooled buffer, then packs it.
+    /// Rasterizes into a pooled buffer, then packs it. report a reset to
+    /// the producer so it can wake old interests after publishing.
     fn produce(
         &self,
-        key: GlyphKey,
-        cell: &Arc<OnceLock<Resolved>>,
+        producer: &glyph::Producer,
         rasterize: &mut dyn FnMut(&mut Bitmap),
-    ) -> Resolved {
+    ) -> (Resolved, bool) {
         let mut bitmap = self.pool.lock().pop().unwrap_or_default();
         bitmap.reset();
         rasterize(&mut bitmap);
-        self.misses.fetch_add(1, Ordering::Relaxed);
         debug_assert!(bitmap.is_complete(), "rasterizer left too few pixels");
         let kind = if bitmap.color { COLOR } else { MASK };
         let mut core = self.core.lock();
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        if !producer.current(core.epoch) {
+            // a late bitmap must not displace a new epoch's pixels.
+            drop(core);
+            self.pool.lock().push(bitmap);
+            return (
+                Resolved {
+                    slot: EXHAUSTED,
+                    entry: SlotEntry::default(),
+                    unplaceable: true,
+                },
+                false,
+            );
+        }
         let epoch = core.epoch;
         let entry = if bitmap.is_complete() {
             self.place(
@@ -695,6 +763,7 @@ impl Inner {
                     top: bitmap.top,
                     data: &bitmap.data,
                 },
+                Some(producer.key),
             )
         } else {
             SlotEntry {
@@ -703,26 +772,21 @@ impl Inner {
             }
         };
         let slot = core.push_entry(entry);
-        if core.epoch != epoch {
-            // placing this glyph cleared its own key. keep its new slot
-            // discoverable unless another producer has claimed the key.
-            self.shards[shard_of(&key)]
-                .0
-                .write()
-                .entry(key)
-                .or_insert_with(|| Arc::clone(cell));
-        }
+        let reset = epoch != core.epoch;
         self.seal_if_full(&mut core);
         let unplaceable = bitmap.width != 0
             && bitmap.height != 0
             && (entry.w == 0 || entry.h == 0 || slot == EXHAUSTED);
         drop(core);
         self.pool.lock().push(bitmap);
-        Resolved {
-            slot,
-            entry,
-            unplaceable,
-        }
+        (
+            Resolved {
+                slot,
+                entry,
+                unplaceable,
+            },
+            reset,
+        )
     }
 }
 
@@ -739,7 +803,7 @@ impl Inner {
 
     /// Places a bitmap; when its kind has no room and is at its page
     /// limit, starts a new epoch first. The caller holds the core lock.
-    fn place(&self, core: &mut Core, bitmap: &Placed) -> SlotEntry {
+    fn place(&self, core: &mut Core, bitmap: &Placed, producer: Option<GlyphKey>) -> SlotEntry {
         // a large asset seals a batch on its own. keep it out of a small
         // open run so it cannot hold earlier glyphs across opportunities.
         if !core.open.is_empty()
@@ -753,7 +817,7 @@ impl Inner {
         if let Some(entry) = core.place(self.page_size, self.max_pages, bitmap) {
             return entry;
         }
-        self.new_epoch(core);
+        self.new_epoch(core, producer, Some(bitmap.kind));
         // an empty page takes any bitmap that fits one
         core.place(self.page_size, self.max_pages, bitmap)
             .unwrap_or_default()
@@ -779,13 +843,25 @@ impl Inner {
         }
     }
 
-    /// Drops every page, entry and key. Order matters to readers without
+    /// Drops every page, entry and old key. Order matters to readers without
     /// the core lock: the key map goes first and the epoch last, so a
     /// reader that sees the new epoch finds no key of the old one, and a
     /// reader that still sees the old one is stale by the time it is done.
-    fn new_epoch(&self, core: &mut Core) {
-        for shard in &self.shards {
-            shard.0.write().clear();
+    fn new_epoch(&self, core: &mut Core, producer: Option<GlyphKey>, kind: Option<u16>) {
+        let owner = std::thread::current().id();
+        let shared = core
+            .pages
+            .iter()
+            .any(|p| Some(p.kind) == kind && p.owner != Some(owner));
+        for (i, shard) in self.shards.iter().enumerate() {
+            let mut cells = shard.cells.write();
+            if let Some(first) = producer.filter(|k| shard_of(k) == i) {
+                // this cell will publish the first glyph of the new epoch.
+                // dropping it even briefly would let another caller claim it.
+                cells.retain(|key, _| *key == first);
+            } else {
+                cells.clear();
+            }
         }
         core.base = core
             .base
@@ -797,6 +873,11 @@ impl Inner {
         let mut open = std::mem::take(&mut core.open);
         open.clear();
         core.epoch += 1;
+        core.rollover = (!shared).then_some((owner, producer.and(kind)));
+        if kind == Some(COLOR) {
+            self.last_color_overflow
+                .store(core.epoch, Ordering::Relaxed);
+        }
         open.reset = true;
         open.epoch = core.epoch;
         open.slot_base = core.base;
@@ -849,6 +930,8 @@ impl Core {
             u32::from(w),
             u32::from(h),
         )?;
+        let owner = &mut self.pages[usize::from(page)].owner;
+        *owner = owner.filter(|id| *id == std::thread::current().id());
         self.stage(page_size, (page, x, y, shelf_h), bitmap);
         entry.page = page;
         entry.x = x;
@@ -977,6 +1060,7 @@ impl Core {
         }
         let mut page = Page {
             kind,
+            owner: Some(std::thread::current().id()),
             shelves: Vec::new(),
             next_y: 0,
         };
@@ -1043,6 +1127,60 @@ mod tests {
         let atlas = Atlas::new(64);
         let at = |i: usize| &raw const atlas.inner.shards[i] as usize;
         assert!(at(1) - at(0) >= 128);
+    }
+
+    #[test]
+    fn a_rollover_keeps_its_producer_claimed_while_later_shards_clear() {
+        let atlas = Atlas::with_page_limit(8, 1);
+        let in_shard = |i| (0..256).map(key).find(|key| shard_of(key) == i).unwrap();
+        let first = in_shard(0);
+        let marker = in_shard(1);
+        atlas.glyph(marker, &mut boxed(8, 8));
+        std::thread::scope(|scope| {
+            // hold the reset between clearing the marker and publishing
+            // the new epoch. the foreground must still find the producer.
+            let gate = atlas.inner.shards[2].cells.read();
+            let producer = scope.spawn(|| atlas.glyph(first, &mut boxed(8, 8)));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while atlas.glyph_if_ready(marker).is_some() {
+                assert!(Instant::now() < deadline, "reset did not reach the marker");
+                std::thread::yield_now();
+            }
+            let observed = atlas.try_glyph_entry(first, &mut 0, &mut |_| unreachable!());
+            drop(gate);
+            let slot = producer.join().unwrap();
+            assert!(matches!(observed, Err(GlyphMiss::Pending(_))));
+            assert_eq!(atlas.glyph(first, &mut |_| unreachable!()), slot);
+            assert_eq!(atlas.stats().misses, 2);
+        });
+    }
+
+    #[test]
+    fn a_busy_interest_shard_does_not_block_unrelated_windows_or_publication() {
+        let atlas = Atlas::new(64);
+        let (published, done) = std::sync::mpsc::channel();
+        let busy = shard_of(&key(1));
+        assert_ne!(busy, shard_of(&key(2)));
+        assert_ne!(busy, shard_of(&key(3)));
+        std::thread::scope(|scope| {
+            let held = atlas.inner.shards[busy].waiting.lock();
+            scope.spawn(|| {
+                let wake: Arc<dyn Fn() + Send + Sync> =
+                    Arc::new(move || published.send(()).unwrap());
+                atlas.glyph(key(2), &mut |_| {
+                    let Err(GlyphMiss::Pending(receipt)) =
+                        atlas.try_glyph_entry(key(2), &mut 0, &mut |_| unreachable!())
+                    else {
+                        panic!("expected a pending glyph");
+                    };
+                    receipt.wake_when_ready(&wake);
+                    atlas.glyph(key(3), &mut |_| {});
+                });
+            });
+            let result = done.recv_timeout(Duration::from_secs(3));
+            drop(held);
+            result.expect("independent glyphs shared a registration lock");
+        });
     }
 
     #[test]

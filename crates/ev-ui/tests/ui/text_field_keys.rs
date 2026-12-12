@@ -203,6 +203,73 @@ fn page_keys_move_by_the_visible_lines() {
 }
 
 #[test]
+fn page_keys_count_whole_lines_at_fractional_heights() {
+    let text = "a\n".repeat(20);
+    for scale in [1.0, 1.5, 2.0] {
+        let mut style = style();
+        style.text.line_height = 10.9;
+        style.max_lines = 3;
+        let mut f = Field::with(style, scale, false);
+        f.focus();
+        f.set(&text, 0, 0);
+        f.key(Key::PageDown);
+        let down = f.selection();
+        f.set(&text, 12, 12);
+        f.key(Key::PageUp);
+        assert_eq!((down, f.selection()), ((6, 6), (6, 6)), "{scale}x");
+    }
+}
+
+#[test]
+fn page_keys_count_wrapped_and_hard_lines() {
+    // six additions can undershoot, overshoot or equal six times the height.
+    for height in [12.1, 17.1, 10.9, 13.6875, 0.75] {
+        for scale in [1.0, 1.5, 2.0] {
+            let mut style = style();
+            style.text.line_height = height;
+            style.max_lines = 6;
+            let mut f = Field::with(style, scale, false);
+            f.click_at(PAD + 1.0, PAD + height * 0.5);
+            for rows in [6, 3, 9] {
+                // the fixture wraps after 48 glyphs. end partway along the
+                // last line so landing on that line differs from reaching EOF.
+                for (text, stride) in [
+                    ("x".repeat(48 * (rows - 1) + 10), 48),
+                    ("a\n".repeat(rows - 1) + "a", 2),
+                ] {
+                    let end = text.len();
+                    f.set(&text, 0, 0);
+                    f.key(Key::PageDown);
+                    let down = f.selection();
+                    f.set(&text, end, end);
+                    f.key(Key::PageUp);
+                    let to = end.min(6 * stride);
+                    assert_eq!(
+                        (down, f.selection()),
+                        ((to, to), (end - to, end - to)),
+                        "{rows} rows at {height}, {scale}x, stride {stride}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn page_keys_use_the_short_page_before_a_queued_edit() {
+    for (minimum, expected) in [(1, 18), (3, 16)] {
+        let mut style = style();
+        style.min_lines = minimum;
+        let mut f = Field::with(style, 1.0, false);
+        f.focus();
+        f.set("a\n", 2, 2);
+        f.rig.send(common::events::text_commit(&"a\n".repeat(10)));
+        f.key(Key::PageUp);
+        assert_eq!(f.selection(), (expected, expected), "minimum {minimum}");
+    }
+}
+
+#[test]
 fn backspace_and_delete_take_a_whole_cluster() {
     let mut f = field(MIXED, 32, 32);
     f.key(Key::Backspace);

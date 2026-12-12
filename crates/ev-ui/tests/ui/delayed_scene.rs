@@ -437,8 +437,12 @@ mod selectable {
     impl Prepare for Text {
         type Row = TextRow;
 
-        fn estimate(&self, _: &TextRow, _: f32) -> f32 {
-            40.0
+        fn estimate(&self, row: &TextRow, _: f32) -> f32 {
+            if row.id == 4 && row.revision == 1 {
+                0.0
+            } else {
+                40.0
+            }
         }
 
         fn prepare(&self, row: &TextRow, cx: &mut PrepareCx<'_>) -> Prepared {
@@ -1130,7 +1134,7 @@ mod selectable {
         );
     }
 
-    fn folded_fixture(view_height: f32) -> Test {
+    fn folded_fixture(view_height: f32, child_revision: u32) -> Test {
         let mut rig = Test::with_rows(true);
         let app = rig.script.handler_mut().app_mut();
         app.view_height = view_height;
@@ -1144,7 +1148,7 @@ mod selectable {
                 },
                 Some(TextRow {
                     id: 4,
-                    revision: 0,
+                    revision: child_revision,
                     text: "HIDDEN CHILD",
                 }),
                 Some(TextRow {
@@ -1165,8 +1169,9 @@ mod selectable {
 
     #[test]
     fn queued_drag_does_not_copy_a_child_unfolded_after_dispatch() {
-        for unfold in [false, true] {
-            let mut rig = folded_fixture(80.0);
+        // a newly unfolded child can still have a zero estimate at dispatch.
+        for (unfold, revision) in [(false, 0), (true, 0), (true, 1)] {
+            let mut rig = folded_fixture(80.0, revision);
             let surface = rig.script.handler().app().view.surface();
             assert_eq!(
                 surface
@@ -1201,7 +1206,7 @@ mod selectable {
 
     #[test]
     fn private_drag_rejects_a_range_starting_outside_its_proof() {
-        let mut rig = folded_fixture(40.0);
+        let mut rig = folded_fixture(40.0, 0);
         rig.pointer(PointerKind::Down, 12, FROM);
         rig.pointer(PointerKind::Up, 13, FROM);
         assert!(rig.script.frame_now(rig.window));

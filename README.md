@@ -49,6 +49,11 @@ The button has the same identity when its label changes. The click changes
 the application state after the label was chosen, so the application asks
 for one more frame. The driver coalesces requests.
 
+For a small stateful app, see the [to-do list](crates/ev-ui/examples/todo_list.rs).
+Type a task and press Enter to append it; click a row to toggle it. Use
+`cargo run --release -p ev-ui --example todo_list` on macOS, or select the
+same example with the Linux X11 preview command below.
+
 ## Choose an interface
 
 | Task | Start here |
@@ -61,6 +66,7 @@ for one more frame. The driver coalesces requests.
 | Deterministic tests | [Script](crates/ev-host/src/script.rs), [NullPresenter](crates/ev-ui/src/present.rs) and the [test rig](crates/ev-ui/tests/ui/common/mod.rs) |
 | Bundled typefaces | [ev-fonts](crates/ev-fonts/src/lib.rs) supplies IBM Plex under the [SIL Open Font License](crates/ev-fonts/fonts/OFL.txt) |
 | Allocation and timing measurements | [ev-gauge](crates/ev-gauge/src/lib.rs) and the optional `perf` feature |
+| Inspect a recording or profile your app | [Profiler](crates/ev-ui/examples/profiler/README.md) records a command, explores stacks and exports comparisons |
 
 The `draw` and `host` re-exports use the exact crates linked by the toolkit.
 If you depend directly on more than one crate, use the same Git URL and
@@ -68,8 +74,8 @@ revision for every crate. The API is still evolving.
 
 ## Window lifetime and frame cost
 
-Use `WindowConfig::run` on the main thread for a single window. For an
-existing host loop, call `WindowConfig::open` for each window and retain
+On macOS, use `WindowConfig::run` on the main thread for a single window.
+For an existing host loop, call `WindowConfig::open` for each window and retain
 the returned driver. Route events by window id and timers by
 `Driver::frame_timer()`. Intercept `CloseRequested` in the outer handler.
 The single-window driver ends the host loop on an unhandled close. Flush
@@ -109,6 +115,47 @@ blocks instead of the default 128 MiB. Large retained chunks span blocks.
 Smaller blocks can require more draw calls. Set `prepare_threads` to a
 `NonZeroUsize` to budget workers across windows. Both settings apply only
 at startup.
+
+### Linux X11 preview
+
+The Linux launcher uses SDL2, OpenGL 4.3 and a thread-enabled libX11.
+Enable `linux-preview` and use the same app and theme factories as on macOS.
+On Linux, `WindowConfig::run` is unsafe because startup checks cannot
+detect earlier Xlib calls or concurrent SDL users.
+
+Call it on the initial thread before any Xlib or SDL video use. Until
+it returns, leave SDL video, the SDL event queue and filter, the native
+window and its GL context exclusively to the launcher, including in app
+callbacks and on other threads. The launcher rejects an existing event
+filter. Installing its filter clears any pending SDL events. The
+[toggle example](crates/ev-ui/examples/toggle.rs) makes this call at the
+end of `main` on Linux.
+
+```rust
+// SAFETY: main is the initial thread and only the launcher uses Xlib and SDL.
+unsafe { window.run(|_| Toggle(false), Context::system_theme) }
+```
+
+```sh
+SDL_VIDEODRIVER=x11 cargo run --release -p ev-ui --features linux-preview --example toggle
+```
+
+The preview supports committed text, keyboard, pointer, wheel, resize,
+minimize/reveal events and close. SDL text commits carry no key ID. The
+launcher pairs a key press with a matching single character immediately
+after it in the queue. An independent commit of the same character in
+that position is indistinguishable from a shortcut echo. If the X11
+keymap is missing or ambiguous, shifted punctuation can arrive separately.
+
+Secret fields mask their contents by default. The preview does not enable
+OS-level secure keyboard input. It also lacks native IME preedit, system
+clipboard, accessibility, browser, menus and the multi-window
+`WindowConfig::open` API.
+
+The launcher ignores `transparent_titlebar`, `frame_lead`, `drawable_count`
+and requests to change display sync. Input timestamps use SDL queue time
+at millisecond resolution. A software timer paces redraws without physical
+display feedback, so do not use it to measure presentation latency.
 
 ## Develop and measure
 

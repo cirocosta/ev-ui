@@ -28,11 +28,10 @@
 //! - Hits: a hit id from a row's chunk with the [`LINK`] bit set marks a
 //!   link or button; the cursor is the pointing hand over it.
 //!
-//! - Input resolves against what was on screen: hover, the cursor and a
-//!   click use the rows the last `paint` presented, whatever a snapshot
-//!   did since, so a click in the frame of a snapshot lands on the row
-//!   the reader saw. `SurfaceHit::present` is false when the snapshot
-//!   removed that row: the application ignores such a hit.
+//! - a click lands on a row the last `paint` presented, even when it has
+//!   no matching hit region. `SurfaceHit::present` is false if a snapshot
+//!   removed that row. hover can also report precise geometry between
+//!   sampled rows while the index is unchanged.
 //!
 //! - Programmatic scrolling: [`Surface`] never requests a frame, whatever
 //!   moves its anchor. The view's own `scroll_to`, `scroll_by`, `reveal`,
@@ -115,7 +114,7 @@ pub struct ViewResponse {
     pub response: Response,
     /// The row and hit region under the pointer, when it is over the node.
     pub hover: Option<SurfaceHit>,
-    /// The primary click since the last frame, if any.
+    /// The primary click on a displayed row since the last frame, if any.
     pub click: Option<Click>,
     /// The arrival order and plain text of a selected-text copy request.
     pub selection_copy: Option<(usize, String)>,
@@ -405,7 +404,11 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
         } else {
             None
         };
-        self.hover = self.pointer.and_then(|point| self.presented_hit(point));
+        let in_clip = |point: &Point| self.presented_clip.contains(*point);
+        self.hover = self
+            .pointer
+            .filter(in_clip)
+            .and_then(|p| self.surface.hit(p));
         if self
             .hover
             .as_ref()
@@ -421,7 +424,8 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
         }
         let click = click_at
             .filter(|_| response.clicked())
-            .and_then(|at| self.presented_hit(at))
+            .filter(in_clip)
+            .and_then(|at| self.surface.shown_hit(at))
             .map(|hit| Click {
                 hit,
                 double: response.double_clicked(),
@@ -438,14 +442,6 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
     /// The clip through which the previous paint presented its rows.
     pub fn presented_clip(&self) -> Rect {
         self.presented_clip
-    }
-
-    fn presented_hit(&self, point: Point) -> Option<SurfaceHit> {
-        if self.presented_clip.contains(point) {
-            self.surface.hit(point)
-        } else {
-            None
-        }
     }
 
     fn track_selection_drag(&mut self, ui: &Ui<'_>, response: &Response) {
@@ -554,13 +550,17 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
     }
 
     /// Whether all staged rows are ready for presentation.
+    /// After a change to the rows or viewport, stage again before checking.
     pub fn reflow_ready(&self) -> bool {
         self.surface.reflow_ready()
     }
 
     /// Publishes the staged rows. Call only after checking all peers' readiness.
+    /// If the stage is no longer ready, the previous presentation stays in place.
     pub fn commit_reflow(&mut self) {
-        self.last = Some(self.surface.commit_reflow());
+        if self.reflow_ready() {
+            self.last = Some(self.surface.commit_reflow());
+        }
     }
 
     /// Lays the surface out for the node's rectangle and draws it. Call it
@@ -590,7 +590,11 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
 
     /// As in [`Self::paint_with`], with an optional width for row layout only.
     /// The node's live rectangle still determines the clip. With `prepared`,
-    /// draw the last published layout without performing any further work.
+    /// draw the published layout without preparing rows. dense layouts
+    /// can sample retained chunks again when the pixel grid changes.
+    /// a row that leaves the sample can lose its published chunk. when
+    /// it returns, a placeholder covers the gap. the staged replacement
+    /// stays hidden until commit.
     #[track_caller]
     pub fn paint_with_layout_width(
         &mut self,
@@ -621,7 +625,13 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
             return;
         }
         if prepared {
-            self.surface.move_presentation(rect);
+            self.surface.note_worker_progress(cx);
+            if let Some((visible, placeholders)) = self.surface.move_presentation(rect, cx.scale())
+                && let Some(layout) = &mut self.last
+            {
+                layout.visible_rows = visible;
+                layout.placeholders = placeholders;
+            }
         } else {
             let budget = inline_budget(self.budget, cx.remaining(), self.margin);
             let layout_rect = Rect {
@@ -675,7 +685,19 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
     pub fn paint_in_flow(&mut self, cx: &mut PaintCx, content_clip: Rect) {
         let placed = std::mem::take(&mut self.flow_placed);
         let clip = if placed && self.surface.external_current() {
-            self.surface.shown_viewport().intersect(content_clip)
+            let span = self.surface.shown_viewport();
+            let clip = span.intersect(content_clip);
+            // a span awaiting its first pixel has no paint or hit area.
+            // a caller can pass the span itself or a broader content clip.
+            let measuring = span.w > 0.0
+                && span.h == 0.0
+                && (content_clip == span
+                    || (content_clip.x < span.x + span.w
+                        && content_clip.contains(Point::new(span.x.max(content_clip.x), span.y))));
+            if !clip.is_empty() || measuring {
+                self.surface.request_progress(cx);
+            }
+            clip
         } else {
             if placed {
                 cx.request_frame(); // atlas or live rows changed after placement
@@ -693,7 +715,6 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
         if clip.is_empty() {
             self.hover = None;
         } else {
-            self.surface.request_progress(cx);
             self.draw_rows(cx, clip, edge, false, |surface, frame| {
                 surface.paint_clipped(frame, clip);
             });
@@ -791,13 +812,18 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
             .pointer
             .filter(|point| clip.contains(*point))
             .and_then(|p| self.surface.hit(p));
-        if let (Some(paint), Some(hover)) = (self.highlight, &self.hover)
-            && let Some(row) = self.surface.presented_rect(hover.id)
-        {
-            let clip = row.intersect(clip);
+        if let Some(paint) = self.highlight {
+            let row = self
+                .hover
+                .as_ref()
+                .and_then(|hit| self.surface.presented_rect(hit.id));
+            // keep later surfaces' slots stable when the pointer leaves.
+            let clip = row.map_or(clip, |row| row.intersect(clip));
             if !clip.is_empty() {
                 let slot = cx.frame().slot(Slot::new(Point::default(), clip, 1.0));
-                cx.frame().mid(Instance::quad(row, paint), slot);
+                if let Some(row) = row {
+                    cx.frame().mid(Instance::quad(row, paint), slot);
+                }
             }
         }
     }

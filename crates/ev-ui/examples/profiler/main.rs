@@ -3,9 +3,15 @@
 
 mod bench;
 mod canvas;
+mod capture;
 mod cli;
+pub mod evidence;
+mod explore;
+pub mod import;
 #[cfg(target_os = "macos")]
 mod native;
+mod open;
+pub mod profile;
 mod record;
 mod stats;
 mod trace;
@@ -20,6 +26,7 @@ use std::sync::Arc;
 
 use canvas::{Canvas, Fonts};
 use cli::{Output, Task};
+use explore::Explorer;
 use record::{History, Scope};
 use view::{View, timed};
 
@@ -32,6 +39,8 @@ const HISTORY: usize = 16_384;
 
 struct Profiler {
     history: History,
+    explorer: Option<Box<Explorer>>,
+    interaction: Option<record::Interaction>,
     view: View,
     fonts: Fonts,
     viewport: [f32; 3],
@@ -45,6 +54,8 @@ impl Profiler {
     fn new(shaper: Arc<dyn Shaper>, atlas: Atlas, capacity: usize) -> Self {
         Self {
             history: History::new(capacity),
+            explorer: None,
+            interaction: None,
             view: View::new(capacity),
             fonts: Fonts::new(shaper, atlas),
             viewport: [0.; 3],
@@ -58,7 +69,12 @@ impl Profiler {
 
 impl App for Profiler {
     fn pre_input(&mut self, cx: &mut EventCx, _target: Option<Id>, event: &Event) {
-        if self.view.input(&self.history, event) {
+        let used = if let Some(explorer) = &mut self.explorer {
+            explorer.input(cx, event)
+        } else {
+            self.view.input(&self.history, event)
+        };
+        if used {
             cx.handled();
             cx.request_frame();
         }
@@ -67,7 +83,9 @@ impl App for Profiler {
     fn build(&mut self, ui: &mut Ui) {
         self.ns.fill(0);
         timed(&mut self.ns[Scope::Analyze as usize], || {
-            self.view.update(&self.history);
+            if self.explorer.is_none() {
+                self.view.update(&self.history);
+            }
             self.latency = ui.latency();
             let input = ui.input();
             self.viewport = [input.size.w, input.size.h, input.scale.0];
@@ -76,7 +94,7 @@ impl App for Profiler {
         if self.screenshot.is_some() {
             ui.capture(1);
         }
-        if self.view.live() {
+        if self.explorer.is_none() && self.view.live() {
             ui.request_frame();
         }
     }
@@ -84,8 +102,12 @@ impl App for Profiler {
     fn paint(&mut self, cx: &mut PaintCx) {
         if let Some(area) = cx.visible_rect(Id::new("profiler")) {
             let mut canvas = Canvas::new(cx, &mut self.fonts, area);
-            self.view
-                .draw(&mut canvas, &self.history, self.latency, &mut self.ns);
+            if let Some(explorer) = &mut self.explorer {
+                explorer.draw(&mut canvas);
+            } else {
+                self.view
+                    .draw(&mut canvas, &self.history, self.latency, &mut self.ns);
+            }
         }
     }
 
@@ -119,15 +141,23 @@ impl<P: Presenter> Handler for Session<P> {
         self.0.start(host);
     }
     fn event(&mut self, host: &mut dyn Host, window: WindowId, event: Event) {
-        if !self.0.app().view.live() || self.0.app().screenshot.is_some() {
+        let recording = |app: &Profiler| {
+            app.view.live()
+                && app.screenshot.is_none()
+                && (app.explorer.is_none() || app.interaction.is_some())
+        };
+        if !recording(self.0.app()) {
             self.0.event(host, window, event);
         } else if let Some(mut sample) = record::record(&mut self.0, host, window, event) {
             let app = self.0.app_mut();
-            if app.view.live() {
-                let first = Scope::Analyze as usize;
-                sample.ns[first..].copy_from_slice(&app.ns[first..]);
-                if app.history.full() {
-                    app.view.evict_first();
+            if recording(app) {
+                sample.interaction = app.interaction.take();
+                if sample.interaction.is_none() {
+                    let first = Scope::Analyze as usize;
+                    sample.ns[first..].copy_from_slice(&app.ns[first..]);
+                    if app.history.full() {
+                        app.view.evict_first();
+                    }
                 }
                 sample.viewport = app.viewport;
                 app.history.push(sample);
@@ -152,7 +182,7 @@ fn window_options() -> WindowOptions {
 }
 
 fn main() -> Result<(), String> {
-    match cli::parse(std::env::args().skip(1))? {
+    match cli::parse(std::env::args_os().skip(1))? {
         Task::Help => {
             println!("{}", cli::HELP);
             Ok(())
@@ -161,21 +191,9 @@ fn main() -> Result<(), String> {
             frames,
             null,
             output,
-        } => bench::run(frames, null || !cfg!(target_os = "macos"), &output),
+        } => bench::run(frames, null || !cfg!(target_os = "macos"), &output, None),
         Task::Live(save) => live(save),
-        Task::Open {
-            path,
-            baseline,
-            screenshot,
-            summary,
-        } => {
-            let trace = trace::Trace::open(&path)?;
-            let prior = bench::report(trace.backend, &trace.history, baseline.as_deref())?;
-            if summary {
-                return Ok(());
-            }
-            inspect(trace.history, prior, screenshot.as_deref())
-        }
+        Task::Open { input, view } => open::run(input, view),
     }
 }
 

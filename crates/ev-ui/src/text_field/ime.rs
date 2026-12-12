@@ -19,29 +19,32 @@
 //! grapheme cluster of the same window, and the selection and the
 //! offsets of `Compose` and `CommitReplacing` count those bullets (one
 //! UTF-16 unit each). A range of bullets maps back to the cluster
-//! boundaries of the real text (`bullet_to_byte`), so a replacement the
-//! host names edits the bytes the reader sees marked. Marked text is
-//! published as bullets too.
+//! boundaries of the real text. marked text is published as bullets too.
 //!
-//! The offsets the host sends refer to the text of the last description.
-//! When the content has changed since (earlier events of the same frame),
-//! they are read against the current text, which is right for text under
-//! 4 KiB and the best guess above.
+//! decode named ranges before the first edit of the batch, while the
+//! published bytes are still available. each splice then adjusts the
+//! remaining ranges or invalidates them on overlap.
 
+use std::collections::VecDeque;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ev_draw::geom::Rect;
 use ev_draw::text::Affinity;
-use ev_host::{TextEvent, TextInput};
+use ev_host::{Event, TextEvent, TextInput};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::edit::{Edit, Kind};
-use super::{Cx, Published, TextFieldState};
+use super::{Cx, Id, Published, TextFieldState};
+use crate::core::TextSnapshot;
+use crate::input::{ImeBinding, UiEvent};
 
 /// Texts up to this size are described whole.
 const WHOLE: usize = 4096;
 /// The text on each side of the head in a window.
 const AROUND: usize = 2048;
+/// states can move between fields and windows with matching frame numbers.
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// What a composition replaced, to be one step of the history.
 #[derive(Clone, Debug)]
@@ -54,7 +57,7 @@ pub(super) struct Origin {
 pub(super) enum Publish {
     /// What it was told before still holds.
     Keep,
-    New(TextInput),
+    New(TextInput, TextSnapshot),
 }
 
 /// The byte offset of UTF-16 offset `at` in `text`, rounded down to a
@@ -70,14 +73,6 @@ pub(super) fn utf16_to_byte(text: &str, at: usize) -> usize {
     text.len()
 }
 
-/// The byte offset of the start of cluster `at` in `text`; the end of the
-/// text past the last cluster.
-pub(super) fn bullet_to_byte(text: &str, at: usize) -> usize {
-    text.grapheme_indices(true)
-        .nth(at)
-        .map_or(text.len(), |(i, _)| i)
-}
-
 /// The number of clusters before byte offset `at` of `text`: the offset
 /// of that place in the bullets a masked field publishes.
 pub(super) fn byte_to_bullet(text: &str, at: usize) -> usize {
@@ -91,14 +86,221 @@ pub(super) fn byte_to_utf16(text: &str, at: usize) -> usize {
     text[..at.min(text.len())].encode_utf16().count()
 }
 
+pub(super) fn named_range(event: &TextEvent) -> Option<(usize, usize)> {
+    match event {
+        TextEvent::CommitReplacing { range, .. } => Some(*range),
+        TextEvent::Compose { replacement, .. } => *replacement,
+        _ => None,
+    }
+}
+
+pub(crate) fn opens_mark(text: &TextEvent) -> bool {
+    matches!(text, TextEvent::Compose { text, .. } if !text.is_empty())
+}
+
+/// classify an edit and say whether it leaves a mark open.
+pub(crate) fn ime_binding(event: &UiEvent, marked: bool) -> Option<(ImeBinding, bool)> {
+    let Event::Text(text, _) = &event.event else {
+        return None;
+    };
+    let open = opens_mark(text);
+    if named_range(text).is_some() {
+        Some((ImeBinding::Named, open))
+    } else if marked {
+        Some((ImeBinding::Continuation, open))
+    } else if open {
+        Some((ImeBinding::Selection, true))
+    } else {
+        None
+    }
+}
+
+/// a rejection requests a host resync after the batch. only an
+/// evicted callback predates every retained field edit.
+#[derive(Default)]
+pub(crate) struct ImeBatch {
+    pub retire_evicted: bool,
+    pub needs_resync: bool,
+    /// an application-defined text client does not publish a mark range.
+    pub active: Option<Id>,
+}
+
+impl ImeBatch {
+    /// bind a mark through its terminal callback before application routing.
+    /// invalidate only that transaction if a callback crosses targets.
+    pub(crate) fn bind(
+        events: &mut [UiEvent],
+        owner: Option<Id>,
+        field_owner: bool,
+        focus: Option<Id>,
+        marked: bool,
+        evicted: Option<bool>,
+        trailing_claim: Option<bool>,
+    ) -> Self {
+        let mut batch = Self {
+            retire_evicted: marked && evicted.is_some(),
+            needs_resync: evicted.is_some(),
+            active: None,
+        };
+        let mut pending = evicted.unwrap_or(marked);
+        let mut rejected = evicted == Some(true);
+        let mut first = 0;
+        let mut target = owner;
+        for i in 0..events.len() {
+            if let Some(open) = events[i].claimed_mark {
+                // the host or pre_input took the last callback. retire the
+                // field mark here and reject implicit updates of the
+                // application's mark until its terminal callback.
+                batch.needs_resync |= pending || open;
+                pending = open;
+                rejected = open;
+            }
+            let Some((binding, open)) = ime_binding(&events[i], pending) else {
+                continue;
+            };
+            if binding != ImeBinding::Continuation {
+                target = if binding == ImeBinding::Named {
+                    owner.or(events[i].target)
+                } else {
+                    events[i].target
+                };
+                first = i;
+                rejected = false;
+            }
+            if !rejected && events[i].target != target {
+                // roll back only this transaction's callbacks. treating
+                // an earlier update as claimed would collapse the mark's
+                // inner selection before intervening keys or clicks.
+                for earlier in &mut events[first..i] {
+                    if earlier.ime.take().is_some() {
+                        earlier.consume();
+                    }
+                }
+                events[i].claimed_mark = Some(false);
+                rejected = true;
+                batch.needs_resync = true;
+            }
+            let event = &mut events[i];
+            if rejected {
+                event.consume();
+            } else {
+                event.ime = Some(binding);
+                if field_owner && target == owner && focus != target && !event.forwarded {
+                    event.hold_for_replay();
+                }
+            }
+            pending = open;
+        }
+        if let Some(open) = trailing_claim {
+            batch.needs_resync |= pending || open;
+        } else if pending && !rejected {
+            // pre_input may forward the opening mark to a field whose
+            // focus request will only take effect when this frame commits.
+            if target == focus
+                || events[first..]
+                    .iter()
+                    .any(|e| e.ime.is_some() && e.forwarded)
+            {
+                batch.active = target;
+            } else {
+                // an unfinished mark cannot survive a focus round trip.
+                // an explicit underlay replay can still finalize it on blur.
+                for event in &events[first..] {
+                    if event.ime.is_some() {
+                        event.hold_for_replay();
+                    }
+                }
+                batch.needs_resync = true;
+            }
+        }
+        batch
+    }
+}
+
+/// index the window once per batch with named ranges. a split surrogate
+/// has no corresponding byte, and masked text contributes only offsets.
+fn boundaries(text: &str, base: usize, secret: bool) -> Vec<Option<usize>> {
+    let mut bytes = Vec::with_capacity(text.len().min(WHOLE) + 1);
+    if secret {
+        bytes.extend(text.grapheme_indices(true).map(|(i, _)| Some(base + i)));
+    } else {
+        for (i, c) in text.char_indices() {
+            bytes.push(Some(base + i));
+            if c.len_utf16() == 2 {
+                bytes.push(None);
+            }
+        }
+    }
+    bytes.push(Some(base + text.len()));
+    bytes
+}
+
 impl TextFieldState {
+    /// whether the state still owns the published description. resolve
+    /// the named replacements while the original bytes are available.
+    /// the event order keeps a rejected or consumed range from lending its
+    /// offsets to the next event.
+    pub(super) fn bind_replacements(
+        &mut self,
+        events: &VecDeque<UiEvent>,
+        owner: Id,
+        focused: bool,
+        generation: Option<u64>,
+    ) -> bool {
+        self.buf.replacements.clear();
+        let Some(p) = self
+            .published
+            .as_ref()
+            .filter(|p| Some(p.generation) == generation && p.revision == self.revision)
+        else {
+            return false;
+        };
+        let mut offsets = None;
+        for e in events.iter().rev() {
+            let Event::Text(t, _) = &e.event else {
+                continue;
+            };
+            if e.target != Some(owner)
+                || !(focused || e.forwarded)
+                || e.consumed()
+                || !e.is_public()
+            {
+                continue;
+            }
+            let Some((from, to)) = named_range(t) else {
+                continue;
+            };
+            let bytes = offsets.get_or_insert_with(|| {
+                boundaries(&self.buf.text[p.base..p.end], p.base, self.secret)
+            });
+            if let (Some(&Some(a)), Some(&Some(b))) = (bytes.get(from), bytes.get(to))
+                && self.buf.is_boundary(a)
+                && self.buf.is_boundary(b)
+            {
+                self.buf.replacements.push((e.order, a.min(b)..a.max(b)));
+            }
+        }
+        true
+    }
+
+    fn replacement(&mut self, order: usize) -> Option<Range<usize>> {
+        let (_, range) = self.buf.replacements.pop_if(|(at, _)| *at == order)?;
+        // an adjacent edit can join clusters across an old boundary.
+        (self.buf.is_boundary(range.start) && self.buf.is_boundary(range.end)).then_some(range)
+    }
+
     /// Applies an input method event. Rejection asks the host to discard its mark.
-    pub(super) fn text_event(&mut self, event: &TextEvent, cx: &Cx) -> bool {
+    pub(super) fn text_event(&mut self, event: &TextEvent, order: usize, cx: &Cx) -> bool {
         let single = cx.style.single_line;
         match event {
             TextEvent::Commit(text) => return self.commit(text, cx),
-            TextEvent::CommitReplacing { text, range } => {
-                let range = self.read_range(*range);
+            TextEvent::CommitReplacing { text, .. } => {
+                let Some(range) = self.replacement(order) else {
+                    return self.reject_composition(cx.now);
+                };
+                if self.buf.comp.as_ref() == Some(&range) {
+                    return self.commit(text, cx);
+                }
                 if !self.fits(range.len(), text.len()) {
                     return self.reject_composition(cx.now);
                 }
@@ -115,7 +317,14 @@ impl TextFieldState {
                 selection,
                 replacement,
             } => {
-                let replacement = replacement.map(|r| self.read_range(r));
+                let replacement = if replacement.is_some() {
+                    let Some(range) = self.replacement(order) else {
+                        return self.reject_composition(cx.now);
+                    };
+                    Some(range)
+                } else {
+                    None
+                };
                 let replaced = replacement
                     .clone()
                     .or_else(|| self.buf.comp.clone())
@@ -133,26 +342,6 @@ impl TextFieldState {
             TextEvent::CancelCompose => self.cancel(cx.now),
         }
         false
-    }
-
-    /// A range of the host's text as bytes of ours.
-    fn read_range(&self, (from, to): (usize, usize)) -> Range<usize> {
-        let (text, base) = match &self.published {
-            Some(p) if p.revision == self.revision => (&self.buf.text[p.base..p.end], p.base),
-            _ => (self.buf.text.as_str(), 0),
-        };
-        let (from, to) = (from.min(to), from.max(to));
-        let to_byte = |at: usize| {
-            if self.secret {
-                bullet_to_byte(text, at)
-            } else {
-                utf16_to_byte(text, at)
-            }
-        };
-        let lo = (base + to_byte(from)).min(self.buf.len());
-        let hi = (base + to_byte(to)).min(self.buf.len());
-        let lo = floor(&self.buf.text, lo);
-        lo..floor(&self.buf.text, hi).max(lo)
     }
 
     /// Shows marked text in place of the composition, or of `replacement`,
@@ -188,6 +377,7 @@ impl TextFieldState {
                 before: (self.buf.anchor, self.buf.head),
             });
         }
+        self.before_edit();
         self.buf.splice(range.clone(), text);
         let start = range.start;
         self.buf.comp = Some(start..start + text.len());
@@ -201,6 +391,10 @@ impl TextFieldState {
     /// Final text: replaces the marked text, or the selection.
     /// Rejection asks the host to discard its mark.
     pub(super) fn commit(&mut self, text: &str, cx: &Cx) -> bool {
+        if text.is_empty() && self.buf.comp.is_some() {
+            self.cancel(cx.now);
+            return false;
+        }
         let replaced = self.buf.comp.clone().unwrap_or_else(|| self.buf.range());
         if !self.fits(replaced.len(), text.len()) {
             return self.reject_composition(cx.now);
@@ -210,6 +404,7 @@ impl TextFieldState {
             return false;
         };
         let text = super::edit::clean(text, cx.style.single_line);
+        self.before_edit();
         self.buf.splice(range.clone(), &text);
         let caret = range.start + text.len();
         self.buf.anchor = caret;
@@ -232,6 +427,7 @@ impl TextFieldState {
     fn reject_composition(&mut self, now: ev_host::Time) -> bool {
         // the rejected transaction never replaces the original selection.
         if let (Some(range), Some(origin)) = (self.buf.comp.take(), self.composition.take()) {
+            self.before_edit();
             self.buf.splice(range, &origin.removed);
             self.restore(origin.before, now);
         }
@@ -245,6 +441,7 @@ impl TextFieldState {
         let (Some(range), Some(origin)) = (self.buf.comp.take(), self.composition.take()) else {
             return;
         };
+        self.before_edit();
         self.buf.splice(range.clone(), "");
         self.buf.anchor = range.start;
         self.buf.head = range.start;
@@ -270,7 +467,7 @@ impl TextFieldState {
             return;
         };
         let inserted = self.buf.text[range.clone()].to_owned();
-        let caret = range.end;
+        let caret = self.buf.snap(range.end);
         self.buf.anchor = caret;
         self.buf.head = caret;
         self.history.push(Edit {
@@ -290,11 +487,20 @@ impl TextFieldState {
         self.finalize(now);
     }
 
-    /// What the host should know after this frame. `rect` is the caret in
-    /// window coordinates.
-    pub(super) fn publish(&mut self, rect: Rect, frame: u64) -> Publish {
+    pub(super) fn mark_fits_window(&self) -> bool {
+        self.buf.comp.as_ref().is_none_or(|mark| {
+            mark.len() <= WHOLE
+                && self.buf.is_boundary(mark.start)
+                && self.buf.is_boundary(mark.end)
+        })
+    }
+
+    /// measuring offscreen paragraphs can move `rect` in text coordinates
+    /// without moving the caret on screen. the driver compares the projected
+    /// rectangle after layout, even for `Publish::Keep`.
+    pub(super) fn publish(&mut self, rect: Rect, generation: Option<u64>) -> Publish {
         let len = self.buf.len();
-        let (base, end) = if len <= WHOLE {
+        let (mut base, mut end) = if len <= WHOLE {
             (0, len)
         } else {
             let head = self.buf.head;
@@ -303,6 +509,17 @@ impl TextFieldState {
                 floor(&self.buf.text, (head + AROUND).min(len)),
             )
         };
+        // a long preedit can extend beyond the normal half-window.
+        // slide enough to include the entire accepted mark.
+        if let Some(mark) = &self.buf.comp {
+            if mark.start < base {
+                base = mark.start;
+                end = floor(&self.buf.text, base + WHOLE);
+            } else if mark.end > end {
+                end = mark.end;
+                base = floor(&self.buf.text, end.saturating_sub(WHOLE));
+            }
+        }
         // a window of a masked field starts and ends between clusters, so
         // that its bullets count whole ones
         let (base, end) = if self.secret {
@@ -310,49 +527,41 @@ impl TextFieldState {
         } else {
             (base, end)
         };
-        let now = Published {
-            rect,
+        let mut now = Published {
             base,
             end,
             anchor: self.buf.anchor.clamp(base, end),
             head: self.buf.head.clamp(base, end),
             revision: self.revision,
-            frame,
+            generation: generation.unwrap_or_default(),
         };
         if let Some(p) = &self.published
-            && p.frame + 1 == frame
-            && (p.rect, p.base, p.end, p.anchor, p.head, p.revision)
-                == (
-                    now.rect,
-                    now.base,
-                    now.end,
-                    now.anchor,
-                    now.head,
-                    now.revision,
-                )
+            && generation.is_some()
+            && *p == now
         {
-            self.published = Some(now);
             return Publish::Keep;
         }
+        now.generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
         let text = &self.buf.text[base..end];
-        // the rectangle of the start of the selection
-        let (shown, selection) = if self.secret {
-            (
-                // one bullet per cluster, never the text
-                std::iter::repeat_n(super::view::BULLET, text.graphemes(true).count()).collect(),
-                (
-                    byte_to_bullet(text, now.anchor - base),
-                    byte_to_bullet(text, now.head - base),
-                ),
-            )
+        let shown = if self.secret {
+            std::iter::repeat_n(super::view::BULLET, text.graphemes(true).count()).collect()
         } else {
-            (
-                text.to_owned(),
-                (
-                    byte_to_utf16(text, now.anchor - base),
-                    byte_to_utf16(text, now.head - base),
-                ),
-            )
+            text.to_owned()
+        };
+        let offset = |at| {
+            if self.secret {
+                byte_to_bullet(text, at - base)
+            } else {
+                byte_to_utf16(text, at - base)
+            }
+        };
+        let snapshot = TextSnapshot {
+            generation: now.generation,
+            mark: self
+                .buf
+                .comp
+                .as_ref()
+                .map(|r| (offset(r.start), offset(r.end))),
         };
         let input = TextInput {
             rect: ev_host::Rect {
@@ -362,10 +571,10 @@ impl TextFieldState {
                 height: rect.h,
             },
             text: shown,
-            selection,
+            selection: (offset(now.anchor), offset(now.head)),
         };
         self.published = Some(now);
-        Publish::New(input)
+        Publish::New(input, snapshot)
     }
 }
 

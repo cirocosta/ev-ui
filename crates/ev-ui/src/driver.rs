@@ -19,7 +19,8 @@
 //!   drag, a click, a scroll offset) or is queued for the application
 //!   (a primary press or release on nothing is queued without asking, so
 //!   an idle window stays idle; the next frame lists it);
-//! - a visible row completed, `App::wake` returned true, or `App::command` ran.
+//! - a visible row or glyph completed, cold glyph work remains,
+//!   `App::wake` returned true, or `App::command` ran.
 //! - the last frame called `Ui::request_frame` or `PaintCx::request_frame`;
 //! - a time asked for with `request_frame_at` arrived: the driver keeps
 //!   the earliest and arms one host timer ([`Driver::frame_timer`]), so tooltips,
@@ -30,6 +31,11 @@
 //! - a visible scene missed its drawable. Retry once on the next host
 //!   frame, then wait for fresh demand. Visibility and size changes
 //!   renew the retry allowance;
+//! - the display explicitly dropped the latest visible submission. its
+//!   callback wakes one retry on a fresh display tick, even if later
+//!   frames reused the same pixels. only consecutive drops of the first
+//!   build and its retry request a second tick. fresh work keeps its normal
+//!   timing.
 //! - a layout change moved a different node under a stationary pointer
 //!   (that frame already shows the new hover; a focus or press change
 //!   asks for one more).
@@ -38,6 +44,14 @@
 //! frame with none of these reasons requests no next frame. The cursor
 //! follows the hovered node's `Style::cursor` on every pointer move
 //! without a frame.
+//!
+//! labels and fields rasterize at most 128 absent glyphs per frame on
+//! the UI thread. a label or field block missing a glyph defers its ink.
+//! the driver asks for another frame when the budget runs out. if another
+//! thread owns the glyph, the visible content waits for a completion wake.
+//! the visible working set must fit in the atlas. if a callback keeps
+//! displacing the same glyphs without making progress, the driver stops
+//! requesting retries. a later frame or glyph wake gets a fresh attempt.
 //!
 //! Limits: one window; the first `Resized` event of the window starts the
 //! first frame.
@@ -114,6 +128,9 @@ pub trait App {
     /// now. Visible press cancellation requests a frame; otherwise only the
     /// callback can request one. A handled event that requests a visible frame
     /// retains its timestamp for input-to-present latency.
+    /// Taking marked text or its terminal callback ends the field's
+    /// composition as typed on the next frame. Implicit updates of
+    /// a mark taken here cannot edit a field.
     /// focus loss is notification only: press cancellation and ordinary
     /// `App::event` delivery still run even if this callback handles it.
     fn pre_input(&mut self, _cx: &mut EventCx, _target: Option<Id>, _event: &Event) {}
@@ -155,7 +172,7 @@ pub trait App {
     fn event(&mut self, _cx: &mut EventCx, _target: Option<Id>, _event: &Event) {}
 
     /// Another thread woke the UI: check published state and return true
-    /// if application state needs a frame. visible surface results request
+    /// if application state needs a frame. visible rows and glyphs request
     /// their own frame even when this returns false.
     fn wake(&mut self) -> bool {
         false
@@ -396,9 +413,9 @@ pub struct FrameStats {
     pub frames: u64,
     /// Nodes declared, the implicit root included.
     pub nodes: u32,
-    /// Texts shaped (a string or style changed).
+    /// texts shaped on the UI thread, excluding worker results.
     pub texts_shaped: u32,
-    /// Texts broken into lines again (a width changed).
+    /// texts wrapped on the UI thread, excluding worker results.
     pub texts_wrapped: u32,
     /// Ids declared twice under one parent. Debug builds stop at the
     /// first; release builds give the later node a derived id and count
@@ -438,7 +455,48 @@ pub struct FrameStats {
 enum PendingSubmission {
     Uploading,
     Retry,
+    DropRetry,
     Parked,
+}
+
+// paint generations and measurement spans can change while the same
+// on-screen submission is still awaiting display feedback.
+#[derive(Default)]
+struct DropWatch {
+    signal: Option<Arc<dyn Fn() + Send + Sync>>,
+    serial: Option<NonZeroU64>,
+}
+
+impl DropWatch {
+    fn eligible(&self, pending: Option<PendingSubmission>, frames: u64) -> bool {
+        match pending {
+            None | Some(PendingSubmission::Parked | PendingSubmission::Uploading) => true,
+            // a new window can lose both its first draw and the next
+            // tick. only that first retry can request one more tick.
+            Some(PendingSubmission::DropRetry) => frames == 1 && self.serial.is_some(),
+            Some(PendingSubmission::Retry) => false,
+        }
+    }
+
+    // the callback can arrive during present. arm before committing and
+    // check the actual submission serial when the host delivers the wake.
+    fn arm(&self, presenter: &mut impl Presenter, eligible: bool) -> bool {
+        let signal = self.signal.as_ref().filter(|_| eligible);
+        presenter.wake_on_drop(signal) && signal.is_some()
+    }
+
+    fn commit(&mut self, presenter: &mut impl Presenter, armed: bool, submitted: Option<u64>) {
+        self.serial = submitted.filter(|_| armed).and_then(NonZeroU64::new);
+        if armed && self.serial.is_none() {
+            presenter.wake_on_drop(None);
+        }
+    }
+
+    fn cancel(&mut self, presenter: &mut impl Presenter) {
+        if self.serial.take().is_some() {
+            presenter.wake_on_drop(None);
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -477,6 +535,8 @@ pub struct Driver<A: App, P: Presenter> {
     frame: Frame,
     last: Option<Box<LastSubmission>>,
     frame_wakes: FrameWakes,
+    drop_watch: DropWatch,
+    pub(crate) draft_pool: Option<Arc<crate::surface::Pool>>,
     size: Size,
     scale: Scale,
     stats: FrameStats,
@@ -548,6 +608,8 @@ impl<A: App, P: Presenter> Driver<A, P> {
             frame: Frame::new(),
             last,
             frame_wakes: FrameWakes::default(),
+            drop_watch: DropWatch::default(),
+            draft_pool: None,
             size: Size::default(),
             scale: Scale::default(),
             stats: FrameStats::default(),
@@ -574,9 +636,24 @@ impl<A: App, P: Presenter> Driver<A, P> {
     /// Applies text and widget input before the window's owner checks for
     /// unsaved edits. Widgets consume their queued events during a frame.
     pub fn flush_pending_input(&mut self, host: &mut dyn Host) {
-        if !self.core.events.is_empty() {
+        if !self.core.events.is_empty()
+            || (self.core.claimed_mark.is_some() && self.marked(self.text_owner))
+            || self.take_composition_end(host)
+        {
+            // even events that never requested a frame must reach the owner now.
+            let canceled = self.pending == Some(PendingSubmission::DropRetry)
+                && self.drop_watch.serial.is_none();
+            self.supersede_retry();
             let now = host.now();
             self.run_frame(host, &FrameTime::new(now, now, 0));
+            // a synchronous flush does not consume the queued host callback.
+            // keep it cancelable when the window stayed covered and idle.
+            if canceled
+                && self.cause.is_none()
+                && self.last_presentation == Some(Presentation::Covered)
+            {
+                self.pending = Some(PendingSubmission::DropRetry);
+            }
         }
     }
 
@@ -615,7 +692,8 @@ impl<A: App, P: Presenter> Driver<A, P> {
         &self.presenter
     }
 
-    /// mutable access forces the next frame through the presenter.
+    /// mutable access cancels drop recovery for the current submission
+    /// and forces the next frame through the presenter.
     /// if a replacement reuses submission serials, call [`Self::reset_latency`]
     /// before the next frame or [`Self::poll_latency`].
     ///
@@ -623,6 +701,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
     /// [`Presenter::has_pointer_scene`] is enabled, scene serials must stay
     /// unique across the handoff. resetting latency preserves pointer history.
     pub fn presenter_mut(&mut self) -> &mut P {
+        self.drop_watch.cancel(&mut self.presenter);
         self.force_present();
         &mut self.presenter
     }
@@ -668,6 +747,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
     /// in `Handler::start`: for an owner that needs the window's scale
     /// before it builds the application.
     pub fn adopt_window(&mut self, window: WindowId) {
+        self.drop_watch.cancel(&mut self.presenter);
         self.force_present();
         self.frame_wakes.set_visible(true);
         self.window = Some(window);
@@ -739,12 +819,33 @@ impl<A: App, P: Presenter> Driver<A, P> {
         self.core.theme = theme;
     }
 
-    /// Asks the host for a frame; `cause` is kept when it is the first
-    /// since the frame before.
     fn want(&mut self, host: &mut dyn Host, cause: Cause) {
+        // input and wakes can coalesce with an already queued retry.
+        self.painter.renew_glyph_retries();
+        self.supersede_retry();
+        self.request_frame(host, cause);
+    }
+
+    fn supersede_retry(&mut self) {
+        // independent demand supersedes a queued retry. keep the limit
+        // on consecutive misses, but watch the new scene if it submits.
+        self.pending = match self.pending {
+            Some(PendingSubmission::DropRetry) => None,
+            Some(PendingSubmission::Retry) => Some(PendingSubmission::Parked),
+            other => other,
+        };
+    }
+
+    /// preserve the first cause since the previous frame.
+    fn request_frame(&mut self, host: &mut dyn Host, cause: Cause) {
         self.cause.get_or_insert(cause);
         if let Some(w) = self.window.and_then(|id| host.window(id)) {
-            w.request_frame();
+            if self.pending == Some(PendingSubmission::DropRetry) {
+                // the display can drop an immediate retry in the same refresh.
+                w.request_clock_frame();
+            } else {
+                w.request_frame();
+            }
         }
     }
 
@@ -859,6 +960,8 @@ impl<A: App, P: Presenter> Driver<A, P> {
             return;
         };
         self.started = true;
+        let wake = host.waker();
+        self.drop_watch.signal = Some(Arc::new(move || wake.wake()));
         self.with_cx(host, (window, "start"), true, A::start);
     }
 
@@ -886,9 +989,23 @@ impl<A: App, P: Presenter> Driver<A, P> {
         }
         if events.len() >= EVENT_LIMIT {
             let oldest = events.pop_front().expect("full queue");
+            if oldest.claimed_mark.is_some() {
+                self.core.evicted_mark = oldest.claimed_mark;
+            }
+            let marked = self
+                .core
+                .evicted_mark
+                .unwrap_or_else(|| self.marked(self.text_owner));
+            if let Some((_, open)) = crate::text_field::ime_binding(&oldest, marked) {
+                self.core.evicted_mark = Some(open);
+            }
             self.core.clipboard.evict_paste(oldest.order);
         }
-        events.push_back_mut(UiEvent::new(event.clone(), order, target, consumed))
+        let mut queued = UiEvent::new(event.clone(), order, target, consumed);
+        if matches!(event, Event::Key(_) | Event::Text(..)) {
+            queued.claimed_mark = self.core.claimed_mark.take();
+        }
+        self.core.events.push_back_mut(queued)
     }
 
     // sample before the host changes, after queue eviction has released
@@ -1061,7 +1178,15 @@ impl<A: App, P: Presenter> Driver<A, P> {
                     let target = hit.and_then(|i| Interaction::target_for_hit(&core.prev, i));
                     let epoch = core.press_epoch;
                     let dragging = core.inter.dragging(press_owner);
+                    // a field can move its selection on this event. a
+                    // private selection scene never visits the field.
+                    let claimed_mark = if selection_scene.is_none() {
+                        core.claimed_mark.take()
+                    } else {
+                        None
+                    };
                     let queued = self.queue(event, target, used);
+                    queued.claimed_mark = claimed_mark;
                     queued.pointer_press = press_owner;
                     queued.pointer_dragging = dragging;
                     queued.pointer_epoch = epoch;
@@ -1161,6 +1286,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         event: &Event,
         hit: Option<usize>,
     ) -> bool {
+        self.take_composition_end(host);
         let target = match event {
             Event::Key(_) | Event::Text(..) => self.core.inter.focus,
             _ => hit.and_then(|i| Interaction::target_for_hit(&self.core.prev, i)),
@@ -1208,6 +1334,11 @@ impl<A: App, P: Presenter> Driver<A, P> {
             return true;
         }
         if handled && !matches!(event, Event::Focus(false)) {
+            if let Event::Text(text, _) = event {
+                // keep only the transaction boundary, without queuing
+                // the application's text or waking the window.
+                self.core.claimed_mark = Some(crate::text_field::opens_mark(text));
+            }
             // an intercepted event separates two otherwise identical runs.
             self.stationary_scroller = None;
             let canceled = if disposition == InputDisposition::PreservePress
@@ -1277,7 +1408,38 @@ impl<A: App, P: Presenter> Driver<A, P> {
         let Some(window) = self.window else {
             return;
         };
+        self.take_composition_end(host);
+        let marked = self.marked(self.text_owner);
+        if matches!(
+            self.pending,
+            Some(PendingSubmission::Retry | PendingSubmission::DropRetry)
+        ) {
+            // a retry asks exactly once. the window owner or input method
+            // can request the same frame without going through want.
+            let (coalesced, visible) = host.window(window).map_or((Some(false), false), |w| {
+                (w.frame_requests_coalesced(), scene_visible(w))
+            });
+            // this frame may consume newly ready work before its host
+            // wake runs. begin retires the previous frame's worker ticket.
+            if coalesced == Some(true)
+                || (marked && self.core.claimed_mark.is_some())
+                || (visible && (self.frame_wakes.take() || self.presenter.images_need_retry()))
+            {
+                self.supersede_retry();
+            } else if coalesced == Some(false)
+                && self.pending == Some(PendingSubmission::DropRetry)
+                && (self.drop_watch.serial.is_none() || !visible)
+            {
+                // only skip a canceled retry when no other request joined it.
+                self.pending = None;
+                self.cause = None;
+                self.drop_watch.cancel(&mut self.presenter);
+                return;
+            }
+        }
+        self.painter.begin(&self.atlas);
         let frame_wake = self.frame_wakes.begin(host.waker());
+        self.core.window_visible = self.frame_wakes.visible();
         #[cfg(feature = "perf")]
         crate::selection_measure::frame_start(window);
         let now = time.now;
@@ -1287,6 +1449,17 @@ impl<A: App, P: Presenter> Driver<A, P> {
         };
         let t = Instant::now();
         let frame_start = t;
+        // resolve crossed callbacks before deciding which fields a
+        // cached declaration can keep without running.
+        self.core.ime = crate::text_field::ImeBatch::bind(
+            self.core.events.make_contiguous(),
+            self.text_owner,
+            self.core.text_snapshot.is_some(),
+            self.core.inter.focus,
+            marked,
+            self.core.evicted_mark.take(),
+            self.core.claimed_mark,
+        );
         self.core.begin(self.size, self.scale, now, window);
         self.stats.cause = self.cause.take().unwrap_or(Cause::of("host"));
         self.core.stats = self.stats;
@@ -1295,6 +1468,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             let mut ui = Ui {
                 core: &mut self.core,
                 shaper: &*self.shaper,
+                draft_pool: self.draft_pool.as_ref().map(|pool| (pool, &frame_wake)),
             };
             self.app.build(&mut ui);
         }
@@ -1304,6 +1478,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         // frame's ticket before paint can lend it to a worker.
         if !host.window(window).is_some_and(scene_visible) {
             self.frame_wakes.set_visible(false);
+            self.drop_watch.cancel(&mut self.presenter);
         }
         self.core.finish_build();
         self.core.inter.end_frame();
@@ -1353,12 +1528,12 @@ impl<A: App, P: Presenter> Driver<A, P> {
             false
         };
         // hover follows the new layout before anything is painted
-        let moved = core.inter.refresh(&core.table, &core.input);
+        let moved = core.inter.refresh(&mut core.table, &core.input);
         phases.layout = nanos(t);
 
         let t = Instant::now();
-        self.painter.begin();
         let paint_env = PaintEnv {
+            frame_wake: &frame_wake,
             table: &core.table,
             texts: &core.texts,
             shaper: &*self.shaper,
@@ -1372,7 +1547,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         phases.hash = nanos(t);
 
         let t = Instant::now();
-        self.painter.build(&paint_env);
+        let mut worker_progress = self.painter.build(&paint_env);
         self.frame
             .begin(self.size, self.scale, core.theme.clear_color());
         self.painter.assign(&core.table);
@@ -1392,6 +1567,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         }
         self.app.paint(&mut PaintCx {
             frame_wake: &frame_wake,
+            worker_progress: &mut worker_progress,
             table: &core.table,
             frame: &mut self.frame,
             scale: self.scale,
@@ -1415,6 +1591,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             self.app.paint_float(
                 &mut PaintCx {
                     frame_wake: &frame_wake,
+                    worker_progress: &mut worker_progress,
                     table: &core.table,
                     frame: &mut self.frame,
                     scale: self.scale,
@@ -1457,6 +1634,15 @@ impl<A: App, P: Presenter> Driver<A, P> {
         core.commit();
         phases.paint = nanos(t);
 
+        // progress during build or paint belongs to this submission.
+        // image resolution in the presenter clears the previous wait.
+        if matches!(
+            self.pending,
+            Some(PendingSubmission::Retry | PendingSubmission::DropRetry)
+        ) && (worker_progress || self.presenter.images_need_retry())
+        {
+            self.supersede_retry();
+        }
         let t = Instant::now();
         self.present(
             host,
@@ -1466,6 +1652,9 @@ impl<A: App, P: Presenter> Driver<A, P> {
             phases,
         );
         phases.render = nanos(t);
+        if self.painter.needs_frame(&self.atlas, &self.frame) && self.frame_wakes.visible() {
+            paint_request.get_or_insert(Location::caller());
+        }
         #[cfg(feature = "perf")]
         let placement = crate::selection_measure::observing(window, None).then(Instant::now);
         self.with_cx(
@@ -1490,10 +1679,8 @@ impl<A: App, P: Presenter> Driver<A, P> {
             })
         } else if moved {
             Some(Cause::of("hover"))
-        } else if self.pending == Some(PendingSubmission::Uploading) {
-            Some(Cause::of("atlas"))
         } else {
-            (self.pending == Some(PendingSubmission::Retry)).then_some(Cause::of("retry"))
+            (self.pending == Some(PendingSubmission::Uploading)).then_some(Cause::of("atlas"))
         };
         if let Some(disposition) = self.last_presentation {
             self.capture_requested(disposition);
@@ -1507,7 +1694,13 @@ impl<A: App, P: Presenter> Driver<A, P> {
         self.after_frame(host, again, paint_at);
         #[cfg(feature = "perf")]
         if let Some(placement) = placement {
-            crate::selection_measure::frame_finished(window, now, placement, nanos(frame_start));
+            crate::selection_measure::frame_finished(
+                window,
+                now,
+                phases.render,
+                placement,
+                nanos(frame_start),
+            );
         }
     }
 
@@ -1525,7 +1718,8 @@ impl<A: App, P: Presenter> Driver<A, P> {
             host.now()
         });
         let palette = &self.core.theme.palette;
-        let previous = self.presenter.serial();
+        let presenter = &mut self.presenter;
+        let previous = presenter.serial();
         // sample before the backend can take uploads. an atlas reset
         // during presentation invalidates the next match.
         let mut revision = self
@@ -1537,21 +1731,23 @@ impl<A: App, P: Presenter> Driver<A, P> {
                 epoch: self.atlas.epoch(),
             });
         let mut elided = false;
+        let mut armed = false;
         #[cfg(feature = "perf")]
         let mut render_timing = None;
         let stats = host.window(window).map(|w| {
             // even a successful draw while hidden (such as a resize)
             // cannot stand in for the next visible submission.
-            if revision.is_some() && !scene_visible(w) {
+            let visible = scene_visible(w);
+            if !visible {
                 revision = None;
             }
+            let watch = visible && self.drop_watch.eligible(self.pending, self.stats.frames);
             // a draw trace needs the presenter's actual outcome and timing
             // even when the window could keep showing the same pixels.
             #[cfg(feature = "perf")]
             if measure_begin.is_some() {
-                let (stats, timing) =
-                    self.presenter
-                        .present_measured(&self.frame, palette, w, time);
+                armed = self.drop_watch.arm(presenter, watch);
+                let (stats, timing) = presenter.present_measured(&self.frame, palette, w, time);
                 render_timing = timing;
                 return stats;
             }
@@ -1563,7 +1759,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
                 && self
                     .atlas
                     .can_reuse(current.epoch, self.frame.atlas_slot_limit())
-                && self.presenter.reuse_frame(&mut self.frame, w)
+                && presenter.reuse_frame(&mut self.frame, w)
             {
                 last.elided += 1;
                 elided = true;
@@ -1572,18 +1768,22 @@ impl<A: App, P: Presenter> Driver<A, P> {
                     ..RenderStats::default()
                 };
             }
-            self.presenter.present(&self.frame, palette, w, time)
+            armed = self.drop_watch.arm(presenter, watch);
+            presenter.present(&self.frame, palette, w, time)
         });
         // None means there was no attempt to classify.
         let disposition = (!elided).then(|| {
-            stats.as_ref().map_or(Presentation::Failed, |stats| {
-                self.presenter.disposition(stats)
-            })
+            stats
+                .as_ref()
+                .map_or(Presentation::Failed, |stats| presenter.disposition(stats))
         });
         self.stats.render = stats.unwrap_or_default();
-        let serial = self.presenter.serial();
+        let serial = presenter.serial();
         let submitted =
             (disposition == Some(Presentation::Submitted) && serial > previous).then_some(serial);
+        if !elided {
+            self.drop_watch.commit(presenter, armed, submitted);
+        }
         let accepted = submitted.is_some()
             || (disposition == Some(Presentation::Submitted) && previous == 0 && serial == 0);
         if !elided && let Some(last) = &mut self.last {
@@ -1612,6 +1812,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
                     render_timing,
                     highlight: None,
                     presented: None,
+                    dropped: false,
                     browser_placement_ns: None,
                     driver_ns: None,
                 },
@@ -1639,7 +1840,8 @@ impl<A: App, P: Presenter> Driver<A, P> {
             }
             Some(Presentation::Deferred) => Some(PendingSubmission::Uploading),
             Some(Presentation::Unavailable)
-                if matches!(self.pending, None | Some(PendingSubmission::Uploading)) =>
+                if matches!(self.pending, None | Some(PendingSubmission::Uploading))
+                    && self.cause.is_none() =>
             {
                 Some(PendingSubmission::Retry)
             }
@@ -1723,6 +1925,42 @@ impl<A: App, P: Presenter> Driver<A, P> {
         }
     }
 
+    fn marked(&self, owner: Option<Id>) -> bool {
+        self.core.text_snapshot.map_or_else(
+            || owner.is_some() && self.core.ime.active == owner,
+            |(_, snapshot)| snapshot.mark.is_some(),
+        )
+    }
+
+    // a stale native commit has no public event. order its effect like
+    // a commit taken in pre_input, after any keys already in the batch.
+    fn take_composition_end(&mut self, host: &mut dyn Host) -> bool {
+        if self.marked(self.text_owner)
+            && self
+                .window
+                .and_then(|id| host.window(id))
+                .is_some_and(ev_host::Window::take_composition_end)
+        {
+            self.core.claimed_mark = Some(false);
+            return true;
+        }
+        false
+    }
+
+    fn should_end_composition(&self, owner: Option<Id>, ended: Option<Id>) -> bool {
+        // the input method already holds the latest mark. ending an
+        // older transaction now would discard the new mark's text.
+        if self.marked(owner) {
+            return false;
+        }
+        // undo can end marked text without moving its keyboard owner.
+        self.core.ime.needs_resync
+            || (owner != self.text_owner && self.text_input.is_some())
+            || ended.is_some_and(|id| {
+                self.text_owner.is_none_or(|owner| owner == id) || self.core.inter.focus == Some(id)
+            })
+    }
+
     /// What follows a frame that is on its way to the screen: the next
     /// frame and timer, the cursor, the input method, and the events
     /// nobody consumed.
@@ -1768,9 +2006,15 @@ impl<A: App, P: Presenter> Driver<A, P> {
             .or(override_cursor)
             .unwrap_or_else(|| self.cursor_for(hover));
         self.set_cursor(host, cursor);
-        let mut wanted = published
-            .filter(|(id, _)| Some(*id) == focus)
-            .map(|(_, input)| input);
+        let published = published.filter(|(id, ..)| Some(*id) == focus);
+        // only the accepted publication can own the next batch. a cached
+        // field can keep its generation even when its caret rectangle moves.
+        if let Some((id, _, snapshot)) = &published {
+            self.core.text_snapshot = snapshot.map(|s| (*id, s));
+        } else if kept.is_none() || kept != focus || kept != self.text_owner {
+            self.core.text_snapshot = None;
+        }
+        let mut wanted = published.map(|(_, input, _)| input);
         // a node that says its description did not change leaves the host's
         // copy alone: nothing is built or compared
         let mut unchanged = wanted.is_none() && kept.is_some() && kept == focus;
@@ -1794,25 +2038,26 @@ impl<A: App, P: Presenter> Driver<A, P> {
         } else {
             None
         };
-        // another node (or none) owns the input method now: whatever the
-        // old owner was composing is over. Its field took the marked text
-        // as typed when it lost focus (the commit policy of `AppKit`), so
-        // the host drops its own copy before the new owner describes
-        // itself; equal descriptions of two nodes do not skip the update
+        // the old field kept its marked text as typed on blur. the new
+        // owner may already have a mark of its own, so even equal
+        // descriptions from different nodes must reach the host.
         let handover = owner != self.text_owner;
-        // undo can end marked text without moving its keyboard owner.
-        let end_composition = (handover && self.text_input.is_some())
-            || ended.is_some_and(|id| {
-                self.text_owner.is_none_or(|owner| owner == id) || focus == Some(id)
-            });
-        if end_composition && let Some(w) = self.window.and_then(|id| host.window(id)) {
+        if self.should_end_composition(owner, ended)
+            && let Some(w) = self.window.and_then(|id| host.window(id))
+        {
             w.end_composition();
         }
+        // a new field publication can rebase the mark even if its
+        // displayed text, selection and rectangle all compare equal.
         if !(unchanged && self.text_input.is_some() && !handover)
-            && (wanted != self.text_input || handover)
+            && (self.core.text_snapshot.is_some() || wanted != self.text_input || handover)
         {
             if let Some(w) = self.window.and_then(|id| host.window(id)) {
-                w.set_text_input(wanted.clone());
+                if let (Some((_, snapshot)), Some(input)) = (self.core.text_snapshot, &wanted) {
+                    w.set_text_input_with_mark(input.clone(), snapshot.mark);
+                } else {
+                    w.set_text_input(wanted.clone());
+                }
             }
             self.text_input = wanted;
         }
@@ -1827,7 +2072,11 @@ impl<A: App, P: Presenter> Driver<A, P> {
             self.secure = secure;
         }
         if let Some(cause) = again {
-            self.want(host, cause);
+            // the frame's own follow-up cannot renew its retry allowance.
+            self.supersede_retry();
+            self.request_frame(host, cause);
+        } else if self.pending == Some(PendingSubmission::Retry) {
+            self.request_frame(host, Cause::of("retry"));
         }
         if let Some(at) = wake_at {
             self.schedule(host, at);
@@ -1887,6 +2136,7 @@ impl<A: App, P: Presenter> Handler for Driver<A, P> {
         match &event {
             Event::Frame(time) => self.run_frame(host, time),
             Event::Resized { size, scale } => {
+                self.drop_watch.cancel(&mut self.presenter);
                 self.force_present();
                 let size = Size::new(size.0.max(0.0), size.1.max(0.0));
                 let scale = Scale(if *scale > 0.0 { *scale } else { 1.0 });
@@ -1918,6 +2168,7 @@ impl<A: App, P: Presenter> Handler for Driver<A, P> {
                     self.pending = None;
                     self.want(host, Cause::of("visible"));
                 } else {
+                    self.drop_watch.cancel(&mut self.presenter);
                     self.force_present();
                 }
             }
@@ -1948,6 +2199,7 @@ impl<A: App, P: Presenter> Handler for Driver<A, P> {
             Event::CloseRequested => {
                 self.flush_pending_input(host);
                 if !self.deliver(host, None, &event) {
+                    self.drop_watch.cancel(&mut self.presenter);
                     self.frame_wakes.set_visible(false);
                     host.close_window(window);
                     host.quit();
@@ -1963,14 +2215,31 @@ impl<A: App, P: Presenter> Handler for Driver<A, P> {
         }
         let completed = self.frame_wakes.take();
         // host_wake can hide the window before its visibility event arrives.
-        if self.app.host_wake(host)
-            || ((completed || self.presenter.images_need_retry())
-                && self
-                    .window
-                    .and_then(|id| host.window(id))
-                    .is_some_and(scene_visible))
-        {
+        let app = self.app.host_wake(host);
+        let dropped = self.pending.is_none()
+            && self
+                .drop_watch
+                .serial
+                .is_some_and(|s| self.presenter.was_dropped(s.get()));
+        // host wakes coalesce. a fresh update keeps its own retry even
+        // when the same wake reports a drop of the previous submission.
+        let ready = !app && (completed || self.presenter.images_need_retry());
+        let visible = (dropped || ready)
+            && self
+                .window
+                .and_then(|id| host.window(id))
+                .is_some_and(scene_visible);
+        if dropped {
+            self.force_present();
+            if !visible {
+                self.drop_watch.cancel(&mut self.presenter);
+            }
+        }
+        if app || (ready && visible) {
             self.want(host, Cause::of("wake"));
+        } else if dropped && visible && self.cause.is_none() {
+            self.pending = Some(PendingSubmission::DropRetry);
+            self.request_frame(host, Cause::of("retry"));
         }
     }
 

@@ -148,6 +148,19 @@ pub trait Window {
     /// resize, a request at a held size resumes the clock instead of
     /// delivering an immediate frame.
     fn request_frame(&mut self);
+    /// Asks for one [`Event::Frame`] on the next display tick, even if
+    /// the clock is idle. An existing request keeps its timing. Hosts
+    /// without a usable clock fall back to [`Self::request_frame`].
+    fn request_clock_frame(&mut self) {
+        self.request_frame();
+    }
+    /// During [`Event::Frame`], whether the host combined multiple requests
+    /// for this frame, including [`Self::request_clock_frame`]. Requests
+    /// made inside the callback count toward the next frame. Returns
+    /// `None` outside the callback or if the host cannot tell.
+    fn frame_requests_coalesced(&self) -> Option<bool> {
+        None
+    }
     /// Sets the display's vertical sync: on (the default) a frame waits for
     /// the next refresh, off (`displaySyncEnabled = false` on macOS) it
     /// goes to the screen as soon as it is ready. Off trades tearing for
@@ -165,6 +178,14 @@ pub trait Window {
     /// through it, so dead keys and composition work, and `AppKit` reads the
     /// caret rectangle from here between frames.
     fn set_text_input(&mut self, input: Option<TextInput>);
+    /// publishes a field and its accepted mark together. `mark` gives the
+    /// start and end in UTF-16 units of `input.text`. a host retaining
+    /// native composition must update its range and selection before
+    /// answering queries, or discard the mark for `None`. the default
+    /// delegates to [`Window::set_text_input`] for hosts without a mark.
+    fn set_text_input_with_mark(&mut self, input: TextInput, _mark: Option<(usize, usize)>) {
+        self.set_text_input(Some(input));
+    }
     /// Ends the composition in progress now, if any, and tells the input
     /// method to drop its marked text, without any event: the application
     /// has already taken the marked text as typed. Call it before
@@ -172,6 +193,14 @@ pub trait Window {
     /// the old owner's composition does not carry into the new one; the
     /// host only drops it by itself when the input method goes off.
     fn end_composition(&mut self);
+    /// Returns true once if the host discarded a stale commit but the
+    /// input method ended the published mark. Accept that mark as typed
+    /// before the next field input or frame. The host requests a
+    /// frame when this happens. Hosts without deferred callbacks can
+    /// keep the default.
+    fn take_composition_end(&mut self) -> bool {
+        false
+    }
     /// Asks for the system's secure event input while `on`: no other
     /// process can read the keys typed into the application (a secret is
     /// being typed). It is process-global and counted by the system, so
