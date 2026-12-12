@@ -1,0 +1,199 @@
+use super::{Action, BAND, Brush, Explorer, Graph, Point, ROW, ratio, tick};
+use ev_host::{Button, Event, Key, KeyEvent, KeyState, PointerKind, Scroll, ScrollUnit};
+use ev_ui::EventCx;
+
+impl Explorer {
+    pub fn input(&mut self, cx: &mut EventCx, event: &Event) -> bool {
+        match event {
+            Event::Key(k) if k.state == KeyState::Down => return self.key(cx, k),
+            Event::Pointer(e) => {
+                let p = Point::new(e.position.0, e.position.1);
+                self.pointer = (e.kind != PointerKind::Left).then_some(p);
+                if e.kind == PointerKind::Down && e.button == Some(Button::Left) {
+                    if let Some(action) = self.hit(p) {
+                        self.action(cx, action, e.clicks > 1);
+                    } else if self.tracks.take().is_none() && self.layout.overview.contains(p) {
+                        let origin = self.tick_at(p.x);
+                        self.brush = Some(Brush {
+                            origin,
+                            current: origin,
+                        });
+                    }
+                }
+                if self.brush.is_some() {
+                    let tick = self.tick_at(p.x);
+                    let brush = self.brush.as_mut().unwrap();
+                    brush.current = tick;
+                    if e.kind == PointerKind::Up {
+                        let range = brush.range();
+                        self.brush = None;
+                        if !range.is_empty() {
+                            self.select_range(range);
+                        }
+                    }
+                }
+            }
+            Event::Scroll(e) => self.scroll(e),
+            Event::Magnify(m)
+                if self.tracks.is_none()
+                    && self
+                        .layout
+                        .chart
+                        .contains(Point::new(m.position.0, m.position.1)) =>
+            {
+                self.selection.axis.move_by(
+                    ratio(m.position.0, self.layout.chart),
+                    f64::from(-m.amount * 2.).exp(),
+                    0.,
+                );
+            }
+            Event::Focus(false) => {
+                self.brush = None;
+                self.tracks = None;
+                self.pointer = None;
+                return false;
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn tick_at(&self, x: f32) -> u64 {
+        tick(&self.active().extent(), ratio(x, self.layout.overview))
+    }
+
+    fn scroll(&mut self, e: &Scroll) {
+        let p = Point::new(e.position.0, e.position.1);
+        let unit = if e.unit == ScrollUnit::Lines { 24. } else { 1. };
+        let (dx, dy) = (e.delta.0 * unit, e.delta.1 * unit);
+        let view = self.layout;
+        if let Some(offset) = &mut self.tracks {
+            *offset = (*offset - dy / 30.).clamp(
+                0.,
+                self.profile.tracks.len().saturating_sub(view.menu_rows()) as f32,
+            );
+        } else if view.chart.contains(p) {
+            let s = &mut self.selection;
+            if e.modifiers.meta() || e.modifiers.ctrl() {
+                s.axis
+                    .move_by(ratio(p.x, view.chart), f64::from(-dy * 0.008).exp(), 0.);
+            } else if dx.abs() > dy.abs() || e.modifiers.shift() {
+                let delta = if dx.abs() > dy.abs() { dx } else { dy };
+                s.axis
+                    .move_by(0.5, 1., f64::from(-delta / view.chart.w.max(1.)));
+            } else {
+                s.depth = (s.depth - dy / BAND)
+                    .clamp(0., s.costs.depth.saturating_sub(view.depth()) as f32);
+            }
+        } else if view.table.contains(p) {
+            let s = &mut self.selection;
+            s.scroll = (s.scroll - dy / ROW)
+                .clamp(0., s.costs.hot.len().saturating_sub(view.page()) as f32);
+        }
+    }
+
+    fn key(&mut self, cx: &mut EventCx, k: &KeyEvent) -> bool {
+        let action = match k.key {
+            Key::Escape => {
+                if self.tracks.take().is_some() || self.brush.take().is_some() {
+                    return true;
+                }
+                if self.history.is_empty() && self.selection.axis.shown == self.selection.axis.full
+                {
+                    Action::All
+                } else {
+                    Action::Back
+                }
+            }
+            Key::Char { base: 'c', .. } if k.modifiers.meta() || k.modifiers.ctrl() => Action::Copy,
+            _ if k.modifiers.meta() || k.modifiers.ctrl() || k.modifiers.alt() => return false,
+            Key::Char { base: '[', .. } => Action::Track(self.track.saturating_sub(1)),
+            Key::Char { base: ']', .. } => {
+                Action::Track((self.track + 1).min(self.profile.tracks.len() - 1))
+            }
+            Key::Char { base: 't', .. } => Action::Tracks,
+            Key::Char {
+                base: '=' | '+', ..
+            } => Action::In,
+            Key::Char { base: '-', .. } => Action::Out,
+            Key::Char { base: '0', .. } => Action::Fit,
+            Key::Enter => Action::Focus,
+            Key::Left | Key::Right => {
+                self.selection
+                    .axis
+                    .move_by(0.5, 1., if k.key == Key::Left { -0.15 } else { 0.15 });
+                return true;
+            }
+            Key::Up | Key::Down => {
+                let s = &mut self.selection;
+                let limit = s.costs.depth.saturating_sub(self.layout.depth()) as f32;
+                s.depth = (s.depth + if k.key == Key::Up { -1. } else { 1. }).clamp(0., limit);
+                return true;
+            }
+            _ => return false,
+        };
+        self.action(cx, action, false);
+        true
+    }
+
+    fn action(&mut self, cx: &mut EventCx, action: Action, zoom: bool) {
+        match action {
+            Action::All => self.select_range(self.active().extent()),
+            Action::Fit => {
+                self.history.clear();
+                let s = &mut self.selection;
+                s.axis.show(s.axis.full.clone());
+                s.depth = 0.;
+            }
+            Action::Back => {
+                let s = &mut self.selection;
+                let range = self.history.pop().unwrap_or_else(|| s.axis.full.clone());
+                s.axis.show(range);
+                s.depth = 0.;
+            }
+            Action::In => self.selection.axis.move_by(0.5, 0.5, 0.),
+            Action::Out => self.selection.axis.move_by(0.5, 2., 0.),
+            Action::Focus => {
+                if let Some(bar) = self.selection.focus {
+                    self.zoom_into(bar);
+                }
+            }
+            Action::Select(bar) => {
+                self.selection.focus = Some(bar);
+                if zoom {
+                    self.zoom_into(bar);
+                }
+            }
+            Action::Caller(id) => {
+                if let Some(bar) = Graph::locate(&self.profile, &self.selection.costs, id) {
+                    self.action(cx, Action::Select(bar), zoom);
+                }
+            }
+            Action::Row(i) => {
+                if let Some(&sym) = self.selection.costs.hot.get(i)
+                    && let Some(bar) = self.selection.graph.heaviest(sym)
+                {
+                    self.action(cx, Action::Select(bar), zoom);
+                }
+            }
+            Action::Tracks => {
+                if self.tracks.take().is_none() {
+                    self.tracks =
+                        Some(self.track.saturating_sub(self.layout.menu_rows() / 2) as f32);
+                }
+            }
+            Action::Track(i) => self.choose_track(i),
+            Action::Copy => {
+                if let Some(sym) = self.selection.focus_symbol(&self.profile) {
+                    let func = self.profile.symbol(sym);
+                    let mut text = func.name.clone();
+                    if !func.detail.is_empty() {
+                        text.push('\n');
+                        text.push_str(&func.detail);
+                    }
+                    cx.host().set_clipboard_text(&text);
+                }
+            }
+        }
+    }
+}

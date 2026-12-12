@@ -4,6 +4,7 @@
 mod bench;
 mod canvas;
 mod cli;
+mod explore;
 pub mod import;
 #[cfg(target_os = "macos")]
 mod native;
@@ -22,6 +23,7 @@ use std::sync::Arc;
 
 use canvas::{Canvas, Fonts};
 use cli::{Output, Task};
+use explore::Explorer;
 use record::{History, Scope};
 use view::{View, timed};
 
@@ -34,6 +36,7 @@ const HISTORY: usize = 16_384;
 
 struct Profiler {
     history: History,
+    explorer: Option<Box<Explorer>>,
     view: View,
     fonts: Fonts,
     viewport: [f32; 3],
@@ -47,6 +50,7 @@ impl Profiler {
     fn new(shaper: Arc<dyn Shaper>, atlas: Atlas, capacity: usize) -> Self {
         Self {
             history: History::new(capacity),
+            explorer: None,
             view: View::new(capacity),
             fonts: Fonts::new(shaper, atlas),
             viewport: [0.; 3],
@@ -60,7 +64,12 @@ impl Profiler {
 
 impl App for Profiler {
     fn pre_input(&mut self, cx: &mut EventCx, _target: Option<Id>, event: &Event) {
-        if self.view.input(&self.history, event) {
+        let used = if let Some(explorer) = &mut self.explorer {
+            explorer.input(cx, event)
+        } else {
+            self.view.input(&self.history, event)
+        };
+        if used {
             cx.handled();
             cx.request_frame();
         }
@@ -69,7 +78,9 @@ impl App for Profiler {
     fn build(&mut self, ui: &mut Ui) {
         self.ns.fill(0);
         timed(&mut self.ns[Scope::Analyze as usize], || {
-            self.view.update(&self.history);
+            if self.explorer.is_none() {
+                self.view.update(&self.history);
+            }
             self.latency = ui.latency();
             let input = ui.input();
             self.viewport = [input.size.w, input.size.h, input.scale.0];
@@ -78,7 +89,7 @@ impl App for Profiler {
         if self.screenshot.is_some() {
             ui.capture(1);
         }
-        if self.view.live() {
+        if self.explorer.is_none() && self.view.live() {
             ui.request_frame();
         }
     }
@@ -86,8 +97,12 @@ impl App for Profiler {
     fn paint(&mut self, cx: &mut PaintCx) {
         if let Some(area) = cx.visible_rect(Id::new("profiler")) {
             let mut canvas = Canvas::new(cx, &mut self.fonts, area);
-            self.view
-                .draw(&mut canvas, &self.history, self.latency, &mut self.ns);
+            if let Some(explorer) = &mut self.explorer {
+                explorer.draw(&mut canvas);
+            } else {
+                self.view
+                    .draw(&mut canvas, &self.history, self.latency, &mut self.ns);
+            }
         }
     }
 
@@ -121,11 +136,12 @@ impl<P: Presenter> Handler for Session<P> {
         self.0.start(host);
     }
     fn event(&mut self, host: &mut dyn Host, window: WindowId, event: Event) {
-        if !self.0.app().view.live() || self.0.app().screenshot.is_some() {
+        let app = self.0.app();
+        if !app.view.live() || app.explorer.is_some() || app.screenshot.is_some() {
             self.0.event(host, window, event);
         } else if let Some(mut sample) = record::record(&mut self.0, host, window, event) {
             let app = self.0.app_mut();
-            if app.view.live() {
+            if app.explorer.is_none() && app.view.live() {
                 let first = Scope::Analyze as usize;
                 sample.ns[first..].copy_from_slice(&app.ns[first..]);
                 if app.history.full() {
@@ -185,12 +201,29 @@ fn main() -> Result<(), String> {
                     if current >= profile.tracks.len() {
                         return Err(format!("--track must be in 1..={}", profile.tracks.len()));
                     }
-                    print!("{}", profile.summary(current));
-                    return if summary {
-                        Ok(())
-                    } else {
-                        Err("use --summary for stack profiles".into())
-                    };
+                    if summary || !cfg!(target_os = "macos") {
+                        print!("{}", profile.summary(current));
+                        if screenshot.is_some() {
+                            return Err("--screenshot requires Metal".into());
+                        }
+                        return Ok(());
+                    }
+                    let file = path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    let explorer = Box::new(Explorer::new(profile, file, current));
+                    #[cfg(target_os = "macos")]
+                    if let Some(out) = screenshot {
+                        return bench::stack_screenshot(explorer, out);
+                    }
+                    #[cfg(target_os = "macos")]
+                    return native::run(native::Launch::Explore(explorer));
+                    #[cfg(not(target_os = "macos"))]
+                    drop(explorer);
+                    #[cfg(not(target_os = "macos"))]
+                    return Ok(());
                 }
             };
             let prior = bench::report(trace.backend, &trace.history, baseline.as_deref())?;

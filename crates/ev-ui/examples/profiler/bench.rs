@@ -174,7 +174,26 @@ fn capture<P: Presenter>(
 ) -> Result<(), String> {
     let app = script.handler_mut().0.app_mut();
     app.view = crate::View::replay(&app.history, baseline);
-    app.screenshot = Some(path);
+    capture_frame(script, window, path)
+}
+
+#[cfg(target_os = "macos")]
+pub fn stack_screenshot(
+    explorer: Box<crate::Explorer>,
+    path: std::path::PathBuf,
+) -> Result<(), String> {
+    let mut script = metal(1)?;
+    let window = *script.windows().first().ok_or("no inspector window")?;
+    script.handler_mut().0.app_mut().explorer = Some(explorer);
+    capture_frame(&mut script, window, path)
+}
+
+fn capture_frame<P: Presenter>(
+    script: &mut Script<Session<P>>,
+    window: ev_host::WindowId,
+    path: std::path::PathBuf,
+) -> Result<(), String> {
+    script.handler_mut().0.app_mut().screenshot = Some(path);
     if !script.frame(window) {
         return Err("missing capture frame".into());
     }

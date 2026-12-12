@@ -1,0 +1,132 @@
+use super::*;
+use crate::{Session, bench, profile::Builder};
+use ev_host::{
+    Button, Event, Key, KeyEvent, KeyState, Modifiers, Pointer, PointerKind, Script, WindowId,
+};
+use ev_ui::NullPresenter;
+
+type Rig = Script<Session<NullPresenter>>;
+
+fn inspect() -> (Rig, WindowId) {
+    let mut b = Builder::new("test");
+    let app = b.symbol("app", "").unwrap();
+    let hot = b.symbol("描画", "paint.rs:8").unwrap();
+    let other = b.symbol("input", "event.rs:5").unwrap();
+    let hot = b.stack(&[app, hot]).unwrap();
+    let other = b.stack(&[app, other]).unwrap();
+    let pt = b.track("main", Kind::Points, Unit::Time).unwrap();
+    let t = b.track("worker", Kind::Intervals, Unit::Time).unwrap();
+    b.point(pt, 0, 3, hot).unwrap();
+    b.point(pt, 30, 2, hot).unwrap();
+    b.point(pt, 99, 4, other).unwrap();
+    b.span(t, 0..10, other).unwrap();
+    b.span(t, 80..100, hot).unwrap();
+    b.mark(t, 42, app).unwrap();
+    let profile = b.finish().unwrap();
+    let mut script = bench::headless(2);
+    let window = script.windows()[0];
+    script.handler_mut().0.app_mut().explorer =
+        Some(Box::new(Explorer::new(profile, "sample".into(), 0)));
+    draw(&mut script, window);
+    (script, window)
+}
+
+fn inspect_view(script: &Rig) -> &Explorer {
+    script.handler().0.app().explorer.as_deref().unwrap()
+}
+
+fn draw(script: &mut Rig, w: WindowId) {
+    assert!(script.frame(w));
+    assert!(
+        !script.frame(w),
+        "static recordings should sleep after paint"
+    );
+    assert!(script.handler().0.app().history.samples.is_empty());
+}
+
+fn key(key: Key) -> Event {
+    Event::Key(KeyEvent::new(KeyState::Down, key))
+}
+
+fn click(script: &mut Rig, w: WindowId, x: f32, y: f32, times: u8) {
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        script.send(
+            w,
+            Event::Pointer(
+                Pointer::new(kind, (x, y))
+                    .with_button(Button::Left)
+                    .with_clicks(times),
+            ),
+        );
+    }
+    draw(script, w);
+}
+
+#[test]
+fn brush_selects_time_and_graph_zoom_preserves_the_denominator() {
+    let (mut rig, w) = inspect();
+    let area = inspect_view(&rig).layout.overview;
+    for (kind, at) in [(PointerKind::Down, 0.5), (PointerKind::Up, 0.)] {
+        rig.send(
+            w,
+            Event::Pointer(
+                Pointer::new(kind, (area.x + area.w * at, area.y + 3.)).with_button(Button::Left),
+            ),
+        );
+    }
+    draw(&mut rig, w);
+    assert_eq!(inspect_view(&rig).selection.range, 0..50);
+    assert_eq!(inspect_view(&rig).selection.costs.total(), 5);
+    rig.send(w, key(Key::Escape));
+    draw(&mut rig, w);
+    let chart = inspect_view(&rig).layout.chart;
+    click(&mut rig, w, chart.x + 4., chart.y + BAND + 2., 2);
+    assert_eq!(inspect_view(&rig).selection.costs.total(), 9);
+    assert_eq!(inspect_view(&rig).selection.axis.shown, 0..5);
+    rig.send(w, key(Key::Escape));
+    draw(&mut rig, w);
+    assert_eq!(inspect_view(&rig).selection.axis.shown, 0..9);
+}
+
+#[test]
+fn switch_tracks_and_copy_the_actual_untruncated_symbol() {
+    let (mut rig, w) = inspect();
+    rig.send(w, key(Key::char(']')));
+    draw(&mut rig, w);
+    assert_eq!(inspect_view(&rig).selection.costs.total(), 30);
+    rig.send(
+        w,
+        Event::Key(KeyEvent::new(KeyState::Down, Key::char('c')).with_modifiers(Modifiers::META)),
+    );
+    draw(&mut rig, w);
+    assert_eq!(rig.host().clipboard.as_deref(), Some("描画\npaint.rs:8"));
+    rig.send(w, key(Key::char('t')));
+    draw(&mut rig, w);
+    let area = inspect_view(&rig).layout.menu;
+    click(&mut rig, w, area.x + 42., area.y + 42., 1);
+    assert_eq!(inspect_view(&rig).track, 0);
+}
+
+#[test]
+fn warm_hover_uses_no_rust_allocations() {
+    let (mut rig, w) = inspect();
+    let chart = inspect_view(&rig).layout.chart;
+    let mut hover = |i| {
+        rig.send(
+            w,
+            Event::Pointer(Pointer::new(
+                PointerKind::Moved,
+                (chart.x + i, chart.y + BAND + 2.),
+            )),
+        );
+        draw(&mut rig, w);
+    };
+    for i in 1..=8 {
+        hover(i as f32);
+    }
+    let before = ev_gauge::alloc::thread_counts();
+    for i in 10..=42 {
+        hover(i as f32);
+    }
+    assert_eq!(ev_gauge::alloc::thread_counts(), before);
+}

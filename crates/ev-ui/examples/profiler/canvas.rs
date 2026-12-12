@@ -203,6 +203,28 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    pub fn shade(&mut self, rect: Rect, color: u32, alpha: u8) {
+        if !rect.is_empty() {
+            self.frame.mid(
+                Instance::quad(
+                    rect,
+                    Paint::Literal(Rgba::hex((color << 8) | u32::from(alpha))),
+                ),
+                self.slot,
+            );
+        }
+    }
+    pub fn outline(&mut self, rect: Rect, color: u32, width: f32, radius: f32) {
+        if !rect.is_empty() {
+            self.frame.mid(
+                Instance::quad(rect, Paint::Literal(Rgba::TRANSPARENT))
+                    .radius(radius)
+                    .border(width, ink(color)),
+                self.slot,
+            );
+        }
+    }
+
     pub fn line(&mut self, a: (f32, f32), b: (f32, f32), width: f32, color: u32) {
         self.frame.mid(
             Instance::segment(
