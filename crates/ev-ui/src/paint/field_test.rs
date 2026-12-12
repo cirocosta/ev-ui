@@ -184,6 +184,8 @@ fn field_blocks_match_full_paint_on_metal() {
 enum Shifted {
     Horizontal,
     Vertical,
+    FarHorizontal,
+    FarVertical,
     Tall,
     ExtraTall,
     PaintedSpaces,
@@ -203,6 +205,10 @@ impl Shaper for Shifted {
         FixedShaper.shape(text, runs, out);
         for glyph in out {
             match (self, glyph.cluster) {
+                (Self::FarHorizontal, 128) => glyph.x_offset = 48_384.0,
+                (Self::FarHorizontal, 8192) => glyph.x_offset = -49_152.0,
+                (Self::FarVertical, 100) => glyph.y_offset = 8090.0,
+                (Self::FarVertical, 8192) => glyph.y_offset = -8190.0,
                 // spaces still hang in layout. rasterize them to make
                 // both clipping mistakes and excess work visible.
                 (Self::PaintedSpaces | Self::OffsetSpace, _) if glyph.glyph == u32::from(' ') => {
@@ -310,7 +316,7 @@ fn painted_field(
     delta: f32,
 ) -> (Script<Driver<Field, NullPresenter>>, Atlas) {
     let heap = Arc::new(HeapBlocks::new());
-    let arena = Arena::new(heap.clone(), 8192);
+    let arena = Arena::new(heap.clone(), 16_384);
     let atlas = Atlas::default();
     let renderer = NullRenderer::new(arena.clone(), heap, atlas.clone());
     let theme = Theme::dark(&*shaper);
@@ -495,6 +501,57 @@ fn offset_glyphs_match_full_paint() {
     }
 }
 
+fn check_distinct_groups(single: bool) {
+    let paint = |full| {
+        let (mut script, _) = painted_field(
+            full,
+            Arc::new(if single {
+                Shifted::FarHorizontal
+            } else {
+                Shifted::FarVertical
+            }),
+            &"a".repeat(8193),
+            |style| {
+                style.text.size = 10.0;
+                style.text.line_height = 10.0;
+                style.text.underline = true;
+                style.padding = Edges::default();
+                style.max_lines = 4;
+                style.single_line = single;
+            },
+            60.0,
+            1.0,
+            0.0,
+        );
+        let window = script.windows()[0];
+        let mut frames = Vec::new();
+        for delta in [0.0, -1.0, -2130.0, -1e6, 1e6] {
+            script.send(window, events::scroll(12.0, 8.0, 0.0, delta));
+            while script.frame(window) {}
+            if !full {
+                let instances = script.handler().stats().render.instances;
+                assert!(instances <= 1024, "{instances} instances at delta {delta}");
+            }
+            frames.push((visible_glyphs(&script), visible_rules(&script)));
+        }
+        frames
+    };
+    let expected = paint(true);
+    assert_eq!(expected[0].0.len(), if single { 11 } else { 41 });
+    assert_eq!(expected[0].1.len(), if single { 1 } else { 4 });
+    assert_eq!(paint(false), expected);
+}
+
+#[test]
+fn a_far_horizontal_offset_skips_the_gap_between_groups() {
+    check_distinct_groups(true);
+}
+
+#[test]
+fn a_far_vertical_offset_skips_the_gap_between_blocks() {
+    check_distinct_groups(false);
+}
+
 fn visible_strokes(full: bool, single: bool, marked: bool) -> Vec<Rect> {
     let (mut script, _) = painted_field(
         full,
@@ -528,6 +585,10 @@ fn visible_strokes(full: bool, single: bool, marked: bool) -> Vec<Rect> {
         }
         assert_eq!(script.handler().app().state.composition(), Some((70, 80)));
     }
+    visible_rules(&script)
+}
+
+fn visible_rules(script: &Script<Driver<Field, NullPresenter>>) -> Vec<Rect> {
     script
         .handler()
         .presenter()

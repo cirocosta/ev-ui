@@ -1,5 +1,5 @@
 //! a field owns all layout and input geometry. its paint cache holds just
-//! the contiguous run of line blocks intersecting the last viewport.
+//! the line blocks intersecting the last viewport, in document order.
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -80,16 +80,11 @@ impl Painter {
             let ink = ink_bounds(env, shaped);
             // line boxes cover backgrounds. glyphs and strokes can reach
             // the viewport from several lines outside those boxes.
-            let (up, down) = shaped.y_offsets();
             let rows = &lines.lines;
             let visible = nearby_lines(rows, top..bottom);
-            let first = rows.partition_point(|line| line.baseline < top - ink.max().y - down);
-            let end = rows.partition_point(|line| line.baseline <= bottom - ink.y - up);
-            let range =
-                first.min(visible.start) / BLOCK_LINES..end.max(visible.end).div_ceil(BLOCK_LINES);
             let retained = self.paragraphs.entry(t.decl[i].id).or_default();
             retained.seen = self.epoch;
-            retained.fit(range.clone());
+            retained.fit(shaped, lines, visible, top - ink.max().y..bottom - ink.y);
             let left = unit.clip.x - unit.origin.x;
             let right = left + unit.clip.w - ink.x;
             // only a horizontally scrolling field needs random access to
@@ -97,7 +92,7 @@ impl Painter {
             let fragment = if horizontal {
                 retained.fragment(shaped, lines, origin.x, left - ink.max().x..right)
             } else {
-                retained.pens = Vec::new();
+                retained.pens = Pens::default();
                 None
             };
             let layout = Layout {
@@ -108,7 +103,8 @@ impl Painter {
                 shaped: Arc::clone(shaped),
                 lines: Arc::clone(lines),
             };
-            for (number, slot) in range.zip(&mut retained.blocks) {
+            for (number, slot) in &mut retained.blocks {
+                let number = *number;
                 if slot
                     .as_ref()
                     .is_some_and(|chunk| !chunk.is_stale(env.atlas))
@@ -126,14 +122,20 @@ impl Painter {
             }
             // one snapshot per visible paragraph, even when blocks have
             // survived edits to many different versions of the draft.
-            retained.layout = Some(layout);
+            if let Some(old) = retained.layout.replace(layout)
+                && let Some(fragments) = old.fragment
+            {
+                retained.spare = fragments;
+            }
         }
     }
 
     pub(super) fn draw_field(&self, t: &Table, unit: &Unit, frame: &mut Frame, slot: SlotId) {
         for i in labels(t, unit) {
-            for chunk in self.paragraphs[&t.decl[i].id].blocks.iter().flatten() {
-                frame.draw(chunk, slot);
+            for (_, chunk) in &self.paragraphs[&t.decl[i].id].blocks {
+                if let Some(chunk) = chunk {
+                    frame.draw(chunk, slot);
+                }
             }
         }
     }
@@ -168,66 +170,100 @@ fn horizontal_origin(shaped: &Shaped, lines: &Lines, x: f32, scale: f32) -> f32 
 pub(super) struct Paragraph {
     pub(super) seen: u64,
     layout: Option<Layout>,
-    first: usize,
-    blocks: VecDeque<Option<Chunk>>,
-    pens: Vec<Pen>,
+    blocks: VecDeque<(usize, Option<Chunk>)>,
+    vertical: Vec<Displaced>,
+    pens: Pens,
+    spare: Vec<Line>,
 }
 
+/// a group whose ink can reach the clip from outside its usual span.
 #[derive(Debug, PartialEq)]
-struct Pen {
-    x: f32,
-    left: f32,
-    right: f32,
+struct Displaced {
+    number: usize,
+    min: f32,
+    max: f32,
 }
 
-/// a small change in the initial pen often disappears once the advances
-/// round at a larger magnitude. replace only the prefix up to the first
-/// identical checkpoint. both the pen and the furthest right edge feed
-/// the next group, so both must converge before reusing its suffix.
-fn refresh_pens(pens: &mut Vec<Pen>, glyphs: &[ShapedGlyph], start: f32) -> usize {
-    if pens
-        .first()
-        .is_some_and(|p| p.x.to_bits() == start.to_bits())
-    {
-        return 0;
-    }
-    if pens.is_empty() {
-        pens.reserve(glyphs.len().div_ceil(BLOCK_GLYPHS));
-    }
-    let mut pen = start;
-    let mut right = pen;
-    let mut changed = 0;
-    for (i, group) in glyphs.chunks(BLOCK_GLYPHS).enumerate() {
-        let x = pen;
-        let mut left = pen;
-        for glyph in group {
-            let ink = pen + glyph.x_offset;
-            pen += glyph.advance;
-            left = left.min(ink).min(pen);
-            right = right.max(ink).max(pen);
+/// merge the ordinary range with displaced groups in document order.
+/// a distant mark does not pull all the intervening groups into paint.
+fn groups(
+    range: Range<usize>,
+    displaced: &[Displaced],
+    clip: Range<f32>,
+) -> impl Iterator<Item = usize> + '_ {
+    let before = displaced.partition_point(|d| d.number < range.start);
+    let after = displaced.partition_point(|d| d.number < range.end);
+    let touches =
+        move |d: &Displaced| (d.max >= clip.start && d.min <= clip.end).then_some(d.number);
+    displaced[..before]
+        .iter()
+        .filter_map(touches)
+        .chain(range)
+        .chain(displaced[after..].iter().filter_map(touches))
+}
+
+#[derive(Default, Debug, PartialEq)]
+struct Pens {
+    x: Vec<f32>,
+    displaced: Vec<Displaced>,
+}
+
+impl Pens {
+    /// a small change in the initial pen often disappears once the
+    /// advances round at a larger magnitude. each group's bounds are
+    /// local, so an identical checkpoint implies an identical suffix.
+    fn refresh(&mut self, glyphs: &[ShapedGlyph], start: f32, ordered: bool) -> usize {
+        if self.x.is_empty() {
+            self.x.reserve(glyphs.len().div_ceil(BLOCK_GLYPHS));
         }
-        changed += 1;
-        let checkpoint = Pen { x, left, right };
-        if let Some(old) = pens.get_mut(i) {
-            let same_edge = right.to_bits() == old.right.to_bits();
-            *old = checkpoint;
-            if same_edge
-                && pens
-                    .get(i + 1)
-                    .is_some_and(|next| next.x.to_bits() == pen.to_bits())
-            {
-                break;
+        let mut pen = start;
+        let mut extra = 0;
+        for (i, group) in glyphs.chunks(BLOCK_GLYPHS).enumerate() {
+            let x = pen;
+            if let Some(old) = self.x.get_mut(i) {
+                if old.to_bits() == pen.to_bits() {
+                    return i;
+                }
+                *old = pen;
+            } else {
+                self.x.push(pen);
             }
-        } else {
-            pens.push(checkpoint);
+            let (mut min, mut max) = (f32::INFINITY, f32::NEG_INFINITY);
+            for glyph in group {
+                if glyph.x_offset != 0.0 {
+                    let ink = pen + glyph.x_offset;
+                    min = min.min(ink);
+                    max = max.max(ink);
+                }
+                if !ordered {
+                    min = min.min(pen);
+                    max = max.max(pen);
+                }
+                pen += glyph.advance;
+            }
+            let present = self.displaced.get(extra).is_some_and(|d| d.number == i);
+            if min < x || max > pen || !ordered {
+                if !ordered {
+                    min = min.min(pen);
+                    max = max.max(pen);
+                }
+                let bounds = Displaced {
+                    number: i,
+                    min,
+                    max,
+                };
+                if present {
+                    self.displaced[extra] = bounds;
+                } else {
+                    self.displaced.insert(extra, bounds);
+                }
+                extra += 1;
+            } else if present {
+                self.displaced.remove(extra);
+            }
         }
+        self.x.len()
     }
-    // prefix maxima and suffix minima keep both searches monotone with
-    // negative advances and marks far from their pens.
-    for i in (0..changed.min(pens.len().saturating_sub(1))).rev() {
-        pens[i].left = pens[i].left.min(pens[i + 1].left);
-    }
-    changed
 }
 
 impl Paragraph {
@@ -237,16 +273,15 @@ impl Paragraph {
     fn fragment(
         &mut self,
         shaped: &Arc<Shaped>,
-        lines: &Arc<Lines>,
+        lines: &Lines,
         x: f32,
         clip: Range<f32>,
-    ) -> Option<Line> {
-        const STEP: usize = BLOCK_GLYPHS;
+    ) -> Option<Vec<Line>> {
         let [line] = lines.lines.as_slice() else {
-            self.pens = Vec::new();
+            self.pens = Pens::default();
             return None;
         };
-        if line.glyphs.len() <= STEP {
+        if line.glyphs.len() <= BLOCK_GLYPHS {
             return None;
         }
         let start = x + line.left;
@@ -255,46 +290,113 @@ impl Paragraph {
             .as_ref()
             .is_some_and(|old| Arc::ptr_eq(shaped, &old.shaped))
         {
-            self.pens.clear();
+            self.pens.x.clear();
+            self.pens.displaced.clear();
         }
-        refresh_pens(&mut self.pens, shaped.glyphs(), start);
-        // paint a contiguous span to avoid decoration seams inside the clip.
-        let first = self
-            .pens
-            .partition_point(|p| p.right < clip.start)
-            .saturating_sub(1);
-        let end = self.pens.partition_point(|p| p.left <= clip.end) + 1;
-        let left = self.pens[first].x;
-        let lo = u32::try_from(first * STEP).unwrap();
-        let hi = u32::try_from(end * STEP)
-            .unwrap_or(u32::MAX)
-            .min(line.glyphs.end);
-        Some(Line {
-            glyphs: lo..hi,
-            left,
-            width: (start + line.width - left).max(0.0),
-            ..line.clone()
-        })
+        let ordered = shaped.left_overhang().is_finite();
+        self.pens.refresh(shaped.glyphs(), start, ordered);
+        let pens = &self.pens.x;
+        let range = if ordered {
+            let first = pens
+                .partition_point(|&pen| pen < clip.start)
+                .saturating_sub(2);
+            let end = pens.partition_point(|&pen| pen <= clip.end) + 1;
+            first..end.min(pens.len())
+        } else {
+            // for backwards advances, keep the contiguous range covering
+            // all visible pens so a decoration can double back too.
+            let mut hits = groups(0..0, &self.pens.displaced, clip.clone());
+            let first = hits.next().unwrap_or(0);
+            first..hits.last().unwrap_or(first) + 1
+        };
+        let mut result = std::mem::take(&mut self.spare);
+        result.clear();
+        for number in groups(range, &self.pens.displaced, clip) {
+            let lo = u32::try_from(number * BLOCK_GLYPHS).unwrap();
+            let hi = u32::try_from((number + 1) * BLOCK_GLYPHS)
+                .unwrap_or(u32::MAX)
+                .min(line.glyphs.end);
+            if let Some(previous) = result.last_mut()
+                && previous.glyphs.end == lo
+            {
+                // keep decorations continuous inside the clip.
+                previous.glyphs.end = hi;
+                continue;
+            }
+            let left = pens[number];
+            result.push(Line {
+                glyphs: lo..hi,
+                left,
+                width: (start + line.width - left).max(0.0),
+                ..line.clone()
+            });
+        }
+        Some(result)
     }
 
-    /// keep just the overlap. empty slots need a new chunk.
-    fn fit(&mut self, range: Range<usize>) {
-        if self.first < range.start {
-            let skip = (range.start - self.first).min(self.blocks.len());
-            self.blocks.drain(..skip);
-        } else if self.first > range.start {
-            self.blocks.truncate(range.end.saturating_sub(self.first));
-            for _ in range.start..self.first.min(range.end) {
-                self.blocks.push_front(None);
-            }
+    /// keep overlapping blocks. build a sparse list of displaced ink
+    /// only if the global offset bound crosses a whole intervening block.
+    fn fit(
+        &mut self,
+        shaped: &Arc<Shaped>,
+        lines: &Arc<Lines>,
+        visible: Range<usize>,
+        clip: Range<f32>,
+    ) {
+        let rows = &lines.lines;
+        let bounds = |(up, down): (f32, f32)| {
+            let first = rows.partition_point(|line| line.baseline < clip.start - down);
+            let end = rows.partition_point(|line| line.baseline <= clip.end - up);
+            first.min(visible.start) / BLOCK_LINES..end.max(visible.end).div_ceil(BLOCK_LINES)
+        };
+        let regular = bounds((0.0, 0.0));
+        let all = bounds(shaped.y_offsets());
+        if !self
+            .layout
+            .as_ref()
+            .is_some_and(|old| Arc::ptr_eq(shaped, &old.shaped) && Arc::ptr_eq(lines, &old.lines))
+        {
+            self.vertical.clear();
         }
-        self.first = range.start;
-        self.blocks.resize_with(range.len(), || None);
+        let range = if all.len() <= regular.len() + 2 {
+            all
+        } else {
+            if self.vertical.is_empty() {
+                for (number, block) in rows.chunks(BLOCK_LINES).enumerate() {
+                    let (mut min, mut max) = (f32::INFINITY, f32::NEG_INFINITY);
+                    for line in block {
+                        let range = line.glyphs.start as usize..line.glyphs.end as usize;
+                        for g in &shaped.glyphs()[range] {
+                            if g.y_offset != 0.0 {
+                                let y = line.baseline + g.y_offset;
+                                min = min.min(y);
+                                max = max.max(y);
+                            }
+                        }
+                    }
+                    if min <= max {
+                        self.vertical.push(Displaced { number, min, max });
+                    }
+                }
+            }
+            regular
+        };
+        let mut kept = 0;
+        for number in groups(range, &self.vertical, clip) {
+            while self.blocks.get(kept).is_some_and(|b| b.0 < number) {
+                self.blocks.remove(kept);
+            }
+            if self.blocks.get(kept).is_none_or(|b| b.0 != number) {
+                self.blocks.insert(kept, (number, None));
+            }
+            kept += 1;
+        }
+        self.blocks.truncate(kept);
     }
 }
 
 struct Layout {
-    fragment: Option<Line>,
+    fragment: Option<Vec<Line>>,
     right: f32,
     origin: Point,
     scale: f32,
@@ -325,7 +427,7 @@ impl Layout {
 
     fn block(&self, number: usize) -> &[Line] {
         if let Some(fragment) = &self.fragment {
-            return std::slice::from_ref(fragment);
+            return fragment;
         }
         let start = number * BLOCK_LINES;
         let lines = &self.lines.lines;
@@ -427,7 +529,7 @@ impl Layout {
 mod tests {
     use ev_draw::text::{FontId, ShapedGlyph};
 
-    use super::refresh_pens;
+    use super::Pens;
 
     #[test]
     fn fractional_scroll_preserves_the_exact_suffix_after_convergence() {
@@ -443,14 +545,14 @@ mod tests {
         for len in [65_536, 1_048_576] {
             let mut glyphs = vec![glyph; len];
             glyphs[len - 1].x_offset = -10_000_000.0;
-            let mut pens = Vec::new();
-            refresh_pens(&mut pens, &glyphs, 0.0);
-            assert_eq!(refresh_pens(&mut pens, &glyphs, 0.0), 0);
+            let mut pens = Pens::default();
+            pens.refresh(&glyphs, 0.0, true);
+            assert_eq!(pens.refresh(&glyphs, 0.0, true), 0);
             for start in [-1.0 / 256.0, 0.0] {
-                let changed = refresh_pens(&mut pens, &glyphs, start);
+                let changed = pens.refresh(&glyphs, start, true);
                 assert!(changed < 100, "{changed} groups for {len} glyphs");
-                let mut fresh = Vec::new();
-                refresh_pens(&mut fresh, &glyphs, start);
+                let mut fresh = Pens::default();
+                fresh.refresh(&glyphs, start, true);
                 assert_eq!(pens, fresh);
             }
         }
