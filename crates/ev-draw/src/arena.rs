@@ -88,7 +88,7 @@ use parking_lot::{Mutex, RwLock};
 use crate::instance::Instance;
 
 mod owners;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod state_lock;
 
 /// The most instances an arena addresses across all its blocks: 2^31.
@@ -439,7 +439,7 @@ struct State {
     visited: u64,
     blocks: u32,
     reclaims: ReclaimStats,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     batches_since_turn: u8,
     waiting_for_replay: bool,
     shutdown: bool,
@@ -593,24 +593,24 @@ struct Inner {
 
 #[derive(Default)]
 struct Shared {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     state: state_lock::StateLock,
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     state: Mutex<State>,
     #[cfg(test)]
     gate: Mutex<()>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 type StateGuard<'a> = std::sync::MutexGuard<'a, State>;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 type StateGuard<'a> = parking_lot::MutexGuard<'a, State>;
 
 impl Shared {
     fn finish_batch(&self, st: StateGuard<'_>) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.state.finish_batch(st);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         parking_lot::MutexGuard::unlock_fair(st);
     }
 }

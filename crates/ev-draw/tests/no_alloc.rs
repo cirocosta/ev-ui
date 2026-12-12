@@ -80,7 +80,7 @@ fn setup() -> (Vec<Chunk>, NullRenderer, Frame) {
     (chunks(&arena), renderer, Frame::new())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn the_first_callers_do_not_initialize_arena_locks() {
     let arena = Arena::new(Arc::new(HeapBlocks::new()), 1024);
