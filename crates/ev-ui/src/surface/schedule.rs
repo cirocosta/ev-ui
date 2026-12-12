@@ -305,6 +305,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
         if at.index() >= span.end {
             return false;
         }
+        let before = self.wanted;
         for _ in 0..MEASURE_ROWS {
             self.consider(&at, base + 1);
             if self.wanted >= JOBS
@@ -314,7 +315,9 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
                 break;
             }
         }
-        true
+        // the visible walk already owns any duplicate keys. only
+        // additional measurement jobs need their own pending receipt.
+        self.wanted > before
     }
 
     fn overscan(&mut self, view: &View, base: u32, down: bool, lo: f64, hi: f64) {
@@ -491,7 +494,8 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             let len = self.index.chunk_len(sweep.chunk);
             let outside = sweep.start + len <= sweep.lo || sweep.start >= sweep.hi;
             if outside && self.index.chunk_held(sweep.chunk) > 0 {
-                self.external.index_changed();
+                // eviction preserves indexed heights and all visible
+                // chunks. a quiet sweep must keep the presentation valid.
                 let (stats, spent) = (&mut self.stats, &mut self.batch.spent);
                 self.index
                     .release_held(sweep.chunk, sweep.start, |_, entry| {

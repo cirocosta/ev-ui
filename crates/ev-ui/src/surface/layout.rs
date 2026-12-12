@@ -29,9 +29,8 @@ use super::{Prepare, PrepareCx, Row, RowList, ShownRow, SurfaceHit, SurfaceLayou
 const MAX_ROUNDS: usize = 4;
 
 /// the ordinary walk preserves even fractional rows. denser views seek
-/// by pixel center, bounded even if handed a synthetic giant viewport.
+/// by pixel center, bounded by the physical height of the viewport.
 const WALK_ROWS: usize = 512;
-const SAMPLE_ROWS: u32 = 4096;
 
 /// The paint of a placeholder: a faint palette color, applied over the
 /// background.
@@ -353,28 +352,27 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         self.view.rows.truncate(1);
         let scale = f64::from(self.scale.0);
         let origin = f64::from(self.viewport.y);
-        let step = ((bottom - scroll) / f64::from(SAMPLE_ROWS)).max(1.0 / scale);
-        let start = scroll + ((origin / step - 0.5).ceil() + 0.5) * step - origin;
-        let samples = (0..SAMPLE_ROWS)
-            .map(|k| start + f64::from(k) * step)
-            .take_while(|y| *y < bottom);
-        let mut end =
-            self.view.rows[0].top + f64::from(self.index.row(&self.view.rows[0].cursor).height);
-        for y in samples.chain([bottom.next_down()]) {
-            if y < end {
-                continue;
+        let mut pixel = (origin * scale - 0.5).ceil() + 0.5;
+        let edge = bottom.next_down();
+        while let Some(last) = self.view.rows.last() {
+            let end = last.top + f64::from(self.index.row(&last.cursor).height);
+            if end >= bottom {
+                break;
             }
+            // jump to the next uncovered pixel center, even across a
+            // very tall row. include the last partial row at the edge.
+            pixel = pixel.max(((origin + (end - scroll)) * scale - 0.5).ceil() + 0.5);
+            let y = (scroll + (pixel / scale - origin)).max(end).min(edge);
             if let Some(cursor) = self.index.cursor_at(y)
-                && self
-                    .view
-                    .rows
-                    .last()
-                    .is_none_or(|r| cursor.index() > r.cursor.index())
+                && cursor.index() > last.cursor.index()
             {
                 let top = self.index.top_of(&cursor);
                 self.view.rows.push(Pick { cursor, top });
-                end = top + f64::from(self.index.row(&cursor).height);
             }
+            if y >= edge || !pixel.is_finite() || pixel + 1.0 <= pixel {
+                break;
+            }
+            pixel += 1.0;
         }
     }
 
@@ -611,11 +609,13 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             f32::from_bits(width),
             row.height,
         );
-        (!rect.intersect(self.shown_view).is_empty()).then(|| Shown {
+        // a prepared chunk that covered no sample cannot authorize an
+        // action. only the immutable presented table carries that proof.
+        (!rect.intersect(self.shown_view).is_empty()).then_some(Shown {
             id: row.id,
             index: at.index(),
             rect,
-            held: row.data.held.clone(),
+            held: None,
         })
     }
 
@@ -624,7 +624,8 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     ///
     /// a point on a drawn row keeps the hit regions of the chunk the
     /// reader saw, even after `set_rows`. subpixel gaps in a sampled
-    /// presentation resolve only against its unchanged index.
+    /// presentation resolve only against its unchanged index and
+    /// report a row position with no action id.
     /// `SurfaceHit::present` reports membership in the current snapshot.
     pub fn hit(&self, point: Point) -> Option<SurfaceHit> {
         if !self.shown_view.contains(point) {
@@ -659,11 +660,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             return false;
         }
         let Ok(at) = self.shown.binary_search_by_key(&hit.index, |row| row.index) else {
-            return self.sampled.is_some()
-                && self
-                    .index
-                    .find_cursor(hit.id)
-                    .is_some_and(|at| at.index() == hit.index && self.sampled_row(&at).is_some());
+            return false;
         };
         let shown = &self.shown[at];
         if shown.id != hit.id {
@@ -704,9 +701,9 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     }
 
     /// The window rectangle a row was last presented at (it may reach
-    /// outside the viewport), if the last layout showed it. Unlike
-    /// [`Surface::row_rect`] it does not follow the scroll or the
-    /// snapshot since.
+    /// outside the viewport). includes logical subpixel positions
+    /// while the underlying geometry is unchanged. use
+    /// [`Surface::hit_is_current`] to check for a presented chunk.
     pub fn presented_rect(&self, id: u64) -> Option<Rect> {
         self.shown
             .iter()

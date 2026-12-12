@@ -612,15 +612,23 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             if current.id != row.id() || current.depth != row.depth() {
                 break;
             }
-            if current.data.rev != row.rev() {
-                self.index.edit(&cursor, None, None).rev = row.rev();
-            }
+            self.set_revision(&cursor, row.rev());
             done += 1;
             if done < range.len() {
                 self.index.step(&mut cursor);
             }
         }
         done
+    }
+
+    /// a second change before layout can restore the retained revision.
+    /// restore its measurement too so the index and scheduler agree.
+    pub(super) fn set_revision(&mut self, cursor: &Cursor, rev: u32) {
+        let entry = self.index.row(cursor).data;
+        if entry.rev != rev {
+            let measured = entry.held.as_ref().map_or((0, 0), |h| h.measurement(rev));
+            self.index.edit_measured(cursor, None, None, measured).rev = rev;
+        }
     }
 
     /// Sets the held flag of the rows that carried a chunk over.

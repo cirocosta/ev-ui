@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use ev_draw::geom::{Point, Rect, Scale, Size};
-use ev_ui::surface::{Change, Prepare, PrepareCx, Prepared, RowList, Surface};
+use ev_ui::surface::{Anchor, Change, Prepare, PrepareCx, Prepared, RowList, Surface};
 
 use crate::surface_support::{R, Rig, TestList, grow, row};
 
@@ -224,12 +224,123 @@ fn a_subpixel_hit_resolves_exactly_and_cannot_cross_a_frozen_gap() {
     let (pool, mut surface, _) = fixture(5000, TINY, true);
     drain(&pool, &mut surface, VIEW);
     let y = 32.0 + 222.5 * TINY;
-    assert_hit(&surface, y, 224);
+    assert_eq!(surface.hit(Point::new(4.0, y)).unwrap().id, 224);
     surface.set_folded(1, true);
     assert!(surface.hit(Point::new(4.0, y)).is_none());
     assert_hit(&surface, 48.0, 5002);
     surface.layout(VIEW, Scale(1.0), BUDGET);
     assert_hit(&surface, y, 5002);
+}
+
+#[test]
+fn a_restored_revision_does_not_keep_an_unsampled_row_pending() {
+    let (pool, mut surface, list) = fixture(5000, TINY, true);
+    drain(&pool, &mut surface, VIEW);
+    let (changed, edits) = grow(&list.0, 223, 1);
+    surface.set_rows(Counted(changed, list.1.clone()), &edits);
+    surface.set_rows(list, &edits);
+    let layout = surface.layout(VIEW, Scale(1.0), BUDGET);
+    assert_eq!(
+        surface
+            .hit(Point::new(4.0, 32.0 + 222.5 * TINY))
+            .unwrap()
+            .id,
+        224
+    );
+    assert_eq!(pool.queued(), 0);
+    assert!(!layout.needs_frame);
+}
+
+#[test]
+fn a_restored_zero_or_overscan_revision_can_settle() {
+    for (height, at) in [(0.0, 4999), (1.0, 129)] {
+        let (pool, mut surface, list) = fixture(5000, height, false);
+        surface.scroll_to_top();
+        drain(&pool, &mut surface, VIEW);
+        let (changed, edits) = grow(&list.0, at, 1);
+        surface.set_rows(Counted(changed, list.1.clone()), &edits);
+        surface.set_rows(list, &edits);
+        drain(&pool, &mut surface, VIEW);
+        assert!(!surface.layout(VIEW, Scale(1.0), BUDGET).needs_frame);
+    }
+}
+
+#[test]
+fn retiring_distant_chunks_on_a_quiet_frame_preserves_subpixel_hits() {
+    let (pool, mut surface, _) = fixture(50_000, 0.125, false);
+    surface.set_reach(0.0, 0.0, 1000.0);
+    surface.scroll_to_top();
+    drain(&pool, &mut surface, VIEW);
+    surface.scroll_to(Anchor::Tail);
+    drain(&pool, &mut surface, VIEW);
+    let tail = 50_000 - 768 + 2;
+    assert_eq!(surface.hit(Point::new(4.0, 0.1875)).unwrap().id, tail);
+    let rect = surface.presented_rect(tail).unwrap();
+    // finish the broad sweep before starting a narrow one at the top.
+    for _ in 0..55 {
+        assert!(!surface.layout(VIEW, Scale(1.0), BUDGET).needs_frame);
+    }
+    let retained = surface.stats().chunks_retained;
+    surface.set_reach(0.0, 0.0, 3.0);
+    for _ in 0..55 {
+        assert!(!surface.layout(VIEW, Scale(1.0), BUDGET).needs_frame);
+    }
+    assert!(surface.stats().chunks_retained < retained);
+    assert_eq!(surface.presented_rect(tail), Some(rect));
+    assert_eq!(surface.hit(Point::new(4.0, 0.1875)).unwrap().id, tail);
+}
+
+#[test]
+fn an_unsampled_neighbor_cannot_activate_an_invisible_action() {
+    let (pool, mut surface, _) = fixture(5000, TINY, true);
+    drain(&pool, &mut surface, VIEW);
+    assert_hit(&surface, 32.5, 2050);
+    let neighbor = surface.hit(Point::new(4.0, 32.5 - TINY / 2.0)).unwrap();
+    assert_eq!(neighbor.id, 2049);
+    assert!(!surface.shown_rows().any(|r| r.id == neighbor.id));
+    assert_eq!(neighbor.hit, None);
+    assert!(!surface.hit_is_current(&neighbor));
+}
+
+#[test]
+fn every_pixel_in_a_tall_view_keeps_its_row() {
+    let (pool, mut surface, _) = fixture(4320, 1.0, false);
+    drain(&pool, &mut surface, Rect { h: 4320.0, ..VIEW });
+    assert_eq!(surface.shown_rows().count(), 4320);
+    for (i, row) in surface.shown_rows().enumerate() {
+        assert_eq!(row.index, i);
+        assert!(row.chunk.is_some());
+    }
+}
+
+#[test]
+fn a_rounded_offset_into_the_last_chunk_cannot_select_a_padding_leaf() {
+    struct Fractional;
+    impl Prepare for Fractional {
+        type Row = R;
+        fn estimate(&self, row: &R, _: f32) -> f32 {
+            if row.id <= 512 {
+                3.0 * 2.0_f32.powi(-64)
+            } else {
+                5.0 / 1024.0
+            }
+        }
+        fn prepare(&self, _: &R, _: &mut PrepareCx<'_>) -> Prepared {
+            unreachable!("held inline pool")
+        }
+    }
+    let (pool, _, rows) = fixture(576, 1.0, false);
+    let mut surface = Surface::new(Arc::new(Fractional), &pool);
+    surface.set_rows(
+        rows,
+        &[Change {
+            old: 0..0,
+            new: 0..576,
+        }],
+    );
+    let layout = surface.layout(VIEW, Scale(1.0), Duration::ZERO);
+    assert_eq!(layout.rows_in_view, 0..576);
+    assert_eq!(surface.shown_rows().last().unwrap().id, 576);
 }
 
 #[test]

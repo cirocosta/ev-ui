@@ -109,10 +109,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         let Some(rev) = rows.get_at(index, above).map(|row| row.rev()) else {
             return;
         };
-        let cursor = self.index.cursor(index);
-        if self.index.row(&cursor).data.rev != rev {
-            self.index.edit(&cursor, None, None).rev = rev;
-        }
+        self.set_revision(&self.index.cursor(index), rev);
     }
 
     /// Takes the revisions of the rows that read the row above, after a

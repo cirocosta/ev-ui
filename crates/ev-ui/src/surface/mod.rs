@@ -16,9 +16,9 @@
 //!   workers measure skipped estimates in bounded batches. a measured
 //!   zero stays invisible until the revision, width or scale changes.
 //! - **Selection**. each round walks at most 512 positive rows. denser
-//!   views keep both edges and seek by device pixel center, with at most
-//!   4,096 interior samples. rows retain their exact indexed rectangles.
-//!   subpixel hits between samples require an unchanged presentation.
+//!   views keep both edges and seek at most once per device pixel row.
+//!   rows retain their exact indexed rectangles. subpixel positions
+//!   between samples require unchanged geometry and carry no action id.
 //! - **Work limits**. one pass attempts at most 512 inline preparations
 //!   across all rounds, plans at most 512 jobs and adopts up to 256
 //!   completions. the view gets slots first, then up to 128 missing

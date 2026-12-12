@@ -170,8 +170,12 @@ impl Tree {
             if rest < left {
                 i *= 2;
             } else {
-                rest -= left;
                 i = 2 * i + 1;
+                // subtraction can round the residual to the right
+                // child's full sum and let a later descent enter padding.
+                let right = self.nodes[i].sum;
+                debug_assert!(right > 0.0);
+                rest = (rest - left).min(right.next_down());
             }
         }
         (i - self.size, rest)
