@@ -628,9 +628,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
                 w: layout_width.unwrap_or(rect.w),
                 ..rect
             };
-            let layout = self.surface.layout(layout_rect, cx.scale(), budget);
-            self.surface.request_progress(cx);
-            self.last = Some(layout);
+            self.last = Some(self.surface.layout_in(cx, layout_rect, budget));
         }
         self.draw_rows(cx, clip, edge, true, |surface, frame| {
             surface.paint_clipped_with(frame, clip, draw);

@@ -137,6 +137,9 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
 
     /// Publishes final geometry only: no absorb, prepare or scheduling.
     /// Stale work empties presentation; request a new frame on error.
+    /// on success call [`Self::request_progress`] while painting the
+    /// visible placement. [`crate::SurfaceView::paint_in_flow`] handles
+    /// this automatically.
     #[allow(clippy::needless_pass_by_value)] // consuming work prevents placement replay
     pub fn place_external(
         &mut self,
@@ -161,11 +164,12 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             self.present_external();
             self.shown_view = span.clip;
         }
-        let (visible, _, needs_frame) = self.frame_demand(work.had_budget);
+        let (visible, _, immediate) = self.frame_demand(work.had_budget);
+        let awaiting_worker = !self.waiting.is_empty();
         #[allow(clippy::cast_possible_truncation)] // SurfaceLayout's floats are diagnostic
         let layout = SurfaceLayout {
-            needs_frame,
-            awaiting_worker: !self.waiting.is_empty(),
+            needs_frame: immediate || awaiting_worker,
+            awaiting_worker,
             content_height: self.content_extent() as f32,
             scroll: scroll as f32,
             rows_in_view: self.view.cursor.map_or(0..0, |c| c.index()..self.view.end),

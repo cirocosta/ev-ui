@@ -18,6 +18,9 @@
 //!   the anchored row.
 //! - **Revisions and resizes** keep drawing the previous chunk until the
 //!   new one arrives; a row is never blank when it had a chunk once.
+//! - use [`Surface::layout_in`] from a paint callback. the window requests
+//!   an immediate frame only when the UI can advance work. a matching
+//!   worker result wakes the window that last painted the surface.
 //! - **Warm surfaces**: [`Surface::warm`] prepares the rows around the
 //!   anchor of a surface that is not shown (a background tab) for a
 //!   given size, at a priority below every shown surface's, so showing it
@@ -197,12 +200,14 @@ pub enum Anchor {
 /// What a frame needs to know after [`Surface::layout`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct SurfaceLayout {
-    /// another frame can advance work on the UI thread.
+    /// visible work needs a future frame, including when a worker owns it.
+    /// `false` means settled. a failed row can still show a placeholder.
+    /// use [`Surface::layout_in`] or [`Surface::request_progress`] to
+    /// schedule that frame without polling.
     pub needs_frame: bool,
-    /// only the pool can advance visible work. wait for a result or new
-    /// input. when both flags are false the view is settled.
-    /// [`crate::SurfaceView`] handles both cases. direct users can call
-    /// [`Surface::request_progress`] while painting a visible surface.
+    /// when true, `needs_frame` is true but only a worker result or new
+    /// input can make progress. when false and `needs_frame` is true,
+    /// request a frame immediately. [`crate::SurfaceView`] handles both.
     pub awaiting_worker: bool,
     /// The height of all visible rows; lossy past 2^24 px, use it for
     /// scroll bars only.

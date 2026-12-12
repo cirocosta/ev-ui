@@ -157,7 +157,7 @@ fn hold_across_resize(logical: bool) {
     assert_eq!(width, 320.0);
     let layout = script.handler().feed.app().view.layout().unwrap();
     assert_eq!(layout.placeholders, 1);
-    assert!(layout.awaiting_worker && !layout.needs_frame);
+    assert!(layout.awaiting_worker && layout.needs_frame);
     for _ in 0..120 {
         script.advance(Duration::from_nanos(8_333_333));
         assert!(!script.frame(feed));
@@ -229,7 +229,7 @@ fn a_running_inline_eligible_job_cannot_be_claimed_by_another_frame() {
     surface.layout(rect, scale, Duration::ZERO);
     let (_, release) = jobs.recv_timeout(TIMEOUT).unwrap();
     let busy = surface.layout(rect, scale, TIMEOUT);
-    assert!(busy.awaiting_worker && !busy.needs_frame);
+    assert!(busy.awaiting_worker && busy.needs_frame);
     surface.reset_index_steps();
     for _ in 0..120 {
         assert_eq!(surface.layout(rect, scale, TIMEOUT), busy);

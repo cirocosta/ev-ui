@@ -42,6 +42,11 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     /// anchor to a scroll position, picks the rows in view, prepares
     /// missing rows in view inline while `budget` lasts, and schedules the
     /// pool for the rows around the view.
+    ///
+    /// this low-level call has no window to wake. when painting a visible
+    /// surface, use [`Self::layout_in`] or call [`Self::request_progress`]
+    /// after layout. polling `needs_frame` alone repeats unchanged frames
+    /// during worker waits.
     pub fn layout(&mut self, viewport: Rect, scale: Scale, budget: Duration) -> SurfaceLayout {
         self.sync_layout_inputs(viewport, scale);
         #[cfg(feature = "perf")]
@@ -73,33 +78,52 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             self.schedule_time = started.elapsed();
         }
         self.warm_dirty = false;
-        let (visible, placeholders, needs_frame) = self.frame_demand(!budget.is_zero());
+        let (visible, placeholders, immediate) = self.frame_demand(!budget.is_zero());
+        let awaiting_worker = !self.waiting.is_empty();
         #[allow(clippy::cast_possible_truncation)] // the lossy f32 values are documented
         let layout = SurfaceLayout {
-            needs_frame,
-            awaiting_worker: !self.waiting.is_empty(),
+            needs_frame: immediate || awaiting_worker,
+            awaiting_worker,
             content_height: self.index.total() as f32,
             scroll: scroll as f32,
             rows_in_view: self.view.cursor.map_or(0..0, |c| c.index()..self.view.end),
             visible_rows: visible,
             placeholders,
         };
-        self.dirty = needs_frame;
+        self.dirty = immediate;
         self.last = layout.clone();
         layout
     }
 
-    /// call from [`crate::App::paint`] after normal layout or external
-    /// placement of a visible surface. [`crate::SurfaceView`] does this
-    /// automatically. a queued result wakes this window even when
-    /// [`crate::App::wake`] returns false. outside a driver, service
-    /// [`super::Pool::new`]'s wake callback or run the inline pool manually.
+    /// lay out a visible surface at the paint context's scale and arrange
+    /// the next frame. draw it with [`Self::paint`] or custom paint code.
+    /// a worker wait wakes this window even when [`crate::App::wake`]
+    /// returns false.
+    #[track_caller]
+    pub fn layout_in(
+        &mut self,
+        cx: &mut crate::PaintCx<'_>,
+        viewport: Rect,
+        budget: Duration,
+    ) -> SurfaceLayout {
+        let layout = self.layout(viewport, cx.scale(), budget);
+        self.request_progress(cx);
+        layout
+    }
+
+    /// call on every visible paint after [`Self::layout`] or a successful
+    /// [`Self::place_external`]. [`Self::layout_in`] and [`crate::SurfaceView`]
+    /// handle this automatically. a new frame retires the previous wait,
+    /// even when the layout is unchanged.
+    ///
+    /// outside a driver, service [`super::Pool::new`]'s wake callback or
+    /// run the inline pool manually before laying out again.
     #[track_caller]
     pub fn request_progress(&self, cx: &mut crate::PaintCx<'_>) {
-        if self.last.needs_frame {
-            cx.request_frame();
-        } else if self.last.awaiting_worker {
+        if self.last.awaiting_worker {
             self.exchange.results.watch(&self.waiting, cx.frame_wake);
+        } else if self.last.needs_frame {
+            cx.request_frame();
         }
     }
 
@@ -123,14 +147,14 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         self.pick_view(scroll);
         self.dirty = true;
         self.schedule(0);
-        let (_, _, needs_frame) = self.frame_demand(false);
+        let (_, _, immediate) = self.frame_demand(false);
         let waiting = !self.waiting.is_empty();
-        if needs_frame {
-            cx.frame_wake.wake();
-        } else if waiting {
+        if waiting {
             self.exchange.results.watch(&self.waiting, cx.frame_wake);
+        } else if immediate {
+            cx.frame_wake.wake();
         }
-        (needs_frame, waiting)
+        (immediate || waiting, waiting)
     }
 
     /// Checks the live atlas as well as the staged rows. A worker result
@@ -429,29 +453,29 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     pub(super) fn frame_demand(&mut self, budget: bool) -> (u32, u32, bool) {
         let mut waiting = std::mem::take(&mut self.waiting);
         waiting.clear();
-        let mut needs_frame = false;
+        let mut immediate = false;
         let mut reconsider_inline = false;
         let (visible, placeholders) = self.survey(|key, inline| {
-            if needs_frame {
+            if immediate {
                 return;
             }
             let Some(out) = self.outstanding.get(&key) else {
-                needs_frame = true;
+                immediate = true;
                 return;
             };
             if inline && budget && self.exchange.can_inline(out.token) {
-                needs_frame = true;
+                immediate = true;
                 return;
             }
             reconsider_inline |= inline && !budget;
             waiting.push(key);
         });
-        if needs_frame {
+        if immediate {
             waiting.clear();
         }
         self.waiting = waiting;
         self.reconsider_inline = reconsider_inline;
-        (visible, placeholders, needs_frame)
+        (visible, placeholders, immediate)
     }
 
     /// count visible rows and placeholders. report the exact keys that

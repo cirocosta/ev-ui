@@ -290,7 +290,7 @@ fn no_key_runs_twice_at_once_under_rapid_revision_bumps() {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let layout = surface.layout(VIEW, Scale(2.0), Duration::from_millis(1));
-        if !layout.needs_frame && !layout.awaiting_worker {
+        if !layout.needs_frame {
             break;
         }
         assert!(Instant::now() < deadline, "the surface never settled");
@@ -323,7 +323,7 @@ fn a_surface_keeps_the_workers_running_after_the_pool_handle_is_dropped() {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let layout = rig.frame(&mut surface, VIEW, Duration::ZERO);
-        if !layout.needs_frame && !layout.awaiting_worker {
+        if !layout.needs_frame {
             break;
         }
         assert!(Instant::now() < deadline, "no worker prepared the rows");
@@ -524,7 +524,7 @@ fn a_new_revision_keeps_the_old_chunk_and_height_until_it_arrives() {
     surface.set_rows(grown.clone(), &changes);
     let layout = rig.frame(&mut surface, VIEW, Duration::ZERO);
     assert_eq!(layout.placeholders, 0, "the old chunk is still drawn");
-    assert!(!layout.needs_frame && layout.awaiting_worker);
+    assert!(layout.needs_frame && layout.awaiting_worker);
     assert_eq!(surface.row_top(6).unwrap(), next_top, "at the old height");
     pool.run_pending(usize::MAX);
     rig.frame(&mut surface, VIEW, Duration::ZERO);
@@ -537,7 +537,7 @@ fn a_new_revision_keeps_the_old_chunk_and_height_until_it_arrives() {
     surface.set_rows(again, &changes);
     let layout = rig.frame(&mut surface, VIEW, BIG);
     assert_eq!(layout.placeholders, 0);
-    assert!(!layout.needs_frame && layout.awaiting_worker);
+    assert!(layout.needs_frame && layout.awaiting_worker);
     assert_eq!(surface.stats().prepares_inline, inline);
     assert_eq!(surface.row_top(6).unwrap(), grown_top, "at the old height");
     pool.run_pending(usize::MAX);
@@ -566,7 +566,7 @@ fn a_row_without_a_chunk_is_prepared_inline_but_a_new_revision_of_one_with_a_chu
     assert_eq!(surface.stats().prepares_inline, inline + 1);
     assert_eq!(rig.prepare.prepared().last(), Some(&61));
     assert_eq!(layout.placeholders, 0);
-    assert!(!layout.needs_frame && layout.awaiting_worker);
+    assert!(layout.needs_frame && layout.awaiting_worker);
 }
 
 #[test]
@@ -614,7 +614,7 @@ fn a_resize_shows_old_chunks_and_prepares_the_view_first() {
     // no budget: nothing is ready at the new width, yet nothing is blank
     let layout = rig.frame(&mut surface, view, Duration::ZERO);
     assert_eq!(layout.placeholders, 0);
-    assert!(!layout.needs_frame && layout.awaiting_worker);
+    assert!(layout.needs_frame && layout.awaiting_worker);
     assert_ne!(rig.frame.back().len(), 0);
     assert!(layout.content_height > 0.0 && first.content_height > 0.0);
     // inline within budget re-prepares the rows in view
@@ -659,7 +659,7 @@ fn real_threads_prepare_a_cold_scroll_without_blocking_the_ui_thread() {
     assert!(cold_frames > 0, "a zero budget shows placeholders at first");
     loop {
         let layout = rig.frame(&mut surface, VIEW, Duration::ZERO);
-        if layout.placeholders == 0 && !layout.needs_frame && !layout.awaiting_worker {
+        if layout.placeholders == 0 && !layout.needs_frame {
             break;
         }
         assert!(Instant::now() < deadline, "workers never finished");
