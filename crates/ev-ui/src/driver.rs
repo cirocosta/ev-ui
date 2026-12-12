@@ -113,6 +113,9 @@ pub trait App {
     /// now. Visible press cancellation requests a frame; otherwise only the
     /// callback can request one. A handled event that requests a visible frame
     /// retains its timestamp for input-to-present latency.
+    /// Taking marked text or its terminal callback ends the field's
+    /// composition as typed on the next frame. Implicit updates of
+    /// a mark taken here cannot edit a field.
     /// focus loss is notification only: press cancellation and ordinary
     /// `App::event` delivery still run even if this callback handles it.
     fn pre_input(&mut self, _cx: &mut EventCx, _target: Option<Id>, _event: &Event) {}
@@ -572,7 +575,10 @@ impl<A: App, P: Presenter> Driver<A, P> {
     /// Applies text and widget input before the window's owner checks for
     /// unsaved edits. Widgets consume their queued events during a frame.
     pub fn flush_pending_input(&mut self, host: &mut dyn Host) {
-        if !self.core.events.is_empty() {
+        if !self.core.events.is_empty()
+            || (self.core.claimed_mark.is_some() && self.marked(self.text_owner))
+            || self.take_composition_end(host)
+        {
             let now = host.now();
             self.run_frame(host, &FrameTime::new(now, now, 0));
         }
@@ -884,9 +890,23 @@ impl<A: App, P: Presenter> Driver<A, P> {
         }
         if events.len() >= EVENT_LIMIT {
             let oldest = events.pop_front().expect("full queue");
+            if oldest.claimed_mark.is_some() {
+                self.core.evicted_mark = oldest.claimed_mark;
+            }
+            let marked = self
+                .core
+                .evicted_mark
+                .unwrap_or_else(|| self.marked(self.text_owner));
+            if let Some((_, open)) = crate::text_field::ime_binding(&oldest, marked) {
+                self.core.evicted_mark = Some(open);
+            }
             self.core.clipboard.evict_paste(oldest.order);
         }
-        events.push_back_mut(UiEvent::new(event.clone(), order, target, consumed))
+        let mut queued = UiEvent::new(event.clone(), order, target, consumed);
+        if matches!(event, Event::Key(_) | Event::Text(..)) {
+            queued.claimed_mark = self.core.claimed_mark.take();
+        }
+        self.core.events.push_back_mut(queued)
     }
 
     // sample before the host changes, after queue eviction has released
@@ -1059,7 +1079,15 @@ impl<A: App, P: Presenter> Driver<A, P> {
                     let target = hit.and_then(|i| Interaction::target_for_hit(&core.prev, i));
                     let epoch = core.press_epoch;
                     let dragging = core.inter.dragging(press_owner);
+                    // a field can move its selection on this event. a
+                    // private selection scene never visits the field.
+                    let claimed_mark = if selection_scene.is_none() {
+                        core.claimed_mark.take()
+                    } else {
+                        None
+                    };
                     let queued = self.queue(event, target, used);
+                    queued.claimed_mark = claimed_mark;
                     queued.pointer_press = press_owner;
                     queued.pointer_dragging = dragging;
                     queued.pointer_epoch = epoch;
@@ -1159,6 +1187,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         event: &Event,
         hit: Option<usize>,
     ) -> bool {
+        self.take_composition_end(host);
         let target = match event {
             Event::Key(_) | Event::Text(..) => self.core.inter.focus,
             _ => hit.and_then(|i| Interaction::target_for_hit(&self.core.prev, i)),
@@ -1206,6 +1235,11 @@ impl<A: App, P: Presenter> Driver<A, P> {
             return true;
         }
         if handled && !matches!(event, Event::Focus(false)) {
+            if let Event::Text(text, _) = event {
+                // keep only the transaction boundary, without queuing
+                // the application's text or waking the window.
+                self.core.claimed_mark = Some(crate::text_field::opens_mark(text));
+            }
             // an intercepted event separates two otherwise identical runs.
             self.stationary_scroller = None;
             let canceled = if disposition == InputDisposition::PreservePress
@@ -1275,7 +1309,9 @@ impl<A: App, P: Presenter> Driver<A, P> {
         let Some(window) = self.window else {
             return;
         };
+        self.take_composition_end(host);
         let frame_wake = self.frame_wakes.begin(host.waker());
+        self.core.window_visible = self.frame_wakes.visible();
         #[cfg(feature = "perf")]
         crate::selection_measure::frame_start(window);
         let now = time.now;
@@ -1285,6 +1321,18 @@ impl<A: App, P: Presenter> Driver<A, P> {
         };
         let t = Instant::now();
         let frame_start = t;
+        // resolve crossed callbacks before deciding which fields a
+        // cached declaration can keep without running.
+        let marked = self.marked(self.text_owner);
+        self.core.ime = crate::text_field::ImeBatch::bind(
+            self.core.events.make_contiguous(),
+            self.text_owner,
+            self.core.text_snapshot.is_some(),
+            self.core.inter.focus,
+            marked,
+            self.core.evicted_mark.take(),
+            self.core.claimed_mark,
+        );
         self.core.begin(self.size, self.scale, now, window);
         self.stats.cause = self.cause.take().unwrap_or(Cause::of("host"));
         self.core.stats = self.stats;
@@ -1351,7 +1399,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             false
         };
         // hover follows the new layout before anything is painted
-        let moved = core.inter.refresh(&core.table, &core.input);
+        let moved = core.inter.refresh(&mut core.table, &core.input);
         phases.layout = nanos(t);
 
         let t = Instant::now();
@@ -1707,6 +1755,42 @@ impl<A: App, P: Presenter> Driver<A, P> {
         }
     }
 
+    fn marked(&self, owner: Option<Id>) -> bool {
+        self.core.text_snapshot.map_or_else(
+            || owner.is_some() && self.core.ime.active == owner,
+            |(_, snapshot)| snapshot.mark.is_some(),
+        )
+    }
+
+    // a stale native commit has no public event. order its effect like
+    // a commit taken in pre_input, after any keys already in the batch.
+    fn take_composition_end(&mut self, host: &mut dyn Host) -> bool {
+        if self.marked(self.text_owner)
+            && self
+                .window
+                .and_then(|id| host.window(id))
+                .is_some_and(ev_host::Window::take_composition_end)
+        {
+            self.core.claimed_mark = Some(false);
+            return true;
+        }
+        false
+    }
+
+    fn should_end_composition(&self, owner: Option<Id>, ended: Option<Id>) -> bool {
+        // the input method already holds the latest mark. ending an
+        // older transaction now would discard the new mark's text.
+        if self.marked(owner) {
+            return false;
+        }
+        // undo can end marked text without moving its keyboard owner.
+        self.core.ime.needs_resync
+            || (owner != self.text_owner && self.text_input.is_some())
+            || ended.is_some_and(|id| {
+                self.text_owner.is_none_or(|owner| owner == id) || self.core.inter.focus == Some(id)
+            })
+    }
+
     /// What follows a frame that is on its way to the screen: the next
     /// frame and timer, the cursor, the input method, and the events
     /// nobody consumed.
@@ -1752,9 +1836,15 @@ impl<A: App, P: Presenter> Driver<A, P> {
             .or(override_cursor)
             .unwrap_or_else(|| self.cursor_for(hover));
         self.set_cursor(host, cursor);
-        let mut wanted = published
-            .filter(|(id, _)| Some(*id) == focus)
-            .map(|(_, input)| input);
+        let published = published.filter(|(id, ..)| Some(*id) == focus);
+        // only the accepted publication can own the next batch. a cached
+        // field can keep its generation even when its caret rectangle moves.
+        if let Some((id, _, snapshot)) = &published {
+            self.core.text_snapshot = snapshot.map(|s| (*id, s));
+        } else if kept.is_none() || kept != focus || kept != self.text_owner {
+            self.core.text_snapshot = None;
+        }
+        let mut wanted = published.map(|(_, input, _)| input);
         // a node that says its description did not change leaves the host's
         // copy alone: nothing is built or compared
         let mut unchanged = wanted.is_none() && kept.is_some() && kept == focus;
@@ -1778,25 +1868,26 @@ impl<A: App, P: Presenter> Driver<A, P> {
         } else {
             None
         };
-        // another node (or none) owns the input method now: whatever the
-        // old owner was composing is over. Its field took the marked text
-        // as typed when it lost focus (the commit policy of `AppKit`), so
-        // the host drops its own copy before the new owner describes
-        // itself; equal descriptions of two nodes do not skip the update
+        // the old field kept its marked text as typed on blur. the new
+        // owner may already have a mark of its own, so even equal
+        // descriptions from different nodes must reach the host.
         let handover = owner != self.text_owner;
-        // undo can end marked text without moving its keyboard owner.
-        let end_composition = (handover && self.text_input.is_some())
-            || ended.is_some_and(|id| {
-                self.text_owner.is_none_or(|owner| owner == id) || focus == Some(id)
-            });
-        if end_composition && let Some(w) = self.window.and_then(|id| host.window(id)) {
+        if self.should_end_composition(owner, ended)
+            && let Some(w) = self.window.and_then(|id| host.window(id))
+        {
             w.end_composition();
         }
+        // a new field publication can rebase the mark even if its
+        // displayed text, selection and rectangle all compare equal.
         if !(unchanged && self.text_input.is_some() && !handover)
-            && (wanted != self.text_input || handover)
+            && (self.core.text_snapshot.is_some() || wanted != self.text_input || handover)
         {
             if let Some(w) = self.window.and_then(|id| host.window(id)) {
-                w.set_text_input(wanted.clone());
+                if let (Some((_, snapshot)), Some(input)) = (self.core.text_snapshot, &wanted) {
+                    w.set_text_input_with_mark(input.clone(), snapshot.mark);
+                } else {
+                    w.set_text_input(wanted.clone());
+                }
             }
             self.text_input = wanted;
         }

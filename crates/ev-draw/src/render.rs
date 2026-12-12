@@ -247,12 +247,11 @@ impl NullRenderer {
 
     /// Panics on a span outside its block or a slot outside the table.
     fn validate(&self, frame: &Frame) {
-        let blocks = u64::from(self.arena.stats().blocks);
         let capacity = u64::from(self.arena.block_capacity());
         for span in frame.back().iter().chain(frame.fore()) {
             let Range { block, start, len } = span.range;
             assert!(
-                u64::from(block) < blocks && u64::from(start) + u64::from(len) <= capacity,
+                self.arena.has_block(block) && u64::from(start) + u64::from(len) <= capacity,
                 "span {:?} lies outside the arena",
                 span.range
             );
@@ -427,7 +426,39 @@ impl Renderer for NullRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chunk::ChunkBuilder;
     use crate::frame::SlotId;
+    use crate::geom::Size;
+
+    #[test]
+    fn retained_span_validation_does_not_wait_for_arena_state() {
+        let heap = Arc::new(HeapBlocks::new());
+        let arena = Arena::new(heap.clone(), 1);
+        let mut renderer = NullRenderer::new(arena.clone(), heap, Atlas::new(64));
+        let mut builder = ChunkBuilder::new();
+        builder.back(Instance::default());
+        builder.fore(Instance::default());
+        let mut frame = Frame::new();
+        let slot = frame.slot(Slot::default());
+        frame.draw(&builder.finish(Size::default(), &arena), slot);
+        let palette = Palette::default();
+        assert!(!renderer.render(&frame, &palette).skipped);
+
+        // only validation can proceed while reclamation holds the lock.
+        // replay still needs it to reserve the dropped chunk's ranges.
+        let (done, validated) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let held = arena.hold_state();
+            scope.spawn(|| {
+                renderer.validate(&frame);
+                let _ = done.send(());
+            });
+            let result = validated.recv_timeout(std::time::Duration::from_secs(5));
+            drop(held);
+            result.expect("validation waited for allocator state");
+        });
+        assert!(!renderer.render(&frame, &palette).skipped);
+    }
 
     #[test]
     fn final_retained_index_below_the_transient_bit_is_valid() {

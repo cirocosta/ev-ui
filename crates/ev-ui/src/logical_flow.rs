@@ -56,7 +56,16 @@ pub(crate) fn text_geometry(
     let at = table.find(claim.viewport)?;
     let unit = &table.units[table.decl[at].unit as usize];
     let mut origin = unit.origin;
-    let flow = table.flows.containing(table, at)?;
+    let Some(flow) = table.flows.containing(table, at) else {
+        // an ordinary field's slot already includes its final scroll.
+        let caret = crate::paint::snap_caret(claim.caret, origin, scale);
+        return Some(ev_host::Rect {
+            x: origin.x + caret.x,
+            y: origin.y + caret.y,
+            width: caret.w,
+            height: caret.h,
+        });
+    };
     let root = flow.root as usize;
     let viewport = table
         .rect(root)

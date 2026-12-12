@@ -61,7 +61,7 @@ use ev_draw::geom::{Point, Rect, Size};
 
 use crate::id::Id;
 use crate::node::{Label, NONE, Span, Table, flag};
-use crate::style::{Align, Anchor, Side, Sizing};
+use crate::style::{Align, Anchor, Direction, Side, Sizing, Style};
 use crate::text_cache::TextCache;
 
 /// Differences below this are noise, not violations.
@@ -248,23 +248,68 @@ fn skip_span(t: &mut Table, prev: &Table, s: &mut Span, a: usize, window: [f32; 
     true
 }
 
+fn available(size: f32, start: f32, end: f32) -> f32 {
+    (size - start - end).max(0.0)
+}
+
+/// only a Fit child needs the bottom-up measurements on the cross axis.
+fn cross_size(sizing: Sizing, avail: f32) -> Option<f32> {
+    match sizing {
+        Sizing::Fixed(v) => Some(v),
+        Sizing::Fit { .. } => None,
+        Sizing::Grow { min, max, .. } => Some(clamp(avail, min, max)),
+        Sizing::Percent(p) => Some(p / 100.0 * avail),
+    }
+}
+
+fn cross_position(at: f32, pad: f32, alignment: Align, avail: f32, size: f32) -> f32 {
+    at + pad + align(alignment, avail - size)
+}
+
+/// resolve a column's inner width while declaring it. rows may still
+/// gain siblings, Fit depends on content, and floats and logical flows
+/// get their final origins later. all of those need the normal layout.
+pub(crate) fn column_width(
+    t: &Table,
+    parents: impl Iterator<Item = usize>,
+    column: Style,
+    scale: f32,
+) -> Option<f32> {
+    let mut x = 0.0;
+    let mut avail = 0.0;
+    let mut alignment = Align::Start;
+    for style in parents
+        .map(|i| (!t.has(i, flag::FLOAT | flag::FLOW)).then(|| t.style(i)))
+        .chain([Some(&column)])
+    {
+        let style = style?;
+        if style.direction != Direction::Column {
+            return None;
+        }
+        // the implicit root has a fixed width. keep exact edges down to
+        // the viewport, just as position_children does before snap.
+        let width = cross_size(style.width, avail)?;
+        x = cross_position(x, 0.0, alignment, avail, width) + style.padding.left;
+        avail = available(width, style.padding.left, style.padding.right);
+        alignment = style.align_cross;
+    }
+    let snapped = snap_rect(Rect::new(x, 0.0, avail, 0.0), scale).w;
+    snapped.is_finite().then_some(snapped)
+}
+
 /// Sizes the children of `i` along axis `a`.
 fn place(t: &mut Table, frozen: &mut [bool], i: usize, a: usize) {
     let style = t.style(i);
     let main = style.direction.axis() == a;
     let (ps, pe) = style.padding.axis(a);
     let gap = style.gap;
-    let avail = (t.size[i][a] - ps - pe).max(0.0);
+    let avail = available(t.size[i][a], ps, pe);
     let scrolls = t.hot[i].flags & (flag::SCROLL | flag::FLOW) != 0;
     let mut kids = Kids::of(t, i);
     if !main {
         while let Some(c) = kids.advance(t) {
-            t.size[c][a] = match t.style(c).sizing(a) {
-                Sizing::Fixed(v) => v,
-                Sizing::Fit { .. } => t.intrinsic[c][a].min(avail.max(t.min[c][a])),
-                Sizing::Grow { min, max, .. } => clamp(avail, min, max),
-                Sizing::Percent(p) => p / 100.0 * avail,
-            };
+            t.size[c][a] = cross_size(t.style(c).sizing(a), avail)
+                .unwrap_or_else(|| t.intrinsic[c][a].min(avail.max(t.min[c][a])));
         }
         return;
     }
@@ -494,8 +539,8 @@ fn position_children(t: &mut Table, i: usize, scale: f32) {
     let (pms, pme) = style.padding.axis(m);
     let (pcs, pce) = style.padding.axis(c);
     let (gap, align_m, align_c) = (style.gap, style.align_main, style.align_cross);
-    let avail_m = (t.size[i][m] - pms - pme).max(0.0);
-    let avail_c = (t.size[i][c] - pcs - pce).max(0.0);
+    let avail_m = available(t.size[i][m], pms, pme);
+    let avail_c = available(t.size[i][c], pcs, pce);
     let (at, clip) = (t.pos[i], t.clip[i]);
     let scrolls = t.hot[i].flags & flag::SCROLL != 0;
 
@@ -528,7 +573,7 @@ fn position_children(t: &mut Table, i: usize, scale: f32) {
     let mut kids = Kids::of(t, i);
     while let Some(k) = kids.advance(t) {
         t.pos[k][m] = edge;
-        t.pos[k][c] = at[c] + pcs + align(align_c, avail_c - t.size[k][c]);
+        t.pos[k][c] = cross_position(at[c], pcs, align_c, avail_c, t.size[k][c]);
         t.clip[k] = if t.hot[k].flags & flag::CLIP != 0 {
             clip.intersect(t.rect(k))
         } else {
