@@ -365,6 +365,9 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         budget: Duration,
         started: &mut Option<Duration>,
     ) -> bool {
+        if budget.is_zero() {
+            return false;
+        }
         let Some(first) = self.view.cursor else {
             return false;
         };
@@ -376,11 +379,10 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             while cursor.index() < self.view.end {
                 let row = self.index.row(&cursor);
                 if row.data.needs_inline(width, scale, epoch) && row.data.held.is_none() == blank {
-                    let now = (self.clock)();
-                    if now.saturating_sub(*started.get_or_insert(now)) >= budget {
+                    if started.is_some_and(|start| (self.clock)().saturating_sub(start) >= budget) {
                         return progressed;
                     }
-                    progressed |= self.prepare_inline(&cursor);
+                    progressed |= self.prepare_inline(&cursor, started);
                 }
                 if !self.index.skip(&mut cursor) {
                     break;
@@ -392,7 +394,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
 
     /// Prepares the row at `cursor` now, unless a pool worker already
     /// builds the same key.
-    fn prepare_inline(&mut self, cursor: &Cursor) -> bool {
+    fn prepare_inline(&mut self, cursor: &Cursor, started: &mut Option<Duration>) -> bool {
         let (width, scale) = self.keys();
         let above = if L::READS_ABOVE {
             self.index.above_of(cursor)
@@ -429,6 +431,9 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             self.outstanding.remove(&key);
             self.stats.jobs_dropped += 1;
         }
+        // only start the budget once we own a row. otherwise a failed or
+        // worker-owned row can starve the same eligible row on every frame.
+        started.get_or_insert_with(|| (self.clock)());
         let mut cx = PrepareCx {
             builder: &mut self.builder,
             shaper: &*self.pool.shaper,

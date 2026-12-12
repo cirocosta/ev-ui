@@ -4,7 +4,7 @@
 use crate::surface_support as common;
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -90,6 +90,15 @@ fn a_panicking_prepare_finishes_once_and_the_worker_can_run_the_next_revision() 
 
 #[test]
 fn a_panicking_inline_prepare_keeps_one_placeholder_and_a_clean_builder() {
+    check_failed_first(BIG);
+}
+
+#[test]
+fn a_failed_key_does_not_consume_the_next_rows_inline_budget() {
+    check_failed_first(Duration::from_nanos(1));
+}
+
+fn check_failed_first(budget: Duration) {
     struct FailsFirst;
     impl Prepare for FailsFirst {
         type Row = R;
@@ -116,8 +125,19 @@ fn a_panicking_inline_prepare_keeps_one_placeholder_and_a_clean_builder() {
     let mut surface = Surface::new(Arc::new(FailsFirst), &pool);
     let list = rows(2);
     surface.set_rows(list.clone(), &everything(&list));
+    let tick = AtomicU64::new(0);
+    surface.set_clock(Arc::new(move || {
+        Duration::from_nanos(tick.fetch_add(1, Ordering::Relaxed))
+    }));
+    if budget < BIG {
+        // the first attempt used this frame's budget. the failed key must
+        // leave the next frame's budget free for the second row.
+        let first = surface.layout(VIEW, Scale(1.0), budget);
+        assert_eq!(first.placeholders, 2);
+        assert!(first.needs_frame && !first.awaiting_worker);
+    }
     for _ in 0..12 {
-        let failed = surface.layout(VIEW, Scale(1.0), BIG);
+        let failed = surface.layout(VIEW, Scale(1.0), budget);
         assert_eq!(failed.placeholders, 1);
         assert!(!failed.needs_frame && !failed.awaiting_worker);
     }

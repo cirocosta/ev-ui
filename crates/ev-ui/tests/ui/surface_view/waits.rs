@@ -1,6 +1,7 @@
 //! a real worker, two drivers on one scripted host and no application wake
 //! override. the channels control ordering independently of the wall clock.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 
 use ev_draw::render::NullRenderer;
@@ -23,14 +24,16 @@ impl Prepare for Held {
         ROW
     }
 
-    fn allow_inline(&self, _: &R) -> bool {
-        self.inline
+    fn allow_inline(&self, row: &R) -> bool {
+        row.0 != 1 || self.inline
     }
 
     fn prepare(&self, row: &R, cx: &mut PrepareCx<'_>) -> Prepared {
-        let (release, gate) = channel();
-        self.started.send((cx.width, release)).unwrap();
-        gate.recv_timeout(TIMEOUT).unwrap();
+        if row.0 == 1 {
+            let (release, gate) = channel();
+            self.started.send((cx.width, release)).unwrap();
+            gate.recv_timeout(TIMEOUT).unwrap();
+        }
         Lines.prepare(row, cx)
     }
 }
@@ -266,35 +269,56 @@ fn replacing_a_surface_retires_its_wait_before_the_next_paint() {
 
 #[test]
 fn a_running_inline_eligible_job_cannot_be_claimed_by_another_frame() {
+    check_held_first(true);
+}
+
+#[test]
+fn a_worker_only_row_does_not_consume_the_next_rows_inline_budget() {
+    check_held_first(false);
+}
+
+fn check_held_first(inline: bool) {
     let (started, jobs) = channel();
+    let (ready, wakes) = channel();
     let rig = crate::surface_support::Rig::new();
-    let pool = rig.thread_pool(1, Arc::new(|| {}));
-    let mut surface = Surface::new(
-        Arc::new(Held {
-            started,
-            inline: true,
+    let pool = rig.thread_pool(
+        1,
+        Arc::new(move || {
+            let _ = ready.send(());
         }),
-        &pool,
     );
+    let mut surface = Surface::new(Arc::new(Held { started, inline }), &pool);
     surface.set_rows(
-        List(Arc::new(vec![R(1, 0)])),
+        List(Arc::new(vec![R(1, 0), R(2, 0)])),
         &[Change {
             old: 0..0,
-            new: 0..1,
+            new: 0..2,
         }],
     );
     let rect = Rect::new(0.0, 0.0, 320.0, 200.0);
     let scale = ev_draw::geom::Scale(2.0);
-    surface.layout(rect, scale, Duration::ZERO);
+    let tick = AtomicU64::new(0);
+    surface.set_clock(Arc::new(move || {
+        Duration::from_nanos(tick.fetch_add(1, Ordering::Relaxed))
+    }));
+    assert_eq!(surface.layout(rect, scale, Duration::ZERO).placeholders, 2);
     let (_, release) = jobs.recv_timeout(TIMEOUT).unwrap();
-    let busy = surface.layout(rect, scale, TIMEOUT);
+    assert_eq!(pool.queued(), 1);
+    let budget = Duration::from_nanos(1);
+    let busy = surface.layout(rect, scale, budget);
+    assert_eq!(busy.placeholders, 1);
+    assert_eq!(surface.stats().prepares_inline, 1);
+    assert_eq!(pool.queued(), 0);
     assert!(busy.awaiting_worker && busy.needs_frame);
     surface.reset_index_steps();
     for _ in 0..120 {
-        assert_eq!(surface.layout(rect, scale, TIMEOUT), busy);
+        assert_eq!(surface.layout(rect, scale, budget), busy);
     }
     assert_eq!(surface.index_steps(), 0, "unchanged waits reused layout");
     release.send(()).unwrap();
+    wakes.recv_timeout(TIMEOUT).unwrap();
+    assert!(!surface.layout(rect, scale, budget).needs_frame);
+    assert_eq!(surface.stats().prepares_pool, 1);
 }
 
 fn queued() -> Env {
