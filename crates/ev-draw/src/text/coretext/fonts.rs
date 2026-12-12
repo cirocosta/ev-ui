@@ -14,6 +14,7 @@ use objc2_core_text::{
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 
+use crate::geom::Rect;
 use crate::text::{FontError, FontId, FontMetrics, LineMetrics};
 
 /// The size fonts are kept at; copies for other sizes derive from it.
@@ -60,6 +61,9 @@ struct Entry {
 #[derive(Default)]
 struct Table {
     entries: Vec<Entry>,
+    /// left, top, right and bottom distances from the pen in em.
+    /// includes fallback faces as soon as shaping identifies them.
+    overhang: [CGFloat; 4],
     /// Faces given to `register_data`; a request for their family takes
     /// the best of them, as the old viewer's matching does.
     faces: Vec<Face>,
@@ -189,6 +193,20 @@ impl Fonts {
             },
             |e| e.metrics,
         )
+    }
+
+    pub fn glyph_bounds(&self, size_q: u16) -> Rect {
+        let [left, top, right, bottom] = self.table.read().overhang;
+        let size = CGFloat::from(size_q) / 4.0;
+        // match rasterize's outward rounding and one pixel for AA.
+        // keep the usual two-em allowance for missing or bitmap bounds.
+        #[allow(clippy::cast_possible_truncation)] // whole device pixels
+        let extent = |em: CGFloat, shift: CGFloat| {
+            ((em * size + shift).ceil() + 1.0).max(size * 2.0 + 2.0) as f32
+        };
+        let x = extent(left, 0.0);
+        let y = extent(top, 0.0);
+        Rect::new(-x, -y, x + extent(right, 0.75), y + extent(bottom, 0.0))
     }
 
     /// The font `id` at `size` (pixels). An unknown id gives font 0.
@@ -378,6 +396,14 @@ fn register(table: &mut Table, font: CFRetained<CTFont>) -> FontId {
         return FontId(0);
     };
     let id = FontId(index);
+    // SAFETY: this is a live font at REF_SIZE. CoreText y grows up.
+    let bounds = unsafe { font.bounding_box() };
+    let x = bounds.origin.x;
+    let y = bounds.origin.y;
+    let edges = [-x, y + bounds.size.height, x + bounds.size.width, -y];
+    for (max, edge) in table.overhang.iter_mut().zip(edges) {
+        *max = max.max(edge / REF_SIZE);
+    }
     // SAFETY: these read-only metric queries take a live font.
     let (ascent, descent, leading, traits, underline, thickness, x_height) = unsafe {
         (

@@ -999,3 +999,41 @@ fn a_deep_horizontal_clip_preserves_the_full_paint_pen_origin() {
         assert_eq!(marker(false), expected);
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn coretext_swashes_can_enter_the_clip_from_another_block() {
+    use ev_draw::text::CoreTextShaper;
+
+    let shaper = Arc::new(CoreTextShaper::new());
+    let font = shaper.font("Zapfino", 400, false);
+    let text = "q".repeat(24) + "ĥ" + &"q".repeat(12);
+    for (line_height, max_lines, height) in [(50.0, 7, 346.0), (12.0, 2, 100.0)] {
+        let paint = |full| {
+            let (mut script, _) = painted_field(
+                full,
+                shaper.clone(),
+                &text,
+                |style| {
+                    style.padding = Edges::default();
+                    style.text.font = font;
+                    style.text.size = 40.0;
+                    style.text.line_height = line_height;
+                    style.max_lines = max_lines;
+                },
+                100.0,
+                1.0,
+                0.0,
+            );
+            let window = script.windows()[0];
+            script.send(window, events::resized(100.0, height, 1.0));
+            while script.frame(window) {}
+            visible_glyphs(&script)
+        };
+        let expected = paint(true);
+        assert_ne!(expected.len(), 0);
+        let actual = paint(false);
+        assert_eq!(actual.len(), expected.len(), "line height {line_height}");
+        assert_eq!(actual, expected);
+    }
+}

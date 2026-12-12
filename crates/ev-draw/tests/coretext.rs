@@ -299,12 +299,18 @@ fn rasterize(shaper: &CoreTextShaper, key: GlyphKey) -> Bitmap {
 fn clip_bounds_cover_masks_and_color_fallbacks() {
     let shaper = CoreTextShaper::new();
     let mut color = false;
-    for family in ["system-ui", "Helvetica", "Menlo"] {
+    for family in ["system-ui", "Helvetica", "Menlo", "Zapfino"] {
         let font = shaper.font(family, 400, false);
-        for size_q in [32, 45, 82, 128] {
+        for size_q in [160, 128, 82, 45, 32] {
             let size = f32::from(size_q) / 4.0;
+            let shaped = glyphs(
+                &shaper,
+                "ĥ ÅgWj e\u{301}\u{302} 日本語 \u{1f600}",
+                font,
+                size,
+            );
             let bounds = shaper.glyph_bounds(size_q);
-            for glyph in glyphs(&shaper, "ÅgWj e\u{301}\u{302} 日本語 \u{1f600}", font, size) {
+            for glyph in shaped {
                 for subpixel in 0..4 {
                     let bitmap = rasterize(
                         &shaper,
