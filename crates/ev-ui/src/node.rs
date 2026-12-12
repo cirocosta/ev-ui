@@ -19,6 +19,7 @@
 //! frame (more styles share the last one).
 
 use ev_draw::geom::{Point, Rect};
+use rustc_hash::FxHashMap;
 
 use crate::id::Id;
 use crate::style::{Anchor, Role, Style};
@@ -230,7 +231,7 @@ pub(crate) struct Table {
     pub strings: String,
     pub units: Vec<Unit>,
     pub floats: Vec<Float>,
-    pub cached: Vec<CachedRec>,
+    pub cached: CachedRanges,
     /// Absolute namespaces declared or claimed by cached ranges this frame.
     pub absolute_claims: Vec<Id>,
     pub spans: Vec<Span>,
@@ -267,7 +268,7 @@ impl Table {
             strings: String::new(),
             units: Vec::new(),
             floats: Vec::new(),
-            cached: Vec::new(),
+            cached: CachedRanges::new(),
             absolute_claims: Vec::new(),
             spans: Vec::new(),
             intrinsic: Vec::new(),
@@ -303,6 +304,17 @@ impl Table {
 
     pub fn len(&self) -> usize {
         self.hot.len()
+    }
+
+    pub fn cache_position(&self) -> CachePosition {
+        CachePosition {
+            node: u32::try_from(self.len()).expect("node index"),
+            unit: u32::try_from(self.units.len()).expect("unit index"),
+            float: u32::try_from(self.floats.len()).expect("float index"),
+            scroll: u32::try_from(self.scrolls.len()).expect("scroll index"),
+            overlay: u32::try_from(self.flow_overlays.len()).expect("overlay index"),
+            claim: u32::try_from(self.absolute_claims.len()).expect("identity claim index"),
+        }
     }
 
     /// Whether everything layout reads is the same as in `other`, so that
@@ -594,22 +606,84 @@ pub(crate) struct Unit {
     pub reuse: u32,
 }
 
+/// All inputs that distinguish two ranges, including the exact bits of
+/// the window dimensions and scale.
+#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct CacheKey {
+    pub id: Id,
+    pub key: u64,
+    pub window: [u32; 2],
+    pub scale: u32,
+    pub in_float: bool,
+    pub presentation_visible: bool,
+}
+
+/// The first record per id answers interaction queries. Most ids have
+/// only one range, so only duplicates need a second index by full key.
+pub(crate) struct CachedRanges {
+    pub records: Vec<CachedRec>,
+    pub duplicate_nodes: bool,
+    first: IdMap,
+    variants: FxHashMap<CacheKey, u32>,
+}
+
+impl CachedRanges {
+    fn new() -> Self {
+        Self {
+            records: Vec::new(),
+            duplicate_nodes: false,
+            first: IdMap::new(),
+            variants: FxHashMap::default(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.records.clear();
+        self.duplicate_nodes = false;
+        self.first.clear();
+        self.variants.clear();
+    }
+
+    pub fn push(&mut self, rec: CachedRec) {
+        let at = u32::try_from(self.records.len()).expect("cached range index");
+        if self.first.insert(rec.key.id.raw(), at).is_some() {
+            self.variants.entry(rec.key).or_insert(at);
+        }
+        self.records.push(rec);
+    }
+
+    pub fn first(&self, id: Id) -> Option<&CachedRec> {
+        Some(&self.records[self.first.get(id.raw())? as usize])
+    }
+
+    pub fn find(&self, key: CacheKey) -> Option<&CachedRec> {
+        let first = self.first(key.id)?;
+        if first.key == key {
+            Some(first)
+        } else {
+            Some(&self.records[*self.variants.get(&key)? as usize])
+        }
+    }
+}
+
+/// These tables advance together during a declaration or copy.
+/// A nested range records its own pair of positions inside its parent's.
+#[derive(Copy, Clone)]
+pub(crate) struct CachePosition {
+    pub node: u32,
+    pub unit: u32,
+    pub float: u32,
+    pub scroll: u32,
+    pub overlay: u32,
+    pub claim: u32,
+}
+
 /// A subtree range of `Ui::cached`, declared or copied.
 #[derive(Copy, Clone)]
 pub(crate) struct CachedRec {
-    pub id: Id,
-    pub key: u64,
-    pub start: u32,
-    pub end: u32,
-    /// The range's claims in `Table::absolute_claims`.
-    pub claims: (u32, u32),
-    /// What the range was built against: the window and the scale.
-    pub window: [f32; 2],
-    pub scale: f32,
-    /// Whether the parent was inside a float.
-    pub in_float: bool,
-    /// Whether the declaring scope was presented.
-    pub presentation_visible: bool,
+    pub key: CacheKey,
+    pub start: CachePosition,
+    pub end: CachePosition,
     /// Copied from the frame on screen rather than declared.
     pub copied: bool,
     /// Where the range started in that frame.

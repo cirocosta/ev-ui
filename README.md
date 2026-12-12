@@ -75,7 +75,17 @@ the returned driver. Route events by window id and timers by
 The single-window driver ends the host loop on an unhandled close. Flush
 pending input before checking for unsaved edits. Call
 `driver.cancel_frame_timer(host)` before parking a window or closing it.
-Wakes are process-wide. Return true from `App::wake` only for a changed window.
+wakes are process-wide. forward them to each driver's `Handler::wake`.
+`SurfaceView` requests a frame only for the window waiting for a visible
+row. return true from `App::wake` for changes to the application's own
+state.
+
+when painting a visible `Surface` directly, use
+`surface.layout_in(cx, rect, budget)`. for separate layout and paint passes,
+call `surface.request_progress(cx)` on every visible paint after layout
+or successful external placement. both paths schedule the next frame.
+`layout.needs_frame` stays true while a row is pending. requesting a frame
+unconditionally while `layout.awaiting_worker` is true will poll the worker.
 
 By default, `App::command` accepts a system quit request. An override
 owns that decision. Save state before calling `cx.host().quit()` because

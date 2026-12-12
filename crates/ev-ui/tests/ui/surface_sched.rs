@@ -4,7 +4,7 @@
 use crate::surface_support as common;
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,133 @@ fn at_middle(rig: &mut Rig, list: &TestList) -> (ev_ui::surface::Pool, TestSurfa
         offset: 0.0,
     });
     (pool, surface)
+}
+
+#[test]
+fn a_panicking_prepare_finishes_once_and_the_worker_can_run_the_next_revision() {
+    use std::sync::mpsc::{Sender, channel};
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    struct FailsOnce(Sender<Sender<()>>);
+    impl Prepare for FailsOnce {
+        type Row = R;
+
+        fn estimate(&self, _: &R, _: f32) -> f32 {
+            30.0
+        }
+
+        fn allow_inline(&self, _: &R) -> bool {
+            false
+        }
+
+        fn prepare(&self, row: &R, cx: &mut PrepareCx<'_>) -> Prepared {
+            if row.rev == 0 {
+                cx.builder.hit(VIEW, 42);
+                let (release, held) = channel();
+                self.0.send(release).unwrap();
+                held.recv_timeout(TIMEOUT).unwrap();
+                panic!("worker failed after writing part of a chunk");
+            }
+            Prepared {
+                height: 30.0,
+                chunk: cx
+                    .builder
+                    .finish(ev_draw::geom::Size::new(cx.width, 30.0), cx.arena),
+            }
+        }
+    }
+
+    let rig = Rig::new();
+    let (started, gate) = channel();
+    let (wake, wakes) = channel();
+    let pool = rig.thread_pool(1, Arc::new(move || wake.send(()).unwrap()));
+    let mut surface = Surface::new(Arc::new(FailsOnce(started)), &pool);
+    let list = rows(1);
+    surface.set_rows(list.clone(), &everything(&list));
+    assert_eq!(surface.layout(VIEW, Scale(1.0), BIG).placeholders, 1);
+    gate.recv_timeout(TIMEOUT).unwrap().send(()).unwrap();
+    wakes.recv_timeout(TIMEOUT).expect("terminal worker wake");
+    for _ in 0..12 {
+        let failed = surface.layout(VIEW, Scale(1.0), BIG);
+        assert_eq!(failed.placeholders, 1);
+        assert!(!failed.needs_frame && !failed.awaiting_worker);
+    }
+    assert!(wakes.try_recv().is_err());
+    assert_eq!(surface.stats().failed_prepares, 1);
+    assert_eq!(pool.queued(), 0);
+    let (next, changes) = grow(&list, 0, 1);
+    surface.set_rows(next, &changes);
+    surface.layout(VIEW, Scale(1.0), BIG);
+    wakes.recv_timeout(TIMEOUT).expect("new revision wake");
+    let ready = surface.layout(VIEW, Scale(1.0), BIG);
+    assert_eq!(ready.placeholders, 0);
+    assert_eq!(surface.stats().prepares_pool, 1);
+    let chunk = surface.shown_rows().next().unwrap().chunk.unwrap();
+    assert!(chunk.hit_rect(42).is_none(), "partial builder leaked");
+}
+
+#[test]
+fn a_panicking_inline_prepare_keeps_one_placeholder_and_a_clean_builder() {
+    check_failed_first(BIG);
+}
+
+#[test]
+fn a_failed_key_does_not_consume_the_next_rows_inline_budget() {
+    check_failed_first(Duration::from_nanos(1));
+}
+
+fn check_failed_first(budget: Duration) {
+    struct FailsFirst;
+    impl Prepare for FailsFirst {
+        type Row = R;
+
+        fn estimate(&self, _: &R, _: f32) -> f32 {
+            30.0
+        }
+
+        fn prepare(&self, row: &R, cx: &mut PrepareCx<'_>) -> Prepared {
+            if row.id == 1 && row.rev == 0 {
+                cx.builder.hit(VIEW, 42);
+                panic!("inline prepare failed after writing part of a chunk");
+            }
+            Prepared {
+                height: 30.0,
+                chunk: cx
+                    .builder
+                    .finish(ev_draw::geom::Size::new(cx.width, 30.0), cx.arena),
+            }
+        }
+    }
+    let rig = Rig::new();
+    let pool = rig.inline_pool();
+    let mut surface = Surface::new(Arc::new(FailsFirst), &pool);
+    let list = rows(2);
+    surface.set_rows(list.clone(), &everything(&list));
+    let tick = AtomicU64::new(0);
+    surface.set_clock(Arc::new(move || {
+        Duration::from_nanos(tick.fetch_add(1, Ordering::Relaxed))
+    }));
+    if budget < BIG {
+        // the first attempt used this frame's budget. the failed key must
+        // leave the next frame's budget free for the second row.
+        let first = surface.layout(VIEW, Scale(1.0), budget);
+        assert_eq!(first.placeholders, 2);
+        assert!(first.needs_frame && !first.awaiting_worker);
+    }
+    for _ in 0..12 {
+        let failed = surface.layout(VIEW, Scale(1.0), budget);
+        assert_eq!(failed.placeholders, 1);
+        assert!(!failed.needs_frame && !failed.awaiting_worker);
+    }
+    assert_eq!(surface.stats().failed_prepares, 1);
+    assert_eq!(pool.queued(), 0);
+    let chunk = surface.shown_rows().nth(1).unwrap().chunk.unwrap();
+    assert!(chunk.hit_rect(42).is_none(), "partial builder leaked");
+    let (next, changes) = grow(&list, 0, 1);
+    surface.set_rows(next, &changes);
+    assert_eq!(surface.layout(VIEW, Scale(1.0), BIG).placeholders, 0);
+    assert_eq!(surface.stats().prepares_inline, 2);
+    assert_eq!(surface.stats().failed_prepares, 1);
 }
 
 #[test]
@@ -409,7 +536,7 @@ fn the_inline_budget_is_respected_with_an_injected_clock() {
     // checked before each prepare: at 0, 1 and 2 ms it runs, at 3 ms it stops
     assert_eq!(surface.stats().prepares_inline, 3);
     assert_eq!(layout.placeholders as usize, layout.rows_in_view.len() - 3);
-    assert!(layout.needs_frame);
+    assert!(layout.needs_frame && !layout.awaiting_worker);
     // a zero budget prepares nothing inline; a large one prepares the view
     let list2 = rows(400);
     let mut other = rig.surface(&pool);
@@ -461,7 +588,7 @@ fn a_new_revision_keeps_the_old_chunk_and_height_until_it_arrives() {
     surface.set_rows(grown.clone(), &changes);
     let layout = rig.frame(&mut surface, VIEW, Duration::ZERO);
     assert_eq!(layout.placeholders, 0, "the old chunk is still drawn");
-    assert!(layout.needs_frame);
+    assert!(layout.needs_frame && layout.awaiting_worker);
     assert_eq!(surface.row_top(6).unwrap(), next_top, "at the old height");
     pool.run_pending(usize::MAX);
     rig.frame(&mut surface, VIEW, Duration::ZERO);
@@ -474,7 +601,7 @@ fn a_new_revision_keeps_the_old_chunk_and_height_until_it_arrives() {
     surface.set_rows(again, &changes);
     let layout = rig.frame(&mut surface, VIEW, BIG);
     assert_eq!(layout.placeholders, 0);
-    assert!(layout.needs_frame, "waits for the pool");
+    assert!(layout.needs_frame && layout.awaiting_worker);
     assert_eq!(surface.stats().prepares_inline, inline);
     assert_eq!(surface.row_top(6).unwrap(), grown_top, "at the old height");
     pool.run_pending(usize::MAX);
@@ -503,7 +630,7 @@ fn a_row_without_a_chunk_is_prepared_inline_but_a_new_revision_of_one_with_a_chu
     assert_eq!(surface.stats().prepares_inline, inline + 1);
     assert_eq!(rig.prepare.prepared().last(), Some(&61));
     assert_eq!(layout.placeholders, 0);
-    assert!(layout.needs_frame, "row 60 waits for its new revision");
+    assert!(layout.needs_frame && layout.awaiting_worker);
 }
 
 #[test]
@@ -551,7 +678,7 @@ fn a_resize_shows_old_chunks_and_prepares_the_view_first() {
     // no budget: nothing is ready at the new width, yet nothing is blank
     let layout = rig.frame(&mut surface, view, Duration::ZERO);
     assert_eq!(layout.placeholders, 0);
-    assert!(layout.needs_frame);
+    assert!(layout.needs_frame && layout.awaiting_worker);
     assert_ne!(rig.frame.back().len(), 0);
     assert!(layout.content_height > 0.0 && first.content_height > 0.0);
     // inline within budget re-prepares the rows in view
