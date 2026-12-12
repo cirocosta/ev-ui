@@ -1,0 +1,136 @@
+{
+  "traceEvents": [
+    {
+      "ph": "M",
+      "pid": 1,
+      "tid": 0,
+      "name": "process_name",
+      "ts": 0,
+      "args": {
+        "name": "Release to offscreen readback"
+      }
+    },
+    {
+      "ph": "M",
+      "pid": 1,
+      "tid": 1,
+      "name": "thread_name",
+      "ts": 0,
+      "args": {
+        "name": "Foreground"
+      }
+    },
+    {
+      "ph": "M",
+      "pid": 1,
+      "tid": 2,
+      "name": "thread_name",
+      "ts": 0,
+      "args": {
+        "name": "Raster worker"
+      }
+    },
+    {
+      "ph": "M",
+      "pid": 1,
+      "tid": 3,
+      "name": "thread_name",
+      "ts": 0,
+      "args": {
+        "name": "Offscreen readback"
+      }
+    },
+    {
+      "pid": 1,
+      "tid": 1,
+      "name": "Release worker",
+      "ts": 0.0,
+      "cat": "ev.glyph",
+      "args": {},
+      "ph": "i",
+      "s": "t"
+    },
+    {
+      "pid": 1,
+      "tid": 2,
+      "name": "CoreText raster",
+      "ts": 17.25,
+      "cat": "ev.glyph",
+      "args": {
+        "glyph": 304
+      },
+      "ph": "X",
+      "dur": 81.333
+    },
+    {
+      "pid": 1,
+      "tid": 2,
+      "name": "Wake signal",
+      "ts": 117.166,
+      "cat": "ev.glyph",
+      "args": {},
+      "ph": "i",
+      "s": "t"
+    },
+    {
+      "pid": 1,
+      "tid": 2,
+      "name": "Producer returned",
+      "ts": 119.291,
+      "cat": "ev.glyph",
+      "args": {},
+      "ph": "i",
+      "s": "t"
+    },
+    {
+      "pid": 1,
+      "tid": 1,
+      "name": "Dispatch one wake",
+      "ts": 128.625,
+      "cat": "ev.glyph",
+      "args": {},
+      "ph": "X",
+      "dur": 1.041
+    },
+    {
+      "pid": 1,
+      "tid": 1,
+      "name": "Ready frame with readback",
+      "ts": 131.041,
+      "cat": "ev.glyph",
+      "args": {
+        "cause": "wake",
+        "misses": 30,
+        "rebuilt": 1,
+        "emitted": 29,
+        "epoch": 0,
+        "build_ns": 7834,
+        "layout_ns": 1334,
+        "paint_ns": 124250,
+        "render_ns": 143709
+      },
+      "ph": "X",
+      "dur": 881.125
+    },
+    {
+      "pid": 1,
+      "tid": 3,
+      "name": "Ready pixels copied",
+      "ts": 1009.958,
+      "cat": "ev.glyph",
+      "args": {},
+      "ph": "i",
+      "s": "t"
+    }
+  ],
+  "displayTimeUnit": "ns",
+  "metadata": {
+    "tree": "398e2054ea7c37d9e56158474cb2d69539843f28",
+    "base": "d003fbaabc5ac628b25f9d740bc6a982b320230b",
+    "head": "33aadc0f81abce2ca5ce724a713ac4186ec2c237",
+    "backend": "Offscreen Metal, scripted host, CoreText",
+    "clock": "CACurrentMediaTime",
+    "scope": "Release build, no screen presentation or user input",
+    "timestamp_unit": "microseconds relative to this trace's first measured event"
+  }
+}

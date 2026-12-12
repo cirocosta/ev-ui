@@ -1,0 +1,114 @@
+{
+  "traceEvents": [
+    {
+      "ph": "M",
+      "pid": 1,
+      "tid": 0,
+      "name": "process_name",
+      "ts": 0,
+      "args": {
+        "name": "CoreText lookup"
+      }
+    },
+    {
+      "ph": "M",
+      "pid": 1,
+      "tid": 1,
+      "name": "thread_name",
+      "ts": 0,
+      "args": {
+        "name": "Foreground"
+      }
+    },
+    {
+      "pid": 1,
+      "tid": 1,
+      "name": "Cold shape cache miss",
+      "ts": 0.0,
+      "cat": "ev.glyph",
+      "args": {
+        "sample": "shape_cold",
+        "count": 1,
+        "allocs": 17,
+        "bytes": 1882,
+        "elapsed_ns": 513916
+      },
+      "ph": "X",
+      "dur": 513.916
+    },
+    {
+      "pid": 1,
+      "tid": 1,
+      "name": "Cold glyph raster and placement",
+      "ts": 564.625,
+      "cat": "ev.glyph",
+      "args": {
+        "sample": "glyph_cold",
+        "count": 1,
+        "allocs": 12,
+        "bytes": 3718,
+        "elapsed_ns": 563291
+      },
+      "ph": "X",
+      "dur": 563.291
+    },
+    {
+      "pid": 1,
+      "tid": 1,
+      "name": "Warm glyph hits",
+      "ts": 1129.666,
+      "cat": "ev.glyph",
+      "args": {
+        "sample": "glyph_warm",
+        "count": 16384,
+        "allocs": 0,
+        "bytes": 0,
+        "elapsed_ns": 63250
+      },
+      "ph": "X",
+      "dur": 63.25
+    },
+    {
+      "pid": 1,
+      "tid": 1,
+      "name": "Warm shape hits",
+      "ts": 1194.333,
+      "cat": "ev.glyph",
+      "args": {
+        "sample": "shape_warm",
+        "count": 4096,
+        "allocs": 0,
+        "bytes": 0,
+        "elapsed_ns": 42875
+      },
+      "ph": "X",
+      "dur": 42.875
+    },
+    {
+      "pid": 1,
+      "tid": 1,
+      "name": "Ink bounds with warm font",
+      "ts": 1239.083,
+      "cat": "ev.glyph",
+      "args": {
+        "sample": "edge_warm_font",
+        "count": 4096,
+        "allocs": 0,
+        "bytes": 0,
+        "elapsed_ns": 449917
+      },
+      "ph": "X",
+      "dur": 449.917
+    }
+  ],
+  "displayTimeUnit": "ns",
+  "metadata": {
+    "tree": "398e2054ea7c37d9e56158474cb2d69539843f28",
+    "base": "d003fbaabc5ac628b25f9d740bc6a982b320230b",
+    "head": "33aadc0f81abce2ca5ce724a713ac4186ec2c237",
+    "backend": "Offscreen Metal, scripted host, CoreText",
+    "clock": "CACurrentMediaTime",
+    "scope": "Release build, no screen presentation or user input",
+    "timestamp_unit": "microseconds relative to this trace's first measured event"
+  }
+}

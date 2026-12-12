@@ -1,0 +1,103 @@
+{
+  "tree": "398e2054ea7c37d9e56158474cb2d69539843f28",
+  "base": "d003fbaabc5ac628b25f9d740bc6a982b320230b",
+  "head": "33aadc0f81abce2ca5ce724a713ac4186ec2c237",
+  "backend": "Offscreen Metal, scripted host, CoreText",
+  "clock": "CACurrentMediaTime",
+  "scope": "Release build, no screen presentation or user input",
+  "timestamp_unit": "microseconds relative to this trace's first measured event",
+  "slot": 11,
+  "glyph": 304,
+  "size_q": 160,
+  "subpixel": 0,
+  "controlled_frames": 2,
+  "wakes": 1,
+  "inputs": 0,
+  "ready_matches_reference": "true",
+  "warm_matches_reference": "true",
+  "changed_pixels": 5366,
+  "bgra_sha256": {
+    "held": "c96a11bff0cc5c2226144d2399ccf01aa535c96ed10af865ec94797ccb49913b",
+    "ready": "5157827eb57d7032ee779b2674f31e985f710fcf58c3d0d03ee8c53b8052842c",
+    "reference": "5157827eb57d7032ee779b2674f31e985f710fcf58c3d0d03ee8c53b8052842c"
+  },
+  "clip_dwell_ns": [
+    961062708,
+    1350887292
+  ],
+  "release_to_wake_signal_ns": 117166,
+  "release_to_ready_readback_ns": 1009958,
+  "release_to_ready_return_ns": 1012166,
+  "raster_ns": 81333,
+  "lookup_samples": [
+    {
+      "sample": "shape_cold",
+      "count": 1,
+      "allocs": 17,
+      "bytes": 1882,
+      "elapsed_ns": 513916
+    },
+    {
+      "sample": "glyph_cold",
+      "count": 1,
+      "allocs": 12,
+      "bytes": 3718,
+      "elapsed_ns": 563291
+    },
+    {
+      "sample": "glyph_warm",
+      "count": 16384,
+      "allocs": 0,
+      "bytes": 0,
+      "elapsed_ns": 63250
+    },
+    {
+      "sample": "shape_warm",
+      "count": 4096,
+      "allocs": 0,
+      "bytes": 0,
+      "elapsed_ns": 42875
+    },
+    {
+      "sample": "edge_warm_font",
+      "count": 4096,
+      "allocs": 0,
+      "bytes": 0,
+      "elapsed_ns": 449917
+    }
+  ],
+  "frames": [
+    {
+      "frame": "reference",
+      "cause": "start",
+      "duration_ns": 4727125,
+      "misses": 30,
+      "rebuilt": 1,
+      "emitted": 29
+    },
+    {
+      "frame": "warm",
+      "cause": "visible",
+      "duration_ns": 574833,
+      "misses": 30,
+      "rebuilt": 0,
+      "emitted": 0
+    },
+    {
+      "frame": "held",
+      "cause": "start",
+      "duration_ns": 1356666,
+      "misses": 11,
+      "rebuilt": 1,
+      "emitted": 11
+    },
+    {
+      "frame": "ready",
+      "cause": "wake",
+      "duration_ns": 881125,
+      "misses": 30,
+      "rebuilt": 1,
+      "emitted": 29
+    }
+  ]
+}
