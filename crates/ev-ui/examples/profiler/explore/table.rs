@@ -1,6 +1,6 @@
 use super::{
-    ACCENT, Action, Bold, Canvas, DIM, Entry, Explorer, FOCUS, LINE, Label, MINT, MUTED, Normal,
-    PAD, PANEL, RAISED, ROW, Rect, SUBTLE, Small, Sort, StackId, TEXT, Tab, amount,
+    ACCENT, Action, Bold, Canvas, DIM, Entry, Explorer, FOCUS, Focus, LINE, Label, MINT, MUTED,
+    Normal, PAD, PANEL, RAISED, ROW, Rect, SUBTLE, Small, Sort, StackId, TEXT, Tab, amount,
     paint::scrollbar, percent, tint,
 };
 
@@ -323,6 +323,18 @@ impl Explorer {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn selected_rows(&self) -> Vec<usize> {
+        let s = &self.selection;
+        let cols = Columns::new(self.layout.table);
+        (0..s.rows.len(&s.costs))
+            .filter(|&i| {
+                self.describe(s.rows.get(i, &self.profile, &s.costs), &cols)
+                    .selected
+            })
+            .collect()
+    }
+
     fn describe(&self, entry: Entry, cols: &Columns) -> Row {
         let p = &self.profile;
         let s = &self.selection;
@@ -342,16 +354,18 @@ impl Explorer {
                     indent: 0.,
                 }
             }
-            Entry::Inverted(index, id, _) => {
+            Entry::Inverted(index, stack, leaf) => {
                 let row = s.rows.caller(index);
                 Row {
-                    action: Action::Caller(id),
+                    action: Action::Caller { stack, leaf },
                     symbol: row.symbol,
                     cost: crate::profile::analysis::Cost {
                         direct: if row.depth == 0 { row.weight } else { 0 },
                         total: row.weight,
                     },
-                    selected: s.focus.is_some_and(|b| b.stack == id),
+                    selected: s
+                        .focus
+                        .is_some_and(|f| f.bar.stack == stack && f.leaf == leaf),
                     expand: row.expandable.then_some(row.expanded),
                     indent: (row.depth as f32 * 15.).min((cols.direct - 250.).max(0.)),
                 }
@@ -366,10 +380,10 @@ impl Explorer {
                     _ => (None, 18.),
                 };
                 Row {
-                    action: Action::Caller(id),
+                    action: Action::site(id),
                     symbol: n.symbol,
                     cost: s.costs.cost(id),
-                    selected: s.focus.is_some_and(|b| b.stack == id),
+                    selected: s.focus.is_some_and(|f| f.bar.stack == id),
                     expand,
                     indent,
                 }
@@ -456,10 +470,11 @@ impl Explorer {
                 super::time::timestamp(&mut buf, r.at),
             );
         }
-        self.stack_details(canvas, focus.stack);
+        self.stack_details(canvas, focus);
     }
 
-    fn stack_details(&mut self, canvas: &mut Canvas, stack: super::StackId) {
+    fn stack_details(&mut self, canvas: &mut Canvas, focus: Focus) {
+        let stack = focus.bar.stack;
         let area = self.layout.detail;
         let left = area.x + 17.;
         let width = area.w - 34.;
@@ -505,15 +520,15 @@ impl Explorer {
             }
         }
         canvas.fill(Rect::new(left, area.y + 140., width, 1.), LINE, 0.);
-        self.callers(canvas, stack);
+        self.callers(canvas, focus);
     }
 
-    fn callers(&mut self, canvas: &mut Canvas, stack: StackId) {
+    fn callers(&mut self, canvas: &mut Canvas, focus: Focus) {
         let area = self.layout.detail;
         let left = area.x + 17.;
         let width = area.w - 34.;
         let mut buf = Label::new();
-        let depth = usize::from(self.profile.node(stack).unwrap().depth);
+        let depth = usize::from(self.profile.node(focus.leaf).unwrap().depth);
         let max = self.layout.stack_page();
         self.selection.stack_scroll = self
             .selection
@@ -535,7 +550,7 @@ impl Explorer {
             "Copy stack",
             Action::CopyStack,
         );
-        let mut cursor = stack;
+        let mut cursor = focus.leaf;
         for _ in 0..skip {
             cursor = self.profile.node(cursor).unwrap().parent;
         }
@@ -561,11 +576,21 @@ impl Explorer {
                 rect.y + 15.,
                 width - 16.,
                 Normal,
-                if i + skip == 0 { TEXT } else { MUTED },
+                if cursor == focus.bar.stack {
+                    TEXT
+                } else {
+                    MUTED
+                },
                 name,
             );
             // Only resolve the exact call site when this row is clicked.
-            self.hits.push((rect, Action::Caller(cursor)));
+            self.hits.push((
+                rect,
+                Action::Caller {
+                    stack: cursor,
+                    leaf: focus.leaf,
+                },
+            ));
             cursor = node.parent;
         }
     }

@@ -58,7 +58,7 @@ impl Explorer {
                 let symbol = self.profile.node(bar.stack).unwrap().symbol;
                 let name = &self.profile.symbol(symbol).name;
                 let hover = self.over(rect) && self.tracks.is_none();
-                let selected = selection.focus == Some(bar);
+                let selected = selection.focus.is_some_and(|f| f.bar == bar);
                 let color = if hover { TEXT } else { tint(name) };
                 canvas.fill(rect, color, if rect.w >= 5. { 1.8 } else { 0. });
                 if rect.w >= 3. && (selected || picked == Some(symbol)) {

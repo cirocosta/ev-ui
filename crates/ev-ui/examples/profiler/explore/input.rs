@@ -1,4 +1,4 @@
-use super::{Action, BAND, Brush, Chart, Explorer, Point, ROW, ratio};
+use super::{Action, BAND, Brush, Chart, Explorer, Focus, Point, ROW, ratio};
 use super::{Tab, events::Item};
 use ev_host::{Button, Event, Key, KeyEvent, KeyState, PointerKind, Scroll, ScrollUnit};
 use ev_ui::EventCx;
@@ -88,7 +88,7 @@ impl Explorer {
             s.rows.scroll = (s.rows.scroll - dy / ROW).clamp(0., last as f32);
         } else if view.detail.contains(p) {
             let s = &mut self.selection;
-            if let Some(node) = s.focus.and_then(|bar| self.profile.node(bar.stack)) {
+            if let Some(node) = s.focus.and_then(|f| self.profile.node(f.leaf)) {
                 let last = usize::from(node.depth).saturating_sub(view.stack_page());
                 s.stack_scroll = (s.stack_scroll - dy / 22.).clamp(0., last as f32);
             }
@@ -208,28 +208,18 @@ impl Explorer {
             Action::In => self.axis_mut().move_by(0.5, 0.5, 0.),
             Action::Out => self.axis_mut().move_by(0.5, 2., 0.),
             Action::Focus => {
-                if let Some(bar) = self.selection.focus {
-                    self.zoom_into(bar);
+                if let Some(focus) = self.selection.focus {
+                    self.zoom_into(focus);
                 }
             }
-            Action::Select(bar) => {
-                self.selection.stack_scroll = 0.;
-                self.selection.record = None;
-                self.selection.mark = None;
-                if zoom {
-                    self.set_chart(Chart::Flame);
-                    self.zoom_into(bar);
-                } else {
-                    self.selection.focus = Some(bar);
-                }
-            }
-            Action::Caller(id) => {
+            Action::Select(bar) => self.select(bar.into(), zoom),
+            Action::Caller { stack, leaf } => {
                 if let Some(bar) =
                     self.selection
                         .graph
-                        .locate(&self.profile, &self.selection.costs, id)
+                        .locate(&self.profile, &self.selection.costs, stack)
                 {
-                    self.action(cx, Action::Select(bar), zoom);
+                    self.select(Focus { bar, leaf }, zoom);
                 }
             }
             Action::Tab(tab) => self.show_tab(tab),
@@ -246,7 +236,7 @@ impl Explorer {
             }
             Action::Function(sym) => {
                 if let Some(bar) = self.selection.graph.heaviest(sym) {
-                    self.action(cx, Action::Select(bar), zoom);
+                    self.select(bar.into(), zoom);
                 }
             }
             Action::Tracks => {
@@ -260,16 +250,28 @@ impl Explorer {
         }
     }
 
+    fn select(&mut self, focus: Focus, zoom: bool) {
+        self.selection.stack_scroll = 0.;
+        self.selection.record = None;
+        self.selection.mark = None;
+        if zoom {
+            self.set_chart(Chart::Flame);
+            self.zoom_into(focus);
+        } else {
+            self.selection.focus = Some(focus);
+        }
+    }
+
     fn show_tab(&mut self, tab: Tab) {
         self.preferred_tab = tab;
         let s = &mut self.selection;
         s.rows.select(tab, &self.profile, &s.costs);
-        if let Some(bar) = s.focus
+        if let Some(focus) = s.focus
             && tab == Tab::Tree
             && s.mark.is_none()
         {
             s.rows
-                .reveal(&self.profile, &s.costs, bar.stack, self.layout.page());
+                .reveal(&self.profile, &s.costs, focus.bar.stack, self.layout.page());
         }
         if tab == Tab::Events {
             let item = s
@@ -286,9 +288,9 @@ impl Explorer {
 
     fn copy(&self, cx: &mut EventCx, stack: bool) {
         if stack {
-            if let Some(bar) = self.selection.focus {
+            if let Some(focus) = self.selection.focus {
                 let mut text = String::new();
-                for symbol in self.profile.callers(bar.stack) {
+                for symbol in self.profile.callers(focus.leaf) {
                     let f = self.profile.symbol(symbol);
                     if !text.is_empty() {
                         text.push('\n');

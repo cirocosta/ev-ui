@@ -81,9 +81,15 @@ enum Action {
     Sort(Sort),
     Toggle(usize, Entry),
     Function(SymbolId),
-    Caller(StackId),
+    Caller { stack: StackId, leaf: StackId },
     Copy,
     CopyStack,
+}
+
+impl Action {
+    fn site(stack: StackId) -> Self {
+        Self::Caller { stack, leaf: stack }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -126,6 +132,22 @@ impl Layout {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Focus {
+    bar: Bar,
+    // an inverted caller can occur under several different sampled leaves.
+    leaf: StackId,
+}
+
+impl From<Bar> for Focus {
+    fn from(bar: Bar) -> Self {
+        Self {
+            bar,
+            leaf: bar.stack,
+        }
+    }
+}
+
 struct Selection {
     range: Range<u64>,
     costs: Analysis,
@@ -134,7 +156,7 @@ struct Selection {
     time: Axis,
     record: Option<usize>,
     mark: Option<usize>,
-    focus: Option<Bar>,
+    focus: Option<Focus>,
     depth: f32,
     rows: Rows,
     stack_scroll: f32,
@@ -168,7 +190,7 @@ impl Selection {
             range,
             costs,
             graph,
-            focus,
+            focus: focus.map(Focus::from),
             axis,
             depth,
             rows: Rows::default(),
@@ -177,14 +199,16 @@ impl Selection {
     }
 
     fn focus_symbol(&self, p: &Profile) -> Option<SymbolId> {
-        self.focus.and_then(|b| p.node(b.stack)).map(|n| n.symbol)
+        self.focus
+            .and_then(|f| p.node(f.bar.stack))
+            .map(|n| n.symbol)
     }
 }
 
 struct Camera {
     axis: Axis,
     depth: f32,
-    focus: Option<Bar>,
+    focus: Option<Focus>,
 }
 
 pub struct Explorer {
@@ -339,8 +363,9 @@ impl Explorer {
         s.rows.select(tab, &self.profile, &s.costs);
     }
 
-    fn zoom_into(&mut self, bar: Bar) {
+    fn zoom_into(&mut self, focus: Focus) {
         let s = &mut self.selection;
+        let bar = focus.bar;
         let bounds = bar.bounds(&s.costs);
         if bounds != s.axis.shown {
             if self.history.len() == 64 {
@@ -353,7 +378,7 @@ impl Explorer {
             });
             s.axis.show(bounds);
         }
-        s.focus = Some(bar);
+        s.focus = Some(focus);
         s.depth = f32::from(
             self.profile
                 .node(bar.stack)

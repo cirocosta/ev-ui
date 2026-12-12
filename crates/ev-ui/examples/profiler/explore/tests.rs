@@ -110,10 +110,10 @@ fn functions_and_call_tree_keep_the_exact_site_and_copy_path() {
         0..21,
     )));
     draw(&mut rig, w);
-    let focused = |rig: &Rig| inspect_view(rig).selection.focus.unwrap().stack;
+    let focused = |rig: &Rig| inspect_view(rig).selection.focus.unwrap().bar.stack;
     assert_eq!(focused(&rig), heavy);
     activate(&mut rig, w, Action::Toggle(0, Entry::Function(0, f)));
-    activate(&mut rig, w, Action::Caller(light));
+    activate(&mut rig, w, Action::site(light));
     assert_eq!(focused(&rig), light);
     activate(&mut rig, w, Action::CopyStack);
     assert_eq!(
@@ -143,16 +143,16 @@ fn functions_and_call_tree_keep_the_exact_site_and_copy_path() {
     for action in [
         Action::Toggle(1, Entry::Node(parent, true)),
         Action::Toggle(2, Entry::Node(caller, true)),
-        Action::Caller(light),
+        Action::site(light),
     ] {
         assert!(
             inspect_view(&rig).hits.iter().any(|(_, a)| *a == action),
             "{action:?}"
         );
     }
-    activate(&mut rig, w, Action::Caller(parent));
+    activate(&mut rig, w, Action::site(parent));
     assert_eq!(focused(&rig), parent);
-    activate(&mut rig, w, Action::Caller(light));
+    activate(&mut rig, w, Action::site(light));
     assert_eq!(focused(&rig), light);
     assert_eq!(inspect_view(&rig).selection.costs.cost(light).direct, 3);
 }
@@ -161,7 +161,7 @@ fn functions_and_call_tree_keep_the_exact_site_and_copy_path() {
 fn sortable_functions_and_inverted_rows_link_to_concrete_stacks() {
     let (mut rig, w) = inspect();
     let s = &inspect_view(&rig).selection;
-    let heavy = s.focus.unwrap().stack;
+    let heavy = s.focus.unwrap().bar.stack;
     let app = inspect_view(&rig).profile.node(heavy).unwrap().parent;
     activate(&mut rig, w, Action::Sort(Sort::Total));
     let top = |rig: &Rig| {
@@ -171,7 +171,7 @@ fn sortable_functions_and_inverted_rows_link_to_concrete_stacks() {
     let symbol = inspect_view(&rig).profile.node(app).unwrap().symbol;
     assert_eq!(top(&rig), Entry::Function(0, symbol));
     activate(&mut rig, w, Action::Function(symbol));
-    assert_eq!(inspect_view(&rig).selection.focus.unwrap().stack, app);
+    assert_eq!(inspect_view(&rig).selection.focus.unwrap().bar.stack, app);
     activate(&mut rig, w, Action::Sort(Sort::Total));
     assert_ne!(top(&rig), Entry::Function(0, symbol));
     activate(&mut rig, w, Action::Tab(Tab::Inverted));
@@ -180,13 +180,68 @@ fn sortable_functions_and_inverted_rows_link_to_concrete_stacks() {
     activate(&mut rig, w, Action::Toggle(0, row));
     let caller = inspect_view(&rig).selection.rows.caller(1);
     assert_eq!((caller.stack, caller.weight), (app, 5));
-    activate(&mut rig, w, Action::Caller(heavy));
-    activate(&mut rig, w, Action::Caller(caller.stack));
+    activate(&mut rig, w, Action::site(heavy));
+    activate(
+        &mut rig,
+        w,
+        Action::Caller {
+            stack: caller.stack,
+            leaf: heavy,
+        },
+    );
     activate(&mut rig, w, Action::Copy);
     assert_eq!(rig.host().clipboard.as_deref(), Some("app"));
     activate(&mut rig, w, Action::Tab(Tab::Functions));
     let rows = &inspect_view(&rig).selection.rows;
     assert!(rows.reversed && rows.sort == Sort::Total);
+}
+
+#[test]
+fn inverted_caller_keeps_its_sampled_leaf_and_selects_only_its_row() {
+    let p = crate::import::stacks::folded("entry;paint 70\nentry;layout 20\nentry 10\n").unwrap();
+    let mut rig = bench::headless(2);
+    let w = rig.windows()[0];
+    rig.handler_mut().0.app_mut().explorer =
+        Some(Box::new(Explorer::new(p, "paths".into(), 0, 0..100)));
+    draw(&mut rig, w);
+    activate(&mut rig, w, Action::Tab(Tab::Inverted));
+    for i in [0, 2] {
+        let v = inspect_view(&rig);
+        let row = v.selection.rows.get(i, &v.profile, &v.selection.costs);
+        activate(&mut rig, w, Action::Toggle(i, row));
+    }
+    let top = inspect_view(&rig).layout.table.y + 70.;
+    click(&mut rig, w, 100., top + ROW, 1);
+    let v = inspect_view(&rig);
+    assert_eq!(v.selected_rows(), [1]);
+    let caller = v.selection.rows.caller(1);
+    let frames: Vec<_> = v
+        .hits
+        .iter()
+        .filter_map(|(r, action)| match action {
+            Action::Caller { stack, .. } if r.x > v.layout.detail.x => Some(*stack),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(frames, [caller.leaf, caller.stack]);
+    activate(&mut rig, w, Action::Copy);
+    assert_eq!(rig.host().clipboard.as_deref(), Some("entry"));
+    activate(&mut rig, w, Action::CopyStack);
+    assert_eq!(rig.host().clipboard.as_deref(), Some("paint\nentry"));
+
+    click(&mut rig, w, 100., top + 2. * ROW, 2);
+    assert_eq!(inspect_view(&rig).selected_rows(), [2]);
+    rig.send(w, key(Key::Escape));
+    draw(&mut rig, w);
+    assert_eq!(inspect_view(&rig).selected_rows(), [1]);
+    activate(&mut rig, w, Action::CopyStack);
+    assert_eq!(rig.host().clipboard.as_deref(), Some("paint\nentry"));
+    for (row, path) in [(3, "layout\nentry"), (4, "entry")] {
+        click(&mut rig, w, 100., top + row as f32 * ROW, 1);
+        assert_eq!(inspect_view(&rig).selected_rows(), [row]);
+        activate(&mut rig, w, Action::CopyStack);
+        assert_eq!(rig.host().clipboard.as_deref(), Some(path));
+    }
 }
 
 #[test]
@@ -470,7 +525,7 @@ fn clicking_an_interval_caller_inspects_the_clipped_exclusive_leaf() {
     let view = inspect_view(&rig);
     assert_eq!(view.selection.record, Some(0));
     assert_eq!(
-        view.selection.focus.unwrap().stack,
+        view.selection.focus.unwrap().bar.stack,
         view.active().records[0].stack
     );
     let first = view.record_in_range(0);

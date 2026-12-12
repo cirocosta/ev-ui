@@ -53,7 +53,7 @@ impl Explorer {
             return;
         };
         let s = &mut self.selection;
-        s.focus = Some(bar);
+        s.focus = Some(bar.into());
         s.stack_scroll = 0.;
         s.mark = None;
         s.record = Some(i);
@@ -134,7 +134,7 @@ impl Explorer {
         );
         self.ruler(canvas);
         let view = &self.selection.time.shown;
-        let selected = self.selection.focus.map(|b| b.stack);
+        let selected = self.selection.focus.map(|f| f.bar.stack);
         let hover = self.pointer.and_then(|p| self.time_hit(p));
         let hovered = match hover {
             Some(Action::Observation(_, stack)) => Some(stack),
