@@ -33,6 +33,7 @@ use input::Input;
 
 const FRAME_NS: u64 = 1_000_000_000 / 60;
 const FRAME_INTERVAL: Duration = Duration::from_nanos(FRAME_NS);
+const INPUT_BATCH: usize = 64;
 
 struct OpenGl {
     graphics: Graphics,
@@ -255,7 +256,7 @@ fn desktop_loop<A: App>(
     let mut event = None;
     while !host.quit {
         // Drain at most one bounded group so a busy pointer cannot starve frames.
-        for _ in 0..64 {
+        for _ in 0..INPUT_BATCH {
             let Some(sdl) = event.take() else {
                 break;
             };
@@ -265,6 +266,7 @@ fn desktop_loop<A: App>(
             }
             event = graphics.borrow().window_event(0)?;
         }
+        input.end_batch(event.is_some());
         reap(driver, host, graphics)?;
         if pending.swap(false, Ordering::AcqRel) {
             driver.presenter_mut().atlas_retry.reset();
@@ -435,7 +437,9 @@ fn dispatch<A: App>(
         presenter.stalled = false;
         presenter.atlas_retry.reset();
     }
-    if let Some(event) = input.event(sdl, host.now()) {
+    let text_focus =
+        matches!(sdl.event, SdlEvent::Key { down: true, .. }) && input::text_focus(driver);
+    if let Some(event) = input.event(sdl, host.now(), text_focus) {
         driver.presenter_mut().atlas_retry.reset();
         driver.event(host, WINDOW, event);
     }

@@ -4,36 +4,106 @@ use ev_host::{
     TextEvent, Time, code,
 };
 
+use crate::{App, Driver, Presenter, Role};
+
+pub(super) fn text_focus(driver: &Driver<impl App, impl Presenter>) -> bool {
+    driver
+        .focused_node_id()
+        .and_then(|id| driver.geometry().get(id))
+        .is_some_and(|node| matches!(node.role(), Role::TextField | Role::SecureTextField))
+}
+
 #[derive(Default)]
 pub(super) struct Input {
     left: bool,
+    // one bit per SDL scancode, for downs the driver actually received.
+    held: [u64; 8],
+    echo: Option<char>,
 }
 
 #[allow(clippy::cast_precision_loss)] // Window pixels fit in f32 exactly.
 impl Input {
+    pub(super) fn end_batch(&mut self, more_queued: bool) {
+        if !more_queued {
+            self.echo = None;
+        }
+    }
+
+    fn commit(&mut self, text: &str, now: Time) -> Option<Event> {
+        // X11 can echo a shortcut as text. only its immediately following
+        // single character can be an echo. composition has no key identity.
+        let mut chars = text.chars();
+        if let Some(base) = self.echo.take()
+            && let (Some(typed), None) = (chars.next(), chars.next())
+            && typed.to_lowercase().eq(base.to_lowercase())
+        {
+            return None;
+        }
+        Some(Event::Text(TextEvent::Commit(text.into()), now))
+    }
+
+    fn key(&mut self, event: KeyEvent, scancode: i32, raw: u16, text_focus: bool) -> Option<Event> {
+        let scan = usize::try_from(scancode).ok()?;
+        let word = self.held.get_mut(scan / 64)?;
+        let bit = 1_u64 << (scan % 64);
+        if event.state == KeyState::Up {
+            if *word & bit == 0 {
+                return None;
+            }
+            *word &= !bit;
+        } else {
+            const KMOD_RALT: u16 = 0x0200;
+            const KMOD_MODE: u16 = 0x4000;
+            let alt_gr = raw & (KMOD_RALT | KMOD_MODE) != 0;
+            let m = event.modifiers;
+            let shortcut = m.meta() || !alt_gr && (m.ctrl() || m.alt());
+            if text_focus && !shortcut && printable(event.key) {
+                // SDL owns this press, including dead keys with no commit.
+                return None;
+            }
+            self.echo = match event.key {
+                Key::Space => Some(' '),
+                key if shortcut => key.base_char(),
+                _ => None,
+            };
+            *word |= bit;
+        }
+        Some(Event::Key(event))
+    }
+
     pub(super) fn event(
         &mut self,
-        SdlStamped { event, modifiers }: SdlStamped,
+        SdlStamped {
+            event,
+            modifiers: raw,
+        }: SdlStamped,
         now: Time,
+        text_focus: bool,
     ) -> Option<Event> {
-        let modifiers = mods(modifiers);
+        if let SdlEvent::Text(text) = event {
+            return self.commit(text.as_str(), now);
+        }
+        self.echo = None;
+        let modifiers = mods(raw);
         Some(match event {
-            SdlEvent::Text(text) => Event::Text(TextEvent::Commit(text.as_str().into()), now),
             SdlEvent::Key {
                 down,
                 symbol,
                 scancode,
                 repeat,
                 ..
-            } => Event::Key(key_event(down, symbol, scancode, repeat, modifiers, now)),
+            } => {
+                let key = key_event(down, symbol, scancode, repeat, modifiers, now);
+                return self.key(key, scancode, raw, text_focus);
+            }
             SdlEvent::Reveal => Event::Visibility(true),
             SdlEvent::Hide => {
-                self.left = false;
+                *self = Self::default();
                 Event::Visibility(false)
             }
             SdlEvent::Focus(focused) => {
                 if !focused {
-                    self.left = false;
+                    *self = Self::default();
                 }
                 Event::Focus(focused)
             }
@@ -84,6 +154,17 @@ impl Input {
     }
 }
 
+fn printable(key: Key) -> bool {
+    // dead keys and keypad keys may carry only an SDL scancode. include
+    // alphanumeric, punctuation, keypad and international positions.
+    matches!(
+        key,
+        Key::Char { .. }
+            | Key::Space
+            | Key::Other(0 | 4..=39 | 44..=56 | 84..=87 | 89..=100 | 103 | 133..=143)
+    )
+}
+
 fn mods(bits: u16) -> Modifiers {
     let mut out = Modifiers::NONE;
     for (mask, flag) in [
@@ -111,7 +192,7 @@ fn key_event(
     let key = match scancode {
         0xe0 | 0xe4 => Key::Control,
         0xe1 | 0xe5 => Key::Shift,
-        0xe2 | 0xe6 => Key::Alt,
+        0xe2 | 0xe6 | 257 => Key::Alt, // includes SDL_SCANCODE_MODE
         0xe3 | 0xe7 => Key::Meta,
         0x39 => Key::CapsLock,
         _ => key(symbol)
@@ -226,6 +307,9 @@ fn key(symbol: i32) -> Option<Key> {
 }
 
 #[cfg(test)]
+mod keyboard_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
@@ -242,18 +326,20 @@ mod tests {
             clicks: 1,
             at: (9, 13),
         });
-        assert!(matches!(input.event(down, now), Some(Event::Pointer(p))
-            if p.kind == PointerKind::Down && p.modifiers.shift() && p.time == now));
         assert!(
-            matches!(input.event(at(SdlEvent::Motion(12,14)), now), Some(Event::Pointer(p))
+            matches!(input.event(down, now, false), Some(Event::Pointer(p))
+            if p.kind == PointerKind::Down && p.modifiers.shift() && p.time == now)
+        );
+        assert!(
+            matches!(input.event(at(SdlEvent::Motion(12,14)), now, false), Some(Event::Pointer(p))
             if p.button == Some(Button::Left))
         );
         assert!(matches!(
-            input.event(at(SdlEvent::Focus(false)), now),
+            input.event(at(SdlEvent::Focus(false)), now, false),
             Some(Event::Focus(false))
         ));
         assert!(
-            matches!(input.event(at(SdlEvent::Motion(12,14)), now), Some(Event::Pointer(p))
+            matches!(input.event(at(SdlEvent::Motion(12,14)), now, false), Some(Event::Pointer(p))
             if p.button.is_none())
         );
     }
@@ -278,7 +364,7 @@ mod tests {
                 modifiers: 1,
             };
             assert!(
-                matches!(input.event(event,Time::default()),Some(Event::Key(k)) if k.key==expected && k.modifiers.shift() && k.text.is_none())
+                matches!(input.event(event,Time::default(),false),Some(Event::Key(k)) if k.key==expected && k.modifiers.shift() && k.text.is_none())
             );
         }
         assert!(matches!(
@@ -287,7 +373,8 @@ mod tests {
                     event: SdlEvent::Close,
                     modifiers: 0
                 },
-                Time::default()
+                Time::default(),
+                false
             ),
             Some(Event::CloseRequested)
         ));
