@@ -244,6 +244,20 @@ fn chunk_builder_reuse_allocates_only_the_boxed_slices() {
 }
 
 #[test]
+fn a_wrap_of_short_lines_keeps_no_position_table() {
+    use ev_draw::text::IndexedLines;
+
+    let (shaped, _) = sample_text();
+    let mut lines = IndexedLines::new(&shaped, Some(120.0));
+    let (count, ()) = allocations(|| {
+        for width in [150.0, 180.0, 300.0, 120.0] {
+            lines.wrap(&shaped, Some(width));
+        }
+    });
+    assert_eq!(count, 0);
+}
+
+#[test]
 fn wrapping_into_reused_lines_allocates_nothing() {
     let (shaped, _) = sample_text();
     let mut lines = Lines::default();

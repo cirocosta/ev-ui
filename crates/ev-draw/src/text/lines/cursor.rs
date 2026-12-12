@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use super::{Lines, Metrics, Scan, Shaped};
+use super::{LineIndex, Lines, Metrics, Scan, Shaped};
 
 /// An incremental [`Shaped::wrap`] over an immutable snapshot. Drop it
 /// to cancel. Partial lines and measurements stay private until complete.
@@ -56,7 +56,15 @@ impl WrapCursor {
     /// Visit at most `budget` glyphs, charging each line-breaking,
     /// measuring and replay pass separately. An empty paragraph costs
     /// one visit. Returns the completed layout once, otherwise `None`.
-    pub fn advance(&mut self, mut budget: usize) -> Option<Lines> {
+    pub fn advance(&mut self, budget: usize) -> Option<Lines> {
+        self.advance_with(budget, None)
+    }
+
+    pub(super) fn advance_with(
+        &mut self,
+        mut budget: usize,
+        mut positions: Option<&mut LineIndex>,
+    ) -> Option<Lines> {
         let shaped = &*self.shaped;
         while budget > 0 {
             let p = shaped.paragraphs.get(self.paragraph)?;
@@ -94,7 +102,12 @@ impl WrapCursor {
                     }
                     Phase::Measure { at, end, metrics } => {
                         let n = budget.min(*end - *at);
-                        metrics.include(shaped, *at..*at + n);
+                        metrics.include(
+                            shaped,
+                            self.scan.start..*end,
+                            *at..*at + n,
+                            positions.as_deref_mut(),
+                        );
                         *at += n;
                         budget -= n;
                         if *at < *end {

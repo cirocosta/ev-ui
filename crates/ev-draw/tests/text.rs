@@ -502,6 +502,38 @@ fn stepped_wrap_preserves_floating_point_order_and_empty_paragraphs() {
 }
 
 #[test]
+fn retaining_a_wrap_preserves_its_caret_positions_when_a_line_disappears() {
+    use ev_draw::text::{IndexedLines, IndexedWrapCursor};
+    use std::sync::Arc;
+
+    let text = format!("{}{}", "a".repeat(60), " ".repeat(131_072));
+    let s = Arc::new(shaped(&text));
+    let narrow = Some(300.0);
+    let wide = Some(400.0);
+    let mut layout = IndexedLines::new(&s, narrow);
+    let old = layout.clone();
+    assert!(Arc::ptr_eq(layout.shared(), old.shared()));
+    layout.wrap(&s, wide);
+    assert_eq!(old.lines.len(), 2);
+    assert_eq!(layout.lines.len(), 1);
+    let mut cursor = IndexedWrapCursor::new(Arc::clone(&s), wide);
+    let stepped = (0..10).find_map(|_| cursor.advance(65_536)).unwrap();
+    for (width, indexed) in [(narrow, old), (wide, layout), (wide, stepped)] {
+        let plain = wrap(&s, width);
+        let expected = plain.caret(&s, s.len(), Affinity::Downstream);
+        assert_eq!(indexed.caret(&s, s.len(), Affinity::Downstream), expected);
+        let at = Point::new(expected.x - 6.0, expected.y);
+        assert_eq!(indexed.index_at(&s, at), plain.index_at(&s, at));
+        let last = plain.lines.len() - 1;
+        let range = s.len() - 10..s.len();
+        assert_eq!(
+            indexed.line_selection(&s, last, range.clone()),
+            plain.lines[last].selection(&s, range)
+        );
+    }
+}
+
+#[test]
 fn stepped_wrap_charges_for_long_lines_and_empty_paragraphs() {
     use ev_draw::text::WrapCursor;
     use std::sync::Arc;

@@ -1,13 +1,16 @@
 //! Line breaking for a width, and hit testing on the result.
 
 mod cursor;
+mod indexed;
 
 pub use cursor::WrapCursor;
+pub use indexed::{IndexedLines, IndexedWrapCursor};
 
 use std::ops::Range;
 
-use super::Shaped;
+use super::positions::{LineIndex, Lookup};
 use super::shaped::{BREAK_AFTER, JOINED, Paragraph, SPACE, SPLIT};
+use super::{Shaped, ShapedGlyph};
 use crate::geom::{Point, Rect, Size};
 
 /// Pen positions that fit within this much of the limit still fit; it
@@ -61,6 +64,15 @@ impl Line {
     /// the part of [`Lines::selection`] on this line, in text coordinates.
     /// the line must come from the supplied shaping.
     pub fn selection(&self, shaped: &Shaped, range: Range<u32>) -> Option<Rect> {
+        self.selection_with(shaped, range, Lookup::default())
+    }
+
+    fn selection_with(
+        &self,
+        shaped: &Shaped,
+        range: Range<u32>,
+        positions: Lookup<'_>,
+    ) -> Option<Rect> {
         let end = range.end.min(shaped.len());
         if range.start >= end || self.bytes.start >= end {
             return None;
@@ -71,8 +83,8 @@ impl Line {
         if lo >= hi && !empty_line_inside {
             return None;
         }
-        let x0 = x_at(shaped, self, lo);
-        let x1 = x_at(shaped, self, hi);
+        let x0 = x_at(shaped, self, lo, positions);
+        let x1 = x_at(shaped, self, hi, positions);
         Some(Rect::new(self.left + x0, self.top, x1 - x0, self.height))
     }
 
@@ -80,7 +92,7 @@ impl Line {
     /// selection need the character hit, even in the last half of its glyph.
     #[allow(clippy::cast_precision_loss)] // a ligature covers a handful of graphemes
     pub fn grapheme_at(&self, shaped: &Shaped, x: f32) -> u32 {
-        let (units, start) = Units::near(shaped, self, |pen, _| pen <= x);
+        let (units, start) = Units::near(shaped, self, Lookup::default(), |pen, _| pen <= x);
         let mut pen = self.left + start;
         let mut last = self.bytes.start;
         for unit in units {
@@ -119,13 +131,28 @@ impl Shaped {
     /// a nonempty paragraph holds at least one whole unit, even when the
     /// unit alone exceeds `width`.
     pub fn wrap(&self, width: Option<f32>, into: &mut Lines) {
+        self.wrap_with(width, into, None);
+    }
+
+    pub(super) fn wrap_with(
+        &self,
+        width: Option<f32>,
+        into: &mut Lines,
+        mut positions: Option<&mut LineIndex>,
+    ) {
         into.lines.clear();
         let limit = width.unwrap_or(f32::INFINITY);
         into.lines.reserve(self.line_estimate(limit));
         let mut top = 0.0f32;
         let mut widest = 0.0f32;
         for p in &self.paragraphs {
-            self.wrap_paragraph(p, limit, &mut top, &mut into.lines);
+            self.wrap_paragraph(
+                p,
+                limit,
+                &mut top,
+                &mut into.lines,
+                positions.as_deref_mut(),
+            );
         }
         for line in &into.lines {
             widest = widest.max(line.width);
@@ -155,7 +182,14 @@ impl Shaped {
         paragraphs + extra
     }
 
-    fn wrap_paragraph(&self, p: &Paragraph, limit: f32, top: &mut f32, out: &mut Vec<Line>) {
+    fn wrap_paragraph(
+        &self,
+        p: &Paragraph,
+        limit: f32,
+        top: &mut f32,
+        out: &mut Vec<Line>,
+        mut positions: Option<&mut LineIndex>,
+    ) {
         let (first, end) = (p.glyphs.start as usize, p.glyphs.end as usize);
         if first == end {
             out.push(self.empty_line(p, *top));
@@ -166,7 +200,12 @@ impl Shaped {
         loop {
             let next = scan.find_break(self, limit, end).unwrap_or(end);
             let mut metrics = Metrics::default();
-            metrics.include(self, scan.start..next);
+            metrics.include(
+                self,
+                scan.start..next,
+                scan.start..next,
+                positions.as_deref_mut(),
+            );
             let line = metrics.line(self, p, scan.start..next, *top);
             *top += line.height;
             out.push(line);
@@ -278,10 +317,36 @@ struct Metrics {
 
 impl Metrics {
     #[inline]
-    fn include(&mut self, shaped: &Shaped, range: Range<usize>) {
+    fn include(
+        &mut self,
+        shaped: &Shaped,
+        line: Range<usize>,
+        part: Range<usize>,
+        positions: Option<&mut LineIndex>,
+    ) {
+        if LineIndex::long(line.len())
+            && let Some(index) = positions
+        {
+            index.record(line, part.clone(), |table| {
+                self.measure(shaped, part, |i, g, flags| table.include(i, g, flags));
+            });
+        } else {
+            self.measure(shaped, part, |_, _, _| {});
+        }
+    }
+
+    #[inline]
+    fn measure(
+        &mut self,
+        shaped: &Shaped,
+        range: Range<usize>,
+        mut record: impl FnMut(usize, &ShapedGlyph, u8),
+    ) {
         let mut last_run = None;
         let glyphs = &shaped.glyphs[range.clone()];
-        for (g, flags) in glyphs.iter().zip(&shaped.flags[range]) {
+        let first = range.start;
+        for (i, (g, flags)) in glyphs.iter().zip(&shaped.flags[range]).enumerate() {
+            record(first + i, g, *flags);
             self.full += g.advance;
             self.hanging = if flags & SPACE != 0 {
                 self.hanging + g.advance
@@ -344,8 +409,17 @@ impl Lines {
     /// stays at the end of the line that was clicked. When the line ends
     /// with hanging spaces, the index is where they start instead, and
     /// the affinity is downstream.
-    #[allow(clippy::cast_precision_loss)] // a ligature covers a handful of graphemes
     pub fn index_at(&self, shaped: &Shaped, point: Point) -> (u32, Affinity) {
+        self.index_at_with(shaped, point, &LineIndex::default())
+    }
+
+    #[allow(clippy::cast_precision_loss)] // a ligature covers a handful of graphemes
+    fn index_at_with(
+        &self,
+        shaped: &Shaped,
+        point: Point,
+        positions: &LineIndex,
+    ) -> (u32, Affinity) {
         let Some(last) = self.lines.len().checked_sub(1) else {
             return (0, Affinity::Downstream);
         };
@@ -354,10 +428,11 @@ impl Lines {
             .partition_point(|l| l.top + l.height <= point.y)
             .min(last);
         let line = &self.lines[at];
-        let (units, start) = Units::near(shaped, line, |pen, _| pen <= point.x);
+        let lookup = positions.lookup(line);
+        let (units, start) = Units::near(shaped, line, lookup, |pen, _| pen <= point.x);
         let mut x = line.left + start;
-        // where the run of spaces that ends the line starts
-        let mut hanging = None;
+        // the checkpoint may already be inside the trailing spaces.
+        let mut hanging = lookup.hanging;
         for unit in units {
             // a ligature has a stop at each grapheme cluster it covers,
             // spaced evenly; stop `k` owns the points up to the midpoint
@@ -396,6 +471,16 @@ impl Lines {
     /// [`Affinity::Upstream`] the end of the upper one, which stops at
     /// the line's width, before any hanging spaces.
     pub fn caret(&self, shaped: &Shaped, index: u32, affinity: Affinity) -> Rect {
+        self.caret_with(shaped, index, affinity, &LineIndex::default())
+    }
+
+    fn caret_with(
+        &self,
+        shaped: &Shaped,
+        index: u32,
+        affinity: Affinity,
+        positions: &LineIndex,
+    ) -> Rect {
         let index = index.min(shaped.len());
         let mut at = self
             .lines
@@ -413,7 +498,7 @@ impl Lines {
         let Some(line) = self.lines.get(at) else {
             return Rect::new(0.0, 0.0, CARET_WIDTH, 0.0);
         };
-        let x = x_at(shaped, line, index);
+        let x = x_at(shaped, line, index, positions.lookup(line));
         let x = if upstream { x.min(line.width) } else { x };
         Rect::new(line.left + x, line.top, CARET_WIDTH, line.height)
     }
@@ -480,9 +565,14 @@ struct Units<'a> {
 }
 
 impl<'a> Units<'a> {
-    fn near(shaped: &'a Shaped, line: &Line, before: impl Fn(f32, u32) -> bool) -> (Self, f32) {
+    fn near(
+        shaped: &'a Shaped,
+        line: &Line,
+        positions: Lookup<'_>,
+        before: impl Fn(f32, u32) -> bool,
+    ) -> (Self, f32) {
         let (next, x) = line
-            .seek(shaped, before)
+            .seek(shaped, positions, before)
             .unwrap_or((line.glyphs.start as usize, 0.0));
         let units = Self {
             shaped,
@@ -531,8 +621,8 @@ impl Iterator for Units<'_> {
 /// grapheme clusters the ligature covers; inside any other unit it snaps
 /// to the unit's start.
 #[allow(clippy::cast_precision_loss)] // a ligature covers a handful of graphemes
-fn x_at(shaped: &Shaped, line: &Line, index: u32) -> f32 {
-    let (units, mut x) = Units::near(shaped, line, |_, byte| byte <= index);
+fn x_at(shaped: &Shaped, line: &Line, index: u32, positions: Lookup<'_>) -> f32 {
+    let (units, mut x) = Units::near(shaped, line, positions, |_, byte| byte <= index);
     for unit in units {
         if unit.end <= index {
             x += unit.advance;

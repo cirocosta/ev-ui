@@ -167,6 +167,62 @@ fn indexed_line_positions_match_sequential_units() {
 }
 
 #[test]
+fn wrapped_checkpoints_match_sequential_caret_units() {
+    use ev_draw::text::{IndexedLines, IndexedWrapCursor, Shaped};
+    use std::sync::Arc;
+
+    fn check(s: &Shaped, plain: &Lines, indexed: &IndexedLines) {
+        assert_eq!(indexed.lines, plain.lines);
+        for (i, line) in plain.lines.iter().enumerate() {
+            // a click past a soft wrap must still find the first hanging
+            // space, even if several checkpoints lie inside that run.
+            let past = Point::new(f32::MAX, line.top);
+            assert_eq!(indexed.index_at(s, past), plain.index_at(s, past));
+            for byte in line.bytes.clone().step_by(31).chain([line.bytes.end]) {
+                for side in [Affinity::Upstream, Affinity::Downstream] {
+                    let caret = plain.caret(s, byte, side);
+                    assert_eq!(indexed.caret(s, byte, side), caret);
+                    for x in [caret.x.next_down(), caret.x, caret.x.next_up()] {
+                        let point = Point::new(x, caret.y);
+                        assert_eq!(indexed.index_at(s, point), plain.index_at(s, point));
+                    }
+                }
+                let range = byte..line.bytes.end;
+                assert_eq!(
+                    indexed.line_selection(s, i, range.clone()),
+                    line.selection(s, range)
+                );
+            }
+        }
+    }
+
+    // a shared cluster straddles the first checkpoint of the second
+    // line. mix ligatures and marks, then hang spaces across many more.
+    let text = format!(
+        "{} {}ß{}{}end\n{}",
+        "a".repeat(460),
+        "b".repeat(127),
+        "ffie\u{301}o\u{30a}".repeat(63),
+        " ".repeat(1027),
+        "abc\u{5d0}fi ".repeat(128),
+    );
+    let s = Arc::new(shaped_at(&text, 13.7));
+    let mut indexed = IndexedLines::default();
+    for width in [Some(4500.0), None, Some(80.0)] {
+        let plain = wrap(&s, width);
+        indexed.wrap(&s, width);
+        check(&s, &plain, &indexed);
+        for budget in [1, 127, 128, 129, usize::MAX] {
+            let mut cursor = IndexedWrapCursor::new(Arc::clone(&s), width);
+            let stepped = (0..text.len() * 5)
+                .find_map(|_| cursor.advance(budget))
+                .expect("progress");
+            check(&s, &plain, &stepped);
+        }
+    }
+}
+
+#[test]
 fn a_caret_inside_a_ligature_is_proportional() {
     // a(0..1) fi(1..3) b(3..4): the ligature spans x = 6..16
     let s = shaped("afib");
