@@ -145,7 +145,8 @@ pub enum Submit {
 /// How a field looks and what its keys do.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct TextFieldStyle {
-    /// The text.
+    /// The text. A nonpositive or nonfinite line height defaults to
+    /// 1.2 times the font size, or one pixel if that is also invalid.
     pub text: TextStyle,
     /// The placeholder, shown while the field is empty.
     pub placeholder: TextStyle,
@@ -807,11 +808,22 @@ impl Ui<'_> {
         let rect = self.core.prev.rect_of(viewport);
         let single = style.single_line;
         let focused = self.core.inter.focus == Some(full);
-        let lh = if style.text.line_height > 0.0 {
-            style.text.line_height
+        // use the same positive height for sizing, wrapping and paging.
+        // zero-height paragraphs could never fill a viewport on resize.
+        let mut fallback;
+        let style = if style.text.line_height.is_finite() && style.text.line_height > 0.0 {
+            style
         } else {
-            style.text.size * 1.2
+            fallback = *style;
+            let natural = style.text.size * 1.2;
+            fallback.text.line_height = if natural.is_finite() && natural > 0.0 {
+                natural
+            } else {
+                1.0
+            };
+            &fallback
         };
+        let lh = style.text.line_height;
         let wrap_to = if single {
             None
         } else {

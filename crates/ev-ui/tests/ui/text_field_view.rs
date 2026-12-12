@@ -649,3 +649,30 @@ fn a_wheel_step_during_a_long_wrap_changes_the_anchor() {
     f.send(resized(300.0, 400.0, 1.0));
     assert_eq!(f.state.borrow().scroll_offset(), 21.0 * LINE + 3.0);
 }
+
+#[test]
+fn fallback_line_height_applies_to_layout_and_resize_work() {
+    for line_height in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut style = style();
+        style.text.line_height = line_height;
+        let mut f = Field::with(style, 1.0, false);
+        f.focus();
+        f.set(&"a\n".repeat(1024), 0, 0);
+        f.rig.send(resized(150.0, 400.0, 1.0));
+        let mut frames = 0;
+        while f.rig.frame() {
+            frames += 1;
+            let wrapped = f.rig.stats().texts_wrapped;
+            assert!(
+                wrapped < 300,
+                "wrapped {wrapped} paragraphs at {line_height}"
+            );
+            assert!(frames < 10);
+        }
+        // the font size is 10px, so the fallback is 12px throughout.
+        assert_eq!(height_of(&f), 4.0 * 12.0 + 2.0 * PAD);
+        assert_eq!(f.state.borrow().multiline_caret().unwrap().h, 12.0);
+        f.key(Key::PageDown);
+        assert_eq!(f.selection(), (8, 8));
+    }
+}
