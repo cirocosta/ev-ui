@@ -30,6 +30,8 @@ use ev_ui::surface::{
 };
 use ev_ui::{FrameRequest, Id, LINK, Sizing, Style, SurfaceView, Ui, ViewResponse};
 
+mod waits;
+
 const ROW: f32 = 40.0;
 const VIEW: Id = Id::new("feed");
 

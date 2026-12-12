@@ -1,0 +1,349 @@
+//! a real worker, two drivers on one scripted host and no application wake
+//! override. the channels control ordering independently of the wall clock.
+
+use std::sync::mpsc::{Sender, channel};
+
+use ev_draw::render::NullRenderer;
+use ev_host::{Command, Handler, Script, WindowId, WindowOptions};
+use ev_ui::{App, Driver, LogicalFlow, LogicalLayoutCx, NullPresenter, PaintCx, Theme};
+
+use super::*;
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+struct Held {
+    started: Sender<(f32, Sender<()>)>,
+    inline: bool,
+}
+
+impl Prepare for Held {
+    type Row = R;
+
+    fn estimate(&self, _: &R, _: f32) -> f32 {
+        ROW
+    }
+
+    fn allow_inline(&self, _: &R) -> bool {
+        self.inline
+    }
+
+    fn prepare(&self, row: &R, cx: &mut PrepareCx<'_>) -> Prepared {
+        let (release, gate) = channel();
+        self.started.send((cx.width, release)).unwrap();
+        gate.recv_timeout(TIMEOUT).unwrap();
+        Lines.prepare(row, cx)
+    }
+}
+
+struct Delayed {
+    view: SurfaceView<List, Held>,
+    flow: Option<LogicalFlow>,
+}
+
+impl App for Delayed {
+    fn build(&mut self, ui: &mut Ui) {
+        if let Some(flow) = &mut self.flow {
+            ui.logical_flow(Id::new("page"), flow, &Style::column().grow(), |ui| {
+                self.view.declare_in_flow(ui);
+            });
+        } else {
+            self.view.declare(ui);
+        }
+    }
+
+    fn logical_layout(&mut self, cx: &mut LogicalLayoutCx<'_>) {
+        let flow = self.flow.as_mut().unwrap();
+        let area = cx.work_area(flow, VIEW, None).unwrap();
+        let work = self.view.surface_mut().work_external(&area, TIMEOUT);
+        cx.set_span_extent(VIEW, self.view.surface().content_extent());
+        cx.resolve(flow, None);
+        assert!(self.view.place_in_flow(cx, work));
+    }
+
+    fn paint(&mut self, cx: &mut PaintCx<'_>) {
+        if self.flow.is_some() {
+            self.view
+                .paint_in_flow(cx, self.view.surface().shown_viewport());
+        } else {
+            self.view.paint(cx);
+        }
+    }
+}
+
+struct Windows {
+    idle: common::TestDriver,
+    feed: Driver<Delayed, NullPresenter>,
+}
+
+impl Handler for Windows {
+    fn start(&mut self, host: &mut dyn Host) {
+        self.idle.start(host);
+        self.feed.start(host);
+    }
+
+    fn event(&mut self, host: &mut dyn Host, id: WindowId, event: Event) {
+        self.idle.event(host, id, event.clone());
+        self.feed.event(host, id, event);
+    }
+
+    fn command(&mut self, _: &mut dyn Host, _: Command) {}
+
+    fn wake(&mut self, host: &mut dyn Host) {
+        self.idle.wake(host);
+        self.feed.wake(host);
+    }
+}
+
+fn hold_across_resize(logical: bool) {
+    let (started, jobs) = channel();
+    let (signal, signals) = channel();
+    let mut script =
+        Script::with_wake_signal(Arc::new(move || signal.send(()).unwrap()), |waker| {
+            let heap = Arc::new(HeapBlocks::new());
+            let arena = Arena::new(heap.clone(), 1 << 14);
+            let atlas = Atlas::default();
+            let shaper = Arc::new(FixedShaper);
+            let pool = Pool::new(
+                1,
+                shaper.clone(),
+                atlas.clone(),
+                arena.clone(),
+                Arc::new(move || waker.wake()),
+            );
+            let mut surface = Surface::new(
+                Arc::new(Held {
+                    started,
+                    inline: false,
+                }),
+                &pool,
+            );
+            surface.set_rows(
+                List(Arc::new(vec![R(1, 0)])),
+                &[Change {
+                    old: 0..0,
+                    new: 0..1,
+                }],
+            );
+            let app = Delayed {
+                view: SurfaceView::new(VIEW, surface),
+                flow: logical.then(|| LogicalFlow::new(&[VIEW])),
+            };
+            let presenter = NullPresenter(NullRenderer::new(arena.clone(), heap, atlas.clone()));
+            let options = WindowOptions {
+                size: (320.0, 200.0),
+                ..WindowOptions::default()
+            };
+            Windows {
+                idle: common::driver(Box::new(|_| {}), 100.0, 100.0),
+                feed: Driver::new(
+                    app,
+                    presenter,
+                    shaper.clone(),
+                    atlas,
+                    arena,
+                    options,
+                    Theme::dark(&*shaper),
+                ),
+            }
+        });
+    let [other, feed] = script.windows()[..] else {
+        unreachable!()
+    };
+    // the other window lost focus when the feed opened.
+    assert!((0..5).any(|_| !script.frame(other)));
+    let idle_frames = script.frames_delivered(other);
+    assert!(script.frame(feed));
+    let (width, release) = jobs.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(width, 320.0);
+    let layout = script.handler().feed.app().view.layout().unwrap();
+    assert_eq!(layout.placeholders, 1);
+    assert!(layout.awaiting_worker && !layout.needs_frame);
+    for _ in 0..120 {
+        script.advance(Duration::from_nanos(8_333_333));
+        assert!(!script.frame(feed));
+        assert!(!script.frame(other));
+    }
+    assert_eq!(script.frames_delivered(feed), 1);
+    assert!(script.resize(feed, (480.0, 200.0), 2.0));
+    assert!(!script.frame(feed));
+    // the old width produces a process wake but no driver may repaint.
+    release.send(()).unwrap();
+    let (width, release) = jobs.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(width, 480.0);
+    signals.recv_timeout(TIMEOUT).unwrap();
+    assert!(script.wake_pending());
+    assert!(!script.frame(other));
+    assert!(!script.frame(feed));
+    // the stale result still occupies the queue. a matching completion
+    // must wake the view even without a second empty-to-nonempty edge.
+    release.send(()).unwrap();
+    signals.recv_timeout(TIMEOUT).unwrap();
+    assert!(script.wake_pending());
+    assert!(script.frame(feed));
+    assert!(!script.frame(feed));
+    assert!(!script.frame(other));
+    assert_eq!(script.frames_delivered(other), idle_frames);
+    assert_eq!(script.frames_delivered(feed), 3);
+    let view = &script.handler().feed.app().view;
+    let layout = view.layout().unwrap();
+    assert_eq!(layout.placeholders, 0);
+    assert!(!layout.awaiting_worker && !layout.needs_frame);
+    assert_eq!(view.surface().stats().stale_results, 1);
+    assert_eq!(
+        view.surface().shown_rows().next().unwrap().prepared_width,
+        Some(width)
+    );
+}
+
+#[test]
+fn a_worker_wakes_only_the_view_awaiting_the_current_width() {
+    hold_across_resize(false);
+}
+
+#[test]
+fn a_logical_span_waits_for_the_current_width_without_polling() {
+    hold_across_resize(true);
+}
+
+#[test]
+fn a_running_inline_eligible_job_cannot_be_claimed_by_another_frame() {
+    let (started, jobs) = channel();
+    let rig = crate::surface_support::Rig::new();
+    let pool = rig.thread_pool(1, Arc::new(|| {}));
+    let mut surface = Surface::new(
+        Arc::new(Held {
+            started,
+            inline: true,
+        }),
+        &pool,
+    );
+    surface.set_rows(
+        List(Arc::new(vec![R(1, 0)])),
+        &[Change {
+            old: 0..0,
+            new: 0..1,
+        }],
+    );
+    let rect = Rect::new(0.0, 0.0, 320.0, 200.0);
+    let scale = ev_draw::geom::Scale(2.0);
+    surface.layout(rect, scale, Duration::ZERO);
+    let (_, release) = jobs.recv_timeout(TIMEOUT).unwrap();
+    let busy = surface.layout(rect, scale, TIMEOUT);
+    assert!(busy.awaiting_worker && !busy.needs_frame);
+    surface.reset_index_steps();
+    for _ in 0..120 {
+        assert_eq!(surface.layout(rect, scale, TIMEOUT), busy);
+    }
+    assert_eq!(surface.index_steps(), 0, "unchanged waits reused layout");
+    release.send(()).unwrap();
+}
+
+fn queued() -> Env {
+    let mut env = env(1, |atlas, arena| {
+        Pool::inline(Arc::new(FixedShaper), atlas.clone(), arena.clone())
+    });
+    env.view
+        .borrow_mut()
+        .set_budget(Duration::ZERO, Duration::ZERO);
+    assert!(env.rig.frame());
+    assert!(!env.rig.wants_frame());
+    env
+}
+
+#[test]
+fn a_result_arriving_between_layout_and_parking_is_delivered() {
+    let mut env = queued();
+    let view = env.view.clone();
+    let pool = env.pool.clone();
+    env.rig.app().paint = Some(Box::new(move |cx| {
+        let mut view = view.borrow_mut();
+        let rect = view.visible_rect(cx).unwrap();
+        let surface = view.surface_mut();
+        let layout = surface.layout(rect, cx.scale(), Duration::ZERO);
+        if layout.awaiting_worker {
+            assert_eq!(pool.run_pending(1), 1);
+        }
+        surface.request_progress(cx);
+        surface.paint(cx.frame());
+    }));
+    env.rig.send(Event::Visibility(true));
+    assert!(env.rig.frame());
+    assert!(!env.rig.wants_frame());
+    assert!(env.rig.script.wake_pending());
+    assert!(env.rig.frame());
+    assert_eq!(env.view.borrow().surface().stats().prepares_pool, 1);
+    assert!(!env.rig.wants_frame());
+}
+
+#[test]
+fn an_unchanged_frame_rearms_the_wait_and_hiding_retires_it() {
+    for hidden in [false, true] {
+        let mut env = queued();
+        env.rig.send(Event::Visibility(true));
+        assert!(env.rig.frame());
+        if hidden {
+            env.rig.send(Event::Visibility(false));
+        }
+        assert_eq!(env.pool.run_pending(1), 1);
+        assert_eq!(env.rig.script.wake_pending(), !hidden);
+        assert_eq!(env.rig.frame(), !hidden);
+        if hidden {
+            env.rig.send(Event::Visibility(true));
+            assert!(env.rig.frame());
+        }
+        assert_eq!(env.view.borrow().layout().unwrap().placeholders, 0);
+        assert!(!env.rig.wants_frame());
+    }
+}
+
+#[test]
+fn removing_a_pending_target_cancels_the_wait() {
+    let mut env = queued();
+    env.view.borrow_mut().surface_mut().set_rows(
+        List(Arc::new(Vec::new())),
+        &[Change {
+            old: 0..1,
+            new: 0..0,
+        }],
+    );
+    env.rig.send(Event::Visibility(true));
+    assert!(env.rig.frame());
+    assert!(!env.view.borrow().layout().unwrap().awaiting_worker);
+    assert_eq!(env.pool.run_pending(1), 0);
+    assert!(!env.rig.script.wake_pending());
+    assert!(!env.rig.wants_frame());
+}
+
+#[test]
+fn staged_reflow_wakes_to_commit_the_new_width() {
+    let mut env = inline_env(1);
+    let view = env.view.clone();
+    env.rig.app().paint = Some(Box::new(move |cx| {
+        let mut view = view.borrow_mut();
+        let mut rect = view.visible_rect(cx).unwrap();
+        rect.w = 250.0;
+        view.stage_reflow(cx, rect);
+        if view.reflow_ready() {
+            view.commit_reflow();
+        }
+    }));
+    env.rig.send(Event::Visibility(true));
+    assert!(env.rig.frame());
+    assert!(env.view.borrow().layout().unwrap().awaiting_worker);
+    assert!(!env.rig.wants_frame());
+    assert_eq!(env.pool.run_pending(1), 1);
+    assert!(env.rig.script.wake_pending());
+    assert!(env.rig.frame());
+    assert!(!env.view.borrow().layout().unwrap().awaiting_worker);
+    assert_eq!(
+        env.view
+            .borrow()
+            .surface()
+            .shown_rows()
+            .next()
+            .unwrap()
+            .prepared_width,
+        Some(250.0)
+    );
+    assert!(!env.rig.wants_frame());
+}
