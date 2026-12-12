@@ -326,7 +326,9 @@ impl EventCx<'_> {
 
     /// Routes the current key or text event from `pre_input` to a field
     /// that the next frame will declare. The owner still requests focus
-    /// and stops forwarding if another control takes input.
+    /// and stops forwarding if another control takes input. a forwarded
+    /// paste can read an image only for the registered field that already
+    /// held focus when the key arrived.
     pub fn forward_field_input(&mut self, field: Id) {
         self.disposition = InputDisposition::Field(field);
     }
@@ -806,18 +808,24 @@ impl<A: App, P: Presenter> Driver<A, P> {
         }
         if events.len() >= EVENT_LIMIT {
             let oldest = events.pop_front().expect("full queue");
-            let clipboard = &mut self.core.clipboard;
-            if clipboard
-                .pastes
-                .pop_front_if(|(sample, _)| *sample == oldest.order)
-                .is_some()
-                && clipboard.pastes.is_empty()
-            {
-                // only the newest paste can own a pending image.
-                clipboard.image = None;
-            }
+            self.core.clipboard.evict_paste(oldest.order);
         }
         events.push_back_mut(UiEvent::new(event.clone(), order, target, consumed))
+    }
+
+    // sample before the host changes, after queue eviction has released
+    // the oldest paste's share of the budget. forwarding can route text
+    // to a new field, but cannot grant it access to the clipboard image.
+    fn sample_paste(&mut self, host: &mut dyn Host, order: usize, target: Option<Id>) {
+        let clipboard = &mut self.core.clipboard;
+        let text = host.clipboard_text();
+        if text.is_none()
+            && let Some(owner) = target
+            && self.core.inter.focus == Some(owner)
+        {
+            clipboard.read_image(order, owner, || host.clipboard_image());
+        }
+        clipboard.pastes.push_back((order, text));
     }
 
     fn queue_stationary(&mut self, scroll: &Scroll, target: Option<Id>, scroller: Id) {
@@ -1030,27 +1038,6 @@ impl<A: App, P: Presenter> Driver<A, P> {
                 wanted = self.magnify(event, m, under);
             }
             Event::Key(k) => {
-                // the host is out of reach while a frame is built, so a
-                // paste shortcut reads the clipboard now, for the field
-                // that will handle it in the build
-                let paste = crate::text_field::is_paste(k).then(|| {
-                    let text = host.clipboard_text();
-                    // a copied image has no text: it goes to whoever asks
-                    // for it in the frame (`Ui::take_pasted_image`)
-                    // and only while the widget that takes it has the keyboard:
-                    // reading costs the UI thread, and nobody else wants it
-                    let taker = core
-                        .inter
-                        .focus
-                        .filter(|focus| core.clipboard.accepted.contains(focus));
-                    let image = match taker {
-                        Some(field) if text.is_none() => {
-                            host.clipboard_image().map(|image| (field, image))
-                        }
-                        _ => None,
-                    };
-                    (text, image)
-                });
                 let routed = core.inter.key(&core.prev, &mut core.input, k, order);
                 match routed {
                     Routed::Consumed { changed, .. } => {
@@ -1062,12 +1049,11 @@ impl<A: App, P: Presenter> Driver<A, P> {
                     }
                     Routed::ToApp { target } => {
                         self.queue(event, target, false);
+                        if crate::text_field::is_paste(k) {
+                            self.sample_paste(host, order, target);
+                        }
                         wanted = true;
                     }
-                }
-                if let Some((text, image)) = paste {
-                    self.core.clipboard.pastes.push_back((order, text));
-                    self.core.clipboard.image = image;
                 }
             }
             _ => {}
@@ -1137,11 +1123,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             if let Event::Key(key) = event
                 && crate::text_field::is_paste(key)
             {
-                self.core
-                    .clipboard
-                    .pastes
-                    .push_back((order, host.clipboard_text()));
-                self.core.clipboard.image = None;
+                self.sample_paste(host, order, target.filter(|&id| id == field));
             }
             self.want(host, Cause::of("input"));
             self.note_input(event);
@@ -1591,11 +1573,9 @@ impl<A: App, P: Presenter> Driver<A, P> {
         } else if let Some((_, text)) = core.clipboard.pastes.pop_back() {
             core.clipboard.text = text;
         }
-        core.clipboard.pastes.clear();
-        // the paste that read an image was handled in this frame or by
-        // no one; what this frame declared takes the next paste
-        core.clipboard.image = None;
         let clipboard = &mut core.clipboard;
+        clipboard.pastes.clear();
+        clipboard.images.clear();
         std::mem::swap(&mut clipboard.accepted, &mut clipboard.accepting);
         clipboard.accepting.clear();
         let local_rect = core
