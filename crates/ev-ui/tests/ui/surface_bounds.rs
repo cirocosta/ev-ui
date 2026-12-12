@@ -38,7 +38,11 @@ impl Prepare for Painter {
     type Row = R;
 
     fn estimate(&self, row: &R, _: f32) -> f32 {
-        if row.depth == 0 { 32.0 } else { self.middle }
+        match row.depth {
+            0 => 32.0,
+            1 => self.middle,
+            _ => 0.0,
+        }
     }
 
     fn allow_inline(&self, _: &R) -> bool {
@@ -346,6 +350,70 @@ mod logical_measurement {
             Theme::dark(&FixedShaper),
         ));
         (pool, script)
+    }
+
+    #[test]
+    fn a_snapped_end_keeps_estimates_after_the_last_pixel() {
+        let mut rows = vec![row(1, 0)];
+        rows.extend((2..=128).map(|id| row(id, 1)));
+        rows.extend((129..=385).map(|id| row(id, 2)));
+        let (rows, _) = grow(&TestList(Arc::new(rows)), 384, 1);
+        let (pool, mut script) = page_with_rows(1.0e-8, rows);
+        let id = script.windows()[0];
+        // a real clip through the first row must not admit the tail.
+        script.handler_mut().app_mut().prefix = 95.0;
+        assert!(script.frame(id));
+        assert_eq!(pool.queued(), 1);
+        // the full feed is slightly taller than its snapped 32 px clip.
+        script.handler_mut().app_mut().prefix = 0.0;
+        script.send(id, Event::Visibility(true));
+        assert!(script.frame(id));
+        for batch in [128, 128, 128, 1] {
+            assert_eq!(pool.run_pending(usize::MAX), batch);
+            assert!(script.wake_pending());
+            assert!(script.frame(id));
+        }
+        let view = &script.handler().app().view;
+        assert_eq!(
+            view.surface().hit(Point::new(4.0, 36.0)).unwrap().hit,
+            Some(385)
+        );
+        assert!(!view.layout().unwrap().needs_frame);
+        assert!(!script.frame(id));
+    }
+
+    #[test]
+    fn a_snapped_start_keeps_estimates_before_the_first_pixel() {
+        let rows = TestList(Arc::new(
+            (1..=261).map(|id| row(id, u8::from(id <= 257))).collect(),
+        ));
+        let (rows, _) = grow(&rows, 0, 1);
+        let (pool, mut script) = page_with_rows(0.0, rows);
+        let id = script.windows()[0];
+        let scale = script.window(id).unwrap().scale();
+        let app = script.handler_mut().app_mut();
+        app.prefix = 0.0;
+        app.flow.set_offset(8.0);
+        assert!(script.frame(id));
+        assert_eq!(pool.queued(), 4, "the leading estimates are clipped");
+        // snapping the origin up leaves a positive content offset.
+        let app = script.handler_mut().app_mut();
+        app.prefix = 0.75 / f64::from(scale);
+        app.flow.set_offset(0.0);
+        script.send(id, Event::Visibility(true));
+        assert!(script.frame(id));
+        for batch in [132, 128, 1] {
+            assert_eq!(pool.run_pending(usize::MAX), batch);
+            assert!(script.wake_pending());
+            assert!(script.frame(id));
+        }
+        let view = &script.handler().app().view;
+        assert_eq!(
+            view.surface().hit(Point::new(4.0, 4.0)).unwrap().hit,
+            Some(1)
+        );
+        assert!(!view.layout().unwrap().needs_frame);
+        assert!(!script.frame(id));
     }
 
     #[test]

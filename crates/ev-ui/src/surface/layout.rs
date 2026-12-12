@@ -403,8 +403,18 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             }
         }
 
+        // a logical page snaps both clip edges to device pixels. an
+        // offset introduced by that rounding must not hide estimates
+        // at the same edge. keep the original coordinates for drawing.
+        let edge = |y| (window_y(self.viewport.y, y, scroll) * self.scale.0).round();
+        let snapped = self.external_anchor
+            && self.scale.0 > 0.0
+            && edge(scroll).is_finite()
+            && edge(bottom).is_finite();
         let mut span = self.view.range();
-        if top >= scroll && span.start > 0 {
+        if snapped && edge(0.0) >= edge(scroll) {
+            span.start = 0;
+        } else if top >= scroll && span.start > 0 {
             let mut before = first;
             span.start = if self.index.previous_positive(&mut before) {
                 before.index() + 1
@@ -412,7 +422,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
                 0
             };
         }
-        if bottom >= total {
+        if bottom >= total || (snapped && edge(total) <= edge(bottom)) {
             // row and chunk sums can round differently. at the content
             // end even a positive row can round away before a zero run.
             span.end = self.index.len();
