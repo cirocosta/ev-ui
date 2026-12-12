@@ -21,6 +21,7 @@ pub use export::bundle;
 const EXPORT: &str = r#"xcrun xctrace export --input FILE.trace --xpath '/trace-toc/run[@number="1"]/data/table[@schema="time-profile"]' --output profile.xml"#;
 const INVALID: &str = "invalid Instruments XML";
 const LIMIT: &str = "Instruments XML exceeds the import limit";
+const MAX_PATH_BYTES: usize = 64 * 1024 * 1024;
 
 #[cfg(not(target_os = "macos"))]
 pub fn bundle(_: &std::path::Path) -> Result<Profile, String> {
@@ -193,20 +194,24 @@ impl Field {
     }
 }
 
-struct Table {
+struct Table<'a> {
     builder: Builder,
     refs: HashMap<u32, Field>,
     text: Vec<String>,
+    paths: HashMap<Cow<'a, str>, usize>,
+    path_bytes_left: usize,
     frames: Vec<SymbolId>,
     missing: usize,
 }
 
-impl Table {
+impl<'a> Table<'a> {
     fn new() -> Self {
         Self {
             builder: Builder::new("Instruments"),
             refs: HashMap::new(),
             text: Vec::new(),
+            paths: HashMap::new(),
+            path_bytes_left: MAX_PATH_BYTES,
             frames: Vec::new(),
             missing: 0,
         }
@@ -220,10 +225,26 @@ impl Table {
         Ok(self.text.len() - 1)
     }
 
+    fn path(&mut self, body: &'a str) -> Result<usize, String> {
+        if body.len() > 65_536 {
+            return Err(LIMIT.into());
+        }
+        let path = unescape(body.trim()).map_err(|_| INVALID)?;
+        if let Some(&id) = self.paths.get(&path) {
+            return Ok(id);
+        }
+        // each distinct path gets a slot in the bounded display text table.
+        let remaining = self.path_bytes_left.checked_sub(path.len()).ok_or(LIMIT)?;
+        let id = self.text(basename(&path))?;
+        self.paths.insert(path, id);
+        self.path_bytes_left = remaining;
+        Ok(id)
+    }
+
     fn decode(
         &mut self,
         tag: &BytesStart<'_>,
-        body: &str,
+        body: &'a str,
         children: &[Field],
     ) -> Result<Option<Field>, String> {
         let attrs = Attributes::read(tag)?;
@@ -255,12 +276,7 @@ impl Table {
             b"process" => Field::Process(self.text(&attrs.fmt)?),
             b"thread" => Field::Thread(self.thread(&attrs.fmt, children)?),
             b"binary" => Field::Binary(self.text(basename(&attrs.name))?),
-            b"path" => {
-                if body.len() > 65_536 {
-                    return Err(LIMIT.into());
-                }
-                Field::Path(self.text(basename(&unescape(body.trim()).map_err(|_| INVALID)?))?)
-            }
+            b"path" => Field::Path(self.path(body)?),
             b"source" => {
                 let [Field::Path(path)] = children else {
                     return Err("Instruments source needs a path".into());
@@ -330,10 +346,12 @@ impl Table {
     fn frame(&mut self, name: &str, children: &[Field]) -> Result<SymbolId, String> {
         let mut image = "";
         let mut source = String::new();
+        let mut source_file = None;
         for child in children {
             match *child {
                 Field::Binary(i) => image = &self.text[i],
                 Field::Source(i, line) => {
+                    source_file = Some(u32::try_from(i).unwrap());
                     source = match line {
                         Some(n) => format!("{}:{n}", self.text[i]),
                         None => self.text[i].clone(),
@@ -347,7 +365,7 @@ impl Table {
             (true, _) => source,
             _ => image.into(),
         };
-        self.builder.symbol(name, &detail)
+        self.builder.symbol_at(name, &detail, source_file)
     }
 
     fn record(&mut self, fields: &[Field]) -> Result<(), String> {
@@ -390,6 +408,7 @@ impl Table {
                 self.missing
             ));
         }
+        drop(self.paths);
         self.builder.finish()
     }
 }

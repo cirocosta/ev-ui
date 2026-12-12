@@ -62,6 +62,70 @@ fn keeps_integer_clocks_point_weights_and_recursive_frames_across_threads() {
 }
 
 #[test]
+fn equal_source_basenames_keep_separate_sites_without_publishing_paths() {
+    use std::fmt::Write;
+    let mut rows = String::new();
+    for (i, path) in [
+        r#"<path id="2">/a/mod.c</path>"#,
+        "<path>/b/mod.c</path>",
+        "<path>/&#x61;/mod.c</path>",
+        r#"<path ref="2"/>"#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let thread = if i == 0 {
+            r#"<thread id="1" fmt="main"/>"#
+        } else {
+            r#"<thread ref="1"/>"#
+        };
+        writeln!(
+            rows,
+            r#"<row><sample-time>{i}</sample-time>{thread}<weight>1</weight>
+            <tagged-backtrace><frame name="visit"><binary name="demo"/>
+              <source line="12">{path}</source>
+            </frame></tagged-backtrace></row>"#
+        )
+        .unwrap();
+    }
+    let p = xml(query(&rows).as_bytes()).unwrap();
+    let records = &p.tracks[0].records;
+    let site = |i: usize| p.node(records[i].stack).unwrap().symbol;
+    let (a, b) = (site(0), site(1));
+    assert_ne!(a, b);
+    assert_eq!((site(2), site(3)), (a, a));
+    for id in [a, b] {
+        assert_eq!(p.symbol(id).name, "visit");
+        assert_eq!(p.symbol(id).detail, "demo · mod.c:12");
+    }
+    let view = crate::explore::Explorer::new(p, "paths".into(), 0, 0..4);
+    let selection = view.evidence("paths.png");
+    assert_eq!(selection.analysis.symbol(a).direct, 3);
+    assert_eq!(selection.analysis.symbol(b).direct, 1);
+    let md = crate::evidence::stacks(selection, Some(selection), None).unwrap();
+    assert!(md.contains("Ambiguous labels excluded from changes** · 1"));
+    for path in ["/a/mod.c", "/b/mod.c"] {
+        assert!(!format!("{:?}", selection.profile).contains(path));
+        assert!(!md.contains(path));
+    }
+}
+
+#[test]
+fn repeated_paths_reuse_their_slot_at_the_import_limit() {
+    let mut t = Table::new();
+    t.path_bytes_left = "/a/mod.c".len();
+    assert_eq!(t.path("/a/mod.c").unwrap(), 0);
+    assert_eq!(t.path_bytes_left, 0);
+    assert_eq!(t.path("/&#x61;/mod.c").unwrap(), 0);
+    assert_eq!(t.path("/b/mod.c").unwrap_err(), LIMIT);
+
+    t.path_bytes_left = MAX_PATH_BYTES;
+    t.text.resize_with(MAX_SYMBOLS, String::new);
+    assert_eq!(t.path("/a/mod.c").unwrap(), 0);
+    assert_eq!(t.path("/b/mod.c").unwrap_err(), LIMIT);
+}
+
+#[test]
 fn preserves_unsymbolicated_and_missing_stacks() {
     let rows = r#"
         <row><sample-time>2</sample-time><thread id="23"><process fmt="demo"/><tid>5</tid></thread>

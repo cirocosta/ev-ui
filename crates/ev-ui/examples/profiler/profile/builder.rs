@@ -12,10 +12,14 @@ const MAX_LABEL: usize = 64 * 1024;
 const MAX_TEXT: usize = 64 * 1024 * 1024;
 const MAX_TRACKS: usize = 8192;
 
+// source file IDs distinguish equal display labels within one import.
+// keep them out of the finished profile and cross-recording comparisons.
+type SymbolKey = (Symbol, Option<u32>);
+
 pub struct Builder {
     profile: Profile,
-    symbols: HashMap<Symbol, SymbolId>,
-    scratch: Symbol,
+    symbols: HashMap<SymbolKey, SymbolId>,
+    scratch: SymbolKey,
     paths: HashMap<(StackId, SymbolId), StackId>,
     remaining: usize,
     text_left: usize,
@@ -35,7 +39,7 @@ impl Builder {
                 symbols: Vec::new(),
             },
             symbols: HashMap::new(),
-            scratch: Symbol::default(),
+            scratch: SymbolKey::default(),
             paths: HashMap::new(),
             remaining: MAX_RECORDS,
             text_left: MAX_TEXT,
@@ -44,15 +48,25 @@ impl Builder {
     }
 
     pub fn symbol(&mut self, name: &str, detail: &str) -> Result<SymbolId, String> {
+        self.symbol_at(name, detail, None)
+    }
+
+    pub fn symbol_at(
+        &mut self,
+        name: &str,
+        detail: &str,
+        source_file: Option<u32>,
+    ) -> Result<SymbolId, String> {
         if name.trim().is_empty() || name.len() + detail.len() > MAX_LABEL {
             return Err("empty or oversized profile symbol".into());
         }
-        let key = &mut self.scratch;
+        let (key, file) = &mut self.scratch;
+        *file = source_file;
         key.name.clear();
         key.detail.clear();
         key.name.push_str(name);
         key.detail.push_str(detail);
-        if let Some(&id) = self.symbols.get(key) {
+        if let Some(&id) = self.symbols.get(&self.scratch) {
             return Ok(id);
         }
         if self.symbols.len() == MAX_SYMBOLS {
@@ -65,13 +79,11 @@ impl Builder {
         let id = SymbolId(u32::try_from(self.symbols.len()).unwrap());
         // a long cache hit can leave a large spare buffer in the probe.
         // keep that buffer for lookups and charge only the interned text.
-        self.symbols.insert(
-            Symbol {
-                name: name.into(),
-                detail: detail.into(),
-            },
-            id,
-        );
+        let symbol = Symbol {
+            name: name.into(),
+            detail: detail.into(),
+        };
+        self.symbols.insert((symbol, source_file), id);
         Ok(id)
     }
 
@@ -288,7 +300,7 @@ impl Builder {
             .max()
             .unwrap_or_default();
         profile.symbols.resize_with(symbols.len(), Symbol::default);
-        for (symbol, id) in symbols {
+        for ((symbol, _), id) in symbols {
             profile.symbols[id.0 as usize] = symbol;
         }
         // hide Rust hashes only after interning. spend the remaining text
