@@ -165,6 +165,8 @@ struct LongWrap {
     index: usize,
     generation: u64,
     cursor: Option<Box<IndexedWrapCursor>>,
+    /// let a job that displaced another finish even if the caret moves again.
+    priority: bool,
 }
 
 impl LongWrap {
@@ -173,6 +175,7 @@ impl LongWrap {
             index,
             generation,
             cursor: None,
+            priority: false,
         }
     }
 
@@ -646,6 +649,21 @@ impl Layout {
             return count;
         }
         let first = self.para_of(anchor.at);
+        // the scan will retry the displaced paragraph. let its replacement
+        // finish so alternating the caret cannot keep restarting both jobs.
+        if let Some(job) = &self.long
+            && job.index != first
+            && !job.priority
+        {
+            let width = self.built.as_ref().expect("built layout").width;
+            let p = self.para(first);
+            if !same_width(width, p.wrapped_to) && p.needs_steps(width) {
+                self.long = Some(LongWrap {
+                    priority: true,
+                    ..LongWrap::new(first, p.generation)
+                });
+            }
+        }
         let mut wrapped = self.rewrap(first..first + 1);
         for at in [buf.head, buf.anchor] {
             let k = self.para_of(at);
@@ -1472,6 +1490,47 @@ mod tests {
         // the caret is on the last row. clamp to the end of the draft.
         assert_eq!(scroll, layout.height() - 56.0);
         assert_eq!(layout.caret(text.head, side).y - scroll, 42.0);
+    }
+
+    #[test]
+    fn a_new_caret_paragraph_can_pass_an_oversized_wrap_in_progress() {
+        let mut text = buf(&format!(
+            "{}\n{}",
+            "x".repeat(4 * EAGER_GLYPHS),
+            "y".repeat(EAGER_GLYPHS + 1)
+        ));
+        let mut layout = Layout::default();
+        let side = Affinity::Downstream;
+        let mut scroll = 0.0;
+        resize(&mut layout, &mut text, 1, Some(480.0));
+        resize(&mut layout, &mut text, 1, Some(560.0));
+        layout.prepare(&text, side, &mut scroll, 56.0, 56.0, false);
+        assert_eq!(layout.refine(&mut scroll, 56.0), 0);
+        assert_eq!(layout.long.as_ref().unwrap().index, 0);
+
+        // jump to the other paragraph while the first is still wrapping.
+        // alternating after that must not restart both jobs indefinitely.
+        for frame in 0..64 {
+            text.head = if frame % 2 == 0 { text.len() - 2 } else { 0 };
+            text.anchor = text.head;
+            layout.forget_anchor();
+            layout.prepare(&text, side, &mut scroll, 56.0, 56.0, true);
+            layout.refine(&mut scroll, 56.0);
+            if frame == 0 {
+                assert_eq!(layout.long.as_ref().unwrap().index, 1);
+            }
+            if !layout.pending() {
+                break;
+            }
+        }
+        assert!(!layout.pending());
+        assert!(layout.para(1).generation < layout.para(0).generation);
+        for k in 0..2 {
+            let p = layout.para(k);
+            let mut fresh = Lines::default();
+            p.shaped.wrap(Some(560.0), &mut fresh);
+            assert_eq!(p.lines.lines, fresh.lines);
+        }
     }
 
     #[test]
