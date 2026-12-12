@@ -22,11 +22,11 @@
 //!   and skip covered fragments. They run alone without a plain candidate
 //!   or depth storage, or above 2^24 retained entries.
 //! - `render_to` never waits for the GPU. A completion handler on each
-//!   command buffer records the finished serial. the next call hands it to
+//!   command buffer records the finished serial. the next submission hands it to
 //!   `Arena::collect_frame` and picks buffers whose last frame is done.
 //! - `Target::Layer` asks for the drawable last, just before the render pass
 //!   begins; a layer with none skips the frame (`RenderStats::skipped`).
-//!   A skipped frame is not a frame: it takes no serial (`begin_frame`
+//!   A skipped frame is not a frame: it takes no serial (`begin_submission`
 //!   runs only once the command buffer is certain to commit) and tags no
 //!   buffer, so repeated skips reuse the same buffers and
 //!   `submitted_serial` stays equal to the last committed frame. What it
@@ -90,7 +90,7 @@ use self::images::{MetalTexture, MetalTextures, Params};
 pub use self::offscreen::OffscreenTarget;
 use self::pipeline::{Pipeline, Pipelines};
 use self::presented::Presented;
-use crate::arena::{Arena, Completed};
+use crate::arena::{Arena, RendererClaim};
 use crate::atlas::{Atlas, BatchLimits, UploadBatch};
 use crate::color::{Palette, Rgba};
 use crate::frame::Frame;
@@ -193,8 +193,9 @@ pub enum Present {
 }
 
 /// What command buffer completion handlers tell the next frame.
-#[derive(Default)]
 struct Completion {
+    // command handlers retain this even after the renderer is gone.
+    claim: Arc<RendererClaim>,
     serial: AtomicU64,
     gpu_nanos: AtomicU64,
     /// The last presented time, as `f64` seconds bits; zero until one.
@@ -359,15 +360,18 @@ fn clear_color(clear: Rgba) -> MTLClearColor {
 }
 
 impl MetalRenderer {
-    /// The renderer for `device`. `blocks` must be the provider `arena`
-    /// was built on, and `atlas` the one chunks rasterize into. Compiles
-    /// the shader; the message of a compile error is in the `Err`.
+    /// builds the renderer for `device` and the atlas used to build chunks.
+    /// fails if `blocks` is not the provider of `arena`, the arena already
+    /// has a renderer or outstanding commands, or Metal setup fails.
     pub fn new(
         device: Device,
         arena: Arena,
         blocks: Arc<MetalBlocks>,
         atlas: Atlas,
     ) -> Result<Self, MetalError> {
+        let claim = arena
+            .claim_renderer(blocks.as_ref())
+            .map_err(MetalError::new)?;
         if usize::from(atlas.page_limit()) > atlas_pages::MAX_PAGES {
             return Err(MetalError::new(format!(
                 "the atlas allows {} pages per kind and the renderer binds {}",
@@ -406,7 +410,13 @@ impl MetalRenderer {
             pages: AtlasPages::new(&device)?,
             ring: Ring::default(),
             lists: IndexLists::default(),
-            completion: Arc::new(Completion::default()),
+            completion: Arc::new(Completion {
+                claim,
+                serial: AtomicU64::new(0),
+                gpu_nanos: AtomicU64::new(0),
+                presented: AtomicU64::new(0),
+                ring: Presented::default(),
+            }),
             serial: 0,
             track_presented: false,
             text_contrast: DEFAULT_TEXT_CONTRAST,
@@ -504,8 +514,8 @@ impl MetalRenderer {
             .then(|| Duration::from_nanos(self.completion.gpu_nanos.load(Ordering::Relaxed)))
     }
 
-    /// The newest frame serial whose command buffer completed. Serials
-    /// count frames submitted, from 1, as `Arena::begin_frame` does.
+    /// the newest completed frame on this queue, or zero until its first
+    /// completion. serials count submissions across the arena's lifetime.
     pub fn completed_serial(&self) -> u64 {
         self.completion.serial.load(Ordering::Acquire)
     }
@@ -577,7 +587,7 @@ impl MetalRenderer {
         let completed = self.completed_serial();
         self.images.collect(completed);
         self.arena
-            .collect_after_discard(Completed::new(completed), &frame.reclaims);
+            .collect_after_discard(self.completion.claim.completed(completed), &frame.reclaims);
     }
 
     /// Draws `frame` into `target`. Never waits for the GPU, except for
@@ -741,10 +751,6 @@ impl MetalRenderer {
         #[cfg(feature = "perf")] mut timing: Option<&mut RenderTiming>,
     ) -> Result<(RenderStats, Option<CommandBuffer>), MetalError> {
         let completed = self.completion.serial.load(Ordering::Acquire);
-        // the completion handlers recorded this serial after the GPU
-        // finished the command buffer of that frame and every earlier one
-        self.arena
-            .collect_frame(Completed::new(completed), &frame.reclaims);
         self.sync_blocks();
 
         self.images.collect(completed);
@@ -824,14 +830,7 @@ impl MetalRenderer {
             &mut timing,
         )?;
 
-        // the frame is certain now: only a submitted frame gets a serial,
-        // and with it the buffers it reads. A skipped or failed one took
-        // none, so it leaves nothing that waits for a completion that
-        // never comes (`submitted_serial` stays at the last real frame).
-        self.serial = self.arena.begin_frame();
-        self.images.retain(self.serial);
-        self.ring.mark_taken(self.serial);
-        self.lists.mark_current(self.serial);
+        self.reserve_submission(frame, completed)?;
         self.finish(
             &command_buffer,
             drawable,
@@ -854,6 +853,22 @@ impl MetalRenderer {
             skipped: false,
         };
         Ok((stats, Some(command_buffer)))
+    }
+
+    // only a command buffer certain to commit gets a serial. reserve
+    // before collecting since a second encode of the same frame may
+    // still need ranges whose original reader just completed.
+    fn reserve_submission(&mut self, frame: &Frame, completed: u64) -> Result<(), MetalError> {
+        self.serial = self
+            .arena
+            .begin_submission(frame)
+            .map_err(MetalError::new)?;
+        self.arena
+            .collect_frame(self.completion.claim.completed(completed), &frame.reclaims);
+        self.images.retain(self.serial);
+        self.ring.mark_taken(self.serial);
+        self.lists.mark_current(self.serial);
+        Ok(())
     }
 
     fn encode_pass(
@@ -1003,9 +1018,14 @@ impl MetalRenderer {
         // touches the `Arc` it owns.
         unsafe { command_buffer.addCompletedHandler(RcBlock::as_ptr(&handler)) };
         if let (true, Some(drawable)) = (self.track_presented, drawable) {
-            let completion = Arc::clone(&self.completion);
+            // feedback can lag GPU completion. a retained drawable must
+            // not keep the arena claimed for the old queue.
+            let completion = Arc::downgrade(&self.completion);
             let presented =
                 RcBlock::new(move |drawable: NonNull<ProtocolObject<dyn MTLDrawable>>| {
+                    let Some(completion) = completion.upgrade() else {
+                        return;
+                    };
                     // SAFETY: Metal passes the presented drawable, alive for
                     // the duration of the handler.
                     let seconds = unsafe { drawable.as_ref() }.presentedTime();
@@ -1015,7 +1035,8 @@ impl MetalRenderer {
                     // a frame the system dropped reports no time
                     completion.ring.publish(serial, seconds);
                 });
-            // SAFETY: Metal copies the block; it only touches its own `Arc`.
+            // SAFETY: Metal copies the block. it accesses the ring only
+            // while it holds a strong reference to its owner.
             unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&presented)) };
         }
         match (drawable, present) {

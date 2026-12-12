@@ -549,6 +549,50 @@ fn a_covered_resize_submits_pending_input_once_and_stays_idle() {
 }
 
 #[test]
+fn a_rejected_headless_replay_discards_input_without_requesting_a_retry() {
+    use ev_draw::chunk::ChunkBuilder;
+    use ev_draw::frame::Slot;
+    use ev_draw::geom::Size;
+    use ev_draw::instance::Instance;
+
+    let heap = Arc::new(HeapBlocks::new());
+    let arena = Arena::new(heap.clone(), 64);
+    let mut builder = ChunkBuilder::new();
+    builder.back(Instance::default());
+    let mut stale = Frame::new();
+    let slot = stale.slot(Slot::default());
+    stale.draw(&builder.finish(Size::default(), &arena), slot);
+    let parts = (Atlas::default(), arena.clone(), heap);
+    let mut rig = common::Rig::with_parts(240.0, 160.0, 1.0, parts, |ui| {
+        let row = Style::row().size(Sizing::Fixed(100.0), Sizing::Fixed(40.0));
+        ui.clickable(Id::new("target"), Role::Button, "target", &row, |_, _| {});
+    });
+    rig.script.command(Command::Menu(1));
+    rig.settle();
+    assert_eq!(arena.stats().pending, 0);
+
+    rig.app().paint = Some(Box::new(move |cx| std::mem::swap(cx.frame(), &mut stale)));
+    // Unclaimed text requests another application frame independently of
+    // presentation. A pointer move needs only the frame that receives it.
+    rig.send(at(pointer_move(50.0, 20.0), 1_500_000_000));
+    assert!(rig.frame());
+    assert!(rig.driver().stats().render.skipped);
+    assert!(rig.driver().stats().oldest_input.is_some());
+    assert_eq!(
+        (rig.driver().last_presentation(), rig.wants_frame()),
+        (Some(Presentation::Failed), false)
+    );
+    rig.app().paint = None;
+    rig.script.command(Command::Menu(1));
+    assert!(rig.frame());
+    assert_eq!(
+        rig.driver().last_presentation(),
+        Some(Presentation::Submitted)
+    );
+    assert_eq!(rig.driver().stats().oldest_input, None);
+}
+
+#[test]
 fn terminal_failure_abandons_the_receipt() {
     let mut script = script();
     let window = script.windows()[0];

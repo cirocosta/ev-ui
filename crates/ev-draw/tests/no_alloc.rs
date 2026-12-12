@@ -114,6 +114,24 @@ fn a_steady_frame_allocates_nothing() {
 }
 
 #[test]
+fn replaying_a_frame_of_dropped_chunks_never_allocates() {
+    let (chunks, mut renderer, mut frame) = setup();
+    let slot = frame.slot(Slot::default());
+    for chunk in &chunks {
+        frame.draw(chunk, slot);
+    }
+    let palette = Palette::default();
+    drop(chunks);
+    assert!(!renderer.render(&frame, &palette).skipped);
+    let (count, ()) = allocations(|| {
+        for _ in 0..5 {
+            assert!(!renderer.render(&frame, &palette).skipped);
+        }
+    });
+    assert_eq!(count, 0);
+}
+
+#[test]
 fn publishing_a_release_burst_allocates_nothing_on_the_frame_thread() {
     let heap = Arc::new(HeapBlocks::new());
     let arena = Arena::new(heap.clone(), 1024);
