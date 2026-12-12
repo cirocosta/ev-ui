@@ -463,12 +463,22 @@ fn a_restyle_preserves_the_partial_top_line_when_the_caret_is_offscreen() {
 
 #[test]
 fn shrinking_a_restored_page_keeps_the_caret_and_ime_inside_it() {
+    check_shorter_page(14.0);
+}
+
+#[test]
+fn taller_lines_in_the_same_page_keep_the_caret_and_ime_inside_it() {
+    check_shorter_page(28.0);
+}
+
+fn check_shorter_page(line: f32) {
     let (mut script, resume) = hold(None);
     let id = script.windows()[0];
     assert!(script.frame_now(id)); // focus
     let app = script.handler_mut().app_mut();
     assert_eq!(app.state.multiline_caret().unwrap().y, 42.0);
     app.style.max_lines = 2;
+    app.style.text.line_height = line;
     script.send(
         id,
         Event::Resized {
@@ -479,14 +489,14 @@ fn shrinking_a_restored_page_keeps_the_caret_and_ime_inside_it() {
     assert!(script.frame_now(id));
     resume.send(()).unwrap();
     let app = script.handler().app();
-    assert_eq!(app.viewport.h, 28.0);
-    assert_eq!(app.state.multiline_caret().unwrap().y, 14.0);
+    assert_eq!(app.viewport.h, 2.0 * line);
+    assert_eq!(app.state.multiline_caret().unwrap().y, line);
     let input = script.window(id).unwrap().text_input().unwrap();
-    assert_eq!(input.rect.y, app.viewport.y + 14.0);
+    assert_eq!(input.rect.y, app.viewport.y + line);
     settle(&mut script);
     assert_eq!(
         script.handler().app().state.multiline_caret().unwrap().y,
-        14.0
+        line
     );
 }
 

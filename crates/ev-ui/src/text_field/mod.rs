@@ -1634,7 +1634,7 @@ impl TextFieldState {
             self.revision,
             mask,
             self.affinity,
-            &mut self.scroll,
+            (&mut self.scroll, height),
         );
         if self.layout.pending() {
             self.work += self.layout.prepare(
@@ -1645,6 +1645,9 @@ impl TextFieldState {
                 height,
                 reveal,
             );
+        } else if reveal {
+            // revealing a new caret can move beyond the restored page.
+            self.layout.forget_anchor();
         }
     }
 

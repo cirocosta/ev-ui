@@ -198,6 +198,45 @@ fn a_shorter_page_keeps_the_caret_in_view_until_the_resize_reverses() {
 }
 
 #[test]
+fn changing_line_height_uses_the_last_full_row_and_restores_the_caret() {
+    check_line_limit(Some(2.0 * LINE));
+}
+
+#[test]
+fn a_new_line_limit_keeps_the_caret_visible_without_rewrapping() {
+    check_line_limit(None);
+}
+
+fn check_line_limit(line: Option<f32>) {
+    for n in [32, 512] {
+        let state = Rc::new(RefCell::new(TextFieldState::new()));
+        state.borrow_mut().set_text(&"a\n".repeat(n));
+        state.borrow_mut().select(24, 24);
+        let draft = state.clone();
+        let mut rig = Rig::new(300.0, 400.0, 1.0, move |ui| {
+            let mut style = style();
+            if ui.input().size.h > 400.0 {
+                style.max_lines = 2;
+                style.text.line_height = line.unwrap_or(LINE);
+            }
+            ui.text_field(FIELD, &mut draft.borrow_mut(), "", &style);
+        });
+        let caret = || state.borrow().multiline_caret().unwrap().y;
+        assert_eq!(caret(), 3.0 * LINE);
+        for (height, y) in [(401.0, line.unwrap_or(LINE)), (400.0, 3.0 * LINE)] {
+            rig.send(resized(300.0, height, 1.0));
+            assert!(rig.frame());
+            assert_eq!(caret(), y);
+            if line.is_none() {
+                assert_eq!(rig.stats().texts_wrapped, 0);
+            }
+            rig.settle();
+            assert_eq!(caret(), y);
+        }
+    }
+}
+
+#[test]
 fn the_first_resize_frame_wraps_newly_visible_rows_when_a_field_grows() {
     let paragraph = "abcdefghijklmnopqrstuvwxyz0123456789\n";
     let mut state = TextFieldState::new();

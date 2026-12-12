@@ -193,15 +193,25 @@ struct ResizeAnchor {
     at: usize,
     side: Affinity,
     screen_y: f32,
-    original_page: f32,
+    last_full_y: f32,
 }
 
 impl ResizeAnchor {
-    // only a shorter page needs to pull the caret row into view.
-    // preserve a partly visible row at the original height.
+    fn first_line((at, screen_y): (usize, f32)) -> Self {
+        Self {
+            at,
+            side: Affinity::Downstream,
+            screen_y,
+            last_full_y: 0.0,
+        }
+    }
+
+    // a shorter page or a taller line can leave less room for the caret.
+    // keep a partly visible row at the original size.
     fn y(self, page: f32, line: f32) -> f32 {
-        if page < self.original_page {
-            self.screen_y.min((page - line).max(0.0))
+        let last = (page - line).max(0.0);
+        if last < self.last_full_y {
+            self.screen_y.min(last)
         } else {
             self.screen_y
         }
@@ -387,10 +397,13 @@ impl Layout {
         rev: u64,
         mask: Mask,
         side: Affinity,
-        scroll: &mut f32,
+        (scroll, page): (&mut f32, f32),
     ) -> Work {
         let same_pool = self.same_pool(cx.pool);
-        if same_pool && self.is_current(rev, &cx.style.text, cx.width, mask) {
+        // changing the line limit can resize a scrolling page without
+        // changing the width or invalidating any paragraph.
+        let resized = page.to_bits() != cx.page.to_bits() && self.height() > page.min(cx.page);
+        if !resized && same_pool && self.is_current(rev, &cx.style.text, cx.width, mask) {
             return Work::default();
         }
         // edits can span the displayed row, even when its own text is
@@ -399,17 +412,12 @@ impl Layout {
         let saved = self
             .built
             .as_ref()
-            .filter(|b| b.mask == mask)
+            .filter(|b| b.mask == mask && b.width.is_some() && !cx.style.single_line)
             .and_then(|b| {
                 if edit.is_some() {
-                    return buf.visible.take().map(|(at, screen_y)| ResizeAnchor {
-                        at,
-                        side: Affinity::Downstream,
-                        screen_y,
-                        original_page: cx.page,
-                    });
+                    return buf.visible.take().map(ResizeAnchor::first_line);
                 }
-                (!same_pool || b.style != cx.style.text || b.rev != rev).then(|| {
+                (resized || !same_pool || b.style != cx.style.text || b.rev != rev).then(|| {
                     self.anchor
                         .unwrap_or_else(|| self.visible_anchor(buf.head, side, *scroll, cx.page))
                 })
@@ -424,13 +432,13 @@ impl Layout {
         // estimate. track the same row for queued input whether the
         // paragraph was already measured or its line count really changed.
         if let Some(saved) = saved
-            && (self.just_indexed || edit.is_some_and(|e| e.prefix <= saved.at))
+            && (self.just_indexed || edit.is_none_or(|e| e.prefix <= saved.at))
         {
-            if self.pending() {
-                self.anchor.get_or_insert(saved);
-            } else {
-                let (top, _) = self.line_metrics(saved.at, saved.side);
-                *scroll = self.clamp_scroll(top - saved.screen_y, cx.page);
+            // keep the original row through a resize and its reversal.
+            self.anchor.get_or_insert(saved);
+            if !self.pending() {
+                let (top, height) = self.line_metrics(saved.at, saved.side);
+                *scroll = self.clamp_scroll(top - saved.y(page, height), page);
             }
         }
         work
@@ -805,18 +813,18 @@ impl Layout {
     // prefer the caret when visible. a queued jump can put the head in
     // an unmeasured paragraph, so save the visible row before shaping it.
     fn visible_anchor(&self, head: usize, side: Affinity, scroll: f32, page: f32) -> ResizeAnchor {
-        let (at, side, screen_y) = match self.measured_line(head, side) {
-            Some((y, h)) if y + h > scroll && y < scroll + page => (head, side, y - scroll),
-            _ => {
-                let (at, y) = self.first_line(scroll);
-                (at, Affinity::Downstream, y)
+        if let Some((y, h)) = self.measured_line(head, side)
+            && y + h > scroll
+            && y < scroll + page
+        {
+            ResizeAnchor {
+                at: head,
+                side,
+                screen_y: y - scroll,
+                last_full_y: (page - h).max(0.0),
             }
-        };
-        ResizeAnchor {
-            at,
-            side,
-            screen_y,
-            original_page: page,
+        } else {
+            ResizeAnchor::first_line(self.first_line(scroll))
         }
     }
 
@@ -863,7 +871,7 @@ impl Layout {
                 at: buf.head,
                 side,
                 screen_y,
-                original_page: page,
+                last_full_y: last,
             }
         } else {
             let first = self.visible(*scroll, 0.0).start;
@@ -978,7 +986,7 @@ impl Layout {
                 at,
                 side,
                 screen_y,
-                original_page: page,
+                last_full_y: screen_y.max(0.0),
             };
             work += self.cover(source, anchor, scroll, page);
             self.anchor = Some(anchor);
