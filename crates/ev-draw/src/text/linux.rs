@@ -8,6 +8,16 @@ use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
 
 use super::{FontError, FontId, FontMetrics, ShapedGlyph, Shaper, StyleRun};
 use crate::atlas::{Bitmap, GlyphKey};
+use crate::geom::Rect;
+
+struct Mask {
+    left: i16,
+    top: i16,
+    width: u16,
+    height: u16,
+    scale: f32,
+    shift: f32,
+}
 
 /// Bundled text backend for the Linux preview.
 pub struct LinuxShaper {
@@ -33,6 +43,39 @@ impl LinuxShaper {
 
     fn face(&self, id: FontId) -> &Face<'static> {
         self.faces.get(usize::from(id.0)).unwrap_or(&self.faces[0])
+    }
+
+    // use the same outline and padding for the bounds and the mask.
+    // a bounds query needs neither a path allocation nor a pixmap.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)] // font-space bounds fit i32; output checked before narrowing
+    fn mask(&self, key: GlyphKey, outline: Option<&mut Outline>) -> Option<Mask> {
+        if key.size_q == 0 {
+            return None;
+        }
+        let id = GlyphId(key.glyph.try_into().ok()?);
+        let face = self.face(key.font);
+        let bounds = match outline {
+            Some(out) => face.outline_glyph(id, out)?,
+            None => face.glyph_bounding_box(id)?,
+        };
+        let scale = f32::from(key.size_q) / (4.0 * face.units_per_em() as f32);
+        let shift = f32::from(key.subpixel.min(3)) / 4.0;
+        let left = (f32::from(bounds.x_min) * scale + shift).floor() as i32 - 1;
+        let right = (f32::from(bounds.x_max) * scale + shift).ceil() as i32 + 1;
+        let top = (f32::from(bounds.y_max) * scale).ceil() as i32 + 1;
+        let bottom = (f32::from(bounds.y_min) * scale).floor() as i32 - 1;
+        let (width, height) = (right - left, top - bottom);
+        if !(1..=1024).contains(&width) || !(1..=1024).contains(&height) {
+            return None;
+        }
+        Some(Mask {
+            left: left.try_into().ok()?,
+            top: top.try_into().ok()?,
+            width: width.try_into().ok()?,
+            height: height.try_into().ok()?,
+            scale,
+            shift,
+        })
     }
 }
 
@@ -115,7 +158,17 @@ impl Shaper for LinuxShaper {
         }
     }
 
-    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)] // font-space bounds fit i32; output checked before narrowing
+    fn glyph_ink_bounds(&self, key: GlyphKey) -> Rect {
+        self.mask(key, None).map_or_else(Rect::default, |m| {
+            Rect::new(
+                f32::from(m.left),
+                -f32::from(m.top),
+                f32::from(m.width),
+                f32::from(m.height),
+            )
+        })
+    }
+
     fn rasterize(&self, key: GlyphKey, out: &mut Bitmap) {
         out.width = 0;
         out.height = 0;
@@ -123,31 +176,19 @@ impl Shaper for LinuxShaper {
         out.top = 0;
         out.color = false;
         out.data.clear();
-        let (Ok(id), false) = (u16::try_from(key.glyph), key.size_q == 0) else {
-            return;
-        };
-        let face = self.face(key.font);
-        let scale = f32::from(key.size_q) / (4.0 * face.units_per_em() as f32);
-        let shift = f32::from(key.subpixel.min(3)) / 4.0;
         let mut outline = Outline(PathBuilder::new());
-        let Some(bounds) = face.outline_glyph(GlyphId(id), &mut outline) else {
+        let Some(Mask {
+            left,
+            top,
+            width: w,
+            height: h,
+            scale,
+            shift,
+        }) = self.mask(key, Some(&mut outline))
+        else {
             return;
         };
         let Some(path) = outline.0.finish() else {
-            return;
-        };
-        let left = (f32::from(bounds.x_min) * scale + shift).floor() as i32 - 1;
-        let right = (f32::from(bounds.x_max) * scale + shift).ceil() as i32 + 1;
-        let top = (f32::from(bounds.y_max) * scale).ceil() as i32 + 1;
-        let bottom = (f32::from(bounds.y_min) * scale).floor() as i32 - 1;
-        let (width, height) = (right - left, top - bottom);
-        if !(1..=1024).contains(&width) || !(1..=1024).contains(&height) {
-            return;
-        }
-        let (Ok(left), Ok(top)) = (i16::try_from(left), i16::try_from(top)) else {
-            return;
-        };
-        let (Ok(w), Ok(h)) = (u16::try_from(width), u16::try_from(height)) else {
             return;
         };
         let Some(mut pixmap) = Pixmap::new(u32::from(w), u32::from(h)) else {
@@ -194,6 +235,39 @@ mod tests {
     use super::*;
     use crate::color::Rgba;
     use crate::text::TextStyle;
+
+    #[test]
+    fn ink_bounds_match_empty_and_visible_plex_masks() {
+        let shaper = LinuxShaper::new();
+        let mut mask = Bitmap::default();
+        for font in ev_fonts::all() {
+            let font = shaper.font(font.family, font.weight, font.italic);
+            for c in [' ', 'W', 'é', 'j', '.'] {
+                let glyph = shaper.face(font).glyph_index(c).unwrap().0;
+                for subpixel in 0..4 {
+                    let key = GlyphKey {
+                        font,
+                        glyph: glyph.into(),
+                        size_q: 40,
+                        subpixel,
+                    };
+                    shaper.rasterize(key, &mut mask);
+                    let ink = shaper.glyph_ink_bounds(key);
+                    assert_eq!(ink.is_empty(), c == ' ', "{key:?}");
+                    assert_eq!(
+                        ink,
+                        crate::geom::Rect::new(
+                            f32::from(mask.left),
+                            -f32::from(mask.top),
+                            f32::from(mask.width),
+                            f32::from(mask.height),
+                        ),
+                        "{key:?}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn plex_faces_keep_stable_metrics_clusters_and_real_masks() {
