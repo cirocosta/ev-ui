@@ -12,6 +12,8 @@ use ev_host::{FrameTime, Pointer, Time, WindowId};
 
 use crate::{Id, PhaseTimes, Presenter};
 
+mod chrome;
+
 /// Poll outstanding presentation times without requesting a frame.
 pub const DRAIN_TIMER: u64 = u64::MAX - 1;
 const PENDING: usize = 32;

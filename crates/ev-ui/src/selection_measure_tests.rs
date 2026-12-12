@@ -545,6 +545,89 @@ fn explicit_drops_leave_room_for_delayed_presentations() {
 }
 
 #[test]
+fn trace_preserves_submicrosecond_stages_and_real_presentation_gaps() {
+    use ev_draw::render::RenderInterval;
+    use serde_json::{Value, json};
+
+    let origin = Time::from_nanos(8_000_000_000_000_000_000);
+    let at = |ns| origin + Duration::from_nanos(ns);
+    let stage = |a, b| {
+        Some(RenderInterval {
+            begin: Duration::from_nanos(at(a).as_nanos()),
+            end: Duration::from_nanos(at(b).as_nanos()),
+        })
+    };
+    let window = WindowId(1);
+    start_draws(window);
+    let mut report = stop().unwrap();
+    let parse = |r: &Report| {
+        let mut data = Vec::new();
+        r.write_chrome_trace(&mut data).unwrap();
+        let value: Value = serde_json::from_slice(&data).unwrap();
+        value["traceEvents"].as_array().unwrap().clone()
+    };
+    assert!(parse(&report).iter().all(|e| e["ph"] == "M"));
+    assert!(report.write_chrome_trace(&mut [0; 2][..]).is_err());
+    let draw = |n, presented| Draw {
+        time: FrameTime::new(at(n), at(n + 10_000), 10_000),
+        phases: PhaseTimes::default(),
+        begin: at(n + 77),
+        end: at(n + 2_016),
+        serial: Some(n + 1),
+        skipped: false,
+        dropped: false,
+        render_timing: None,
+        highlight: None,
+        presented,
+        browser_placement_ns: None,
+        driver_ns: None,
+    };
+    report.draws = vec![
+        Draw {
+            render_timing: Some(RenderTiming {
+                drawable: stage(89, 114),
+                command_buffer: stage(114, 151),
+                // a scripted draw can have native stage timestamps.
+                commit: stage(100_000, 110_000),
+                ..RenderTiming::default()
+            }),
+            ..draw(0, Some(at(12_999)))
+        },
+        Draw {
+            dropped: true,
+            ..draw(3_000, None)
+        },
+        Draw {
+            skipped: true,
+            serial: None,
+            ..draw(6_000, None)
+        },
+        draw(9_000, None),
+        draw(12_000, Some(at(16_102))),
+    ];
+    let events = parse(&report);
+    let times = |name: &str| {
+        events
+            .iter()
+            .filter(|e| e["name"] == name)
+            .map(|e| json!([e["tid"], e["ts"], e["dur"]]))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(times("render").len(), 5);
+    assert_eq!(times("render")[0], json!([1, 0.077, 1.939]));
+    assert_eq!(times("nextDrawable"), [json!([1, 0.089, 0.025])]);
+    assert_eq!(times("command buffer"), [json!([1, 0.114, 0.037])]);
+    assert_eq!(times("commit"), Vec::<Value>::new());
+    assert_eq!(
+        times("presented"),
+        [json!([2, 12.999, null]), json!([2, 16.102, null])]
+    );
+    assert_eq!(times("presentation interval"), [json!([2, 12.999, 3.103])]);
+    report.draws[1].end = origin;
+    assert!(report.write_chrome_trace(std::io::sink()).is_err());
+}
+
+#[test]
 fn record_limits_preserve_coverage_counts() {
     let window = WindowId(1);
     start(window, SURFACE);
