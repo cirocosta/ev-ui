@@ -7,7 +7,7 @@ use super::{
     context::Gl,
     flight::{CAPACITY, Queue},
 };
-use crate::arena::{Arena, Completed};
+use crate::arena::{Arena, Completed, FrameReclaims};
 use crate::atlas::{Atlas, BatchLimits, UploadBatch};
 use crate::color::{Palette, Rgba};
 use crate::frame::{Frame, Slot, SlotId, Span};
@@ -494,6 +494,7 @@ impl RetainedGl {
     fn poll_fences(&mut self) -> Result<[Option<u64>; CAPACITY], String> {
         self.context.make_current()?;
         let mut reports = [None; CAPACITY];
+        let reclaims = FrameReclaims::default();
         for report in &mut reports {
             let Some(front) = self.flight.front() else {
                 break;
@@ -501,7 +502,7 @@ impl RetainedGl {
             // SAFETY: this fence belongs to the current context. Zero timeout is a poll.
             match unsafe { self.context.gl.client_wait_sync(front.fence, 0, 0) } {
                 glow::ALREADY_SIGNALED | glow::CONDITION_SATISFIED => {
-                    *report = Some(self.retire_front());
+                    *report = Some(self.retire_front(&reclaims));
                 }
                 glow::TIMEOUT_EXPIRED => break,
                 _ => return Err("could not poll GL fence".into()),
@@ -510,14 +511,15 @@ impl RetainedGl {
         Ok(reports)
     }
 
-    fn retire_front(&mut self) -> u64 {
+    fn retire_front(&mut self, reclaims: &FrameReclaims) -> u64 {
         let done = self.flight.pop().expect("checked front");
         let gl = &self.context.gl;
         // SAFETY: retire once, on the owning context after observing the signal.
         unsafe {
             gl.delete_sync(done.fence);
         }
-        self.arena.collect(Completed::new(done.serial));
+        self.arena
+            .collect_frame(Completed::new(done.serial), reclaims);
         if let Some(images) = &mut self.images {
             images.complete(done.serial);
         }
@@ -865,7 +867,7 @@ mod tests {
         let blocks = Arc::new(RetainedBlocks::default());
         let atlas = Atlas::default();
         let arena = Arena::new(blocks.clone(), 256);
-        let mut renderer = RetainedGl::new(blocks, arena, atlas, 16, 16).unwrap();
+        let mut renderer = RetainedGl::new(blocks, arena.clone(), atlas, 16, 16).unwrap();
         let domains = [
             Rgba::hex(0x1100_00ff),
             Rgba::hex(0x0022_00ff),
@@ -874,6 +876,11 @@ mod tests {
         let mut frame = Frame::new();
         let palette = Palette::default();
         for (i, color) in domains.into_iter().enumerate() {
+            if i < 2 {
+                for _ in 0..crate::arena::COLLECT_BATCH {
+                    drop(arena.upload(&[Instance::default()]));
+                }
+            }
             frame.begin(Size { w: 16.0, h: 16.0 }, Scale(1.0), color);
             let submitted = renderer.try_draw(&frame, &palette).unwrap();
             assert_eq!(submitted.is_some(), i < 2, "step {i}");
@@ -881,6 +888,10 @@ mod tests {
         assert_eq!(renderer.in_flight(), 2);
         let reports = renderer.finish_pending().unwrap();
         assert_eq!(reports, [Some(1), Some(2)]);
+        // both fences retired in one poll. the second batch belongs to the worker.
+        arena.wait_for_reclaims();
+        let counts = arena.reclaim_stats();
+        assert_eq!((counts.frame_reclaims, counts.worker_reclaims), (256, 256));
         assert_eq!(renderer.in_flight(), 0);
         assert!(renderer.try_draw(&frame, &palette).unwrap().is_some());
         let reports = renderer.finish_pending().unwrap();

@@ -327,7 +327,8 @@ impl Renderer for NullRenderer {
     fn render(&mut self, frame: &Frame, _palette: &Palette) -> RenderStats {
         let serial = self.arena.begin_frame();
         // a frame is complete once the next one begins: nothing is queued
-        self.arena.collect(Completed::new(serial - 1));
+        self.arena
+            .collect_frame(Completed::new(serial - 1), &frame.reclaims);
         self.images.collect(serial - 1);
         self.atlas.take_updates(&mut self.updates);
 

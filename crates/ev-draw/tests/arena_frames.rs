@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use ev_draw::arena::{Arena, HeapBlocks};
+use ev_draw::arena::{Arena, COLLECT_BATCH, HeapBlocks};
 use ev_draw::atlas::Atlas;
 use ev_draw::chunk::{Chunk, ChunkBuilder};
 use ev_draw::color::{Paint, Palette, Rgba};
@@ -23,6 +23,53 @@ fn chunk(arena: &Arena, instances: usize) -> Chunk {
         ));
     }
     b.finish(Size::new(1.0, 1.0), arena)
+}
+
+fn await_idle(arena: &Arena) {
+    use std::time::{Duration, Instant};
+
+    let start = Instant::now();
+    while arena.reclaim_stats().eligible > 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "idle drain stalled"
+        );
+        std::thread::sleep(Duration::from_micros(100));
+    }
+}
+
+#[test]
+fn a_frame_reclaims_at_most_one_batch_and_idle_finishes_without_another_frame() {
+    for count in [0, 255, 256, 257, 100_000] {
+        let heap = Arc::new(HeapBlocks::new());
+        let arena = Arena::new(heap.clone(), u32::try_from(count.max(1)).unwrap());
+        let mut renderer = NullRenderer::new(arena.clone(), heap, Atlas::default());
+        let mut frame = Frame::new();
+        let palette = Palette::default();
+        let leases: Vec<_> = (0..count)
+            .map(|_| arena.upload(&[Instance::default()]))
+            .collect();
+        drop(leases);
+        renderer.render(&frame, &palette);
+        assert_eq!(arena.stats().pending, count as u64);
+        assert_eq!(arena.reclaim_stats().eligible, 0);
+        let data = vec![Instance::default(); count];
+        let pressure = arena.upload(&data);
+        if count != 0 {
+            assert_eq!(pressure.range().block, 1, "reader still in flight");
+        }
+        frame.begin(Size::new(1.0, 1.0), Scale(1.0), Rgba::TRANSPARENT);
+        renderer.render(&frame, &palette);
+        let foreground = count.min(COLLECT_BATCH);
+        assert_eq!(arena.reclaim_stats().frame_reclaims, foreground);
+        await_idle(&arena);
+        let counts = arena.reclaim_stats();
+        assert_eq!(counts.worker_reclaims, (count - foreground) as u64);
+        assert_eq!(arena.stats().pending, 0);
+        let reused = arena.upload(&data);
+        assert_eq!(reused.range().block, 0);
+        assert_eq!(arena.stats().blocks, counts.blocks_opened);
+    }
 }
 
 #[test]
@@ -68,6 +115,67 @@ mod support;
 #[cfg(target_os = "macos")]
 mod metal {
     use super::*;
+
+    #[test]
+    fn a_scene_swap_capture_and_discard_share_one_batch() {
+        const COUNT: usize = 100_000;
+        let Some(mut env) = support::env(ev_draw::arena::DEFAULT_BLOCK_CAPACITY, 64) else {
+            return;
+        };
+        let mut target = env.target(64, 64);
+        let palette = Palette::default();
+        let (even, odd): (Vec<_>, Vec<_>) = (0..COUNT)
+            .map(|i| (i, chunk(&env.arena, 1)))
+            .partition(|(i, _)| i % 2 == 0);
+        let replacement = chunk(&env.arena, 1);
+        // move the visible part of a large retained scene, then replace it.
+        for x in 0..8u8 {
+            env.begin(64.0, 64.0, 1.0, Rgba::TRANSPARENT);
+            let slot = env.slot(f32::from(x), 0.0);
+            for (_, item) in even.iter().take(256) {
+                env.frame.draw(item, slot);
+            }
+            env.render_into(&mut target, &palette);
+        }
+        drop(even);
+        drop(odd);
+        env.begin(64.0, 64.0, 1.0, Rgba::TRANSPARENT);
+        let slot = env.slot(8.0, 0.0);
+        env.frame.draw(&replacement, slot);
+        env.render_into(&mut target, &palette);
+        env.wait();
+        assert_eq!(env.arena.stats().pending, COUNT as u64);
+        env.begin(64.0, 64.0, 1.0, Rgba::TRANSPARENT);
+        let slot = env.slot(9.0, 0.0);
+        env.frame.draw(&replacement, slot);
+        #[cfg(feature = "perf")]
+        let before = env.arena.reclaim_stats();
+        env.render_into(&mut target, &palette);
+        let after = env.arena.reclaim_stats();
+        assert_eq!(after.frame_reclaims, COLLECT_BATCH);
+        assert_eq!(after.peak_eligible, COUNT - COLLECT_BATCH);
+        #[cfg(feature = "perf")]
+        eprintln!(
+            "offscreen ranges={COUNT} collect={:?} wait={:?} peak_blocks={} foreground={} peak_eligible={}",
+            after.collect_time.checked_sub(before.collect_time).unwrap(),
+            after.lock_wait.checked_sub(before.lock_wait).unwrap(),
+            after.blocks_opened,
+            after.frame_reclaims,
+            after.peak_eligible
+        );
+        // a capture can encode again. discard may then prove a new CPU release.
+        env.render_into(&mut target, &palette);
+        env.wait();
+        drop(replacement);
+        env.renderer.discard_frame(&mut env.frame);
+        await_idle(&env.arena);
+        let counts = env.arena.reclaim_stats();
+        assert_eq!(counts.frame_reclaims, COLLECT_BATCH);
+        assert_eq!(counts.worker_reclaims, (COUNT + 1 - COLLECT_BATCH) as u64);
+        assert_eq!(counts.blocks_opened, 2);
+        assert_eq!(env.arena.stats().pending, 0);
+        assert_eq!(env.arena.stats().free_ranges, 2);
+    }
 
     #[test]
     fn metal_frees_a_range_only_after_its_command_buffer_completes() {

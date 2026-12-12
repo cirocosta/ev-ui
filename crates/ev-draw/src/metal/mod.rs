@@ -17,8 +17,8 @@
 //!   spans or the layer boundaries change (`Frame::spans_signature`, then
 //!   an exact comparison). A pure scroll writes the slot table.
 //! - `render_to` never waits for the GPU. A completion handler on each
-//!   command buffer records the finished serial; the next call hands it to
-//!   `Arena::collect`, and picks per-frame buffers whose last frame is done.
+//!   command buffer records the finished serial. the next call hands it to
+//!   `Arena::collect_frame` and picks buffers whose last frame is done.
 //! - `Target::Layer` asks for the drawable last, just before the render pass
 //!   begins; a layer with none skips the frame (`RenderStats::skipped`).
 //!   A skipped frame is not a frame: it takes no serial (`begin_frame`
@@ -530,9 +530,10 @@ impl MetalRenderer {
 
     /// Clears a frame after its last CPU reader, including offscreen capture.
     pub fn discard_frame(&mut self, frame: &mut Frame) {
-        frame.begin(frame.size(), frame.scale(), frame.clear());
+        frame.clear_draws();
         let completed = self.completion.serial.load(Ordering::Acquire);
-        self.arena.collect_after_discard(Completed::new(completed));
+        self.arena
+            .collect_after_discard(Completed::new(completed), &frame.reclaims);
     }
 
     /// Draws `frame` into `target`. Never waits for the GPU, except for
@@ -698,7 +699,8 @@ impl MetalRenderer {
         let completed = self.completion.serial.load(Ordering::Acquire);
         // the completion handlers recorded this serial after the GPU
         // finished the command buffer of that frame and every earlier one
-        self.arena.collect(Completed::new(completed));
+        self.arena
+            .collect_frame(Completed::new(completed), &frame.reclaims);
         self.sync_blocks();
 
         self.images.collect(completed);

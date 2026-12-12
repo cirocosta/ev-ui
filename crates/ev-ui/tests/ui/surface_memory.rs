@@ -225,6 +225,17 @@ fn the_retention_sweep_survives_insertions_and_deletions_before_its_cursor() {
 
 #[test]
 fn arena_ranges_are_released_with_the_chunks() {
+    let settled = |rig: &Rig| {
+        let start = std::time::Instant::now();
+        while rig.arena.reclaim_stats().eligible != 0 {
+            assert!(
+                start.elapsed() < BIG,
+                "eligible ranges stalled without another frame"
+            );
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        rig.arena.stats()
+    };
     let mut rig = Rig::new();
     let pool = rig.inline_pool();
     let mut surface = rig.surface(&pool);
@@ -245,7 +256,7 @@ fn arena_ranges_are_released_with_the_chunks() {
     for _ in 0..3 {
         rig.frame(&mut surface, VIEW, Duration::ZERO);
     }
-    let arena = rig.arena.stats();
+    let arena = settled(&rig);
     assert_eq!(arena.pending, 0);
     assert_eq!(arena.live * 32, surface.stats().bytes_retained);
     // dropping the surface releases everything
@@ -263,7 +274,7 @@ fn arena_ranges_are_released_with_the_chunks() {
             &ev_draw::color::Palette::default(),
         );
     }
-    let arena = rig.arena.stats();
+    let arena = settled(&rig);
     assert_eq!((arena.live, arena.pending), (0, 0));
 }
 
