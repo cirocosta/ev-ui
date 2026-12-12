@@ -133,10 +133,21 @@ SDL_VIDEODRIVER=x11 cargo run --release -p ev-ui --features linux-preview --exam
 ```
 
 The preview supports committed text, keyboard, pointer, wheel, resize,
-minimize/reveal events and close. It does not offer native IME preedit,
-system clipboard, accessibility, browser, menus or the multi-window
-`WindowConfig::open` API. Its redraw timer is paced independently of
-physical display feedback; do not use it to measure presentation latency.
+minimize/reveal events and close. SDL text commits carry no key ID. The
+launcher pairs a key press with a matching single character immediately
+after it in the queue. An independent commit of the same character in
+that position is indistinguishable from a shortcut echo. If the X11
+keymap is missing or ambiguous, shifted punctuation can arrive separately.
+
+Secret fields mask their contents by default. The preview does not enable
+OS-level secure keyboard input. It also lacks native IME preedit, system
+clipboard, accessibility, browser, menus and the multi-window
+`WindowConfig::open` API.
+
+The launcher ignores `transparent_titlebar`, `frame_lead`, `drawable_count`
+and requests to change display sync. Input timestamps use SDL queue time
+at millisecond resolution. A software timer paces redraws without physical
+display feedback, so do not use it to measure presentation latency.
 
 ## Develop and measure
 

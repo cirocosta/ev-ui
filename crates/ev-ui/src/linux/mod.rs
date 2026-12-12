@@ -94,9 +94,15 @@ impl WindowConfig {
     /// a thread-enabled libX11.
     ///
     /// Committed text, pointer, keyboard, scroll, resize and close are
-    /// supported. The preview does not implement native IME preedit,
-    /// system clipboard, accessibility, browser, menus or multi-window.
-    /// It uses a software redraw cadence, not a display presentation clock.
+    /// supported. Secret fields mask text by default, but the preview
+    /// does not enable OS-level secure keyboard input. It also lacks native
+    /// IME preedit, system clipboard, accessibility, browser, menus and
+    /// multi-window support.
+    ///
+    /// The launcher ignores `transparent_titlebar`, `frame_lead`,
+    /// `drawable_count` and requests to change display sync. Input events
+    /// carry SDL queue timestamps at millisecond resolution. A software
+    /// timer paces redraws without display presentation feedback.
     ///
     /// # Safety
     ///
