@@ -288,8 +288,12 @@ impl Builder {
             .max()
             .unwrap_or_default();
         profile.symbols.resize_with(symbols.len(), Symbol::default);
-        for (mut symbol, id) in symbols {
-            // Mangled Rust hashes remain part of identity. Hide them in labels.
+        for (symbol, id) in symbols {
+            profile.symbols[id.0 as usize] = symbol;
+        }
+        // hide Rust hashes only after interning. spend the remaining text
+        // budget in recording order, independent of the hash map seed.
+        for symbol in &mut profile.symbols {
             if let Ok(decoded) = rustc_demangle::try_demangle(&symbol.name) {
                 let label = format!("{decoded:#}");
                 let extra = label.len().saturating_sub(symbol.name.len());
@@ -298,7 +302,6 @@ impl Builder {
                     symbol.name = label;
                 }
             }
-            profile.symbols[id.0 as usize] = symbol;
         }
         Ok(profile)
     }
@@ -369,4 +372,24 @@ fn normalize(tracks: &mut [Track], mut earliest: Option<u64>) -> Result<u64, Str
         }
     }
     Ok(base)
+}
+
+#[test]
+fn demangling_spends_remaining_bytes_in_symbol_order() {
+    // each ten-component name grows by four bytes. vary the map seed
+    // while keeping the order in the recording fixed.
+    let first = "_ZN1a1b1c1d1e1f1g1h1i1jE";
+    let second = "_ZN1k1l1m1n1o1p1q1r1s1tE";
+    for _ in 0..16 {
+        let mut b = Builder::new("test");
+        let a = b.symbol(first, "").unwrap();
+        let z = b.symbol(second, "").unwrap();
+        let stack = b.stack(&[a, z]).unwrap();
+        let track = b.track("work", Kind::Aggregate, Unit::Count).unwrap();
+        b.add(track, 1, stack).unwrap();
+        b.text_left = 4;
+        let profile = b.finish().unwrap();
+        assert_eq!(profile.symbol(a).name, "a::b::c::d::e::f::g::h::i::j");
+        assert_eq!(profile.symbol(z).name, second);
+    }
 }
