@@ -270,11 +270,13 @@ mod logical_measurement {
 
     const FEED: Id = Id::new("feed");
     const PREFIX: Id = Id::new("prefix");
+    const FOOTER: Id = Id::new("footer");
 
     struct Page {
         flow: LogicalFlow,
         view: SurfaceView<TestList, Painter>,
         prefix: f64,
+        footer: f64,
         resolved_prefix: Option<f64>,
         mask: Option<Rect>,
     }
@@ -288,6 +290,7 @@ mod logical_measurement {
                 |ui| {
                     ui.virtual_span(PREFIX, self.prefix, Role::None);
                     self.view.declare_in_flow(ui);
+                    ui.virtual_span(FOOTER, self.footer, Role::None);
                 },
             );
         }
@@ -331,9 +334,10 @@ mod logical_measurement {
         let changes = crate::surface_support::everything(&rows);
         surface.set_rows(rows, &changes);
         let app = Page {
-            flow: LogicalFlow::new(&[PREFIX, FEED]),
+            flow: LogicalFlow::new(&[PREFIX, FEED, FOOTER]),
             view: SurfaceView::new(FEED, surface),
             prefix: f64::from(VIEW.h),
+            footer: 0.0,
             resolved_prefix: None,
             mask: None,
         };
@@ -350,6 +354,112 @@ mod logical_measurement {
             Theme::dark(&FixedShaper),
         ));
         (pool, script)
+    }
+
+    #[test]
+    fn a_clipped_subpixel_tail_only_measures_the_intersection() {
+        for zeros in [0, 1, 257] {
+            let mut rows: Vec<_> = (1..=50_000).map(|id| row(id, 0)).collect();
+            rows.extend((1..=zeros).map(|i| row(50_000 + i, 1)));
+            let mut rows = TestList(Arc::new(rows));
+            if zeros > 0 {
+                rows = grow(&rows, rows.len() - 1, 1).0;
+            }
+            let (pool, mut script) = page_with_rows(0.0, rows);
+            let id = script.windows()[0];
+            let sliver = 0.125 / f64::from(script.window(id).unwrap().scale());
+            // a start snapped onto the page's exclusive bottom stays parked.
+            script.handler_mut().app_mut().prefix = f64::from(VIEW.h) - sliver;
+            assert!(script.frame(id));
+            assert_eq!(pool.queued(), 0);
+            assert!(!script.frame(id));
+
+            let app = script.handler_mut().app_mut();
+            app.prefix = 0.0;
+            app.footer = f64::from(VIEW.h);
+            app.flow.set_offset(1_600_000.0 - sliver);
+            script.send(id, Event::Visibility(true));
+            assert!(script.frame(id));
+            let mut remaining = 1 + usize::try_from(zeros).unwrap();
+            while remaining > 0 {
+                let view = &script.handler().app().view;
+                let layout = view.layout().unwrap();
+                assert_eq!(layout.visible_rows, 0);
+                assert!(view.surface().hit(Point::new(4.0, 0.0)).is_none());
+                assert!(!script.frame(id));
+                let batch = remaining.min(128);
+                assert_eq!(pool.run_pending(usize::MAX), batch);
+                remaining -= batch;
+                assert!(script.wake_pending());
+                assert!(script.frame(id));
+            }
+            let view = &script.handler().app().view;
+            let surface = view.surface();
+            assert_eq!(surface.stats().prepares_pool, 1 + zeros);
+            assert_eq!(
+                surface.stats().chunks_retained,
+                if zeros == 0 { 1 } else { 2 }
+            );
+            assert_eq!(
+                surface.hit(Point::new(4.0, 4.0)).and_then(|hit| hit.hit),
+                (zeros > 0).then_some(50_000 + zeros)
+            );
+            assert!(!view.layout().unwrap().needs_frame);
+            assert_eq!(pool.queued(), 0);
+            assert!(!script.frame(id));
+        }
+    }
+
+    #[test]
+    fn a_clipped_subpixel_tail_releases_distant_chunks() {
+        let (pool, mut script) = page_with_rows(0.0, crate::surface_support::rows(50_000));
+        let id = script.windows()[0];
+        let scale = script.window(id).unwrap().scale();
+        let app = script.handler_mut().app_mut();
+        app.prefix = 0.0;
+        app.footer = f64::from(VIEW.h);
+        assert!(script.frame(id));
+        assert!(pool.run_pending(usize::MAX) > 1);
+        assert!(script.wake_pending());
+        assert!(script.frame(id));
+        let app = script.handler_mut().app_mut();
+        assert!(app.view.surface().stats().chunks_retained > 1);
+        app.flow.set_offset(1_600_000.0 - 0.125 / f64::from(scale));
+        script.send(id, Event::Visibility(true));
+        assert!(script.frame(id));
+        assert_eq!(pool.run_pending(usize::MAX), 1);
+        assert!(script.wake_pending());
+        assert!(script.frame(id));
+        // allow the bounded retention sweep to wrap back to the head.
+        for _ in 0..55 {
+            script.send(id, Event::Visibility(true));
+            assert!(script.frame(id));
+            assert_eq!(pool.queued(), 0);
+        }
+        let surface = script.handler().app().view.surface();
+        assert_eq!(surface.stats().chunks_retained, 1);
+        assert_eq!(surface.shown_rows().count(), 0);
+        assert!(!script.frame(id));
+    }
+
+    #[test]
+    fn a_clipped_subpixel_work_hint_stops_at_a_row_that_grew() {
+        let rows = TestList(Arc::new((1..=5000).map(|id| row(id, 1)).collect()));
+        let (pool, mut script) = page_with_rows(0.0, grow(&rows, 0, 1).0);
+        let id = script.windows()[0];
+        script.handler_mut().app_mut().prefix = 94.0;
+        assert!(script.frame(id));
+        assert_eq!(pool.run_pending(usize::MAX), 128);
+        assert!(script.wake_pending());
+        assert!(script.frame(id));
+        let view = &script.handler().app().view;
+        assert_eq!(
+            view.surface().hit(Point::new(4.0, 95.0)).unwrap().hit,
+            Some(1)
+        );
+        assert_eq!(pool.queued(), 0);
+        assert!(!view.layout().unwrap().needs_frame);
+        assert!(!script.frame(id));
     }
 
     #[test]

@@ -141,8 +141,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             self.view.clear();
             self.view.scroll = scroll;
             if area.visible {
-                // the span can grow before any row has a pixel to draw.
-                self.view.measure = 0..self.index.len();
+                self.measure_line(area.offset);
             }
             false
         };
@@ -185,7 +184,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         } else {
             self.pick_view(scroll);
             if span.clip.is_empty() {
-                self.view.measure = 0..self.index.len();
+                self.measure_line(span.content_offset);
             }
             let (_, _, immediate) = self.frame_demand(work.claimed);
             // placement can expose a skipped estimate beyond the work

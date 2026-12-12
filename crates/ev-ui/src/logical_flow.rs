@@ -109,8 +109,9 @@ pub struct SpanViewport {
     /// an on-page span shorter than a pixel can keep its horizontal
     /// intersection with zero height. it has no paint or hit area.
     pub clip: Rect,
-    /// Exact content position at the top of a nonempty `clip`.
-    /// An empty intersection has no meaningful content position.
+    /// Exact content position at the top of the clip. a span snapped
+    /// to a horizontal line keeps its offset before snapping. a fully
+    /// hidden span has no meaningful content position.
     pub content_offset: f64,
 }
 
@@ -389,46 +390,41 @@ impl LogicalLayoutCx<'_> {
         let top = f64::from(root_rect.y) + top - offset;
         let clip = self.table.clip[root].intersect(root_rect);
         let rect = crate::layout::flow_span_rect(root_rect, clip, top, extent);
-        let clip = self.span_clip(rect.intersect(clip), top);
+        let (clip, offset) = self.span_clip(rect.intersect(clip), top, extent);
         Some(crate::surface::SurfaceWorkArea {
             width: crate::layout::snap_rect(root_rect, self.env.scale).w,
             scale: ev_draw::geom::Scale(self.env.scale),
             y: clip.y,
             height: clip.h,
-            offset: if clip.is_empty() {
-                0.0
-            } else {
-                (f64::from(clip.y) - top).max(0.0)
-            },
+            offset,
             visible: clip.w > 0.0,
         })
     }
 
-    /// zero and subpixel estimates can still grow into the page. preserve
-    /// their on-screen origin through both work and final resolution.
-    fn span_clip(&self, rect: Rect, top: f64) -> Rect {
+    /// a subpixel intersection can be the tail of a long span. preserve
+    /// its document position through both work and final resolution.
+    fn span_clip(&self, rect: Rect, top: f64, extent: f64) -> (Rect, f64) {
         let clip = crate::layout::snap_rect(rect, self.env.scale);
         if !clip.is_empty() {
-            return clip;
+            return (clip, (f64::from(clip.y) - top).max(0.0));
         }
         let root = self.flow().root as usize;
         let page = self.table.clip[root].intersect(self.table.rect(root));
-        let start = if rect.is_empty() {
-            top
-        } else {
-            f64::from(rect.y)
-        };
-        if page.is_empty() || start < f64::from(page.y) || start >= f64::from(page.y + page.h) {
-            return Rect::default();
+        let start = top.max(f64::from(page.y));
+        if page.is_empty()
+            || start >= f64::from(page.y + page.h)
+            || (top < start && top + extent <= start)
+        {
+            return (Rect::default(), 0.0);
         }
         #[allow(clippy::cast_possible_truncation)] // the origin is within the page
         let line = Rect::new(page.x, start as f32, page.w, 0.0);
         let line = crate::layout::snap_rect(line, self.env.scale);
         let page = crate::layout::snap_rect(page, self.env.scale);
         if line.y < page.y + page.h {
-            line
+            (line, start - top)
         } else {
-            Rect::default()
+            (Rect::default(), 0.0)
         }
     }
 
@@ -528,16 +524,16 @@ impl LogicalLayoutCx<'_> {
         // Match the final scene's edge snapping without finishing sibling flows.
         let root =
             crate::layout::snap_rect(self.table.rect(self.flow().root as usize), self.env.scale);
-        let clip = self.span_clip(self.table.rect(at).intersect(self.table.clip[at]), b.top);
+        let (clip, content_offset) = self.span_clip(
+            self.table.rect(at).intersect(self.table.clip[at]),
+            b.top,
+            b.virtual_extent?,
+        );
         Some(SpanViewport {
             origin_x: root.x,
             full_width: root.w,
             clip,
-            content_offset: if clip.is_empty() {
-                0.0
-            } else {
-                (f64::from(clip.y) - b.top).max(0.0)
-            },
+            content_offset,
         })
     }
 }

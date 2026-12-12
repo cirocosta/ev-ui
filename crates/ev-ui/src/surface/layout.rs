@@ -37,6 +37,14 @@ fn window_y(origin: f32, top: f64, scroll: f64) -> f32 {
     origin + (top - scroll) as f32
 }
 
+fn sample_scale(scale: Scale) -> f64 {
+    if scale.0.is_finite() && scale.0 > 0.0 {
+        f64::from(scale.0)
+    } else {
+        1.0
+    }
+}
+
 /// The paint of a placeholder: a faint palette color, applied over the
 /// background.
 const PLACEHOLDER: Paint = Paint::Indexed {
@@ -371,6 +379,44 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         self.touch();
     }
 
+    /// at an exact boundary include the preceding zero estimates.
+    fn measurement_start(&self, mut first: Cursor, top: f64, scroll: f64) -> usize {
+        if top < scroll {
+            first.index()
+        } else if self.index.previous_positive(&mut first) {
+            first.index() + 1
+        } else {
+            0
+        }
+    }
+
+    /// a snapped line exposes less than a device pixel. seek directly
+    /// into the index, even when a stale hint used to cover the whole
+    /// span and a worker has since grown rows beyond the page.
+    pub(super) fn measure_line(&mut self, offset: f64) {
+        let total = self.index.total();
+        let scroll = offset.max(0.0);
+        self.view.scroll = scroll.min(total);
+        if scroll > total {
+            // adoption shrank a provisional tail out of the page.
+            return;
+        }
+        let start = if scroll > 0.0
+            && let Some(first) = self.index.cursor_at(scroll.min(total.next_down()))
+        {
+            self.measurement_start(first, self.index.top_of(&first), scroll)
+        } else {
+            0
+        };
+        let limit = scroll + 1.0 / sample_scale(self.scale);
+        let end = if limit >= total {
+            self.index.len()
+        } else {
+            self.index.row_at(limit.next_down()).map_or(0, |at| at + 1)
+        };
+        self.view.measure = start..end;
+    }
+
     /// pick positive spans once. a skipped interval can include estimates
     /// at either edge or even the whole list when its total is zero.
     pub(super) fn pick_view(&mut self, scroll: f64) {
@@ -382,7 +428,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         let total = self.index.total();
         let bottom = (scroll + f64::from(self.viewport.h)).min(total);
         if bottom <= scroll {
-            self.view.measure = 0..self.index.len();
+            self.measure_line(scroll);
             return;
         }
         let Some(first) = self.index.cursor_at(scroll) else {
@@ -414,13 +460,8 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         let mut span = self.view.range();
         if snapped && edge(0.0) >= edge(scroll) {
             span.start = 0;
-        } else if top >= scroll && span.start > 0 {
-            let mut before = first;
-            span.start = if self.index.previous_positive(&mut before) {
-                before.index() + 1
-            } else {
-                0
-            };
+        } else if span.start > 0 {
+            span.start = self.measurement_start(first, top, scroll);
         }
         if bottom >= total || (snapped && edge(total) <= edge(bottom)) {
             // row and chunk sums can round differently. at the content
@@ -448,14 +489,8 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     fn sample_view(&mut self, scroll: f64, bottom: f64) {
         self.view.sampled = true;
         self.view.rows.truncate(1);
-        let scale = f64::from(self.scale.0);
-        // invalid scales must still advance. cap the sampling grid at
-        // the renderer's longest texture side before converting centers.
-        let scale = if scale.is_finite() && scale > 0.0 {
-            scale
-        } else {
-            1.0
-        };
+        // cap the sampling grid at the renderer's longest texture side.
+        let scale = sample_scale(self.scale);
         let scale = scale.min(f64::from(ev_draw::image::MAX_SIDE) / f64::from(self.viewport.h));
         // a center just below an edge in f64 can round onto it in f32.
         let first_center = |y: f32| {
