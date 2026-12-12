@@ -87,23 +87,23 @@ impl Pool {
 #[derive(Default)]
 pub(super) struct Resize {
     pool: Cell<Pool>,
-    last_request: Cell<Option<Time>>,
+    last_resize: Cell<Option<Time>>,
     wait_for_pause: Cell<bool>,
     timer: OnceCell<Option<CFRetained<CFRunLoopTimer>>>,
 }
 
 impl Resize {
-    // Programmatic resizes have no equivalent of viewDidEndLiveResize.
+    // allow recent frames to reach the display before trimming the pool.
     const QUIET: Duration = Duration::from_millis(150);
     // a large shrink can leave more than the growth allowance.
     const MAX_OVER_BUDGET: Duration = Duration::from_secs(1);
 
     pub(super) fn set_size_returned(&self) {
-        self.last_request.set(Some(now()));
+        self.last_resize.set(Some(now()));
     }
 
     fn repeated(&self) -> bool {
-        self.last_request
+        self.last_resize
             .get()
             .is_some_and(|last| now().since(last) < Self::QUIET)
     }
@@ -165,8 +165,8 @@ impl WindowShared {
             && (self.live_resize() || (self.programmatic.get() && self.resize.repeated()))
         {
             let reserve = self.resize.pool.get().reserve(exact, pixels(screen, scale));
-            // Only a repeated programmatic resize needs a timer, and only
-            // if it left spare pixels. Fall back to exact if creation fails.
+            // during tracking, wait for mouse-up to decide whether the
+            // last drawable needs a grace period.
             if reserve.capacity != exact && (self.live_resize() || self.resize.arm(self)) {
                 pool = reserve;
             }
@@ -181,7 +181,7 @@ impl WindowShared {
     }
 
     fn settle_when_idle(&self) {
-        // a drag can begin before the last programmatic timer fires.
+        // another drag can begin before the timer fires.
         if self.live_resize() {
             return;
         }
@@ -191,7 +191,7 @@ impl WindowShared {
         }
         let now = now();
         if self.clock.drawing(now)
-            && let Some(last) = self.resize.last_request.get()
+            && let Some(last) = self.resize.last_resize.get()
             && self
                 .resize
                 .defer(exact, self.clock.running(), now.since(last))
@@ -201,8 +201,18 @@ impl WindowShared {
         self.set_drawable_size(Pool::exact(exact));
     }
 
-    pub(super) fn settle_resize(&self) {
+    pub(super) fn settle_resize(self: &Rc<Self>) {
         let exact = pixels(self.layer.bounds().size, self.layer.contentsScale());
+        // changing the pool on release can drop the last moving frames.
+        // after a quiet hold, a pending request alone needs no delay.
+        let now = now();
+        if self.resize.pool.get().capacity != exact
+            && self.clock.recent_target(now)
+            && self.resize.arm(self)
+        {
+            self.resize.last_resize.set(Some(now));
+            return;
+        }
         self.set_drawable_size(Pool::exact(exact));
     }
 

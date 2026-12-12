@@ -425,10 +425,10 @@ impl MacWindow {
     /// The window's Metal layer. The renderer sets its device before it
     /// asks the layer for a drawable. During a drag or a burst of
     /// [`Window::set_size`] calls the drawable can exceed the visible
-    /// area. A drag releases spare capacity on mouse-up. A programmatic
-    /// resize waits for a quiet period and can keep up to 8 MiB per
-    /// drawable until animation pauses. Use [`Window::size`] and
-    /// [`Window::scale`] for the viewport at its top left.
+    /// area. Spare capacity can outlast the resize while recent frames
+    /// reach the display. Animation can retain up to 8 MiB per drawable
+    /// until it pauses. Use [`Window::size`] and [`Window::scale`] for the
+    /// viewport at its top left.
     pub fn metal_layer(&self) -> Retained<CAMetalLayer> {
         self.shared.layer.clone()
     }

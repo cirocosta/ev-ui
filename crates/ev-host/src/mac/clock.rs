@@ -203,16 +203,17 @@ impl Clock {
 
     // a paused link can still have a drawable in flight. allow two
     // refreshes after the last target before retiring its pool.
-    pub(super) fn drawing(&self, now: Time) -> bool {
+    pub(super) fn recent_target(&self, now: Time) -> bool {
         let (tick, interval) = self.refresh.get();
         let target = self
             .last_immediate
             .get()
             .map_or(tick, |(_, at)| at.max(tick));
-        self.in_frame.get()
-            || self.requested.get()
-            || self.running()
-            || now.since(target) < Duration::from_nanos(interval) * 2
+        target != Time::default() && now.since(target) < Duration::from_nanos(interval) * 2
+    }
+
+    pub(super) fn drawing(&self, now: Time) -> bool {
+        self.in_frame.get() || self.requested.get() || self.running() || self.recent_target(now)
     }
 
     fn with_link(&self, f: impl FnOnce(&Link)) {
@@ -600,6 +601,7 @@ mod tests {
     fn pool_retirement_waits_for_demand_and_recent_targets() {
         let clock = Clock::new();
         let ms = |n| Time::from_nanos(n * 1_000_000u64);
+        assert!(!clock.recent_target(ms(0)));
         clock.refresh.set((ms(100), 16_000_000));
         assert!(clock.drawing(ms(131)));
         assert!(!clock.drawing(ms(132)));
@@ -610,6 +612,44 @@ mod tests {
             flag.set(true);
             assert!(clock.drawing(ms(200)));
             flag.set(false);
+        }
+    }
+
+    #[test]
+    fn releasing_a_drag_protects_the_last_draw_but_not_a_pending_request() {
+        use objc2_foundation::{NSPoint, NSRect, NSSize};
+        use objc2_quartz_core::CAMetalLayer;
+
+        let large = NSSize::new(760., 480.);
+        let small = NSSize::new(644., 416.);
+        for recent in [false, true] {
+            let shared = WindowShared::new(crate::WindowId(1), CAMetalLayer::new());
+            let sync =
+                |size| shared.sync_drawable(NSRect::new(NSPoint::ZERO, size), 1., Some(large));
+            sync(large);
+            shared.reported.set(((760., 480.), 1.));
+            shared.set_live_resize(true);
+            sync(small);
+            assert_eq!(shared.layer.drawableSize(), large);
+            if recent {
+                // keep the target ahead even on a slow test runner.
+                shared
+                    .clock
+                    .refresh
+                    .set((now() + Duration::from_secs(1), 16_000_000));
+            } else {
+                // the first movement after an idle hold is waiting for its tick.
+                shared.clock.requested.set(true);
+                shared.clock.running.set(true);
+            }
+            shared.set_live_resize(false);
+            shared.settle_resize();
+            shared.resize.invalidate();
+            assert_eq!(
+                shared.layer.drawableSize(),
+                if recent { large } else { small }
+            );
+            assert_eq!(shared.clock.requested.get(), !recent);
         }
     }
 
