@@ -24,6 +24,7 @@
 //! hundreds of jobs stale does not take it hundreds of times; absorbing
 //! takes the result lock once. Both are held for pushes and pops only.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -45,8 +46,8 @@ pub(super) const WARM_PRIO: u32 = 1 << 24;
 /// worker boxes the chunk, so installing it allocates nothing.
 pub(super) struct Done {
     pub key: JobKey,
-    pub height: f32,
-    pub held: HeldBox,
+    /// absent if the prepare unwound
+    pub prepared: Option<(f32, HeldBox)>,
 }
 
 /// The queue of finished prepares of one surface.
@@ -139,14 +140,19 @@ impl<R: Row, P: Prepare<Row = R>> Target for Exchange<R, P> {
             scale: Scale(f32::from_bits(key.scale)),
             width: f32::from_bits(key.width),
         };
-        let prepared = self.prepare.prepare(&row, &mut cx);
-        let held = Held::wrap(prepared.chunk, key.rev, key.width, key.scale);
-        let done = Done {
-            key,
-            height: prepared.height,
-            held,
+        // a failed job must release its token and wake the UI just like a
+        // success. never let a partial chunk escape into the next job.
+        let result = catch_unwind(AssertUnwindSafe(|| self.prepare.prepare(&row, &mut cx)));
+        let prepared = if let Ok(row) = result {
+            Some((
+                row.height,
+                Held::wrap(row.chunk, key.rev, key.width, key.scale),
+            ))
+        } else {
+            *w.builder = ev_draw::chunk::ChunkBuilder::new();
+            None
         };
-        self.results.push(done, w.wake);
+        self.results.push(Done { key, prepared }, w.wake);
     }
 }
 
@@ -187,6 +193,7 @@ struct Planner<'a, L: RowList, P: Prepare<Row = L::Row>> {
     index: &'a HeightIndex<Entry>,
     exchange: &'a Arc<Exchange<L::Row, P>>,
     outstanding: &'a mut rustc_hash::FxHashMap<JobKey, Out>,
+    failed: &'a mut rustc_hash::FxHashMap<JobKey, u32>,
     tokens: &'a mut Vec<u32>,
     batch: &'a mut Batch,
     planned: &'a mut Vec<Planned>,
@@ -209,6 +216,10 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
             width: self.width,
             scale: self.scale,
         };
+        if let Some(seen) = self.failed.get_mut(&key) {
+            *seen = self.pass;
+            return;
+        }
         let mut moving = None;
         if let Some(out) = self.outstanding.get_mut(&key) {
             out.seen = self.pass;
@@ -280,6 +291,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
                 index: &self.index,
                 exchange: &self.exchange,
                 outstanding: &mut self.outstanding,
+                failed: &mut self.failed,
                 tokens: &mut self.tokens,
                 batch: &mut self.batch,
                 planned: &mut self.planned,
@@ -331,6 +343,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             }
         }
         // jobs the walk did not meet are stale
+        self.failed.retain(|_, seen| *seen == self.pass);
         for (key, out) in &self.outstanding {
             if out.seen != self.pass {
                 self.batch.cancels.push(out.handle);
@@ -463,13 +476,15 @@ mod tests {
                 width: 0,
                 scale: 0,
             },
-            height: 1.0,
-            held: Held::wrap(
-                ChunkBuilder::new().finish(Size::new(1.0, 1.0), &arena),
-                0,
-                0,
-                0,
-            ),
+            prepared: Some((
+                1.0,
+                Held::wrap(
+                    ChunkBuilder::new().finish(Size::new(1.0, 1.0), &arena),
+                    0,
+                    0,
+                    0,
+                ),
+            )),
         };
         for id in 0..5 {
             results.push(done(id), &wake);

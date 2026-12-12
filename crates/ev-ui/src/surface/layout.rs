@@ -240,12 +240,21 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             let current = self.index.find_cursor(key.id).filter(|c| {
                 self.index.row(c).data.rev == key.rev && key.width == width && key.scale == scale
             });
-            if let Some(cursor) = current {
-                self.stats.prepares_pool += 1;
-                self.install(&cursor, result.height, result.held);
-            } else {
-                self.stats.stale_results += 1;
-                self.batch.spent.push(result.held);
+            match (current, result.prepared) {
+                (Some(cursor), Some((height, held))) => {
+                    self.stats.prepares_pool += 1;
+                    self.install(&cursor, height, held);
+                }
+                (Some(_), None) => {
+                    self.stats.failed_prepares += 1;
+                    self.failed.insert(key, self.pass);
+                }
+                (None, prepared) => {
+                    self.stats.stale_results += 1;
+                    if let Some((_, held)) = prepared {
+                        self.batch.spent.push(held);
+                    }
+                }
             }
         }
         self.done = done;
@@ -356,6 +365,9 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             width,
             scale,
         };
+        if self.failed.contains_key(&key) {
+            return false;
+        }
         if let Some(out) = self.outstanding.get(&key) {
             // a queued job gives way; a running one will deliver
             if !self.pool.cancel(out.handle) {
@@ -393,7 +405,16 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             let row = self.index.row(&cursor);
             visible += 1;
             placeholders += u32::from(row.data.held.is_none());
-            unready += u32::from(!row.data.ready(width, scale, epoch));
+            if !row.data.ready(width, scale, epoch)
+                && !self.failed.contains_key(&JobKey {
+                    id: row.id,
+                    rev: row.data.rev,
+                    width,
+                    scale,
+                })
+            {
+                unready += 1;
+            }
             if !self.index.skip(&mut cursor) {
                 break;
             }

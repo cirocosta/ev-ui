@@ -45,8 +45,12 @@
 //! Limits: row ids are unique within a list; a row's depth is a `u8`;
 //! over-scroll is not modeled; text selection and keyboard navigation
 //! belong to the layers above and use [`Surface::hit`] and
-//! [`Surface::reveal`]. A `prepare` that panics takes its worker thread
-//! down.
+//! [`Surface::reveal`].
+//!
+//! if a pool prepare unwinds, its previous chunk or placeholder stays
+//! visible. the failure counts in [`SurfaceStats`]. the pool skips this key
+//! until the revision, width or scale changes or the row leaves the
+//! scheduling window. inline panics propagate to the caller.
 
 mod adopt;
 mod anchor;
@@ -233,6 +237,8 @@ pub struct SurfaceStats {
     pub prepares_inline: u64,
     /// Results from the pool that were installed.
     pub prepares_pool: u64,
+    /// pool prepares that unwound while their key was still current.
+    pub failed_prepares: u64,
     /// Results discarded because the row's revision or the width changed.
     pub stale_results: u64,
     /// Queued jobs dropped before they ran.

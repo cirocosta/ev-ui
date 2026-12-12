@@ -198,6 +198,8 @@ pub struct Surface<L: RowList, P: Prepare<Row = L::Row>> {
     pub(super) builder: ChunkBuilder,
     pub(super) clock: Clock,
     pub(super) outstanding: FxHashMap<JobKey, Out>,
+    /// failed keys and the last scheduling pass that still wanted each one
+    pub(super) failed: FxHashMap<JobKey, u32>,
     pub(super) view: View,
     /// The rows the last layout presented, top to bottom, and the
     /// viewport they were laid out in.
@@ -263,6 +265,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             builder: ChunkBuilder::new(),
             clock: Arc::new(move || origin.elapsed()),
             outstanding: FxHashMap::default(),
+            failed: FxHashMap::default(),
             view: View::default(),
             shown: Vec::new(),
             shown_view: Rect::default(),

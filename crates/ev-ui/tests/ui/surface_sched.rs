@@ -26,6 +26,69 @@ fn at_middle(rig: &mut Rig, list: &TestList) -> (ev_ui::surface::Pool, TestSurfa
 }
 
 #[test]
+fn a_panicking_prepare_finishes_once_and_the_worker_can_run_the_next_revision() {
+    use std::sync::mpsc::{Sender, channel};
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    struct FailsOnce(Sender<Sender<()>>);
+    impl Prepare for FailsOnce {
+        type Row = R;
+
+        fn estimate(&self, _: &R, _: f32) -> f32 {
+            30.0
+        }
+
+        fn allow_inline(&self, _: &R) -> bool {
+            false
+        }
+
+        fn prepare(&self, row: &R, cx: &mut PrepareCx<'_>) -> Prepared {
+            if row.rev == 0 {
+                cx.builder.hit(VIEW, 42);
+                let (release, held) = channel();
+                self.0.send(release).unwrap();
+                held.recv_timeout(TIMEOUT).unwrap();
+                panic!("worker failed after writing part of a chunk");
+            }
+            Prepared {
+                height: 30.0,
+                chunk: cx
+                    .builder
+                    .finish(ev_draw::geom::Size::new(cx.width, 30.0), cx.arena),
+            }
+        }
+    }
+
+    let rig = Rig::new();
+    let (started, gate) = channel();
+    let (wake, wakes) = channel();
+    let pool = rig.thread_pool(1, Arc::new(move || wake.send(()).unwrap()));
+    let mut surface = Surface::new(Arc::new(FailsOnce(started)), &pool);
+    let list = rows(1);
+    surface.set_rows(list.clone(), &everything(&list));
+    assert_eq!(surface.layout(VIEW, Scale(1.0), BIG).placeholders, 1);
+    gate.recv_timeout(TIMEOUT).unwrap().send(()).unwrap();
+    wakes.recv_timeout(TIMEOUT).expect("terminal worker wake");
+    for _ in 0..12 {
+        let failed = surface.layout(VIEW, Scale(1.0), BIG);
+        assert_eq!(failed.placeholders, 1);
+        assert!(!failed.needs_frame);
+    }
+    assert!(wakes.try_recv().is_err());
+    assert_eq!(surface.stats().failed_prepares, 1);
+    assert_eq!(pool.queued(), 0);
+    let (next, changes) = grow(&list, 0, 1);
+    surface.set_rows(next, &changes);
+    surface.layout(VIEW, Scale(1.0), BIG);
+    wakes.recv_timeout(TIMEOUT).expect("new revision wake");
+    let ready = surface.layout(VIEW, Scale(1.0), BIG);
+    assert_eq!(ready.placeholders, 0);
+    assert_eq!(surface.stats().prepares_pool, 1);
+    let chunk = surface.shown_rows().next().unwrap().chunk.unwrap();
+    assert!(chunk.hit_rect(42).is_none(), "partial builder leaked");
+}
+
+#[test]
 fn rows_are_prepared_nearest_first_alternating_outward() {
     let mut rig = Rig::new();
     let list = rows(400);
