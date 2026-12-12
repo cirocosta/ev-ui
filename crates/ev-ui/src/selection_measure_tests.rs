@@ -202,6 +202,7 @@ fn a_draw_only_trace_joins_a_serial_without_selection_or_idle_work() {
     assert!(draw.highlight.is_none());
     assert!(!draw.skipped, "a visible repeated draw was skipped");
     assert_eq!(draw.serial, Some(previous + 1));
+    assert_eq!(draw.phases.render, script.handler().stats().phases.render);
     assert_eq!(draw.render_timing.unwrap().atlas_uploaded_bytes, 1);
     assert_eq!(draw.presented, Some(at));
 }

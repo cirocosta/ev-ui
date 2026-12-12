@@ -280,7 +280,13 @@ pub(crate) fn draw(window: WindowId, mut draw: Draw) {
     });
 }
 
-pub(crate) fn frame_finished(window: WindowId, time: Time, placement: u64, driver: u64) {
+pub(crate) fn frame_finished(
+    window: WindowId,
+    time: Time,
+    render: u64,
+    placement: u64,
+    driver: u64,
+) {
     with_probe(window, |probe| {
         if let Some(draw) = probe
             .report
@@ -288,6 +294,8 @@ pub(crate) fn frame_finished(window: WindowId, time: Time, placement: u64, drive
             .last_mut()
             .filter(|draw| draw.time.now == time)
         {
+            // the draw was recorded before the present call returned.
+            draw.phases.render = render;
             draw.browser_placement_ns = Some(placement);
             draw.driver_ns = Some(driver);
         }
