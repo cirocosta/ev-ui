@@ -166,7 +166,9 @@ impl MetalPresenter {
         } else if self.renderer.submitted_serial() != previous {
             self.disposition = Presentation::Submitted;
             if let (Some(mac), Some(wait)) = (mac, self.renderer.last_drawable_wait()) {
-                mac.frame_submitted(*time, wait);
+                mac.frame_submitted(*time, wait, self.serial(), |serial| {
+                    self.presented_at(serial)
+                });
             }
         }
         if let Some(error) = self.renderer.take_error() {

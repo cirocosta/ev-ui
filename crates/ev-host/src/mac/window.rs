@@ -422,10 +422,20 @@ impl MacWindow {
         self.shared.layer.clone()
     }
 
-    /// tell the clock about a frame committed to this window's layer.
-    /// pass the time spent acquiring its drawable, excluding CPU and GPU work.
-    pub fn frame_submitted(&self, frame: FrameTime, drawable_wait: Duration) {
-        self.shared.frame_submitted(frame, drawable_wait);
+    /// Report a frame committed to this window's layer during its callback.
+    /// `drawable_wait` measures acquisition alone. `serial` identifies the
+    /// submission. Return the display time of a previous serial on the
+    /// host clock, or `None` for a missing or dropped receipt. Never wait
+    /// for a timestamp. The clock can use it to drain a queued drawable.
+    pub fn frame_submitted(
+        &self,
+        frame: FrameTime,
+        drawable_wait: Duration,
+        serial: u64,
+        presented_at: impl FnOnce(u64) -> Option<Time>,
+    ) {
+        self.shared
+            .frame_submitted(frame, drawable_wait, serial, presented_at);
     }
 
     /// `AppKit` live-resize state and the layer's transaction flag.

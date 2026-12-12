@@ -39,6 +39,9 @@ use super::link::Link;
 use super::window::WindowShared;
 use crate::{Event, FrameKind, FrameTime, Scroll, ScrollPhase, Time};
 
+mod feedback;
+use feedback::Feedback;
+
 /// 120 Hz, until the screen or a tick says otherwise.
 const DEFAULT_INTERVAL: u64 = 8_333_333;
 /// A tick spacing outside this range is not a refresh interval.
@@ -117,6 +120,9 @@ pub(super) struct Clock {
     last_immediate: Cell<Option<(Time, Time)>>,
     /// a layer submission has already filled this refresh.
     claimed: Cell<Option<Time>>,
+    /// one optional recovery for a queue observed in presentation receipts.
+    drain: Cell<Option<Time>>,
+    feedback: Cell<Feedback>,
     /// The last tick's target and the refresh interval in nanoseconds.
     refresh: Cell<(Time, u64)>,
     lead: Cell<Option<Duration>>,
@@ -141,6 +147,8 @@ impl Clock {
             fallback_pending: Cell::new(false),
             last_immediate: Cell::new(None),
             claimed: Cell::new(None),
+            drain: Cell::new(None),
+            feedback: Cell::new(Feedback::default()),
             refresh: Cell::new((Time::default(), DEFAULT_INTERVAL)),
             lead: Cell::new(None),
             armed: Cell::new(None),
@@ -177,6 +185,12 @@ impl Clock {
     pub(super) fn reset_pacing(&self) {
         self.claimed.set(None);
         self.last_immediate.set(None);
+        self.reset_feedback();
+    }
+
+    fn reset_feedback(&self) {
+        self.drain.set(None);
+        self.feedback.set(Feedback::default());
     }
 
     fn suppress_tick(&self, now: Time, target: Time, interval: u64) -> bool {
@@ -184,10 +198,9 @@ impl Clock {
             .last_immediate
             .take()
             .is_some_and(|immediate| suppress_after_immediate(now, target, immediate, interval));
-        self.claimed
-            .take()
-            .is_some_and(|claimed| claimed.as_nanos().abs_diff(target.as_nanos()) < interval / 2)
-            || recent
+        let owns = |t: Time| t.as_nanos().abs_diff(target.as_nanos()) < interval / 2;
+        let drain = self.drain.take();
+        self.claimed.take().is_some_and(owns) || drain.is_some_and(owns) || recent
     }
 
     pub(super) fn defer_input(&self, wheel: bool, can_tick: impl FnOnce() -> bool) -> bool {
@@ -287,11 +300,32 @@ fn max_rate(mtm: MainThreadMarker, window: Option<&NSWindow>) -> f32 {
 }
 
 impl WindowShared {
-    pub(super) fn frame_submitted(&self, frame: FrameTime, wait: Duration) {
+    pub(super) fn frame_submitted(
+        &self,
+        frame: FrameTime,
+        wait: Duration,
+        serial: u64,
+        presented_at: impl FnOnce(u64) -> Option<Time>,
+    ) {
         let clock = &self.clock;
-        if clock.in_frame.get() && !clock.live_resize.get() {
-            clock.submitted(frame, wait, || self.layer.displaySyncEnabled().then(now));
+        if !clock.in_frame.get() || clock.live_resize.get() {
+            return;
         }
+        clock.submitted(frame, wait, || self.layer.displaySyncEnabled().then(now));
+        if frame.kind != FrameKind::Clock
+            || clock.claimed.get().is_some()
+            || !PLAUSIBLE.contains(&frame.interval)
+        {
+            clock.reset_feedback();
+            return;
+        }
+        let mut feedback = clock.feedback.get();
+        if feedback.observe(frame, serial, presented_at) && self.layer.displaySyncEnabled() {
+            clock
+                .drain
+                .set(Some(frame.target + Duration::from_nanos(frame.interval)));
+        }
+        clock.feedback.set(feedback);
     }
 
     /// Makes the display link and the timer, paused. Call once, after the
@@ -365,6 +399,7 @@ impl WindowShared {
 
     fn pause(&self) {
         let clock = &self.clock;
+        clock.reset_feedback();
         clock.running.set(false);
         clock.armed.set(None);
         clock.with_link(|link| {
@@ -764,6 +799,58 @@ mod tests {
             // if the tick itself was missed the queue has drained.
             clock.submitted(frame, slow, || Some(done));
             assert!(!clock.suppress_tick(next, Time::from_nanos(4 * interval), interval));
+        }
+    }
+
+    #[test]
+    fn an_extra_buffer_can_hide_a_full_queue_from_acquisition_timing() {
+        use objc2_quartz_core::CAMetalLayer;
+
+        for interval in [8_333_333, 16_666_667] {
+            let shared = WindowShared::new(crate::WindowId(1), CAMetalLayer::new());
+            shared.layer.setDisplaySyncEnabled(true);
+            let clock = &shared.clock;
+            clock.running.set(true);
+            let mut skipped = Vec::new();
+            for tick in 1..=64 {
+                let now = Time::from_nanos(tick * interval);
+                let frame = FrameTime::new(now, now + Duration::from_nanos(interval), interval);
+                shared.request_frame(|| false);
+                if clock.suppress_tick(now, frame.target, interval) {
+                    assert!(clock.requested.get());
+                    skipped.push(tick);
+                    continue;
+                }
+                assert!(shared.begin_frame(frame));
+                shared.frame_submitted(frame, Duration::from_micros(340), tick, |serial| {
+                    Some(Time::from_nanos((serial + 3) * interval))
+                });
+                shared.request_frame(|| false);
+                shared.end_frame();
+            }
+            // even a display that always takes an extra refresh gets one
+            // recovery attempt until there is evidence of healthy pacing.
+            assert_eq!(skipped, [7]);
+        }
+    }
+
+    #[test]
+    fn feedback_cannot_delay_idle_input_or_cross_a_resize() {
+        use objc2_quartz_core::CAMetalLayer;
+
+        let shared = WindowShared::new(crate::WindowId(1), CAMetalLayer::new());
+        let clock = &shared.clock;
+        for reset in [false, true] {
+            clock.running.set(true);
+            let target = now() + Duration::from_nanos(DEFAULT_INTERVAL);
+            clock.drain.set(Some(target));
+            assert!(!clock.defer_input(false, || panic!("no view lookup")));
+            if reset {
+                shared.set_live_resize(true);
+            } else {
+                shared.pause();
+            }
+            assert!(!clock.suppress_tick(now(), target, DEFAULT_INTERVAL));
         }
     }
 
