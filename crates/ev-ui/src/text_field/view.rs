@@ -536,16 +536,16 @@ impl Layout {
             return 0;
         }
         let anchor = self.anchor.unwrap_or_else(|| {
-            let caret = self.caret(buf.head, side);
-            let (at, side) = if reveal || (caret.y + caret.h > *scroll && caret.y < *scroll + page)
-            {
-                (buf.head, side)
+            let (y, height) = self.line_metrics(buf.head, side);
+            let (at, side, top) = if reveal || (y + height > *scroll && y < *scroll + page) {
+                (buf.head, side, y)
             } else {
-                self.index_at(Point::new(0.0, *scroll))
+                let (at, side) = self.index_at(Point::new(0.0, *scroll));
+                (at, side, self.line_metrics(at, side).0)
             };
-            let mut screen_y = self.caret(at, side).y - *scroll;
+            let mut screen_y = top - *scroll;
             if reveal {
-                screen_y = screen_y.clamp(0.0, (page - caret.h).max(0.0));
+                screen_y = screen_y.clamp(0.0, (page - height).max(0.0));
             }
             ResizeAnchor { at, side, screen_y }
         });
@@ -569,13 +569,17 @@ impl Layout {
     }
 
     fn cover(&mut self, anchor: ResizeAnchor, scroll: &mut f32, page: f32) -> u32 {
-        let mut first = self.para_of(anchor.at);
+        let (k, line) = self
+            .locate(anchor.at, anchor.side)
+            .expect("anchor in layout");
+        let mut first = k;
         let mut end = first + 1;
         let mut wrapped = 0;
         // a single hard line may already cover the whole viewport.
         // at either end, cover the rows exposed by clamping the scroll.
-        let p = self.para(first);
-        let mut top = anchor.screen_y - (self.caret(anchor.at, anchor.side).y - p.top);
+        let p = self.para(k);
+        let line_top = p.lines.lines[line].top;
+        let mut top = anchor.screen_y - line_top;
         let mut bottom = top + p.height;
         loop {
             let short = bottom - top < page;
@@ -591,7 +595,8 @@ impl Layout {
                 break;
             }
         }
-        *scroll = self.clamp_scroll(self.caret(anchor.at, anchor.side).y - anchor.screen_y, page);
+        // wrapping neighbors can move the paragraph but not the line in it.
+        *scroll = self.clamp_scroll(self.para(k).top + line_top - anchor.screen_y, page);
         wrapped
     }
 
@@ -625,8 +630,8 @@ impl Layout {
         if wrapped > 0
             && let Some(anchor) = self.anchor
         {
-            *scroll =
-                self.clamp_scroll(self.caret(anchor.at, anchor.side).y - anchor.screen_y, page);
+            let (top, _) = self.line_metrics(anchor.at, anchor.side);
+            *scroll = self.clamp_scroll(top - anchor.screen_y, page);
         }
         wrapped
     }
@@ -757,6 +762,15 @@ impl Layout {
             j -= 1;
         }
         Some((k, j))
+    }
+
+    /// top and height in text coordinates. vertical scrolling needs no
+    /// horizontal pen position, which may be far into a long line.
+    pub(super) fn line_metrics(&self, at: usize, affinity: Affinity) -> (f32, f32) {
+        let (k, j) = self.locate(at, affinity).expect("caret in layout");
+        let p = self.para(k);
+        let line = &p.lines.lines[j];
+        (p.top + line.top, line.height)
     }
 
     /// The start or the end of the visual line holding `at`, and the
@@ -1188,6 +1202,36 @@ mod tests {
         layout.ensure(text, rev, &style(), width, &FixedShaper, Mask::Plain)
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn anchoring_a_line_does_not_walk_its_hanging_spaces() {
+        let len = EAGER_GLYPHS + 1;
+        let mut text = buf(&" ".repeat(len));
+        let mut layout = Layout::default();
+        resize(&mut layout, &mut text, 1, Some(480.0));
+        resize(&mut layout, &mut text, 1, Some(560.0));
+        assert_eq!(layout.para(0).lines.lines.len(), 1);
+        assert!(layout.pending());
+
+        let mut instructions = |at| {
+            text.head = at;
+            text.anchor = at;
+            layout.forget_anchor();
+            let mut scroll = 0.0;
+            let (_, sample) = ev_gauge::measure(|| {
+                layout.prepare(&text, Affinity::Downstream, &mut scroll, 56.0, false)
+            });
+            sample.instructions
+        };
+        let start = instructions(0);
+        let end = instructions(len);
+        if start == 0 || end == 0 {
+            eprintln!("per-thread instruction counts unavailable");
+            return;
+        }
+        assert!(end < start * 4, "{start} vs {end} instructions");
+    }
+
     #[test]
     fn a_visible_long_wrap_precedes_an_offscreen_one_and_reverses_cleanly() {
         let line = "a".repeat(EAGER_GLYPHS + 1);
@@ -1404,6 +1448,11 @@ mod tests {
         let up = layout.caret(5, Affinity::Upstream);
         let down = layout.caret(5, Affinity::Downstream);
         assert!(down.y > up.y);
+        assert_eq!(layout.line_metrics(5, Affinity::Upstream), (up.y, up.h));
+        assert_eq!(
+            layout.line_metrics(5, Affinity::Downstream),
+            (down.y, down.h)
+        );
         let (at, _) = layout
             .vertical(2, Affinity::Downstream, true, 12.0)
             .expect("a line below");

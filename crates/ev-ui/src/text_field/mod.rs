@@ -1442,11 +1442,12 @@ impl TextFieldState {
     /// pixels.
     fn reveal(&mut self, room: f32, single: bool) {
         self.reveal = false;
-        let c = self.caret_rect();
         let (lo, hi) = if single {
-            (c.x, c.x + CARET_ROOM)
+            let x = self.caret_rect().x;
+            (x, x + CARET_ROOM)
         } else {
-            (c.y, c.y + c.h)
+            let (y, height) = self.layout.line_metrics(self.buf.head, self.affinity);
+            (y, y + height)
         };
         if lo < self.scroll {
             self.scroll = lo;
