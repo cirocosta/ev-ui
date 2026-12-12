@@ -1071,24 +1071,25 @@ fn fill_transients(buffer: &mut Mapped, layout: &Layout, frame: &Frame, lists: &
     if count == 0 {
         return;
     }
-    // in draw order: each layer's mid, then its over
-    let ordered = frame.layers().flat_map(|l| l.mid.iter().chain(l.over));
-    for (n, (instance, _)) in ordered.enumerate() {
-        buffer.write(layout.instances + n * size_of::<Instance>(), &[*instance]);
-    }
-    // the instance and pair already have the same index. Use the first
-    // word for depth instead, tagged above any arena index.
-    let mut pairs = buffer.pairs_mut(layout.index, count).iter_mut();
+    // write each layer's mid then over in draw order. each pair shares
+    // its instance's index, leaving its first word for the tagged depth.
+    let (pairs, instances) = buffer.transient_slices(layout.index, layout.instances, count);
+    let mut at = 0;
     for (layer, runs) in frame.layers().zip(&lists.layers) {
         for (entries, end) in [(layer.mid, runs.back.end), (layer.over, runs.fore.end)] {
             let order = TRANSIENT | lists.entries_before(end);
-            for ((_, slot), pair) in entries.iter().zip(pairs.by_ref()) {
+            let next = at + entries.len();
+            let outputs = instances[at..next].iter_mut().zip(&mut pairs[at..next]);
+            for ((instance, slot), (output, pair)) in entries.iter().zip(outputs) {
                 // a slot id the frame never made reads slot 0, in bounds
                 let slot = if (slot.0 as usize) < slots { slot.0 } else { 0 };
-                *pair = [order, slot];
+                output.write(*instance);
+                pair.write([order, slot]);
             }
+            at = next;
         }
     }
+    debug_assert_eq!(at, count);
 }
 
 /// A run of the frame buffer's transient entries.

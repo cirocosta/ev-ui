@@ -6,6 +6,7 @@
 //! price is that the code, not the driver, must never write a range that an
 //! unfinished frame reads. Each user below states why it holds.
 
+use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -107,6 +108,39 @@ impl Mapped {
         // caller picked the buffer because no frame in flight reads it.
         unsafe {
             std::slice::from_raw_parts_mut(self.ptr.as_ptr().add(offset).cast::<[u32; 2]>(), count)
+        }
+    }
+
+    /// the frame's two parallel arrays, with a possible alignment gap.
+    #[allow(clippy::cast_ptr_alignment)] // both addresses are checked before use
+    pub(super) fn transient_slices(
+        &mut self,
+        index: usize,
+        instances: usize,
+        count: usize,
+    ) -> (&mut [MaybeUninit<[u32; 2]>], &mut [MaybeUninit<Instance>]) {
+        let base = self.ptr.as_ptr();
+        let pairs = base.wrapping_add(index).cast::<MaybeUninit<[u32; 2]>>();
+        let data = base.wrapping_add(instances).cast::<MaybeUninit<Instance>>();
+        assert!(
+            isize::try_from(self.len).is_ok()
+                && index <= instances
+                && instances <= self.len
+                && count <= (instances - index) / size_of::<[u32; 2]>()
+                && count <= (self.len - instances) / size_of::<Instance>()
+                && pairs.addr().is_multiple_of(8) // Metal reads uint2
+                && data.is_aligned(),
+            "invalid transient buffer layout"
+        );
+        // SAFETY: both arrays are aligned, in bounds and disjoint. the
+        // counts above avoid overflow even for a malformed layout. the
+        // frame ring grants exclusive access until submission and &mut self
+        // excludes other Rust borrows. the storage may be uninitialized.
+        unsafe {
+            (
+                std::slice::from_raw_parts_mut(pairs, count),
+                std::slice::from_raw_parts_mut(data, count),
+            )
         }
     }
 }
@@ -234,6 +268,27 @@ mod tests {
             return None;
         };
         Some(Arc::new(MetalBlocks::new(device)))
+    }
+
+    #[test]
+    fn invalid_transient_ranges_never_yield_slices() {
+        let Some(blocks) = blocks() else { return };
+        let mut mapped = Mapped::new(&blocks.device.0, 128, "test").unwrap();
+        for (index, instances, count) in [
+            (8, 0, 1),
+            (0, 8, 2),
+            (1, 16, 1),
+            (4, 16, 1),
+            (0, 17, 1),
+            (0, 104, 1),
+            (0, usize::MAX, 1),
+            (0, 16, usize::MAX),
+        ] {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                mapped.transient_slices(index, instances, count);
+            }));
+            assert!(result.is_err(), "accepted {index}, {instances}, {count}");
+        }
     }
 
     #[test]

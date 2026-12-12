@@ -449,23 +449,59 @@ pub fn cards(run: &mut Run) {
         builder.back(Instance::quad(rect, Paint::indexed(2)).radius(6.0));
     }
     let chunk = builder.finish(size, &world.arena);
-    let palette = palette();
     let mut frame = Frame::new();
     frame.begin(size, scale, Rgba::TRANSPARENT);
     let slot = frame.slot(Slot::new(Point::default(), Rect::default(), 1.0));
     frame.draw(&chunk, slot);
+    render_static(run, &world, &frame, 9);
+}
+
+/// 60,000 retained instances with a chart's 20 mid and 706 over entries.
+pub fn transients(run: &mut Run) {
+    let Some(world) = WORLD.with(Clone::clone) else {
+        println!("draw.metal: skipped, no Metal device");
+        run.record(Sample::default());
+        return;
+    };
+    let mut frame = Frame::new();
+    frame.begin(Size::new(1512.0, 982.0), Scale(2.0), Rgba::TRANSPARENT);
+    let slots: [SlotId; 25] = std::array::from_fn(|row| {
+        let offset = Point::new(0.0, row as f32 * 38.0);
+        frame.slot(Slot::new(offset, Rect::default(), 1.0))
+    });
+    for (i, chunk) in world.chunks[..FULL_IN_VIEW].iter().enumerate() {
+        frame.draw(chunk, slots[i % slots.len()]);
+    }
+    for &slot in &slots[..20] {
+        let marker = Rect::new(400.0, 0.0, 1100.0, 18.0);
+        frame.mid(Instance::quad(marker, Paint::indexed(2)), slot);
+    }
+    for i in 0..706 {
+        let x = 410.0 + (i / slots.len()) as f32 * 38.0;
+        let label = Rect::new(x, 4.0, 6.0, 10.0);
+        let glyph = world.glyphs[i % world.glyphs.len()];
+        frame.over(
+            Instance::glyph(label, glyph, Paint::indexed(4)),
+            slots[i % slots.len()],
+        );
+    }
+    render_static(run, &world, &frame, FULL_IN_VIEW as u32 * 80 + 726);
+}
+
+fn render_static(run: &mut Run, world: &World, frame: &Frame, instances: u32) {
+    let palette = palette();
     for _ in 0..8 {
-        submit(&world, None, |renderer, target| {
-            renderer.render_to(&frame, &palette, target, Present::Now)
+        submit(world, None, |renderer, target| {
+            renderer.render_to(frame, &palette, target, Present::Now)
         });
     }
     let mut gpu = [0.0; SAMPLES];
     let mut stats = RenderStats::default();
     for time in &mut gpu {
-        stats = submit(&world, Some(run), |renderer, target| {
-            renderer.render_to(&frame, &palette, target, Present::Now)
+        stats = submit(world, Some(run), |renderer, target| {
+            renderer.render_to(frame, &palette, target, Present::Now)
         });
-        assert_eq!(stats.instances, 9);
+        assert_eq!(stats.instances, instances);
         *time = world
             .renderer
             .borrow()

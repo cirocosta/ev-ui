@@ -169,6 +169,48 @@ fn the_index_list_is_reused_for_slot_changes_only() {
 }
 
 #[test]
+fn transient_slots_follow_their_instances_across_layers_and_buffer_growth() {
+    let Some(mut env) = env(64, 64) else {
+        return;
+    };
+    let panel = env.quads(&[(Rect::new(10.0, 0.0, 12.0, 2.0), YELLOW)]);
+    // 32 pairs fill one aligned region. 1601 instances grow the frame buffer.
+    for (tick, count) in [31, 32, 33, 1601, 31].into_iter().enumerate() {
+        env.begin(count as f32, 2.0, 1.0, WHITE);
+        let top = env.slot(0.0, 0.0);
+        let bottom = env.slot(0.0, 1.0);
+        let mut expected = vec![[WHITE; 2]; count];
+        for x in 0..count {
+            if x == count / 2 {
+                env.frame.layer();
+                env.frame.layer();
+                env.frame.draw(&panel, top);
+                expected[10..22].fill([YELLOW; 2]);
+            }
+            let slot = [top, bottom, SlotId(u32::MAX)][x % 3];
+            let color = [RED, GREEN, BLUE, BLACK][x % 4];
+            let marker = quad(x as f32, 0.0, 1.0, 1.0, color);
+            if x % 2 == 0 {
+                env.frame.mid(marker, slot);
+            } else {
+                env.frame.over(marker, slot);
+            }
+            expected[x][usize::from(slot == bottom)] = color;
+        }
+        let (pixels, stats) = env.render(&Palette::default());
+        assert_eq!(stats.index_list_reused, tick != 0);
+        assert_eq!(stats.index_bytes, 8 * (count as u32 + u32::from(tick == 0)));
+        for (x, column) in expected.into_iter().enumerate() {
+            assert_eq!(
+                [pixels.at(x, 0), pixels.at(x, 1)],
+                column,
+                "n={count} x={x}"
+            );
+        }
+    }
+}
+
+#[test]
 fn contiguous_back_entries_share_one_opaque_draw_across_layers() {
     let Some(mut env) = env(64, 64) else {
         return;
