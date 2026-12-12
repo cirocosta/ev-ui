@@ -60,6 +60,7 @@ pub struct Shaped {
     pub(super) source: Option<Box<str>>,
     pub(super) positions: OnceLock<Positions>,
     width: f32,
+    left_overhang: f32,
     y_offsets: (f32, f32),
     len: u32,
 }
@@ -74,6 +75,13 @@ impl Shaped {
     /// including zero. positive offsets shift ink down from its line.
     pub fn y_offsets(&self) -> (f32, f32) {
         self.y_offsets
+    }
+
+    /// an upper bound on how far any remaining glyph's pen can reach
+    /// left of the current pen, including x offsets but excluding bitmap
+    /// bearings. a negative advance gives an unbounded result.
+    pub fn left_overhang(&self) -> f32 {
+        self.left_overhang
     }
 
     /// The style of run `run` (a glyph's `run` field).
@@ -149,6 +157,7 @@ pub fn shape(shaper: &dyn Shaper, text: &str, runs: &[StyleRun]) -> Shaped {
     let mut paragraphs = Vec::new();
     let mut scratch = (Vec::new(), Vec::new());
     let mut offset = 0;
+    let mut left_overhang = 0.0_f32;
     let mut y_offsets = (0.0_f32, 0.0_f32);
     for paragraph in text.split('\n') {
         let end = offset + paragraph.len();
@@ -173,6 +182,11 @@ pub fn shape(shaper: &dyn Shaper, text: &str, runs: &[StyleRun]) -> Shaped {
         let last_run = u16::try_from(infos.len().saturating_sub(1)).unwrap_or(u16::MAX);
         for glyph in &mut glyphs[first..] {
             glyph.run = glyph.run.min(last_run);
+            left_overhang = if glyph.advance >= 0.0 {
+                left_overhang.max(-glyph.x_offset)
+            } else {
+                f32::INFINITY
+            };
             y_offsets.0 = y_offsets.0.min(glyph.y_offset);
             y_offsets.1 = y_offsets.1.max(glyph.y_offset);
         }
@@ -203,6 +217,7 @@ pub fn shape(shaper: &dyn Shaper, text: &str, runs: &[StyleRun]) -> Shaped {
         source: None,
         positions: OnceLock::new(),
         width,
+        left_overhang,
         y_offsets,
         len: text.len() as u32,
     }

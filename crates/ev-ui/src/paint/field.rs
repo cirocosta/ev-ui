@@ -12,7 +12,8 @@ use ev_draw::text::{Line, Lines, Shaped};
 
 use super::{PaintEnv, Painter};
 use crate::node::{NONE, Table, Unit};
-use crate::text_field::{BLOCK_LINES, nearby_lines};
+use crate::style::Direction;
+use crate::text_field::{BLOCK_GLYPHS, BLOCK_LINES, nearby_lines};
 
 /// the viewport contains only paragraph labels and empty spacers.
 fn labels<'a>(table: &'a Table, unit: &Unit) -> impl Iterator<Item = usize> + 'a {
@@ -63,6 +64,7 @@ impl Painter {
         let t = env.table;
         let [width, height] = t.size[unit.root as usize];
         let size = Size::new(width, height);
+        let horizontal = t.style(unit.root as usize).direction == Direction::Row;
         for i in labels(t, unit) {
             let label = &t.labels[t.decl[i].label as usize];
             let (shaped, lines) = env.texts.parts(label.slot);
@@ -89,13 +91,18 @@ impl Painter {
             retained.seen = self.epoch;
             retained.fit(range.clone());
             let left = unit.clip.x - unit.origin.x;
+            let right = left + unit.clip.w - ink.x;
+            // only a horizontally scrolling field needs random access to
+            // distant glyphs. wrapped lines always paint from the start.
+            let fragment = if horizontal {
+                retained.fragment(shaped, lines, origin.x, left - ink.max().x..right)
+            } else {
+                retained.pens = Vec::new();
+                None
+            };
             let layout = Layout {
-                fragment: retained.fragment(
-                    shaped,
-                    lines,
-                    origin.x,
-                    left - ink.max().x..left + unit.clip.w - ink.x,
-                ),
+                fragment,
+                right,
                 origin,
                 scale: env.scale,
                 shaped: Arc::clone(shaped),
@@ -183,7 +190,7 @@ impl Paragraph {
         x: f32,
         clip: Range<f32>,
     ) -> Option<Line> {
-        const STEP: usize = 128;
+        const STEP: usize = BLOCK_GLYPHS;
         let [line] = lines.lines.as_slice() else {
             self.pens = Vec::new();
             return None;
@@ -192,11 +199,13 @@ impl Paragraph {
             return None;
         }
         let start = x + line.left;
-        if !self.layout.as_ref().is_some_and(|old| {
-            Arc::ptr_eq(shaped, &old.shaped)
-                && Arc::ptr_eq(lines, &old.lines)
-                && old.origin.x.to_bits() == x.to_bits()
-        }) {
+        if self.pens.is_empty()
+            || !self.layout.as_ref().is_some_and(|old| {
+                Arc::ptr_eq(shaped, &old.shaped)
+                    && Arc::ptr_eq(lines, &old.lines)
+                    && old.origin.x.to_bits() == x.to_bits()
+            })
+        {
             self.pens.clear();
             self.pens.reserve(shaped.glyphs().len().div_ceil(STEP));
             let mut pen = start;
@@ -255,6 +264,7 @@ impl Paragraph {
 
 struct Layout {
     fragment: Option<Line>,
+    right: f32,
     origin: Point,
     scale: f32,
     shaped: Arc<Shaped>,
@@ -262,6 +272,26 @@ struct Layout {
 }
 
 impl Layout {
+    /// stop at a group boundary beyond the last possible visible pen.
+    /// adding the advances in order preserves the builder's rounding.
+    fn paint_end(&self, line: &Line) -> u32 {
+        if self.fragment.is_some() || line.glyphs.len() <= BLOCK_GLYPHS {
+            return line.glyphs.end;
+        }
+        let mut pen = self.origin.x + line.left;
+        let start = line.glyphs.start as usize;
+        let glyphs = &self.shaped.glyphs()[start..line.glyphs.end as usize];
+        for (i, group) in glyphs.chunks(BLOCK_GLYPHS).enumerate() {
+            if pen - self.shaped.left_overhang() > self.right {
+                return u32::try_from(start + i * BLOCK_GLYPHS).unwrap();
+            }
+            for g in group {
+                pen += g.advance;
+            }
+        }
+        line.glyphs.end
+    }
+
     fn block(&self, number: usize) -> &[Line] {
         if let Some(fragment) = &self.fragment {
             return std::slice::from_ref(fragment);
@@ -292,7 +322,10 @@ impl Layout {
                 return false;
             }
         }
-        if Arc::ptr_eq(&self.lines, &old.lines) && Arc::ptr_eq(&self.shaped, &old.shaped) {
+        if (self.fragment.is_some() || self.right == old.right)
+            && Arc::ptr_eq(&self.lines, &old.lines)
+            && Arc::ptr_eq(&self.shaped, &old.shaped)
+        {
             return true;
         }
         // after a rewrap or edit compare just the inputs to text_lines.
@@ -302,7 +335,11 @@ impl Layout {
         }
         let mut run = None;
         for line in block {
-            let range = line.glyphs.start as usize..line.glyphs.end as usize;
+            let end = self.paint_end(line);
+            if end != old.paint_end(line) {
+                return false;
+            }
+            let range = line.glyphs.start as usize..end as usize;
             let glyphs = &self.shaped.glyphs()[range.clone()];
             if glyphs != &old.shaped.glyphs()[range] {
                 return false;
@@ -331,14 +368,26 @@ impl Layout {
         if self.fragment.is_some() {
             origin.x = 0.0;
         }
-        builder.text_lines(
-            origin,
-            &self.shaped,
-            self.block(number),
-            env.shaper,
-            env.atlas,
-            Scale(self.scale),
-        );
+        let mut paint = |lines: &[Line]| {
+            builder.text_lines(
+                origin,
+                &self.shaped,
+                lines,
+                env.shaper,
+                env.atlas,
+                Scale(self.scale),
+            );
+        };
+        let block = self.block(number);
+        if self.fragment.is_none() && block.iter().any(|line| line.glyphs.len() > BLOCK_GLYPHS) {
+            for line in block {
+                let mut prefix = line.clone();
+                prefix.glyphs.end = self.paint_end(line);
+                paint(std::slice::from_ref(&prefix));
+            }
+        } else {
+            paint(block);
+        }
         builder.finish(size, env.arena)
     }
 }

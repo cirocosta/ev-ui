@@ -173,6 +173,8 @@ enum Shifted {
     Vertical,
     Tall,
     ExtraTall,
+    PaintedSpaces,
+    OffsetSpace,
 }
 
 impl Shaper for Shifted {
@@ -188,6 +190,14 @@ impl Shaper for Shifted {
         FixedShaper.shape(text, runs, out);
         for glyph in out {
             match (self, glyph.cluster) {
+                // spaces still hang in layout. rasterize them to make
+                // both clipping mistakes and excess work visible.
+                (Self::PaintedSpaces | Self::OffsetSpace, _) if glyph.glyph == u32::from(' ') => {
+                    glyph.glyph = u32::from('s');
+                    if matches!(self, Self::OffsetSpace) && glyph.cluster == 900 {
+                        glyph.x_offset = -5340.0;
+                    }
+                }
                 // lines 7 and 16 paint into lines 9 and 12.
                 (Self::Vertical, 70) => glyph.y_offset = 20.0,
                 (Self::Vertical, 161) => glyph.y_offset = -40.0,
@@ -391,6 +401,68 @@ fn horizontal_clips_with_zero_width_glyphs_match_full_paint() {
         let expected = clipped(true);
         assert!(expected.len() >= 10);
         assert_eq!(clipped(false), expected, "scroll delta {delta}");
+    }
+}
+
+#[test]
+fn hanging_spaces_in_wrapped_lines_paint_only_near_the_viewport() {
+    for (prefix, shaper, count) in [
+        (12, Shifted::PaintedSpaces, 20),
+        (82, Shifted::PaintedSpaces, 40),
+        (12, Shifted::OffsetSpace, 21),
+    ] {
+        let text = "a".repeat(prefix) + &" ".repeat(4096);
+        let paint = |full| {
+            let (script, _) = painted_field(
+                full,
+                Arc::new(shaper),
+                &text,
+                |style| {
+                    style.text.size = 10.0;
+                    style.text.line_height = 10.0;
+                    style.padding = Edges::default();
+                    style.max_lines = 4;
+                },
+                60.0,
+                1.0,
+                -1e6,
+            );
+            if !full {
+                let instances = script.handler().stats().render.instances;
+                assert!(
+                    instances < 2048,
+                    "{prefix} leading letters, {instances} instances"
+                );
+            }
+            visible_glyphs(&script)
+        };
+        let expected = paint(true);
+        assert_eq!(expected.len(), count);
+        assert_eq!(paint(false), expected);
+    }
+}
+
+#[test]
+fn a_wider_viewport_exposes_more_of_the_same_hanging_line() {
+    let (mut script, _) = painted_field(
+        false,
+        Arc::new(Shifted::PaintedSpaces),
+        &" ".repeat(4096),
+        |style| {
+            style.text.size = 10.0;
+            style.text.line_height = 10.0;
+            style.padding = Edges::default();
+        },
+        60.0,
+        1.0,
+        0.0,
+    );
+    let window = script.windows()[0];
+    for (width, count) in [(60.0, 10), (1800.0, 300), (60.0, 10)] {
+        script.send(window, events::resized(width, 100.0, 1.0));
+        while script.frame(window) {}
+        assert_eq!(visible_glyphs(&script).len(), count);
+        assert!(script.handler().stats().render.instances < 512);
     }
 }
 
