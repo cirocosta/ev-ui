@@ -1,5 +1,5 @@
 //! SDL owns the X11 window and lends its GL context to the graphics worker.
-//! ABI definitions follow SDL2's video, mouse, event and error headers
+//! ABI definitions follow SDL2's video, mouse, event, timer and error headers
 //! and X11's `XKBlib.h`.
 
 use core::ffi::{c_char, c_ulong, c_void};
@@ -7,6 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, CString};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 type Handle = *mut c_void;
 
@@ -30,6 +31,7 @@ unsafe extern "C" {
     fn SDL_InitSubSystem(flags: u32) -> i32;
     fn SDL_QuitSubSystem(flags: u32);
     fn SDL_GetVersion(v: *mut u8);
+    fn SDL_GetTicks() -> u32;
     fn SDL_WasInit(flags: u32) -> u32;
     fn SDL_GetError() -> *const c_char;
     fn SDL_ClearError();
@@ -333,6 +335,7 @@ impl Sdl {
         self.events = Some(Events {
             id,
             display,
+            clock: EventClock::default(),
             shifted: RefCell::new(unsafe { shift_pairs(display) }),
             wait,
             wake: wake.clone(),
@@ -409,6 +412,17 @@ impl Sdl {
                 return Ok(None);
             }
             let kind = raw.u32(0);
+            // SDL_CommonEvent.timestamp is in wrapping SDL_GetTicks milliseconds.
+            let time = events
+                .clock
+                .stamp(raw.u32(4), Instant::now(), || SDL_GetTicks());
+            let plain = |event| {
+                Ok(Some(SdlStamped {
+                    event,
+                    modifiers: 0,
+                    time,
+                }))
+            };
             if matches!(kind, 0x305 | 0x1000 | 0x1001) {
                 // Extended text preedit and file drops transfer a heap
                 // string to the event consumer, even if we ignore it.
@@ -423,18 +437,18 @@ impl Sdl {
                 if address != 0 {
                     SDL_free(address as Handle);
                 }
-                return Ok(Some(SdlStamped::plain(SdlEvent::Other)));
+                return plain(SdlEvent::Other);
             }
             if kind == 0x100 {
-                return Ok(Some(SdlStamped::plain(SdlEvent::Close)));
+                return plain(SdlEvent::Close);
             }
             if kind == 0x304 {
                 // SDL_KEYMAPCHANGED is global and carries no window id.
                 events.shifted.replace(shift_pairs(events.display));
-                return Ok(Some(SdlStamped::plain(SdlEvent::Other)));
+                return plain(SdlEvent::Other);
             }
             if raw.u32(8) != events.id {
-                return Ok(Some(SdlStamped::plain(SdlEvent::Other)));
+                return plain(SdlEvent::Other);
             }
             let mut input = self.input.get();
             if input.observe(&raw) {
@@ -476,6 +490,7 @@ impl Sdl {
             Ok(Some(SdlStamped {
                 event: on,
                 modifiers: input.modifiers,
+                time,
             }))
         }
     }
@@ -686,14 +701,38 @@ fn parse_text(input: &[u8], modifiers: u16, pairs: &[(char, char)]) -> Option<Sd
 pub struct SdlStamped {
     pub event: SdlEvent,
     pub modifiers: u16,
+    /// SDL's enqueue time on the monotonic clock, at millisecond resolution.
+    pub time: Instant,
 }
 
-impl SdlStamped {
-    fn plain(event: SdlEvent) -> Self {
-        Self {
-            event,
-            modifiers: 0,
+#[derive(Default)]
+struct EventClock {
+    last: Cell<Option<(u32, Instant)>>,
+}
+
+impl EventClock {
+    fn stamp(&self, tick: u32, now: Instant, ticks: impl FnOnce() -> u32) -> Instant {
+        // a burst of motion can share a tick. preserve its time even
+        // when processing spans frames, and sample SDL just once.
+        const MAX_AGE: u32 = u32::MAX / 2;
+        if let Some((previous, time)) = self.last.get()
+            && tick == previous
+            && time <= now
+            && now.duration_since(time) <= Duration::from_millis(u64::from(MAX_AGE))
+        {
+            return time;
         }
+        // like SDL_TICKS_PASSED, comparisons are valid within half the
+        // counter range. clamp a future or ambiguous stamp to the sample.
+        let age = ticks().wrapping_sub(tick);
+        let time = if age <= MAX_AGE {
+            now.checked_sub(Duration::from_millis(u64::from(age)))
+                .unwrap_or(now)
+        } else {
+            now
+        };
+        self.last.set(Some((tick, time)));
+        time
     }
 }
 
@@ -782,9 +821,27 @@ fn decode_wheel(
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::{
-        QueuedInput, RawEvent, SdlEvent, WheelFields, decode_wheel, keysym_char, parse_text,
+        EventClock, QueuedInput, RawEvent, SdlEvent, WheelFields, decode_wheel, keysym_char,
+        parse_text,
     };
+
+    #[test]
+    fn queued_input_keeps_its_age_across_tick_wrap_and_dispatch_delays() {
+        let clock = EventClock::default();
+        let event = Instant::now();
+        let now = event + Duration::from_millis(55);
+        let tick = u32::MAX - 49;
+        assert_eq!(clock.stamp(tick, now, || 5), event);
+        let later = now + Duration::from_millis(20);
+        assert_eq!(clock.stamp(tick, later, || panic!("same tick")), event);
+        assert_eq!(clock.stamp(5, later, || 25), now);
+        assert_eq!(clock.stamp(26, later, || 25), later);
+        let wrapped = later + Duration::from_millis(1 << 32);
+        assert_eq!(clock.stamp(26, wrapped, || 26), wrapped);
+    }
 
     #[test]
     fn shift_pairs_use_printable_keysyms_only() {
@@ -925,6 +982,7 @@ pub struct SdlSize {
 struct Events {
     id: u32,
     display: Handle,
+    clock: EventClock,
     shifted: RefCell<Vec<(char, char)>>,
     wait: super::x11_wait::Wait,
     wake: SdlWake,

@@ -133,6 +133,8 @@ impl WindowConfig {
         let images = ImageStore::process();
         let signal = Arc::new(std::sync::OnceLock::<ev_draw::linux_egl::SdlWake>::new());
         let notify = signal.clone();
+        // establish the host epoch before SDL can enqueue window input.
+        let started = Instant::now();
         // SAFETY: the caller guarantees initial-thread startup before Xlib
         // or SDL video use and exclusive ownership until the worker drops.
         let mut graphics = unsafe {
@@ -183,7 +185,7 @@ impl WindowConfig {
             },
             quit: false,
             timers: Vec::new(),
-            started: Instant::now(),
+            started,
             waker,
         };
         let actual = graphics.borrow().native_dimensions();
@@ -467,7 +469,8 @@ fn dispatch<A: App>(
     }
     let text_focus =
         matches!(sdl.event, SdlEvent::Key { down: true, .. }) && input::text_focus(driver);
-    if let Some(mut event) = input.event(sdl, host.now(), text_focus) {
+    let time = Time::default() + sdl.time.saturating_duration_since(host.started);
+    if let Some(mut event) = input.event(sdl, time, text_focus) {
         if let Event::Key(key) = &mut event
             && let Some(next) = next
             && let SdlEvent::Text(text) = next.event

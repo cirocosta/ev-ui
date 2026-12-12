@@ -51,13 +51,14 @@ impl Input {
         SdlStamped {
             event,
             modifiers: raw,
+            ..
         }: SdlStamped,
-        now: Time,
+        time: Time,
         text_focus: bool,
     ) -> Option<Event> {
         let modifiers = mods(raw);
         Some(match event {
-            SdlEvent::Text(text) => Event::Text(TextEvent::Commit(text.as_str().into()), now),
+            SdlEvent::Text(text) => Event::Text(TextEvent::Commit(text.as_str().into()), time),
             SdlEvent::Key {
                 down,
                 symbol,
@@ -65,7 +66,7 @@ impl Input {
                 repeat,
                 ..
             } => {
-                let key = key_event(down, symbol, scancode, repeat, modifiers, now);
+                let key = key_event(down, symbol, scancode, repeat, modifiers, time);
                 return self.key(key, scancode, raw, text_focus);
             }
             SdlEvent::Reveal => Event::Visibility(true),
@@ -83,7 +84,7 @@ impl Input {
                 let mut event = Pointer::new(PointerKind::Moved, (x as f32, y as f32));
                 event.button = self.left.then_some(Button::Left);
                 event.modifiers = modifiers;
-                event.time = now;
+                event.time = time;
                 Event::Pointer(event)
             }
             SdlEvent::Button {
@@ -111,13 +112,13 @@ impl Input {
                     button: Some(button),
                     clicks,
                     modifiers,
-                    time: now,
+                    time,
                 })
             }
             SdlEvent::Wheel { delta, at: (x, y) } => Event::Scroll(Scroll {
                 position: (x as f32, y as f32),
                 modifiers,
-                time: now,
+                time,
                 ..Scroll::new(delta, ScrollUnit::Lines)
             }),
             SdlEvent::Close => Event::CloseRequested,
@@ -185,7 +186,7 @@ fn key_event(
     scancode: i32,
     repeat: bool,
     modifiers: Modifiers,
-    now: Time,
+    time: Time,
 ) -> KeyEvent {
     let code = hardware_code(scancode);
     let key = match scancode {
@@ -202,7 +203,7 @@ fn key_event(
         code,
         modifiers,
         repeat,
-        time: now,
+        time,
         // only a paired SDL_TEXTINPUT can supply text.
         ..KeyEvent::new(if down { KeyState::Down } else { KeyState::Up }, key)
     }
@@ -319,6 +320,7 @@ mod tests {
         let at = |event| SdlStamped {
             event,
             modifiers: 1,
+            time: std::time::Instant::now(),
         };
         let down = at(SdlEvent::Button {
             down: true,
@@ -362,6 +364,7 @@ mod tests {
                     repeat: false,
                 },
                 modifiers: 1,
+                time: std::time::Instant::now(),
             };
             assert!(
                 matches!(input.event(event,Time::default(),false),Some(Event::Key(k)) if k.key==expected && k.modifiers.shift() && k.text.is_none())
@@ -371,7 +374,8 @@ mod tests {
             Input::default().event(
                 SdlStamped {
                     event: SdlEvent::Close,
-                    modifiers: 0
+                    modifiers: 0,
+                    time: std::time::Instant::now(),
                 },
                 Time::default(),
                 false

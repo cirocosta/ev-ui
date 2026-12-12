@@ -26,6 +26,7 @@ fn stroke(down: bool, symbol: i32, scancode: i32, modifiers: u16) -> SdlStamped 
             repeat: false,
         },
         modifiers,
+        time: std::time::Instant::now(),
     }
 }
 
@@ -416,6 +417,7 @@ fn repeats_and_modifier_keys_pair_only_delivered_presses() {
             SdlStamped {
                 event,
                 modifiers: 0,
+                time: std::time::Instant::now(),
             },
             now,
             false,
