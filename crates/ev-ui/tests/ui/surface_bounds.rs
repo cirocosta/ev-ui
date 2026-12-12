@@ -891,6 +891,27 @@ fn an_unsampled_neighbor_cannot_activate_an_invisible_action() {
 }
 
 #[test]
+fn a_rounded_overlap_keeps_its_hit_when_appending_crosses_the_sampling_threshold() {
+    let (pool, mut surface, list) = fixture(512, 0.1, false);
+    drain(&pool, &mut surface, VIEW);
+    let point = Point::new(4.0, 8.5);
+    let covering: Vec<_> = surface
+        .shown_rows()
+        .filter(|row| row.rect.contains(point))
+        .map(|row| row.id)
+        .collect();
+    assert_eq!(covering, [85, 86]);
+    assert_hit(&surface, point.y, 86);
+
+    let (next, changes) = crate::surface_support::insert(&list.0, list.len(), vec![row(513, 1)]);
+    surface.set_rows(Counted(next, list.1), &changes);
+    assert_hit(&surface, point.y, 86);
+    drain(&pool, &mut surface, VIEW);
+    assert!(surface.shown_rows().count() < 512);
+    assert_hit(&surface, point.y, 86);
+}
+
+#[test]
 fn sampled_actions_use_the_displayed_half_open_bounds() {
     let (pool, mut surface, _) = fixture(600, 0.1, false);
     drain(&pool, &mut surface, VIEW);
@@ -1039,7 +1060,7 @@ impl Prepare for Heights {
     }
 }
 
-fn measured_heights(heights: Vec<f32>, view: Rect) -> Surface<TestList, Heights> {
+fn measured_heights(heights: Vec<f32>, view: Rect, scale: Scale) -> Surface<TestList, Heights> {
     let pool = Rig::new().inline_pool();
     let rows = crate::surface_support::rows(heights.len());
     let mut surface = Surface::new(Arc::new(Heights(heights)), &pool);
@@ -1047,7 +1068,7 @@ fn measured_heights(heights: Vec<f32>, view: Rect) -> Surface<TestList, Heights>
     surface.set_rows(rows, &changes);
     surface.scroll_to_top();
     for _ in 0..16 {
-        if !surface.layout(view, Scale(1.0), BUDGET).needs_frame {
+        if !surface.layout(view, scale, BUDGET).needs_frame {
             assert_eq!(pool.queued(), 0);
             return surface;
         }
@@ -1057,11 +1078,28 @@ fn measured_heights(heights: Vec<f32>, view: Rect) -> Surface<TestList, Heights>
 }
 
 #[test]
+fn a_rounded_overlap_keeps_a_narrow_row_at_zoom() {
+    // adjacent device centers fall inside rows 85 and 87. row 85's
+    // rounded bottom also covers the only center in row 86.
+    let view = Rect::new(4.0, 0.0, 64.0, 51.2);
+    let mut heights = vec![0.1; 513];
+    heights[85] = 0.04;
+    let surface = measured_heights(heights, view, Scale(11.0));
+    for (y, id) in [(8.5_f32.next_down(), 85), (8.5, 86), (8.6, 87)] {
+        let hit = surface.hit(Point::new(view.x, y)).unwrap();
+        assert_eq!((hit.id, hit.hit), (id, Some(id)));
+        assert!(surface.hit_is_current(&hit));
+    }
+    assert!(surface.hit(Point::new(view.x.next_down(), 8.5)).is_none());
+    assert!(surface.hit(Point::new(view.x, view.h)).is_none());
+}
+
+#[test]
 fn a_rounded_bottom_edge_cannot_select_a_zero_height_tail() {
     let mut heights = vec![2.0_f32.powi(-80); 512];
     heights.extend([3.0 * 2.0_f32.powi(-50), 10.0]);
     heights.resize(576, 0.0);
-    let mut surface = measured_heights(heights, VIEW);
+    let mut surface = measured_heights(heights, VIEW, Scale(1.0));
     let last = surface.layout(VIEW, Scale(1.0), BUDGET);
     assert_eq!(last.rows_in_view.end, 514);
     assert!(!last.needs_frame);
@@ -1080,7 +1118,7 @@ fn a_fractional_origin_keeps_the_same_hit_across_collapsed_rows() {
             heights.extend([u; 64]);
         }
         heights.push(32.0);
-        let surface = measured_heights(heights, view);
+        let surface = measured_heights(heights, view, Scale(1.0));
         let at = Point::new(4.0, 1.5);
         let hit = surface.hit(at).unwrap();
         assert_eq!((hit.id, hit.hit), (3, Some(3)));

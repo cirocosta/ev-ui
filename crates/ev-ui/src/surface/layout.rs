@@ -454,9 +454,10 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         let mut pixel = first_center(self.viewport.y);
         for _ in 0..ev_draw::image::MAX_SIDE {
             let last = self.view.rows.last().expect("first visible row");
-            let end =
-                window_y(self.viewport.y, last.top, scroll) + self.index.row(&last.cursor).height;
-            pixel = pixel.max(first_center(end));
+            // skip to the next projected top. the current rectangle's
+            // rounded bottom can overlap the next row's only center.
+            let next = last.top + f64::from(self.index.row(&last.cursor).height);
+            pixel = pixel.max(first_center(window_y(self.viewport.y, next, scroll)));
             let center = (pixel / scale) as f32;
             if center >= self.viewport.y + self.viewport.h
                 || center > window_y(self.viewport.y, bottom, scroll)
@@ -842,7 +843,8 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             return None;
         }
         let sampled;
-        let row = if let Some(row) = self.shown.iter().find(|r| r.rect.contains(point)) {
+        // at a rounded overlap the last painted row wins, as in sample_pick.
+        let row = if let Some(row) = self.shown.iter().rfind(|r| r.rect.contains(point)) {
             row
         } else {
             let sample = self.sampled.as_ref()?;
