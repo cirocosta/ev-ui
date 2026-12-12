@@ -261,9 +261,9 @@ fn threads_building_chunks_never_lose_a_fresh_chunks_glyphs() {
                     if chunk.is_stale(&atlas) {
                         continue;
                     }
-                    let resolved = heap
-                        .read(chunk.fore())
-                        .iter()
+                    let resolved = chunk
+                        .fore_ranges()
+                        .flat_map(|r| heap.read(r))
                         .all(|i| i.glyph_slot().is_some_and(|s| atlas.entry(s).w > 0));
                     // no epoch started meanwhile: every glyph must resolve
                     if !chunk.is_stale(&atlas) {

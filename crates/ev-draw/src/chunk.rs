@@ -151,6 +151,16 @@ impl Runs {
 
 /// an immutable list of instances in local coordinates. each sublayer may
 /// span several blocks. read it with [`Chunk::back_ranges`] or [`Chunk::fore_ranges`].
+///
+/// when migrating from `back()` or `fore()`, visit every range in order.
+/// the iterator's `len()` counts ranges. sum their lengths to count instances.
+///
+/// ```
+/// # fn inspect(chunk: &ev_draw::chunk::Chunk, heap: &ev_draw::arena::HeapBlocks) {
+/// let backgrounds: u32 = chunk.back_ranges().map(|range| range.len).sum();
+/// let foreground: Vec<_> = chunk.fore_ranges().flat_map(|range| heap.read(range)).collect();
+/// # }
+/// ```
 pub struct Chunk {
     // each lease releases its range when the chunk drops
     back: Runs,
@@ -185,6 +195,7 @@ impl Chunk {
     ///
     /// # Panics
     /// panics if backgrounds span blocks. use [`Self::back_ranges`] for arbitrary chunks.
+    #[deprecated(note = "iterate back_ranges() to read backgrounds across all arena blocks")]
     pub fn back(&self) -> Range {
         self.back
             .single()
@@ -195,6 +206,7 @@ impl Chunk {
     ///
     /// # Panics
     /// panics if foregrounds span blocks. use [`Self::fore_ranges`] for arbitrary chunks.
+    #[deprecated(note = "iterate fore_ranges() to read foregrounds across all arena blocks")]
     pub fn fore(&self) -> Range {
         self.fore
             .single()

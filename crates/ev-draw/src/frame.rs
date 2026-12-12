@@ -448,6 +448,19 @@ mod tests {
     }
 
     #[test]
+    #[expect(deprecated, reason = "verify single-range compatibility")]
+    fn single_range_getters_preserve_empty_and_inline_ranges() {
+        let arena = Arena::new(Arc::new(HeapBlocks::new()), 4);
+        let a = chunk(&arena, 4, 0);
+        assert!(a.back_ranges().eq([a.back()]));
+        assert_eq!(a.fore(), Range::EMPTY);
+        let b = chunk(&arena, 0, 4);
+        assert_eq!(b.back(), Range::EMPTY);
+        assert!(b.fore_ranges().eq([b.fore()]));
+    }
+
+    #[test]
+    #[expect(deprecated, reason = "verify single-range compatibility")]
     #[should_panic(expected = "use Chunk::back_ranges")]
     fn single_background_range_never_returns_a_prefix() {
         let arena = Arena::new(Arc::new(HeapBlocks::new()), 1);
@@ -455,6 +468,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(deprecated, reason = "verify single-range compatibility")]
     #[should_panic(expected = "use Chunk::fore_ranges")]
     fn single_foreground_range_never_returns_a_prefix() {
         let arena = Arena::new(Arc::new(HeapBlocks::new()), 1);

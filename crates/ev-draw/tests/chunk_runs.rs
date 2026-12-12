@@ -42,12 +42,14 @@ fn scene(capacity: u32, back: u8, fore: u8) -> Vec<Drawn> {
     let runs = |n: u8| u32::from(n).div_ceil(capacity) as usize;
     assert_eq!(chunk.back_ranges().len(), runs(back));
     assert_eq!(chunk.fore_ranges().len(), runs(fore));
-    if runs(back) <= 1 {
-        assert_eq!(chunk.back().len, u32::from(back));
-    }
-    if runs(fore) <= 1 {
-        assert_eq!(chunk.fore().len, u32::from(fore));
-    }
+    assert_eq!(
+        chunk.back_ranges().map(|r| r.len).sum::<u32>(),
+        u32::from(back)
+    );
+    assert_eq!(
+        chunk.fore_ranges().map(|r| r.len).sum::<u32>(),
+        u32::from(fore)
+    );
     builder.back(quad(80));
     builder.fore(quad(81));
     let small = builder.finish(SIZE, &arena);
