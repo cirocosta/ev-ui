@@ -122,6 +122,12 @@ impl View {
             targets: Vec::with_capacity(48),
         }
     }
+    pub fn freeze(&mut self, history: &History, baseline: Option<Summary>) {
+        self.live = false;
+        self.baseline = baseline;
+        self.action(history, Action::Reset);
+    }
+
     fn selected(&self) -> Range<usize> {
         self.selection
             .clone()
@@ -537,7 +543,15 @@ impl View {
             area.y + 29.,
             Small,
             MUTED,
-            buffer.format(format_args!("{} frames", self.window.len())),
+            buffer.format(format_args!(
+                "{} {}",
+                self.window.len(),
+                if self.window.len() == 1 {
+                    "frame"
+                } else {
+                    "frames"
+                }
+            )),
         );
         let mut pos = area.max().x - 18.;
         for &phase in Scope::Frame.children().iter().rev() {
@@ -570,7 +584,15 @@ impl View {
                 DIM,
                 buffer.format(format_args!("{:.0}", t * limit / 1000.)),
             );
-            let j = self.window.start + ((self.window.len() - 1) as f32 * t).round() as usize;
+        }
+        let last = self.window.len() - 1;
+        for i in 0..=last.min(4) {
+            let t = if last == 0 {
+                0.5
+            } else {
+                i as f32 / last.min(4) as f32
+            };
+            let j = self.window.start + (last as f32 * t).round() as usize;
             let tick = buffer.format(format_args!("#{}", samples[j].number));
             canvas.text(
                 plot.x + (plot.w - canvas.width(Small, tick)) * t,
