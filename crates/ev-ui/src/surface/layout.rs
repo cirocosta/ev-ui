@@ -598,10 +598,17 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         };
         let mut pixel = first_center(viewport.y);
         for _ in 0..ev_draw::image::MAX_SIDE {
-            // skip to the next projected top. the current rectangle's
-            // rounded bottom can overlap the next row's only center.
-            let next = last.top + f64::from(self.index.row(&last.cursor).height);
-            pixel = pixel.max(first_center(window_y(viewport.y, next, scroll)));
+            // only seek when we would skip a center. adding the height
+            // after the chunk prefix can round past the next row's top.
+            let end = last.top + f64::from(self.index.row(&last.cursor).height);
+            if first_center(window_y(viewport.y, end, scroll)) > pixel {
+                let mut after = last.cursor;
+                if !self.index.next_positive(&mut after) {
+                    break;
+                }
+                let next = self.index.top_of(&after);
+                pixel = pixel.max(first_center(window_y(viewport.y, next, scroll)));
+            }
             let center = (pixel / scale) as f32;
             if center >= viewport.y + viewport.h
                 || center > window_y(viewport.y, bottom, scroll)

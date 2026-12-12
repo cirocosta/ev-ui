@@ -1734,6 +1734,58 @@ fn measured_heights(heights: Vec<f32>, view: Rect, scale: Scale) -> Surface<Test
 }
 
 #[test]
+fn a_sampled_center_and_its_row_top_sum_index_chunks_in_the_same_order() {
+    let d = 2.0_f32.powi(-26);
+    let e = 2.0_f32.powi(-45);
+    let mut heights = vec![0.0; 1024];
+    heights[..256].fill(1.0);
+    heights[256..258].copy_from_slice(&[0.25, e]);
+    heights[384..387].copy_from_slice(&[3.0 * d, e, 0.25 - d]);
+    heights[448..].fill(0.125);
+    let pool = Rig::new().inline_pool();
+    let rows = crate::surface_support::rows(heights.len());
+    let mut surface = Surface::new(Arc::new(Heights(heights)), &pool);
+    surface.set_rows(rows.clone(), &crate::surface_support::everything(&rows));
+    surface.scroll_to(Anchor::Row {
+        id: 257,
+        offset: 0.0,
+    });
+    surface.layout(Rect { h: 68.0, ..VIEW }, Scale(1.0), Duration::ZERO);
+    let point = Point::new(4.0, 0.5);
+    assert!(surface.row_rect(387).unwrap().contains(point));
+    assert_eq!(surface.hit(point).map(|hit| hit.id), Some(387));
+    let shown = surface.shown_rows().find(|row| row.id == 387).unwrap();
+    assert_eq!(Some(shown.rect), surface.row_rect(shown.id));
+}
+
+#[test]
+fn a_prepared_sample_at_a_rounded_chunk_boundary_keeps_its_action() {
+    let d = 2.0_f32.powi(-20);
+    let e = 2.0_f32.powi(-48);
+    let mut heights = vec![0.125; 1024];
+    heights[256..448].fill(0.0);
+    heights[256..258].copy_from_slice(&[0.25, e]);
+    heights[384..387].copy_from_slice(&[3.0 * d, e, 0.25 - d]);
+    let surface = measured_heights(heights, VIEW, Scale(1.0));
+    let point = Point::new(4.0, 32.5);
+    assert!(surface.row_rect(387).unwrap().contains(point));
+    assert_eq!(surface.hit(point).and_then(|hit| hit.hit), Some(387));
+}
+
+#[test]
+fn a_rounded_tall_row_end_cannot_skip_the_next_sample() {
+    let mut heights = vec![0.0625; 1024];
+    heights[..64].fill(0.0);
+    heights[0] = 31.0;
+    heights[1] = 2.0_f32.powi(-48);
+    heights[64..67].copy_from_slice(&[1.0, 2.0_f32.powi(-52), 1.5 + 2.0_f32.powi(-19)]);
+    let surface = measured_heights(heights, VIEW, Scale(1.0));
+    let point = Point::new(4.0, 33.5);
+    assert!(surface.row_rect(68).unwrap().contains(point));
+    assert_eq!(surface.hit(point).and_then(|hit| hit.hit), Some(68));
+}
+
+#[test]
 fn a_rounded_overlap_keeps_a_narrow_row_at_zoom() {
     // adjacent device centers fall inside rows 85 and 87. row 85's
     // rounded bottom also covers the only center in row 86.

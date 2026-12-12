@@ -402,8 +402,7 @@ impl<T> HeightIndex<T> {
     /// last positive row starting at or before a projected boundary.
     /// use the same prefix and local sum as `top_of` for the returned top.
     pub(super) fn last_start(&self, includes: impl Fn(f64) -> bool) -> Option<(Cursor, f64)> {
-        let chunk = self.tree.last_start(&includes)?;
-        let (prefix, start) = self.tree.prefix(chunk);
+        let (chunk, prefix, start) = self.tree.last_start(&includes)?;
         let mut before = 0.0;
         let mut last = None;
         for (at, row) in self.chunks[chunk].core.iter().enumerate() {

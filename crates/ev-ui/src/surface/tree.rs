@@ -187,23 +187,38 @@ impl Tree {
         (i - self.size, rest)
     }
 
-    /// last positive leaf whose top still meets a monotone cutoff.
-    /// several distinct offsets can round to the same window coordinate.
-    pub fn last_start(&self, includes: impl Fn(f64) -> bool) -> Option<usize> {
+    /// last positive leaf meeting a monotone cutoff and its prefix.
+    /// keep the left siblings of right turns on the search path. each
+    /// split must add them bottom up, exactly as `prefix` does. a one-bit
+    /// difference can change which row contains a projected pixel center.
+    pub fn last_start(&self, includes: impl Fn(f64) -> bool) -> Option<(usize, f64, usize)> {
         if self.root().sum <= 0.0 || !includes(0.0) {
             return None;
         }
-        let (mut i, mut top) = (1, 0.0);
+        let mut siblings = [0.0; usize::BITS as usize];
+        let (mut i, mut depth, mut top, mut count) = (1, 0, 0.0, 0);
         while i < self.size {
             self.step();
             i *= 2;
-            let split = top + self.nodes[i].sum;
-            if self.nodes[i + 1].sum > 0.0 && includes(split) {
+            if self.nodes[i + 1].sum <= 0.0 {
+                continue;
+            }
+            let left = &self.nodes[i];
+            let split = siblings[..depth]
+                .iter()
+                .rev()
+                .fold(left.sum, |sum, h| sum + h);
+            if includes(split) {
                 i += 1;
                 top = split;
+                count += left.cnt as usize;
+                if left.sum > 0.0 {
+                    siblings[depth] = left.sum;
+                    depth += 1;
+                }
             }
         }
-        Some(i - self.size)
+        Some((i - self.size, top, count))
     }
 
     /// The first leaf at or after `from` whose aggregate satisfies `pred`.
@@ -293,6 +308,11 @@ mod tests {
         assert_eq!(t.leaf_at_offset(1.0), (2, 0.0));
         assert_eq!(t.leaf_at_offset(6.5), (3, 1.5));
         assert_eq!(t.root().sum, 15.0);
+        // zero-height subtrees do not add height but still count rows.
+        for i in [0, 2, 3, 4] {
+            let (top, count) = t.prefix(i);
+            assert_eq!(t.last_start(|y| y <= top), Some((i, top, count)));
+        }
     }
 
     #[test]
