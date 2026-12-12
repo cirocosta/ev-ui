@@ -101,7 +101,7 @@ use crate::ui::Ui;
 
 use buffer::Buffer;
 use edit::History;
-pub(crate) use view::FieldOverlay;
+pub(crate) use view::{FieldOverlay, FieldRects};
 use view::{Layout, Mask};
 
 /// the lines retained together when a field needs more than one chunk.
@@ -314,7 +314,6 @@ pub struct TextFieldState {
     /// Newlines were turned into spaces up to this revision.
     clean_at: u64,
     work: view::Work,
-    scratch: Vec<Rect>,
     /// The field holds a secret: see [`TextFieldState::set_secret`].
     secret: bool,
     /// A secret's real glyphs are drawn: see [`TextFieldState::set_revealed`].
@@ -1286,8 +1285,6 @@ impl Ui<'_> {
         } else {
             state.layout.visible(state.scroll, height)
         };
-        let top = if single { 0.0 } else { state.scroll };
-        let viewport_y = top..top + height;
         // a pill reaches a little past its glyphs on each side, less than
         // the space between words
         let bleed = (style.text.size * 0.15).min(3.0);
@@ -1303,25 +1300,15 @@ impl Ui<'_> {
             if start >= shown.end || end <= shown.start {
                 continue;
             }
-            state.layout.selection(
-                start..end,
-                visible.clone(),
-                viewport_y.clone(),
-                0.0,
-                &mut state.scratch,
-            );
-            if state.scratch.is_empty() {
-                continue;
-            }
             let rects = &mut self.core.inter.overlay_rects;
             let from = u32::try_from(rects.len()).unwrap_or(u32::MAX);
-            rects.extend(
-                state
-                    .scratch
-                    .iter()
-                    .map(|r| Rect::new(r.x - bleed, r.y + 1.0, r.w + 2.0 * bleed, r.h - 2.0)),
-            );
+            state
+                .layout
+                .selection(start..end, visible.clone(), 0.0, rects);
             let to = u32::try_from(rects.len()).unwrap_or(u32::MAX);
+            if from == to {
+                continue;
+            }
             self.push_overlay(FieldOverlay {
                 viewport,
                 rects: from..to,
@@ -1331,6 +1318,7 @@ impl Ui<'_> {
                 wrapped_to,
                 wraps: !single,
                 radius: state.mark_radius,
+                bleed,
                 marks: true,
             });
         }
@@ -1338,14 +1326,9 @@ impl Ui<'_> {
         let rects = &mut self.core.inter.overlay_rects;
         let from = u32::try_from(rects.len()).unwrap_or(u32::MAX);
         if !range.is_empty() {
-            state.layout.selection(
-                range,
-                visible,
-                viewport_y,
-                style.text.size * 0.3,
-                &mut state.scratch,
-            );
-            rects.extend_from_slice(&state.scratch);
+            state
+                .layout
+                .selection(range, visible, style.text.size * 0.3, rects);
         }
         let to = u32::try_from(rects.len()).unwrap_or(u32::MAX);
         let mut caret = None;
@@ -1370,6 +1353,7 @@ impl Ui<'_> {
             wrapped_to,
             wraps: !single,
             radius: 0.0,
+            bleed: 0.0,
             marks: false,
         });
     }

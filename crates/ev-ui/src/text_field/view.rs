@@ -216,8 +216,66 @@ pub(crate) struct FieldOverlay {
     pub wraps: bool,
     /// The corner radius of the rectangles: 0 for a selection.
     pub radius: f32,
+    /// extra width on either side of a mark.
+    pub bleed: f32,
     /// Inline marks, which never carry the caret.
     pub marks: bool,
+}
+
+/// most fields can give the painter a few rectangles directly. keep
+/// long selections in text coordinates until the final clip is known.
+#[derive(Clone)]
+pub(crate) enum FieldRects {
+    One(Rect),
+    Paragraph {
+        shaped: Arc<Shaped>,
+        lines: IndexedLines,
+        bytes: Range<u32>,
+        top: f32,
+        newline: Option<f32>,
+    },
+}
+
+impl FieldRects {
+    pub fn visit(&self, viewport: Range<f32>, mut emit: impl FnMut(Rect)) {
+        match self {
+            Self::One(r) => emit(*r),
+            Self::Paragraph {
+                shaped,
+                lines,
+                bytes,
+                top,
+                newline,
+            } => {
+                let nearby =
+                    super::nearby_lines(&lines.lines, viewport.start - top..viewport.end - top);
+                selection_rects(shaped, lines, nearby, bytes.clone(), *top, *newline, emit);
+            }
+        }
+    }
+}
+
+fn selection_rects(
+    shaped: &Shaped,
+    lines: &IndexedLines,
+    nearby: Range<usize>,
+    bytes: Range<u32>,
+    top: f32,
+    newline: Option<f32>,
+    mut emit: impl FnMut(Rect),
+) {
+    for number in nearby.clone() {
+        if let Some(mut rect) = lines.line_selection(shaped, number, bytes.clone()) {
+            rect.y += top;
+            emit(rect);
+        }
+    }
+    if let Some(width) = newline
+        && nearby.end == lines.lines.len()
+    {
+        let last = lines.caret(shaped, shaped.len(), Affinity::Downstream);
+        emit(Rect::new(last.x, last.y + top, width, last.h));
+    }
 }
 
 fn same_width(a: Option<f32>, b: Option<f32>) -> bool {
@@ -819,18 +877,16 @@ impl Layout {
         Some((p.start + p.real_at(local), affinity))
     }
 
-    /// Replaces `out` with the rectangles that `range` covers in the
+    /// appends the rectangles that `range` covers in the
     /// paragraphs of `visible`, in text coordinates. A newline inside the
     /// range adds `newline` pixels at its line's end.
     pub fn selection(
         &self,
         range: Range<usize>,
         visible: Range<usize>,
-        viewport: Range<f32>,
         newline: f32,
-        out: &mut Vec<Rect>,
+        out: &mut Vec<FieldRects>,
     ) {
-        out.clear();
         if range.is_empty() {
             return;
         }
@@ -842,19 +898,20 @@ impl Layout {
             }
             let lo = p.shaped_at(range.start.max(p.start) - p.start);
             let hi = p.shaped_at(range.end.min(end) - p.start);
-            let lines = &p.lines.lines;
-            let nearby = super::nearby_lines(lines, viewport.start - p.top..viewport.end - p.top);
-            for number in nearby.clone() {
-                if let Some(mut rect) = p.lines.line_selection(&p.shaped, number, lo..hi) {
-                    rect.y += p.top;
-                    out.push(rect);
-                }
-            }
-            if range.end > end && nearby.end == lines.len() {
-                let last = p
-                    .lines
-                    .caret(&p.shaped, p.shaped_at(p.len), Affinity::Downstream);
-                out.push(Rect::new(last.x, last.y + p.top, newline, last.h));
+            let newline = (range.end > end).then_some(newline);
+            let count = p.lines.lines.len();
+            if count > super::BLOCK_LINES {
+                out.push(FieldRects::Paragraph {
+                    shaped: Arc::clone(&p.shaped),
+                    lines: p.lines.clone(),
+                    bytes: lo..hi,
+                    top: p.top,
+                    newline,
+                });
+            } else {
+                selection_rects(&p.shaped, &p.lines, 0..count, lo..hi, p.top, newline, |r| {
+                    out.push(FieldRects::One(r));
+                });
             }
         }
     }
@@ -1230,28 +1287,34 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn hitting_a_wrapped_line_does_not_walk_its_hanging_spaces() {
-        fn instructions(count: usize) -> u64 {
-            let mut text = buf(&format!("{}{}", "x".repeat(143), " ".repeat(count)));
+        fn instructions(prefix: usize, count: usize) -> u64 {
+            let mut text = buf(&format!("{}{}", "x".repeat(prefix), " ".repeat(count)));
             let mut layout = Layout::default();
             resize(&mut layout, &mut text, 1, Some(480.0));
-            assert_eq!(layout.para(0).lines.lines.len(), 2);
             let end = text.len();
             let mut rects = Vec::with_capacity(1);
             let ((), sample) = ev_gauge::measure(|| {
                 let caret = layout.caret(end, Affinity::Downstream);
                 assert_eq!(layout.index_at(Point::new(caret.x, caret.y)).0, end);
-                layout.selection(end - 1..end, 0..1, 0.0..28.0, 3.0, &mut rects);
-                assert_eq!(rects[0].x + rects[0].w, caret.x);
+                layout.selection(end - 1..end, 0..1, 3.0, &mut rects);
+                let mut right = None;
+                rects[0].visit(caret.y..caret.y + caret.h, |rect| {
+                    right = Some(rect.x + rect.w);
+                });
+                assert_eq!(right, Some(caret.x));
             });
             sample.instructions
         }
-        let short = instructions(4096);
-        let long = instructions(131_072);
-        if short == 0 || long == 0 {
-            eprintln!("per-thread instruction counts unavailable");
-            return;
+        // both the eager rectangles and those deferred to final clipping.
+        for prefix in [143, 1103] {
+            let short = instructions(prefix, 4096);
+            let long = instructions(prefix, 131_072);
+            if short == 0 || long == 0 {
+                eprintln!("per-thread instruction counts unavailable");
+                return;
+            }
+            assert!(long < short * 4, "{short} vs {long} instructions");
         }
-        assert!(long < short * 4, "{short} vs {long} instructions");
     }
 
     #[test]
