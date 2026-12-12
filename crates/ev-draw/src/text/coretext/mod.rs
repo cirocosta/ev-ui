@@ -45,6 +45,7 @@ mod raster;
 mod shape;
 
 use crate::atlas::{Bitmap, GlyphKey};
+use crate::geom::Rect;
 use crate::text::{FontError, FontId, FontMetrics, LineMetrics, ShapedGlyph, Shaper, StyleRun};
 use fonts::Fonts;
 
@@ -100,6 +101,10 @@ impl Shaper for CoreTextShaper {
 
     fn shape(&self, text: &str, runs: &[StyleRun], out: &mut Vec<ShapedGlyph>) {
         shape::shape(&self.fonts, text, runs, out);
+    }
+
+    fn glyph_bounds(&self, size_q: u16) -> Rect {
+        self.fonts.glyph_bounds(size_q)
     }
 
     fn rasterize(&self, key: GlyphKey, out: &mut Bitmap) {

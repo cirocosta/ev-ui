@@ -12,8 +12,9 @@
 //! one clipping, scrolling viewport inside it. The viewport holds the
 //! paragraphs that are in view, each a label whose glyphs and lines the
 //! field made itself (see `view`), between two spacers that stand for the
-//! paragraphs out of view. So the toolkit paints the glyphs in the
-//! viewport's retained chunk, and scrolling moves that chunk's slot.
+//! paragraphs out of view. short paragraphs share one retained chunk.
+//! for long paragraphs only the line blocks near the clip are painted.
+//! all the chunks share the viewport's slot and move with it.
 //!
 //! The selection is `mid` rectangles under the text and the caret is an
 //! `over` rectangle, both in the viewport's coordinates: moving the caret
@@ -76,7 +77,7 @@ use std::time::Duration;
 
 use ev_draw::color::Paint;
 use ev_draw::geom::{Point, Rect};
-use ev_draw::text::{Affinity, Shaper, TextStyle};
+use ev_draw::text::{Affinity, Line, Shaper, TextStyle};
 use ev_host::{
     Button, Cursor, Event, KeyEvent, KeyState, PointerKind, ScrollUnit, TextEvent, Time,
 };
@@ -84,15 +85,32 @@ use ev_host::{
 use crate::core::Spec;
 use crate::id::Id;
 use crate::input::{KeyPress, Response};
-use crate::node::{Label, NONE, flag};
+use crate::node::{Label, NONE, UnitKind, flag};
 use crate::style::{Direction, Edges, Role, Sizing, Style};
 use crate::theme::{Theme, slot};
 use crate::ui::Ui;
 
 use buffer::Buffer;
 use edit::History;
-pub(crate) use view::FieldOverlay;
+pub(crate) use view::{FieldOverlay, FieldRects};
 use view::{Layout, Mask};
+
+/// the lines retained together when a field needs more than one chunk.
+pub(crate) const BLOCK_LINES: usize = 8;
+
+/// a wrapped line can also contain a long tail of hanging spaces.
+pub(crate) const BLOCK_GLYPHS: usize = 128;
+
+/// include both partial lines and a neighbor on either side for glyphs
+/// that overhang the line box and for device pixel rounding.
+pub(crate) fn nearby_lines(lines: &[Line], view: Range<f32>) -> Range<usize> {
+    let first = lines.partition_point(|line| line.top + line.height <= view.start);
+    let end = lines.partition_point(|line| line.top < view.end);
+    if first >= end {
+        return 0..0;
+    }
+    first.saturating_sub(1)..(end + 1).min(lines.len())
+}
 
 /// How long the caret is on, and off.
 pub(crate) const BLINK: Duration = Duration::from_millis(500);
@@ -289,8 +307,6 @@ pub struct TextFieldState {
     /// Newlines were turned into spaces up to this revision.
     clean_at: u64,
     work: view::Work,
-    scratch: Vec<Rect>,
-    line_rects: Vec<Rect>,
     /// The field holds a secret: see [`TextFieldState::set_secret`].
     secret: bool,
     /// A secret's real glyphs are drawn: see [`TextFieldState::set_revealed`].
@@ -1189,8 +1205,14 @@ impl Ui<'_> {
                 .get(visible.end.saturating_sub(1))
                 .map_or(0.0, |p| p.top + p.height);
             self.spacer_of(TOP, top);
+            let mut rows = 0;
             for k in visible.clone() {
-                self.paragraph(k, &paras[k]);
+                rows += self.paragraph(k, &paras[k]);
+            }
+            let t = &mut self.core.table;
+            let unit = &mut t.units[t.decl[at].unit as usize];
+            if rows > BLOCK_LINES && unit.kind == UnitKind::Clip {
+                unit.kind = UnitKind::FieldIfClipped;
             }
             self.spacer_of(BOTTOM, state.layout.height() - after);
         }
@@ -1217,8 +1239,8 @@ impl Ui<'_> {
         self.core.close();
     }
 
-    /// A label for paragraph `k`, whose glyphs and lines the field made.
-    fn paragraph(&mut self, k: usize, p: &view::Para) {
+    /// declare paragraph `k` with its existing layout and return its row count.
+    fn paragraph(&mut self, k: usize, p: &view::Para) -> usize {
         let spec = Spec {
             id: PARA.with(k as u64),
             role: Role::None,
@@ -1246,6 +1268,13 @@ impl Ui<'_> {
         let t = &mut c.table;
         t.decl[at].label = u32::try_from(t.labels.len()).unwrap_or(NONE);
         t.hot[at].flags |= flag::TEXT;
+        let lines = &p.lines.lines;
+        if lines.len() > BLOCK_LINES
+            || (lines.len() == 1 && p.shaped.index_positions())
+            || lines.iter().any(|line| line.glyphs.len() > BLOCK_GLYPHS)
+        {
+            t.units[t.decl[at].unit as usize].kind = UnitKind::Field;
+        }
         t.labels.push(Label {
             node: u32::try_from(at).unwrap_or(NONE),
             slot: sizes.slot,
@@ -1255,6 +1284,7 @@ impl Ui<'_> {
             h: sizes.height,
         });
         self.core.close();
+        lines.len()
     }
 
     /// Records the selection and the caret for the painter, and asks for
@@ -1294,25 +1324,15 @@ impl Ui<'_> {
             if start >= shown.end || end <= shown.start {
                 continue;
             }
-            state.layout.selection(
-                start..end,
-                visible.clone(),
-                0.0,
-                &mut state.scratch,
-                &mut state.line_rects,
-            );
-            if state.scratch.is_empty() {
-                continue;
-            }
             let rects = &mut self.core.inter.overlay_rects;
             let from = u32::try_from(rects.len()).unwrap_or(u32::MAX);
-            rects.extend(
-                state
-                    .scratch
-                    .iter()
-                    .map(|r| Rect::new(r.x - bleed, r.y + 1.0, r.w + 2.0 * bleed, r.h - 2.0)),
-            );
+            state
+                .layout
+                .selection(start..end, visible.clone(), 0.0, rects);
             let to = u32::try_from(rects.len()).unwrap_or(u32::MAX);
+            if from == to {
+                continue;
+            }
             self.push_overlay(FieldOverlay {
                 viewport,
                 rects: from..to,
@@ -1322,6 +1342,7 @@ impl Ui<'_> {
                 wrapped_to,
                 wraps: !single,
                 radius: state.mark_radius,
+                bleed,
                 marks: true,
             });
         }
@@ -1329,14 +1350,9 @@ impl Ui<'_> {
         let rects = &mut self.core.inter.overlay_rects;
         let from = u32::try_from(rects.len()).unwrap_or(u32::MAX);
         if !range.is_empty() {
-            state.layout.selection(
-                range,
-                visible,
-                style.text.size * 0.3,
-                &mut state.scratch,
-                &mut state.line_rects,
-            );
-            rects.extend_from_slice(&state.scratch);
+            state
+                .layout
+                .selection(range, visible, style.text.size * 0.3, rects);
         }
         let to = u32::try_from(rects.len()).unwrap_or(u32::MAX);
         let mut caret = None;
@@ -1361,6 +1377,7 @@ impl Ui<'_> {
             wrapped_to,
             wraps: !single,
             radius: 0.0,
+            bleed: 0.0,
             marks: false,
         });
     }

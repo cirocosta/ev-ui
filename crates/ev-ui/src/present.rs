@@ -112,6 +112,13 @@ pub trait Presenter {
         None
     }
 
+    /// true only if the display explicitly reported dropping this serial.
+    /// leave this false when feedback is missing, delayed or unsupported.
+    /// the driver checks this only when [`Self::presented_at`] returns none.
+    fn was_dropped(&self, _serial: u64) -> bool {
+        false
+    }
+
     /// Opt in only if pointer events and display feedback use one clock
     /// and the event-time scene can be identified. No default path change.
     fn has_pointer_scene(&self) -> bool {
@@ -143,6 +150,16 @@ pub trait Presenter {
 pub struct NullPresenter(pub NullRenderer);
 
 impl Presenter for NullPresenter {
+    fn disposition(&self, stats: &RenderStats) -> Presentation {
+        // headless rendering has no drawable to wait for. a skip means
+        // the frame named stale or foreign ranges that a retry cannot fix.
+        if stats.skipped {
+            Presentation::Failed
+        } else {
+            Presentation::Submitted
+        }
+    }
+
     fn images_need_retry(&self) -> bool {
         self.0.images_need_retry()
     }

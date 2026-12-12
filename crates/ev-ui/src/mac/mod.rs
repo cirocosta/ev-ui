@@ -244,6 +244,10 @@ impl Presenter for MetalPresenter {
         ))
     }
 
+    fn was_dropped(&self, serial: u64) -> bool {
+        self.renderer.was_dropped(serial)
+    }
+
     fn gpu_time(&self) -> Option<Duration> {
         self.renderer.last_gpu_time()
     }
