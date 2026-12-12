@@ -1,7 +1,7 @@
 //! samples and markers use the same relative millisecond clock on all threads.
 //! neither the wall-clock meta.startTime nor threadCPUDelta belongs on it.
 use super::{Number, Reader, StackId, column, decode, stacks::Strings, values};
-use crate::profile::{Kind, TrackId, Unit};
+use crate::profile::{Kind, ThreadCpu, TrackId, Unit};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -108,6 +108,8 @@ struct Samples<'a> {
     #[serde(borrow)]
     weight: Option<&'a RawValue>,
     weight_type: Option<String>,
+    #[serde(rename = "threadCPUDelta", borrow)]
+    cpu: Option<&'a RawValue>,
 }
 
 impl Samples<'_> {
@@ -123,7 +125,7 @@ impl Samples<'_> {
             .time
             .xor(self.time_deltas)
             .ok_or("expected Firefox time or timeDeltas")?;
-        let indices = values::<Option<u32>>(self.stack, self.length)?;
+        let mut indices = values::<Option<u32>>(self.stack, self.length)?;
         let weights = self
             .weight
             .map(|raw| values::<&RawValue>(raw, self.length))
@@ -162,6 +164,9 @@ impl Samples<'_> {
                 } else if path.is_some() && weight != 0 {
                     reader.rounded += 1;
                 }
+                if end == at {
+                    indices[i] = None;
+                }
             } else {
                 let weight = Number::Integer
                     .parse(weight)
@@ -171,11 +176,53 @@ impl Samples<'_> {
                     && weight > 0
                 {
                     reader.builder.point(track, at, weight, path)?;
+                } else {
+                    indices[i] = None;
                 }
             }
             Ok(())
-        })
+        })?;
+        drop(weights);
+        // reuse the stack indices as a mask for rows retained by the builder.
+        if let Some(raw) = self.cpu {
+            if let Some(scale) = reader.cpu_scale {
+                let cpu = thread_cpu(raw, scale, &indices)?;
+                if self.length != 0 {
+                    reader.builder.thread_cpu(track, cpu)?;
+                }
+            } else if self.length != 0 {
+                reader.ignored_cpu = true;
+            }
+        }
+        Ok(())
     }
+}
+
+fn thread_cpu(raw: &RawValue, scale: u64, indices: &[Option<u32>]) -> Result<ThreadCpu, String> {
+    const OVERFLOW: &str = "Firefox thread CPU time overflow";
+    let mut cpu = ThreadCpu {
+        deltas_ns: Vec::with_capacity(indices.iter().flatten().count()),
+        ..ThreadCpu::default()
+    };
+    column(raw, indices.len(), |i, value: Option<u64>| {
+        let delta = if let Some(value) = value {
+            let ns = value.checked_mul(scale).ok_or(OVERFLOW)?;
+            cpu.raw_ns = cpu.raw_ns.checked_add(ns).ok_or(OVERFLOW)?;
+            Some(ns)
+        } else {
+            cpu.missing += 1;
+            None
+        };
+        if indices[i].is_some() {
+            // Firefox ignores the first delta because it has no preceding sample.
+            // keep it in the raw sum, but never charge it to a stack.
+            let measured = if i == 0 { None } else { delta };
+            cpu.attributed_ns += measured.unwrap_or_default();
+            cpu.deltas_ns.push(measured);
+        }
+        Ok(())
+    })?;
+    Ok(cpu)
 }
 
 #[derive(Deserialize)]

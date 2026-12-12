@@ -18,9 +18,11 @@ struct Meta {
     sample_units: Option<Units>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct Units {
     time: Option<String>,
+    #[serde(rename = "threadCPUDelta")]
+    thread_cpu_delta: Option<String>,
 }
 
 // borrow columns until the declared row count has passed the budget
@@ -62,6 +64,8 @@ struct Reader {
     missing: usize,
     rounded: usize,
     unresolved: bool,
+    cpu_scale: Option<u64>,
+    ignored_cpu: bool,
 }
 
 impl Reader {
@@ -105,7 +109,8 @@ pub(super) fn parse(
                 .into(),
         );
     }
-    if let Some(unit) = meta.sample_units.and_then(|u| u.time)
+    let units = meta.sample_units.unwrap_or_default();
+    if let Some(unit) = units.time
         && unit != "ms"
     {
         return Err("Firefox timeline must use milliseconds".into());
@@ -117,6 +122,12 @@ pub(super) fn parse(
         missing: 0,
         rounded: 0,
         unresolved: meta.symbolicated == Some(false),
+        cpu_scale: match units.thread_cpu_delta.as_deref() {
+            Some("ns") => Some(1),
+            Some("µs") => Some(1_000),
+            _ => None,
+        },
+        ignored_cpu: false,
     };
     let shared: stacks::Tables = shared
         .map(|v| decode(v.get().as_bytes(), "Firefox shared tables"))
@@ -160,6 +171,11 @@ pub(super) fn parse(
             "Tracing intervals rounded to zero nanoseconds ({})",
             reader.rounded
         ));
+    }
+    if reader.ignored_cpu {
+        reader
+            .builder
+            .note("Skipped thread CPU deltas without nanosecond or microsecond units.".into());
     }
     let mut p = reader.builder.finish()?;
     p.origin -= events::BIAS;
