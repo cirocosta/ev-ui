@@ -477,6 +477,7 @@ fn layout_only(run: &mut Run) {
         let mut ui = Ui {
             core: &mut core,
             shaper: &shaper,
+            draft_pool: None,
         };
         app.build(&mut ui);
     }

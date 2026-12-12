@@ -163,6 +163,35 @@ fn latin_uses_plex_and_the_rest_falls_back() {
 }
 
 #[test]
+fn concurrent_fallback_runs_keep_their_glyphs_and_font_ids() {
+    let shaper = registered();
+    let font = shaper.font(SANS, 400, false);
+    let start = std::sync::Barrier::new(2);
+    let run = |side| {
+        start.wait();
+        (0..256)
+            .map(|i| {
+                let body = if (i + side) % 2 == 0 {
+                    "draft"
+                } else {
+                    "東京 한글 🍀"
+                };
+                let text = format!("{side} {i} {body}");
+                let out = glyphs(&shaper, &text, font, 18.0);
+                (text, out)
+            })
+            .collect::<Vec<_>>()
+    };
+    let (left, right) = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| run(0));
+        (run(1), worker.join().unwrap())
+    });
+    for (text, out) in left.into_iter().chain(right) {
+        assert_eq!(out, glyphs(&shaper, &text, font, 18.0));
+    }
+}
+
+#[test]
 fn registering_twice_changes_nothing() {
     let shaper = registered();
     let before: Vec<_> = [(400, false), (500, false), (600, false), (400, true)]

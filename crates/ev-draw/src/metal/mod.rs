@@ -84,9 +84,7 @@ use objc2_metal::{
     MTLRenderPassColorAttachmentDescriptor, MTLRenderPassDescriptor, MTLScissorRect,
     MTLStoreAction, MTLTexture,
 };
-#[cfg(feature = "perf")]
-use objc2_quartz_core::CACurrentMediaTime;
-use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
+use objc2_quartz_core::{CACurrentMediaTime, CAMetalDrawable, CAMetalLayer};
 
 use self::atlas_pages::AtlasPages;
 pub use self::blocks::MetalBlocks;
@@ -108,6 +106,22 @@ use crate::instance::Instance;
 use crate::render::RenderStats;
 #[cfg(feature = "perf")]
 use crate::render::{RenderInterval, RenderTiming};
+
+fn acquire_drawable(
+    layer: &CAMetalLayer,
+    wait: &mut Option<Duration>,
+    #[cfg(feature = "perf")] timing: Option<&mut RenderTiming>,
+) -> Option<Retained<ProtocolObject<dyn CAMetalDrawable>>> {
+    let begin = Duration::from_secs_f64(CACurrentMediaTime());
+    let drawable = layer.nextDrawable();
+    let end = Duration::from_secs_f64(CACurrentMediaTime());
+    *wait = Some(end.saturating_sub(begin));
+    #[cfg(feature = "perf")]
+    if let Some(timing) = timing {
+        timing.drawable = Some(RenderInterval { begin, end });
+    }
+    drawable
+}
 
 #[cfg(feature = "perf")]
 fn mark(timing: &Option<&mut RenderTiming>) -> Option<Duration> {
@@ -323,6 +337,7 @@ pub struct MetalRenderer {
     completion: Arc<Completion>,
     serial: u64,
     track_presented: bool,
+    drawable_wait: Option<Duration>,
     text_contrast: f32,
     error: Option<MetalError>,
 }
@@ -478,6 +493,7 @@ impl MetalRenderer {
                 ring: Presented::default(),
             }),
             serial: 0,
+            drawable_wait: None,
             track_presented: false,
             text_contrast: DEFAULT_TEXT_CONTRAST,
             error: None,
@@ -626,6 +642,12 @@ impl MetalRenderer {
         self.serial
     }
 
+    /// time spent in `nextDrawable` on the last render, including a
+    /// failed acquisition. `None` if it did not acquire from a layer.
+    pub fn last_drawable_wait(&self) -> Option<Duration> {
+        self.drawable_wait
+    }
+
     /// The failure that made the last `render_to` skip its frame, if any.
     pub fn take_error(&mut self) -> Option<MetalError> {
         self.error.take()
@@ -701,6 +723,7 @@ impl MetalRenderer {
         present: Present,
         #[cfg(feature = "perf")] timing: Option<&mut RenderTiming>,
     ) -> RenderStats {
+        self.drawable_wait = None;
         autoreleasepool(|_| {
             let window = (!matches!(target, Target::Offscreen(_))).then(|| window_pixels(frame));
             match self.encode(
@@ -866,12 +889,12 @@ impl MetalRenderer {
 
         // as late as possible: the drawable is held only from here on
         let acquired = if let Target::Layer(layer) = &*target {
-            #[cfg(feature = "perf")]
-            let acquire = mark(&timing);
-            let drawable = layer.nextDrawable();
-            #[cfg(feature = "perf")]
-            record(&mut timing, |t| &mut t.drawable, acquire);
-            let Some(drawable) = drawable else {
+            let Some(drawable) = acquire_drawable(
+                layer,
+                &mut self.drawable_wait,
+                #[cfg(feature = "perf")]
+                timing.as_deref_mut(),
+            ) else {
                 self.history = None;
                 let skipped = RenderStats {
                     skipped: true,

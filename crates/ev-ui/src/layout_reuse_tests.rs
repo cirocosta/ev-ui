@@ -42,6 +42,7 @@ impl Frames {
             build(&mut Ui {
                 core,
                 shaper: &FixedShaper,
+                draft_pool: None,
             });
             core.finish_build();
             let mut fresh = Laid::default();
@@ -304,6 +305,7 @@ fn logical_pages_only_reuse_when_declared_offsets_match() {
         let mut ui = Ui {
             core: &mut core,
             shaper: &FixedShaper,
+            draft_pool: None,
         };
         page.set_offset(logical);
         ui.logical_flow(Id::new("page"), &mut page, &Style::column().grow(), |_| {});

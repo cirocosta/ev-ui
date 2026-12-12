@@ -49,6 +49,10 @@ pub enum FocusIndicator {
 pub struct Ui<'f> {
     pub(crate) core: &'f mut Core,
     pub(crate) shaper: &'f dyn Shaper,
+    pub(crate) draft_pool: Option<(
+        &'f std::sync::Arc<crate::surface::Pool>,
+        &'f crate::frame_wake::FrameWake,
+    )>,
 }
 
 impl Ui<'_> {

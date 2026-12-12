@@ -2,10 +2,13 @@
 //! question geometry answers (where a caret is, which index a point is
 //! over, where a visual line ends, what a selection covers).
 //!
-//! Each hard line owns its glyphs and soft wraps. The buffer tracks the
-//! unchanged ends of a batch of edits. Only the paragraphs intersecting
-//! the splice and changed composition are split and shaped. A different
-//! style or mask invalidates all glyphs. A new width reuses them.
+//! each hard line has an exact byte range. a cold draft can leave its
+//! geometry absent until the line comes into view or a later pass
+//! measures it. each measured line owns its glyphs and soft wraps.
+//! the buffer tracks the unchanged ends of a batch of edits. only the
+//! paragraphs intersecting the splice and changed composition are split
+//! and shaped. a different style or mask invalidates all glyphs. a new
+//! width reuses them.
 //!
 //! On resize, prepare the viewport and caret before offscreen heights.
 //! Oversized paragraphs keep their previous complete layout for painting
@@ -16,9 +19,10 @@
 //! Shaping is contextual across a whole paragraph. Text is left to right.
 
 mod paragraphs;
+mod worker;
 
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use ev_draw::geom::{Point, Rect};
@@ -29,12 +33,17 @@ use ev_draw::text::{
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::buffer::{Buffer, Unchanged};
-use paragraphs::{Paragraphs, Placed};
+use super::{Cx, TextFieldStyle};
+use crate::surface::Pool;
+use paragraphs::{Entry, Paragraphs, Placed};
 
 /// group small offscreen paragraphs. one larger paragraph can take an
 /// entire pass, up to the same eager limit as the visible paragraphs.
 const WRAP_PARAGRAPHS: usize = 256;
 const WRAP_GLYPHS: usize = 16 * 1024;
+/// a custom driver can also make progress without a worker.
+const SHAPE_PARAGRAPHS: usize = 128;
+const SHAPE_BYTES: usize = 8 * 1024;
 /// keep the 65,536-glyph draft on the eager path. larger paragraphs
 /// use the same break algorithm over multiple frames.
 const EAGER_GLYPHS: usize = 64 * 1024;
@@ -56,31 +65,38 @@ pub(crate) enum Mask {
     Revealed,
 }
 
-/// One paragraph, shaped and wrapped.
+/// one measured paragraph. estimated positions live in the index.
 pub(crate) struct Para {
-    /// offset and height relative to the containing block
-    offset: usize,
-    y: f64,
-    /// Bytes, without the newline.
-    pub len: usize,
     pub shaped: Arc<Shaped>,
     pub lines: IndexedLines,
     wrapped_to: Option<f32>,
-    pub height: f32,
     /// Names these glyphs and lines: a new number whenever either changes.
     pub generation: u64,
-    /// Empty for a plain paragraph. For a masked one, the byte offset in
+    // plain drafts can have thousands of these descriptors.
+    bullets: Option<Box<Bullets>>,
+}
+
+#[derive(Debug, PartialEq)]
+struct Bullets {
+    /// for a masked paragraph, the byte offset in
     /// the paragraph of each grapheme cluster and then of its end: entry
     /// `k` is where bullet `k` stands for. The shaped text is the bullets
     /// alone, so the offsets of its glyphs and lines are in bullets (three
     /// bytes each) and go through this table to reach the real text.
     map: Vec<u32>,
-    /// The bullets a masked paragraph shows, empty for a plain one: its
-    /// label, which is what the layout dump writes for it.
-    pub shown: String,
+    /// the label used by the layout dump, also when revealed
+    shown: String,
 }
 
 impl Para {
+    pub fn shown(&self) -> &str {
+        self.bullets.as_ref().map_or("", |b| &b.shown)
+    }
+
+    fn map(&self) -> &[u32] {
+        self.bullets.as_ref().map_or(&[], |b| &b.map)
+    }
+
     /// the first real width must establish a usable wrapped viewport.
     fn needs_steps(&self, width: Option<f32>) -> bool {
         width.is_some() && self.wrapped_to.is_some() && self.shaped.glyphs().len() > EAGER_GLYPHS
@@ -89,11 +105,11 @@ impl Para {
     /// A byte offset of the paragraph's real text as an offset of its
     /// shaped text: the start of the bullet of the cluster it is in.
     fn shaped_at(&self, real: usize) -> u32 {
-        if self.map.is_empty() {
+        let map = self.map();
+        if map.is_empty() {
             return u32::try_from(real).unwrap_or(u32::MAX);
         }
-        let k = self
-            .map
+        let k = map
             .partition_point(|&b| b as usize <= real)
             .saturating_sub(1);
         u32::try_from(k * BULLET_LEN).unwrap_or(u32::MAX)
@@ -102,16 +118,17 @@ impl Para {
     /// The offset of the paragraph's real text that an offset of its
     /// shaped text stands for.
     fn real_at(&self, shaped: u32) -> usize {
-        if self.map.is_empty() {
+        let map = self.map();
+        if map.is_empty() {
             return shaped as usize;
         }
-        let k = (shaped as usize / BULLET_LEN).min(self.map.len() - 1);
-        self.map[k] as usize
+        let k = (shaped as usize / BULLET_LEN).min(map.len() - 1);
+        map[k] as usize
     }
 }
 
 /// Writes one bullet per grapheme cluster of `body` into `shown` and the
-/// cluster starts into `map` (see `Para::map`).
+/// cluster starts into `map` (see `Bullets`).
 fn bullets_of(body: &str, shown: &mut String, map: &mut Vec<u32>) {
     shown.clear();
     map.clear();
@@ -129,12 +146,46 @@ pub(crate) struct Work {
     pub wrapped: u32,
 }
 
+impl std::ops::AddAssign for Work {
+    fn add_assign(&mut self, other: Self) {
+        self.shaped += other.shaped;
+        self.wrapped += other.wrapped;
+    }
+}
+
+#[derive(Copy, Clone)]
+pub(super) struct Source<'a> {
+    pub buf: &'a Buffer,
+    pub shaper: &'a dyn Shaper,
+}
+
+#[derive(Clone)]
 struct Built {
     rev: u64,
     style: TextStyle,
+    // a multiline field in a row can scroll before its width is known.
+    single_line: bool,
     width: Option<f32>,
     mask: Mask,
     comp: Option<Range<usize>>,
+}
+
+impl Built {
+    fn measure(&self, shaper: &dyn Shaper, text: &str, start: usize, generation: u64) -> Para {
+        let rel = self.comp.as_ref().and_then(|c| {
+            let (lo, hi) = (c.start.max(start), c.end.min(start + text.len()));
+            (lo < hi).then(|| (lo - start, hi - start))
+        });
+        let (glyphs, map, shown) = Layout::shape_body(shaper, text, rel, &self.style, self.mask);
+        let lines = IndexedLines::new(&glyphs, self.width);
+        Para {
+            shaped: Arc::new(glyphs),
+            lines,
+            wrapped_to: self.width,
+            generation,
+            bullets: (self.mask != Mask::Plain).then(|| Box::new(Bullets { map, shown })),
+        }
+    }
 }
 
 /// the first visible byte can land inside a different line after a
@@ -144,15 +195,25 @@ struct ResizeAnchor {
     at: usize,
     side: Affinity,
     screen_y: f32,
-    original_page: f32,
+    last_full_y: f32,
 }
 
 impl ResizeAnchor {
-    // only a shorter page needs to pull the caret row into view.
-    // preserve a partly visible row at the original height.
+    fn first_line((at, screen_y): (usize, f32)) -> Self {
+        Self {
+            at,
+            side: Affinity::Downstream,
+            screen_y,
+            last_full_y: 0.0,
+        }
+    }
+
+    // a shorter page or a taller line can leave less room for the caret.
+    // keep a partly visible row at the original size.
     fn y(self, page: f32, line: f32) -> f32 {
-        if page < self.original_page {
-            self.screen_y.min((page - line).max(0.0))
+        let last = (page - line).max(0.0);
+        if last < self.last_full_y {
+            self.screen_y.min(last)
         } else {
             self.screen_y
         }
@@ -205,14 +266,26 @@ impl LongWrap {
 #[derive(Default)]
 pub(crate) struct Layout {
     paras: Paragraphs,
+    pool: Option<Weak<Pool>>,
+    batch: Option<worker::Batch>,
+    waited: u32,
+    failed: bool,
     built: Option<Built>,
     next_generation: u64,
-    /// paragraphs before this cursor are known to be at the target width
+    /// paragraphs before this cursor are measured at the target width
     next_wrap: Option<usize>,
+    /// allow the first viewport to paint before doing offscreen work
+    just_indexed: bool,
     long: Option<LongWrap>,
     anchor: Option<ResizeAnchor>,
-    /// The paragraphs a pass shaped, before they go into `paras`.
-    fresh: Vec<Para>,
+    /// scratch for splicing at most two blocks into `paras`.
+    fresh: Vec<Entry>,
+}
+
+impl Drop for Layout {
+    fn drop(&mut self) {
+        self.release_large_table();
+    }
 }
 
 /// keep the insertion point through both halves of a blink so the
@@ -311,14 +384,92 @@ fn same_width(a: Option<f32>, b: Option<f32>) -> bool {
 }
 
 impl Layout {
+    fn same_pool(&self, pool: Option<&Arc<Pool>>) -> bool {
+        match (&self.pool, pool) {
+            (None, None) => true,
+            (Some(old), Some(new)) => old.as_ptr() == Arc::as_ptr(new),
+            _ => false,
+        }
+    }
+
+    // queued hits and line motions still see the painted font. a font id
+    // cannot cross to another pool, and masking always takes effect now.
+    pub(super) fn input_style(&self, cx: &Cx, mask: Mask) -> Option<TextStyle> {
+        let built = self.built.as_ref()?;
+        (built.style != cx.style.text && built.mask == mask && self.same_pool(cx.pool))
+            .then_some(built.style)
+    }
+
+    pub(super) fn ensure_current(
+        &mut self,
+        cx: &Cx,
+        buf: &mut Buffer,
+        rev: u64,
+        mask: Mask,
+        side: Affinity,
+        (scroll, page): (&mut f32, f32),
+    ) -> Work {
+        let same_pool = self.same_pool(cx.pool);
+        // changing the line limit can resize a scrolling page without
+        // changing the width or invalidating any paragraph.
+        let resized = page.to_bits() != cx.page.to_bits() && self.height() > page.min(cx.page);
+        if !resized && same_pool && self.is_current(rev, cx.style, cx.width, mask) {
+            return Work::default();
+        }
+        // edits can span the displayed row, even when its own text is
+        // untouched. use the byte carried through the splices in that case.
+        let edit = buf.unchanged;
+        let saved = self
+            .built
+            .as_ref()
+            .filter(|b| b.mask == mask && !b.single_line && !cx.style.single_line)
+            .and_then(|b| {
+                if edit.is_some() {
+                    return buf.visible.take().map(ResizeAnchor::first_line);
+                }
+                (resized || !same_pool || b.style != cx.style.text || b.rev != rev).then(|| {
+                    self.anchor
+                        .unwrap_or_else(|| self.visible_anchor(buf.head, side, *scroll, cx.page))
+                })
+            });
+        if !same_pool {
+            // font ids and pending completions belong to one window.
+            *self = Self::default();
+            self.pool = cx.pool.map(Arc::downgrade);
+        }
+        let work = self.ensure(buf, rev, cx.style, cx.width, cx.shaper, mask);
+        // even a one-byte edit above the page can replace a height
+        // estimate. track the same row for queued input whether the
+        // paragraph was already measured or its line count really changed.
+        if let Some(saved) = saved
+            && (self.just_indexed || edit.is_none_or(|e| e.prefix <= saved.at))
+        {
+            // keep the original row through a resize and its reversal.
+            self.anchor.get_or_insert(saved);
+            if !self.pending() {
+                let (top, height) = self.line_metrics(saved.at, saved.side);
+                *scroll = self.clamp_scroll(top - saved.y(page, height), page);
+            }
+        }
+        work
+    }
+
+    fn release_large_table(&mut self) {
+        if self.len() >= 1024
+            && let Some(pool) = self.pool.as_ref().and_then(Weak::upgrade)
+        {
+            pool.release_draft(std::mem::take(&mut self.paras).release());
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.paras.len()
     }
 
-    pub fn para(&self, index: usize) -> Placed<'_> {
+    pub fn para(&self, index: usize) -> Placed<&Para> {
         self.paras
             .get(index)
-            .expect("paragraph in the current layout")
+            .expect("prepared paragraph in the current layout")
     }
 
     /// The height of all the text.
@@ -333,9 +484,13 @@ impl Layout {
     }
 
     /// Whether the paragraphs are those of `rev` at this width and style.
-    pub fn is_current(&self, rev: u64, style: &TextStyle, width: Option<f32>, mask: Mask) -> bool {
+    fn is_current(&self, rev: u64, style: &TextFieldStyle, width: Option<f32>, mask: Mask) -> bool {
         self.built.as_ref().is_some_and(|b| {
-            b.rev == rev && b.style == *style && same_width(b.width, width) && b.mask == mask
+            b.rev == rev
+                && b.style == style.text
+                && b.single_line == style.single_line
+                && same_width(b.width, width)
+                && b.mask == mask
         })
     }
 
@@ -442,7 +597,7 @@ impl Layout {
         if built.style != *style || built.mask != mask {
             return all;
         }
-        let last = self.para(self.len() - 1);
+        let last = self.paras.entry(self.len() - 1);
         let old_len = last.start + last.len;
         let mut ends = match edit {
             Some(ends) => ends,
@@ -461,11 +616,16 @@ impl Layout {
         if let Some(new) = &buf.comp {
             ends.exclude(new, buf.len());
         }
+        // retire a replaced document as one table. keeping only a blank
+        // boundary paragraph would free all the other rows on the UI.
+        if old_len != 0 && ends.prefix == 0 && ends.suffix == 0 {
+            return all;
+        }
         let first = self.para_of(ends.prefix);
         let last = self.para_of(old_len - ends.suffix);
         let mut old = first..last + 1;
-        let left = self.para(first);
-        let right = self.para(last);
+        let left = self.paras.entry(first);
+        let right = self.paras.entry(last);
         let mut start = left.start;
         // keep a whole neighbor only if its hard break survives in the
         // new text. deleting just the separator joins both paragraphs.
@@ -490,18 +650,24 @@ impl Layout {
     }
 
     /// brings the paragraphs up to date with the buffer
-    pub fn ensure(
+    fn ensure(
         &mut self,
         buf: &mut Buffer,
         rev: u64,
-        style: &TextStyle,
+        field: &TextFieldStyle,
         width: Option<f32>,
         shaper: &dyn Shaper,
         mask: Mask,
     ) -> Work {
-        if self.is_current(rev, style, width, mask) {
-            return Work::default();
-        }
+        let style = &field.text;
+        let built = Built {
+            rev,
+            style: *style,
+            single_line: field.single_line,
+            width,
+            mask,
+            comp: buf.comp.clone(),
+        };
         let mut work = Work::default();
         let rewrap = self
             .built
@@ -511,72 +677,85 @@ impl Layout {
             .built
             .as_ref()
             .is_none_or(|b| b.rev != rev || b.style != *style || b.mask != mask);
-        let (old, bytes) = if reshape {
-            self.forget_anchor();
-            self.changed(buf, style, mask)
-        } else {
-            (0..0, None)
-        };
-        if let Some(bytes) = bytes {
-            let mut start = bytes.start;
-            for body in buf.text[bytes].split('\n') {
-                let len = body.len();
-                let rel = buf.comp.as_ref().and_then(|c| {
-                    let (lo, hi) = (c.start.max(start), c.end.min(start + len));
-                    (lo < hi).then(|| (lo - start, hi - start))
-                });
-                let (glyphs, map, shown) = Self::shape_body(shaper, body, rel, style, mask);
-                let lines = IndexedLines::new(&glyphs, width);
-                let generation = self.generation();
-                self.fresh.push(Para {
-                    offset: 0,
-                    len,
-                    shaped: Arc::new(glyphs),
-                    height: lines.size.h,
-                    lines,
-                    wrapped_to: width,
-                    y: 0.0,
-                    generation,
-                    map,
-                    shown,
-                });
-                work.shaped += 1;
-                work.wrapped += 1;
-                start += len + 1;
-            }
-        }
         if rewrap {
+            self.cancel_batch();
             self.next_wrap = Some(0);
             self.long = None;
         }
         if reshape {
+            // a style change can replace all the height estimates, but
+            // the anchored byte still names the same text.
+            if self
+                .built
+                .as_ref()
+                .is_none_or(|b| b.rev != rev || b.mask != mask)
+            {
+                self.forget_anchor();
+            }
+            let (old, bytes) = self.changed(buf, style, mask);
+            let replaced_all = old.len() == self.len();
+            let replace = if replaced_all {
+                self.cancel_batch();
+                self.failed = false;
+                self.release_large_table();
+                0..self.len()
+            } else {
+                old.clone()
+            };
+            let mut start = bytes.as_ref().map_or(0, |range| range.start);
+            let text = bytes.map(|range| buf.slice(range));
+            // one row per hard line must already fill the capped field.
+            // otherwise offscreen measurement could change the outer layout.
+            let cap = field.max_lines.max(field.min_lines) as usize;
+            let threshold = cap.max(WRAP_PARAGRAPHS);
+            let defer = mask == Mask::Plain
+                && !field.single_line
+                && text.is_some_and(|s| {
+                    s.len() >= threshold && s.split('\n').nth(threshold).is_some()
+                });
+            let fresh = text.into_iter().flat_map(|s| s.split('\n')).map(|body| {
+                let len = body.len();
+                let para = (!defer).then(|| {
+                    self.next_generation += 1;
+                    work.shaped += 1;
+                    work.wrapped += 1;
+                    built.measure(shaper, body, start, self.next_generation)
+                });
+                start += len + 1;
+                Entry::new(len, style.line_height, para)
+            });
+            let added = self.paras.splice(replace, &mut self.fresh, fresh);
+            if let Some(batch) = &mut self.batch
+                && !batch.rebase(&old, added)
+            {
+                self.cancel_batch();
+            }
             if let Some(long) = &mut self.long {
                 if old.contains(&long.index) {
                     self.long = None;
                 } else if long.index >= old.end {
-                    long.index = long.index - old.len() + self.fresh.len();
+                    long.index = long.index - old.len() + added;
                 }
             }
-            // new paragraphs already have the target width. keep the cursor
-            // on the first unchecked survivor when edits arrive mid-resize.
+            // keep the cursor on the first unchecked survivor unless
+            // this edit inserted unmeasured rows before it.
             self.next_wrap = self.next_wrap.and_then(|k| {
-                if old.len() == self.len() {
+                if replaced_all {
                     None
                 } else if k < old.start {
                     Some(k)
                 } else {
-                    Some(old.start + self.fresh.len() + k.saturating_sub(old.end))
+                    Some(old.start + added + k.saturating_sub(old.end))
                 }
             });
-            self.paras.splice(old, &mut self.fresh);
+            if defer {
+                self.next_wrap = Some(self.next_wrap.unwrap_or(old.start).min(old.start));
+                self.just_indexed = true;
+            } else if replaced_all {
+                self.just_indexed = false;
+            }
         }
-        self.built = Some(Built {
-            rev,
-            style: *style,
-            width,
-            mask,
-            comp: buf.comp.clone(),
-        });
+        self.built = Some(built);
         work
     }
 
@@ -584,10 +763,19 @@ impl Layout {
         self.next_wrap.is_some()
     }
 
-    fn rewrap(&mut self, range: Range<usize>) -> u32 {
-        let width = self.built.as_ref().expect("built layout").width;
-        let mut wrapped = 0;
-        self.paras.update(range, |k, p| {
+    fn rewrap(&mut self, source: Source<'_>, range: Range<usize>) -> Work {
+        let built = self.built.as_ref().expect("built layout");
+        let width = built.width;
+        let mut work = Work::default();
+        self.paras.update(range, |k, start, entry| {
+            let Some(p) = &mut entry.body else {
+                self.next_generation += 1;
+                let text = source.buf.slice(start..start + entry.len);
+                entry.body = Some(built.measure(source.shaper, text, start, self.next_generation));
+                work.shaped += 1;
+                work.wrapped += 1;
+                return true;
+            };
             if same_width(width, p.wrapped_to) {
                 return false;
             }
@@ -600,63 +788,142 @@ impl Layout {
             p.wrapped_to = width;
             self.next_generation += 1;
             p.generation = self.next_generation;
-            wrapped += 1;
+            work.wrapped += 1;
             true
         });
-        wrapped
+        work
     }
 
     pub fn forget_anchor(&mut self) {
         self.anchor = None;
     }
 
+    // keep the byte at the start of the first visible line. a long
+    // wheel jump can land on an unmeasured paragraph between events.
+    fn first_line(&self, scroll: f32) -> (usize, f32) {
+        let k = self
+            .paras
+            .partition_point(|p| p.top <= scroll)
+            .saturating_sub(1);
+        let p = self.paras.entry(k);
+        let Some(body) = p.body else {
+            return (p.start, p.top - scroll);
+        };
+        let lines = &body.lines.lines;
+        let i = lines
+            .partition_point(|l| l.top + l.height <= scroll - p.top)
+            .min(lines.len() - 1);
+        (
+            p.start + body.real_at(lines[i].bytes.start),
+            p.top + lines[i].top - scroll,
+        )
+    }
+
+    pub(super) fn edit_anchor(&self, scroll: f32) -> Option<(usize, f32)> {
+        let built = self.built.as_ref()?;
+        (scroll > 0.0 && !built.single_line && built.mask == Mask::Plain)
+            .then(|| self.first_line(scroll))
+    }
+
+    // prefer the caret when visible. a queued jump can put the head in
+    // an unmeasured paragraph, so save the visible row before shaping it.
+    fn visible_anchor(&self, head: usize, side: Affinity, scroll: f32, page: f32) -> ResizeAnchor {
+        if let Some((y, h)) = self.measured_line(head, side)
+            && y + h > scroll
+            && y < scroll + page
+        {
+            ResizeAnchor {
+                at: head,
+                side,
+                screen_y: y - scroll,
+                last_full_y: (page - h).max(0.0),
+            }
+        } else {
+            ResizeAnchor::first_line(self.first_line(scroll))
+        }
+    }
+
     /// keep a visible caret fixed, otherwise anchor the first visible
     /// line. only visit neighbors until the viewport is covered.
     pub fn prepare(
         &mut self,
-        buf: &Buffer,
+        source: Source<'_>,
         side: Affinity,
         scroll: &mut f32,
         previous_page: f32,
         page: f32,
         reveal: bool,
-    ) -> u32 {
+    ) -> Work {
+        let mut work = Work::default();
         if !self.pending() {
-            return 0;
+            return work;
         }
-        let anchor = self.anchor.unwrap_or_else(|| {
-            let (y, height) = self.line_metrics(buf.head, side);
-            let (at, side, top) = if reveal || (y + height > *scroll && y < *scroll + previous_page)
-            {
-                (buf.head, side, y)
-            } else {
-                let (at, side) = self.index_at(Point::new(0.0, *scroll));
-                (at, side, self.line_metrics(at, side).0)
-            };
-            let mut screen_y = top - *scroll;
-            if reveal {
-                screen_y = screen_y.clamp(0.0, (page - height).max(0.0));
+        let buf = source.buf;
+        // restore the old page before revealing an edit or a new selection.
+        // the old absolute scroll can now be past the end of the estimates.
+        if reveal && let Some(saved) = self.anchor.take() {
+            let k = self.para_of(saved.at);
+            work += self.rewrap(source, k..k + 1);
+            work += self.cover(source, saved, scroll, page);
+        }
+        let anchor = if let Some(anchor) = self.anchor {
+            anchor
+        } else if reveal {
+            let head = self.para_of(buf.head);
+            // a paragraph above the page can grow past the old scroll
+            // offset. check its position before replacing the estimate.
+            let cold = self.paras.get(head).is_none();
+            let above = cold
+                && *scroll > 0.0
+                && head + 1 < self.len()
+                && self.paras.entry(head + 1).top <= *scroll;
+            if cold {
+                work += self.rewrap(source, head..head + 1);
             }
+            let (top, height) = self.line_metrics(buf.head, side);
+            let last = (page - height).max(0.0);
+            let screen_y = if above {
+                0.0
+            } else if self.just_indexed && *scroll == 0.0 {
+                // measure back to the start before deciding whether a
+                // restored head fits on the first page.
+                last
+            } else {
+                (top - *scroll).clamp(0.0, last)
+            };
             ResizeAnchor {
-                at,
+                at: buf.head,
                 side,
                 screen_y,
-                original_page: previous_page,
+                last_full_y: last,
             }
-        });
+        } else {
+            let first = self.visible(*scroll, 0.0).start;
+            if self.paras.get(first).is_none() {
+                work += self.rewrap(source, first..first + 1);
+            }
+            // a cold caret inside the page can anchor a later resize.
+            // measuring a row above the page must wait for the anchor.
+            let head = self.para_of(buf.head);
+            if head > first && self.paras.get(head).is_none() {
+                work += self.rewrap(source, head..head + 1);
+            }
+            self.visible_anchor(buf.head, side, *scroll, previous_page)
+        };
         self.anchor = Some(anchor);
         // even a short draft can scroll. save the old line's position
         // before the eager rewrap replaces its geometry.
         if self.len() <= WRAP_PARAGRAPHS && buf.len() <= WRAP_GLYPHS {
-            let count = self.rewrap(0..self.len());
+            work += self.rewrap(source, 0..self.len());
             if self.long.is_none() {
                 self.next_wrap = None;
             }
             let (top, height) = self.line_metrics(anchor.at, anchor.side);
             *scroll = self.clamp_scroll(top - anchor.y(page, height), page);
-            return count;
+            return work;
         }
         let first = self.para_of(anchor.at);
+        work += self.rewrap(source, first..first + 1);
         // the scan will retry the displaced paragraph. let its replacement
         // finish so alternating the caret cannot keep restarting both jobs.
         if let Some(job) = &self.long
@@ -672,15 +939,24 @@ impl Layout {
                 });
             }
         }
-        let mut wrapped = self.rewrap(first..first + 1);
         for at in [buf.head, buf.anchor] {
             let k = self.para_of(at);
             if k != first {
-                wrapped += self.rewrap(k..k + 1);
+                work += self.rewrap(source, k..k + 1);
             }
         }
 
-        wrapped + self.cover(anchor, scroll, page)
+        work += self.cover(source, anchor, scroll, page);
+        // a restored caret can fit on the first page above the last row.
+        // save its measured position once. later resizes must keep it
+        // even when the new width clamps the scroll to zero again.
+        if reveal && self.just_indexed && *scroll == 0.0 {
+            self.anchor = Some(ResizeAnchor {
+                screen_y: self.line_metrics(anchor.at, anchor.side).0,
+                ..anchor
+            });
+        }
+        work
     }
 
     // clamp the viewport for input just as for paint. retain the original
@@ -689,73 +965,143 @@ impl Layout {
         y.clamp(0.0, (self.height() - page).max(0.0))
     }
 
-    fn cover(&mut self, anchor: ResizeAnchor, scroll: &mut f32, page: f32) -> u32 {
+    /// small wheel and drag moves traverse real rows relative to the
+    /// previous page. a long jump can skip the middle, but a jump to
+    /// the bottom must measure back from the actual end.
+    pub fn scroll_by(
+        &mut self,
+        source: Source<'_>,
+        scroll: &mut f32,
+        delta: f32,
+        page: f32,
+    ) -> Work {
+        self.forget_anchor();
+        let mut work = Work::default();
+        if delta.abs() <= 2.0 * page {
+            let first = self.visible(*scroll, 0.0).start;
+            let top = self.para(first).top;
+            let mut y = *scroll + delta - top;
+            if delta < 0.0 {
+                for k in (0..first).rev() {
+                    if y >= 0.0 {
+                        break;
+                    }
+                    work += self.rewrap(source, k..k + 1);
+                    y += self.para(k).height;
+                }
+                *scroll += self.para(first).top - top;
+            } else {
+                y += page;
+                for k in first..self.len() {
+                    if y <= 0.0 {
+                        break;
+                    }
+                    work += self.rewrap(source, k..k + 1);
+                    y -= self.para(k).height;
+                }
+            }
+        } else if *scroll + delta >= self.height() - page {
+            let last = self.len() - 1;
+            work += self.rewrap(source, last..last + 1);
+            let at = source.buf.len();
+            let side = Affinity::Downstream;
+            let screen_y = page - self.line_metrics(at, side).1;
+            let anchor = ResizeAnchor {
+                at,
+                side,
+                screen_y,
+                last_full_y: screen_y.max(0.0),
+            };
+            work += self.cover(source, anchor, scroll, page);
+            self.anchor = Some(anchor);
+            return work;
+        }
+        *scroll = self.clamp_scroll(*scroll + delta, page);
+        work
+    }
+
+    fn cover(
+        &mut self,
+        source: Source<'_>,
+        anchor: ResizeAnchor,
+        scroll: &mut f32,
+        page: f32,
+    ) -> Work {
         let (k, line) = self
             .locate(anchor.at, anchor.side)
             .expect("anchor in layout");
         let mut first = k;
         let mut end = first + 1;
-        let mut wrapped = 0;
+        let mut work = Work::default();
         // a single hard line may already cover the whole viewport.
         // at either end, cover the rows exposed by clamping the scroll.
         let p = self.para(k);
         let line_top = p.lines.lines[line].top;
         let y = anchor.y(page, p.lines.lines[line].height);
-        let mut top = y - line_top;
-        let mut bottom = top + p.height;
         loop {
-            let short = bottom - top < page;
-            if first > 0 && (top > 0.0 || (end == self.len() && short)) {
+            // use the same absolute f32 edges as visible(). accumulating
+            // local heights can miss a sliver of a row in a tall draft.
+            *scroll = self.clamp_scroll(self.para(k).top + line_top - y, page);
+            if first > 0 && self.para(first).top > *scroll {
                 first -= 1;
-                wrapped += self.rewrap(first..first + 1);
-                top -= self.para(first).height;
-            } else if end < self.len() && (bottom < page || (first == 0 && short)) {
-                wrapped += self.rewrap(end..end + 1);
-                bottom += self.para(end).height;
+                work += self.rewrap(source, first..first + 1);
+            } else if end < self.len() && self.paras.entry(end).top < *scroll + page {
+                work += self.rewrap(source, end..end + 1);
                 end += 1;
             } else {
                 break;
             }
         }
-        // wrapping neighbors can move the paragraph but not the line in it.
-        *scroll = self.clamp_scroll(self.para(k).top + line_top - y, page);
-        wrapped
+        work
+    }
+
+    /// snapping can put the last pointer position just past the logical
+    /// page. include a row starting exactly at the hit without changing
+    /// the logical scroll range.
+    pub fn prepare_hit(&mut self, source: Source<'_>, bottom: f32, y: f32) -> Work {
+        let mut work = Work::default();
+        let mut k = self.paras.partition_point(|p| p.top < bottom);
+        while k < self.len() && self.paras.entry(k).top <= y {
+            work += self.rewrap(source, k..k + 1);
+            k += 1;
+        }
+        work
     }
 
     /// a line or page motion can cross the edge of the prepared viewport.
     /// use the new line count only for the paragraphs that motion reaches.
     pub fn prepare_motion(
         &mut self,
-        at: usize,
+        source: Source<'_>,
         side: Affinity,
         down: bool,
         rows: usize,
         scroll: &mut f32,
         page: f32,
-    ) -> u32 {
+    ) -> Work {
+        let mut work = Work::default();
         if !self.pending() {
-            return 0;
+            return work;
         }
-        let (mut k, line) = self.locate(at, side).expect("caret in layout");
+        let (mut k, line) = self.locate(source.buf.head, side).expect("caret in layout");
         let inside = if down {
             self.para(k).lines.lines.len() - line - 1
         } else {
             line
         };
         let mut left = rows.saturating_sub(inside);
-        let mut wrapped = 0;
         while left > 0 && if down { k + 1 < self.len() } else { k > 0 } {
             k = if down { k + 1 } else { k - 1 };
-            wrapped += self.rewrap(k..k + 1);
+            work += self.rewrap(source, k..k + 1);
             left = left.saturating_sub(self.para(k).lines.lines.len());
         }
-        if wrapped > 0
+        if work.wrapped > 0
             && let Some(anchor) = self.anchor
         {
             let (top, height) = self.line_metrics(anchor.at, anchor.side);
             *scroll = self.clamp_scroll(top - anchor.y(page, height), page);
         }
-        wrapped
+        work
     }
 
     fn advance_long(&mut self, width: Option<f32>) -> bool {
@@ -773,7 +1119,8 @@ impl Layout {
         };
         self.long = None;
         let generation = self.generation();
-        self.paras.update(k..k + 1, |_, p| {
+        self.paras.update(k..k + 1, |_, _, entry| {
+            let p = entry.body.as_mut().expect("pending wrap");
             std::mem::swap(&mut p.lines, &mut lines);
             p.wrapped_to = width;
             p.generation = generation;
@@ -782,18 +1129,39 @@ impl Layout {
         true
     }
 
+    #[cfg(test)]
+    fn refine(&mut self, source: Source<'_>, scroll: &mut f32, page: f32) -> Work {
+        self.progress(source, scroll, page, None).0
+    }
+
     /// called once per frame after input and before revealing the caret
-    pub fn refine(&mut self, scroll: &mut f32, page: f32) -> u32 {
+    fn inline(&mut self, source: Source<'_>, scroll: &mut f32, page: f32, worker: bool) -> Work {
         let Some(start) = self.next_wrap else {
-            return 0;
+            return Work::default();
         };
+        if std::mem::take(&mut self.just_indexed) {
+            return Work::default();
+        }
         let first = self.visible(*scroll, 0.0).start;
-        let offset = self.para(first).top - *scroll;
+        let before = self.para(first).top;
         let width = self.built.as_ref().expect("built layout").width;
         let mut end = start;
         let mut glyphs = 0;
+        let (mut shapes, mut bytes) = (0, 0);
         while end < self.len() && end - start < WRAP_PARAGRAPHS {
-            let p = self.para(end);
+            let entry = self.paras.entry(end);
+            let Some(p) = entry.body else {
+                if worker && entry.len <= worker::BATCH_BYTES {
+                    break;
+                }
+                shapes += 1;
+                bytes += entry.len;
+                if shapes > SHAPE_PARAGRAPHS || (end > start && bytes > SHAPE_BYTES) {
+                    break;
+                }
+                end += 1;
+                continue;
+            };
             if !same_width(width, p.wrapped_to) {
                 if p.needs_steps(width) {
                     // do not advance the background cursor past an
@@ -810,18 +1178,34 @@ impl Layout {
             }
             end += 1;
         }
-        let mut wrapped = self.rewrap(start..end);
-        *scroll = self.clamp_scroll(self.para(first).top - offset, page);
-        if self.advance_long(width) {
-            wrapped += 1;
-            if let Some(anchor) = self.anchor {
-                // reflow inside the anchored paragraph can move the byte
-                // even when the paragraph top has not changed.
-                wrapped += self.cover(anchor, scroll, page);
-            }
-        }
+        let mut work = self.rewrap(source, start..end);
+        let advanced = self.advance_long(width);
+        work.wrapped += u32::from(advanced);
+        work += self.restore_anchor(source, scroll, page, first, before, advanced);
         self.next_wrap = self.paras.next_wrap(end, width);
-        wrapped
+        work
+    }
+
+    fn restore_anchor(
+        &mut self,
+        source: Source<'_>,
+        scroll: &mut f32,
+        page: f32,
+        first: usize,
+        before: f32,
+        advanced: bool,
+    ) -> Work {
+        let after = self.para(first).top;
+        if (advanced || before.to_bits() != after.to_bits())
+            && let Some(anchor) = self.anchor
+        {
+            // a different absolute position can expose a fractional
+            // row. a long wrap can move the byte inside its paragraph.
+            self.cover(source, anchor, scroll, page)
+        } else {
+            *scroll = self.clamp_scroll(*scroll + (after - before), page);
+            Work::default()
+        }
     }
 
     /// The paragraph that `at` belongs to: the one it is in or the end of.
@@ -843,9 +1227,26 @@ impl Layout {
 
     /// The caret rectangle before `at`, in text coordinates (1 px wide).
     pub fn caret(&self, at: usize, affinity: Affinity) -> Rect {
-        let Some(p) = self.paras.get(self.para_of(at)) else {
-            return Rect::new(0.0, 0.0, 1.0, 0.0);
-        };
+        let p = self.para(self.para_of(at));
+        Self::caret_in(&p, at, affinity)
+    }
+
+    /// model queries can arrive after a jump or edit but before build.
+    pub fn current_caret(
+        &self,
+        rev: u64,
+        mask: Mask,
+        at: usize,
+        affinity: Affinity,
+    ) -> Option<Rect> {
+        self.built
+            .as_ref()
+            .filter(|b| b.rev == rev && b.mask == mask)?;
+        let p = self.paras.get(self.para_of(at))?;
+        Some(Self::caret_in(&p, at, affinity))
+    }
+
+    fn caret_in(p: &Placed<&Para>, at: usize, affinity: Affinity) -> Rect {
         let local = p.shaped_at(at.saturating_sub(p.start));
         let r = p.lines.caret(&p.shaped, local, affinity);
         Rect::new(r.x, r.y + p.top, r.w, r.h)
@@ -888,10 +1289,14 @@ impl Layout {
     /// top and height in text coordinates. vertical scrolling needs no
     /// horizontal pen position, which may be far into a long line.
     pub(super) fn line_metrics(&self, at: usize, affinity: Affinity) -> (f32, f32) {
-        let (k, j) = self.locate(at, affinity).expect("caret in layout");
+        self.measured_line(at, affinity).expect("caret in layout")
+    }
+
+    fn measured_line(&self, at: usize, affinity: Affinity) -> Option<(f32, f32)> {
+        let (k, j) = self.locate(at, affinity)?;
         let p = self.para(k);
         let line = &p.lines.lines[j];
-        (p.top + line.top, line.height)
+        Some((p.top + line.top, line.height))
     }
 
     /// The start or the end of the visual line holding `at`, and the
@@ -993,13 +1398,24 @@ impl Layout {
 
 #[cfg(test)]
 mod tests {
+    mod drafts;
+    mod held;
+
     use ev_draw::color::Paint;
     use ev_draw::text::{FixedShaper, FontId, Lines};
 
     use super::*;
 
-    fn style() -> TextStyle {
-        TextStyle {
+    fn source(buf: &Buffer) -> Source<'_> {
+        Source {
+            buf,
+            shaper: &FixedShaper,
+        }
+    }
+
+    // the splice and resize tests compare fully built layouts.
+    fn style() -> TextFieldStyle {
+        let text = TextStyle {
             font: FontId(0),
             size: 10.0,
             line_height: 14.0,
@@ -1007,6 +1423,11 @@ mod tests {
             underline: false,
             strike: false,
             background: None,
+        };
+        TextFieldStyle {
+            text,
+            max_lines: u32::MAX,
+            ..TextFieldStyle::from_theme(&crate::Theme::dark(&FixedShaper))
         }
     }
 
@@ -1077,8 +1498,15 @@ mod tests {
             Mask::Plain,
         );
         assert_eq!(work.shaped, 0);
-        let wrapped = layout.prepare(&text, Affinity::Downstream, &mut 0.0, 56.0, 56.0, false);
-        assert_eq!(work.wrapped + wrapped, 5);
+        let wrapped = layout.prepare(
+            source(&text),
+            Affinity::Downstream,
+            &mut 0.0,
+            56.0,
+            56.0,
+            false,
+        );
+        assert_eq!(work.wrapped + wrapped.wrapped, 5);
         assert!(layout.height() > 5.0 * 14.0);
     }
 
@@ -1140,6 +1568,26 @@ mod tests {
     }
 
     #[test]
+    fn a_large_paste_bounds_staging_and_preserves_both_ends_of_its_block() {
+        for line in [128, 136] {
+            let mut text = buf(&"old\n".repeat(512));
+            let mut layout = Layout::default();
+            resize(&mut layout, &mut text, 1, Some(100.0));
+            let left = Arc::clone(&layout.para(line - 1).shaped);
+            let right = Arc::clone(&layout.para(line).shaped);
+            let edit = line * 4;
+            text.splice(edit..edit, &"new\n".repeat(4096));
+            let work = resize(&mut layout, &mut text, 2, Some(100.0));
+            assert_eq!(work.shaped, 4096);
+            assert!(layout.fresh.capacity() <= WRAP_PARAGRAPHS);
+            assert!(Arc::ptr_eq(&left, &layout.para(line - 1).shaped));
+            assert!(Arc::ptr_eq(&right, &layout.para(4096 + line).shaped));
+            assert_eq!(layout.para(4096 + line).start, (4096 + line) * 4);
+            assert_eq!(layout.para(4096 + 512).start, text.len());
+        }
+    }
+
+    #[test]
     fn equal_paragraphs_follow_the_splice() {
         let mut text = buf("a\na\na\n");
         let mut layout = Layout::default();
@@ -1194,8 +1642,7 @@ mod tests {
             );
             assert_eq!(p.shaped.glyphs(), q.shaped.glyphs());
             assert_eq!(p.lines.lines, q.lines.lines);
-            assert_eq!(p.map, q.map);
-            assert_eq!(p.shown, q.shown);
+            assert_eq!(p.bullets, q.bullets);
             for g in p.shaped.glyphs() {
                 assert_eq!(p.shaped.style(g.run), q.shaped.style(g.run));
             }
@@ -1345,9 +1792,9 @@ mod tests {
                     mask,
                 );
                 assert!(layout.pending());
-                layout.prepare(&field.buf, side, &mut scroll, 56.0, 56.0, false);
+                layout.prepare(source(&field.buf), side, &mut scroll, 56.0, 56.0, false);
                 let offset = layout.caret(field.buf.head, side).y - scroll;
-                assert!(layout.refine(&mut scroll, 56.0) <= 256);
+                assert!(layout.refine(source(&field.buf), &mut scroll, 56.0).wrapped <= 256);
                 assert_eq!(layout.caret(field.buf.head, side).y - scroll, offset);
                 for k in layout.visible(scroll, 56.0) {
                     let p = layout.para(k);
@@ -1357,7 +1804,7 @@ mod tests {
                 }
             }
             for _ in 0..8 {
-                field.layout.refine(&mut scroll, 56.0);
+                field.layout.refine(source(&field.buf), &mut scroll, 56.0);
             }
             assert!(!field.layout.pending());
             check_against_fresh(&mut field, mask);
@@ -1378,7 +1825,14 @@ mod tests {
                 &FixedShaper,
                 Mask::Plain,
             );
-            layout.prepare(&text, Affinity::Downstream, &mut 0.0, 56.0, 56.0, false);
+            layout.prepare(
+                source(&text),
+                Affinity::Downstream,
+                &mut 0.0,
+                56.0,
+                56.0,
+                false,
+            );
             assert!(!layout.pending());
             let capacity: usize = (0..64).map(|k| layout.para(k).lines.lines.capacity()).sum();
             assert!(capacity <= 64 * limit, "capacity {capacity} at {width}px");
@@ -1387,6 +1841,42 @@ mod tests {
 
     fn resize(layout: &mut Layout, text: &mut Buffer, rev: u64, width: Option<f32>) -> Work {
         layout.ensure(text, rev, &style(), width, &FixedShaper, Mask::Plain)
+    }
+
+    #[test]
+    fn restyling_a_cold_field_keeps_the_same_byte_in_view() {
+        let mut text = buf(&"a\n".repeat(512));
+        text.head = 400 * 2;
+        text.anchor = text.head;
+        let mut layout = Layout::default();
+        let mut field = style();
+        field.max_lines = 4;
+        let side = Affinity::Downstream;
+        let mut scroll = 400.0 * 14.0 - 7.0;
+        for height in [14.0, 23.0] {
+            field.text.line_height = height;
+            layout.ensure(&mut text, 1, &field, Some(100.0), &FixedShaper, Mask::Plain);
+            layout.prepare(source(&text), side, &mut scroll, 56.0, 4.0 * height, false);
+            assert_eq!(layout.caret(text.head, side).y - scroll, 7.0);
+        }
+    }
+
+    #[test]
+    fn releasing_a_draft_visits_one_block_per_step() {
+        let mut text = buf(&"field\n".repeat(1024));
+        let mut layout = Layout::default();
+        resize(&mut layout, &mut text, 1, Some(200.0));
+        let first = Arc::downgrade(&layout.para(0).shaped);
+        let middle = Arc::downgrade(&layout.para(512).shaped);
+        let last = Arc::downgrade(&layout.para(1024).shaped);
+        let mut release = std::mem::take(&mut layout.paras).release();
+        assert!(release());
+        assert!(last.upgrade().is_none());
+        assert!(middle.upgrade().is_some());
+        assert!(first.upgrade().is_some());
+        while release() {}
+        assert!(middle.upgrade().is_none());
+        assert!(first.upgrade().is_none());
     }
 
     #[cfg(target_os = "macos")]
@@ -1406,7 +1896,14 @@ mod tests {
             layout.forget_anchor();
             let mut scroll = 0.0;
             let (_, sample) = ev_gauge::measure(|| {
-                layout.prepare(&text, Affinity::Downstream, &mut scroll, 56.0, 56.0, false)
+                layout.prepare(
+                    source(&text),
+                    Affinity::Downstream,
+                    &mut scroll,
+                    56.0,
+                    56.0,
+                    false,
+                )
             });
             sample.instructions
         };
@@ -1464,24 +1961,28 @@ mod tests {
         resize(&mut layout, &mut text, 1, Some(480.0));
         // the first actual width and both selection endpoints are eager.
         assert_eq!(
-            layout.prepare(&text, side, &mut scroll, 56.0, 56.0, true),
+            layout
+                .prepare(source(&text), side, &mut scroll, 56.0, 56.0, true)
+                .wrapped,
             2
         );
-        layout.refine(&mut scroll, 56.0);
+        layout.refine(source(&text), &mut scroll, 56.0);
         assert!(!layout.pending());
 
         let old = Arc::clone(layout.para(1).lines.shared());
         for reverse in [true, false] {
             resize(&mut layout, &mut text, 1, Some(560.0));
             assert_eq!(
-                layout.prepare(&text, side, &mut scroll, 56.0, 56.0, false),
+                layout
+                    .prepare(source(&text), side, &mut scroll, 56.0, 56.0, false)
+                    .wrapped,
                 0
             );
-            assert_eq!(layout.refine(&mut scroll, 56.0), 0);
+            assert_eq!(layout.refine(source(&text), &mut scroll, 56.0).wrapped, 0);
             assert_eq!(layout.long.as_ref().unwrap().index, 1);
             if reverse {
                 resize(&mut layout, &mut text, 1, Some(480.0));
-                assert_eq!(layout.refine(&mut scroll, 56.0), 0);
+                assert_eq!(layout.refine(source(&text), &mut scroll, 56.0).wrapped, 0);
                 assert!(!layout.pending());
                 assert!(layout.long.is_none());
                 assert!(Arc::ptr_eq(&old, layout.para(1).lines.shared()));
@@ -1489,7 +1990,7 @@ mod tests {
         }
         let mut wraps = 0;
         for _ in 0..12 {
-            wraps += layout.refine(&mut scroll, 56.0);
+            wraps += layout.refine(source(&text), &mut scroll, 56.0).wrapped;
         }
         assert_eq!(wraps, 2);
         assert!(!layout.pending());
@@ -1512,8 +2013,8 @@ mod tests {
         let mut scroll = 0.0;
         resize(&mut layout, &mut text, 1, Some(480.0));
         resize(&mut layout, &mut text, 1, Some(560.0));
-        layout.prepare(&text, side, &mut scroll, 56.0, 56.0, false);
-        assert_eq!(layout.refine(&mut scroll, 56.0), 0);
+        layout.prepare(source(&text), side, &mut scroll, 56.0, 56.0, false);
+        assert_eq!(layout.refine(source(&text), &mut scroll, 56.0).wrapped, 0);
         assert_eq!(layout.long.as_ref().unwrap().index, 0);
 
         // jump to the other paragraph while the first is still wrapping.
@@ -1522,8 +2023,8 @@ mod tests {
             text.head = if frame % 2 == 0 { text.len() - 2 } else { 0 };
             text.anchor = text.head;
             layout.forget_anchor();
-            layout.prepare(&text, side, &mut scroll, 56.0, 56.0, true);
-            layout.refine(&mut scroll, 56.0);
+            layout.prepare(source(&text), side, &mut scroll, 56.0, 56.0, true);
+            layout.refine(source(&text), &mut scroll, 56.0);
             if frame == 0 {
                 assert_eq!(layout.long.as_ref().unwrap().index, 1);
             }
@@ -1548,7 +2049,7 @@ mod tests {
         let mut scroll = 0.0;
         resize(&mut layout, &mut text, 1, Some(480.0));
         resize(&mut layout, &mut text, 1, Some(560.0));
-        assert_eq!(layout.refine(&mut scroll, 56.0), 1);
+        assert_eq!(layout.refine(source(&text), &mut scroll, 56.0).wrapped, 1);
         let cursor = |layout: &Layout| {
             let job = layout.long.as_ref().unwrap();
             std::ptr::from_ref(job.cursor.as_deref().unwrap())
@@ -1564,7 +2065,7 @@ mod tests {
         resize(&mut layout, &mut text, 3, Some(560.0));
         assert!(old.upgrade().is_none());
         assert!(layout.long.is_none());
-        assert_eq!(layout.refine(&mut scroll, 56.0), 0);
+        assert_eq!(layout.refine(source(&text), &mut scroll, 56.0).wrapped, 0);
         assert!(!layout.pending());
         let mut fresh = Layout::default();
         resize(&mut fresh, &mut text, 3, Some(560.0));
@@ -1575,7 +2076,7 @@ mod tests {
     fn restyling_masking_or_dropping_the_field_releases_the_pending_snapshot() {
         let mut text = buf(&"a".repeat(EAGER_GLYPHS + 1));
         let mut restyled = style();
-        restyled.size += 1.0;
+        restyled.text.size += 1.0;
         for replacement in [
             Some((restyled, Mask::Plain)),
             Some((style(), Mask::Bullets)),
@@ -1584,7 +2085,7 @@ mod tests {
             let mut layout = Layout::default();
             resize(&mut layout, &mut text, 1, Some(480.0));
             resize(&mut layout, &mut text, 1, Some(560.0));
-            layout.refine(&mut 0.0, 56.0);
+            layout.refine(source(&text), &mut 0.0, 56.0);
             let old = Arc::downgrade(&layout.para(0).shaped);
             assert!(layout.long.is_some());
             if let Some((new_style, mask)) = replacement {
@@ -1612,16 +2113,18 @@ mod tests {
             let generation = layout.para(0).generation;
             let mut scroll = layout.caret(text.head, side).y - 28.0;
             resize(&mut layout, &mut text, 1, Some(560.0));
-            let eager = layout.prepare(&text, side, &mut scroll, 56.0, 56.0, false);
+            let eager = layout
+                .prepare(source(&text), side, &mut scroll, 56.0, 56.0, false)
+                .wrapped;
             assert_eq!(eager, u32::from(len == 65536));
-            let mut wraps = eager + layout.refine(&mut scroll, 56.0);
+            let mut wraps = eager + layout.refine(source(&text), &mut scroll, 56.0).wrapped;
             if len > 65536 {
                 assert!(layout.pending());
                 assert_eq!(wraps, 0);
                 assert!(Arc::ptr_eq(layout.para(0).lines.shared(), &old));
                 assert_eq!(layout.para(0).generation, generation);
                 for _ in 0..8 {
-                    wraps += layout.refine(&mut scroll, 56.0);
+                    wraps += layout.refine(source(&text), &mut scroll, 56.0).wrapped;
                 }
             }
             assert!(!layout.pending());
@@ -1652,8 +2155,10 @@ mod tests {
             );
         }
         let mut scroll = layout.caret(text.head, side).y - 28.0;
-        let visible = layout.prepare(&text, side, &mut scroll, 112.0, 112.0, false);
-        let background = layout.refine(&mut scroll, 112.0);
+        let visible = layout
+            .prepare(source(&text), side, &mut scroll, 112.0, 112.0, false)
+            .wrapped;
+        let background = layout.refine(source(&text), &mut scroll, 112.0).wrapped;
         assert_eq!(layout.visible(scroll, 112.0), 6..7);
         assert_eq!((visible, background), (1, 2));
         assert!(layout.pending());
