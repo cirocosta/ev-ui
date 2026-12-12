@@ -21,7 +21,7 @@
 
 use std::any::{Any, TypeId};
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::id::Id;
 
@@ -43,7 +43,8 @@ pub(crate) struct StateStore {
     map: FxHashMap<(Id, TypeId), Entry>,
     epoch: u64,
     grace: u64,
-    retained: Vec<Id>,
+    // each copied root retains its scope, even for one cache per row
+    retained: FxHashSet<Id>,
 }
 
 impl StateStore {
@@ -52,7 +53,7 @@ impl StateStore {
             map: FxHashMap::default(),
             epoch: 0,
             grace: GRACE,
-            retained: Vec::new(),
+            retained: FxHashSet::default(),
         }
     }
 
@@ -91,9 +92,7 @@ impl StateStore {
 
     /// Keeps the entries created under `scope` alive this frame.
     pub fn retain(&mut self, scope: Id) {
-        if !self.retained.contains(&scope) {
-            self.retained.push(scope);
-        }
+        self.retained.insert(scope);
     }
 
     /// Drops what no frame used for `grace` frames and no retained scope
