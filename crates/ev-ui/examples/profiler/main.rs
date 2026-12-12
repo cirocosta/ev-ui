@@ -170,7 +170,7 @@ fn window_options() -> WindowOptions {
 }
 
 fn main() -> Result<(), String> {
-    match cli::parse(std::env::args().skip(1))? {
+    match cli::parse(std::env::args_os().skip(1))? {
         Task::Help => {
             println!("{}", cli::HELP);
             Ok(())

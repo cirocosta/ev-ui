@@ -1,17 +1,17 @@
 //! choose a recording source before allocating a renderer or opening files.
-use std::{ops::Range, path::PathBuf};
+use std::{ffi::OsString, ops::Range, path::PathBuf};
 
 use crate::trace;
 
 pub const HELP: &str = "\
 profiler [--live [--save FILE]]
 profiler --benchmark [--frames N | --stress] [--null | --screenshot FILE.png] [--save FILE] [--compare BASE]
-profiler --open FILE [--track N] [--range-ms START..END] [--compare BASE] [--summary | [--timeline] [--screenshot FILE.png]]
+profiler [load] FILE [--track N] [--range-ms START..END] [--compare BASE] [--summary | [--timeline] [--screenshot FILE.png]]
 
 With no arguments, open the live inspector on macOS or run the CPU benchmark elsewhere.
 --live saves up to the last 16384 frames on close. Use new paths for all outputs.
 --stress collects 81920 measured callbacks. --frames accepts 1 through 131072.
---open shows a read-only recording on macOS. --summary prints it without a window.
+load, --open or a filename opens a recording on macOS. --summary prints it without a window.
 --timeline opens the time view of a timestamped stack profile.
 --track selects a thread or event lane by its 1-based number in the stack report.
 --range-ms starts at the first timestamp across all tracks. END is exclusive.
@@ -59,29 +59,34 @@ enum Source {
     Open(PathBuf),
 }
 
-pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Task, String> {
+pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Task, String> {
+    let mut args = args.peekable();
     let mut output = Output::default();
     let mut frames = None;
-    let mut source = None;
+    let mut source = match args.peek() {
+        Some(arg) if arg == "load" => {
+            args.next();
+            Some(Source::Open(file(&mut args, "load")?))
+        }
+        Some(arg) if !arg.as_encoded_bytes().starts_with(b"-") => {
+            Some(Source::Open(file(&mut args, "open")?))
+        }
+        _ => None,
+    };
     let mut track = None;
     let mut range = None;
     let mut null = false;
     let mut display = Display::Default;
     while let Some(arg) = args.next() {
-        let mut file = || {
-            args.next()
-                .filter(|s| !s.is_empty() && !s.starts_with("--"))
-                .map(PathBuf::from)
-                .ok_or_else(|| format!("{arg} needs a file path"))
-        };
-        match arg.as_str() {
+        let arg = arg.to_str().ok_or("expected a profiler option")?;
+        match arg {
             "--live" | "--benchmark" | "--open" => {
                 if source.is_some() {
                     return Err("choose --live, --benchmark or --open once".into());
                 }
-                source = Some(match arg.as_str() {
+                source = Some(match arg {
                     "--live" => Source::Live,
-                    "--open" => Source::Open(file()?),
+                    "--open" => Source::Open(file(&mut args, arg)?),
                     _ => Source::Benchmark,
                 });
             }
@@ -92,6 +97,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Task, String> {
                 range = Some(
                     args.next()
                         .as_deref()
+                        .and_then(std::ffi::OsStr::to_str)
                         .and_then(time_range)
                         .ok_or("--range-ms needs increasing START..END in decimal milliseconds")?,
                 );
@@ -102,7 +108,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Task, String> {
                 }
                 track = Some(
                     args.next()
-                        .and_then(|s| s.parse::<usize>().ok())
+                        .and_then(|s| s.to_str()?.parse::<usize>().ok())
                         .and_then(|n| n.checked_sub(1))
                         .ok_or("--track needs a positive index")?,
                 );
@@ -119,12 +125,12 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Task, String> {
                 };
             }
             "--save" | "--screenshot" | "--compare" => {
-                let slot = match arg.as_str() {
+                let slot = match arg {
                     "--save" => &mut output.save,
                     "--screenshot" => &mut output.screenshot,
                     _ => &mut output.compare,
                 };
-                if slot.replace(file()?).is_some() {
+                if slot.replace(file(&mut args, arg)?).is_some() {
                     return Err(format!("repeated {arg}"));
                 }
             }
@@ -136,7 +142,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Task, String> {
                     81_920
                 } else {
                     args.next()
-                        .and_then(|s| s.parse().ok())
+                        .and_then(|s| s.to_str()?.parse().ok())
                         .filter(|n| (1..=trace::MAX_FRAMES).contains(n))
                         .ok_or("--frames needs a count between 1 and 131072")?
                 });
@@ -146,6 +152,13 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Task, String> {
         }
     }
     task(source, output, frames, track, range, null, display)
+}
+
+fn file(args: &mut impl Iterator<Item = OsString>, arg: &str) -> Result<PathBuf, String> {
+    args.next()
+        .filter(|s| !s.is_empty() && !s.as_encoded_bytes().starts_with(b"--"))
+        .map(PathBuf::from)
+        .ok_or_else(|| format!("{arg} needs a file path"))
 }
 
 // avoid a floating-point round trip at a selection boundary.
@@ -238,7 +251,31 @@ mod tests {
     use super::*;
 
     fn args(s: &str) -> Result<Task, String> {
-        parse(s.split_whitespace().map(str::to_owned))
+        parse(s.split_whitespace().map(OsString::from))
+    }
+
+    #[test]
+    fn load_or_a_filename_opens_the_same_recording() {
+        for command in ["load run.xml", "run.xml", "--open run.xml"] {
+            assert!(matches!(
+                args(&format!("{command} --track 3 --summary")),
+                Ok(Task::Open { path, track: Some(2), display: Display::Summary, .. })
+                    if path == std::path::Path::new("run.xml")
+            ));
+        }
+        for invalid in ["load", "load one two", "one --open two", "--live load two"] {
+            assert!(args(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_native_path_survives_without_utf8_conversion() {
+        use std::os::unix::ffi::OsStringExt;
+        let raw = OsString::from_vec(b"my \xff.trace".to_vec());
+        assert!(
+            matches!(parse([raw.clone()].into_iter()), Ok(Task::Open { path, .. }) if path == std::path::Path::new(&raw))
+        );
     }
 
     #[test]
