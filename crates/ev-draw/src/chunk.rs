@@ -1,13 +1,13 @@
-//! Chunks: an immutable run of instances in local coordinates, with its
-//! hit regions and text layouts beside it. A chunk has two sublayers,
+//! A chunk holds an immutable list of instances in local coordinates,
+//! hit regions and text layouts. A chunk has two sublayers,
 //! `back` (backgrounds) and `fore` (text and icons), and its instances live
 //! in the arena, so a frame refers to them by range and never copies them.
 //! Dropping a chunk releases its ranges; the arena frees them once the
 //! frames that could still read them are done.
 //!
-//! A [`ChunkBuilder`] is reusable: keep one per prepare thread. `finish`
-//! allocates only the boxed slices that the chunk keeps (hits, texts and
-//! image draws), and nothing when a chunk has none.
+//! Reuse one [`ChunkBuilder`] per prepare thread. `finish` keeps each
+//! sublayer's lease inline unless the instances exceed a block. In that
+//! case the chunk owns a boxed slice of leases in paint order.
 //!
 //! Staleness: glyph and image instances name atlas slots, and an atlas that
 //! runs out of pages starts a new epoch (see `crate::atlas`), after which
@@ -100,12 +100,73 @@ impl ImageContent {
     }
 }
 
-/// An immutable run of instances in local coordinates.
+// keep an ordinary sublayer the size of a lease. only the final range of
+// a split sublayer can be shorter than a block.
+enum Runs {
+    Single(Lease),
+    Split(Box<[Lease]>),
+}
+
+impl Runs {
+    fn upload(arena: &Arena, instances: &[Instance]) -> Self {
+        let capacity = arena.block_capacity() as usize;
+        if instances.len() <= capacity {
+            Self::Single(arena.upload(instances))
+        } else {
+            Self::Split(
+                instances
+                    .chunks(capacity)
+                    .map(|run| arena.upload(run))
+                    .collect(),
+            )
+        }
+    }
+
+    fn ranges(&self) -> impl ExactSizeIterator<Item = Range> {
+        let leases: &[Lease] = match self {
+            Self::Single(lease) if lease.range().is_empty() => &[],
+            Self::Single(lease) => std::slice::from_ref(lease),
+            Self::Split(leases) => leases,
+        };
+        leases.iter().map(Lease::range)
+    }
+
+    fn single(&self) -> Option<Range> {
+        match self {
+            Self::Single(lease) => Some(lease.range()),
+            Self::Split(_) => None,
+        }
+    }
+
+    fn len(&self) -> u32 {
+        match self {
+            Self::Single(lease) => lease.range().len,
+            Self::Split(leases) => {
+                let (last, full) = leases.split_last().unwrap();
+                let blocks = u32::try_from(full.len()).expect("arena block count fits in u32");
+                blocks * full[0].range().len + last.range().len
+            }
+        }
+    }
+}
+
+/// an immutable list of instances in local coordinates. each sublayer may
+/// span several blocks. read it with [`Chunk::back_ranges`] or [`Chunk::fore_ranges`].
+///
+/// when migrating from `back()` or `fore()`, visit every range in order.
+/// the iterator's `len()` counts ranges. sum their lengths to count instances.
+///
+/// ```
+/// # fn inspect(chunk: &ev_draw::chunk::Chunk, heap: &ev_draw::arena::HeapBlocks) {
+/// let backgrounds: u32 = chunk.back_ranges().map(|range| range.len).sum();
+/// let foreground: Vec<_> = chunk.fore_ranges().flat_map(|range| heap.read(range)).collect();
+/// # }
+/// ```
 pub struct Chunk {
     // each lease releases its range when the chunk drops
-    back: Lease,
-    fore: Lease,
-    // the arena can recycle both ranges. only this immutable chunk
+    back: Runs,
+    fore: Runs,
+    // the arena can recycle the ranges. only this immutable chunk
     // can draw them with this identity.
     pub(crate) instance_id: u64,
     size: Size,
@@ -124,12 +185,36 @@ pub struct Chunk {
 }
 
 impl Chunk {
-    pub fn back(&self) -> Range {
-        self.back.range()
+    /// nonempty background ranges in paint order.
+    pub fn back_ranges(&self) -> impl ExactSizeIterator<Item = Range> {
+        self.back.ranges()
     }
 
+    /// nonempty foreground ranges in paint order.
+    pub fn fore_ranges(&self) -> impl ExactSizeIterator<Item = Range> {
+        self.fore.ranges()
+    }
+
+    /// the single background range, or [`Range::EMPTY`] for no backgrounds.
+    ///
+    /// # Panics
+    /// panics if backgrounds span blocks. use [`Self::back_ranges`] for arbitrary chunks.
+    #[deprecated(note = "iterate back_ranges() to read backgrounds across all arena blocks")]
+    pub fn back(&self) -> Range {
+        self.back
+            .single()
+            .expect("multiple background ranges, use Chunk::back_ranges")
+    }
+
+    /// the single foreground range, or [`Range::EMPTY`] for no foregrounds.
+    ///
+    /// # Panics
+    /// panics if foregrounds span blocks. use [`Self::fore_ranges`] for arbitrary chunks.
+    #[deprecated(note = "iterate fore_ranges() to read foregrounds across all arena blocks")]
     pub fn fore(&self) -> Range {
-        self.fore.range()
+        self.fore
+            .single()
+            .expect("multiple foreground ranges, use Chunk::fore_ranges")
     }
 
     pub fn size(&self) -> Size {
@@ -206,7 +291,7 @@ impl Chunk {
 
     /// Instances in both sublayers.
     pub fn instance_count(&self) -> u32 {
-        self.back.range().len + self.fore.range().len
+        self.back.len() + self.fore.len()
     }
 }
 
@@ -553,12 +638,12 @@ impl ChunkBuilder {
                 .fold((u32::MAX, 0), |(lo, hi), id| (lo.min(id), hi.max(id)));
             (if hi == 0 { 0 } else { lo }, hi)
         };
-        let back = arena.upload(&self.back);
-        let fore = arena.upload(&self.fore);
+        let back = Runs::upload(arena, &self.back);
+        let fore = Runs::upload(arena, &self.fore);
         let instance_id = if self.back.is_empty() && self.fore.is_empty() {
             0
         } else {
-            // the low bits say which lists the draw contributes to.
+            // the low bits say which lists the first pair contributes to.
             static NEXT: AtomicU64 = AtomicU64::new(0);
             let base = NEXT
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(4))

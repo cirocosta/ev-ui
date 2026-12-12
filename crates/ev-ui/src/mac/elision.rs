@@ -88,14 +88,17 @@ fn an_elided_frame_releases_ranges_and_replacement_pixels_reach_the_target() {
     };
     let chunk = |color| {
         let mut builder = ChunkBuilder::new();
-        builder.back(Instance::quad(
-            Rect::new(0.0, 0.0, 8.0, 8.0),
-            Paint::Literal(color),
-        ));
+        let quad = Instance::quad(Rect::new(0.0, 0.0, 8.0, 8.0), Paint::Literal(color));
+        for _ in 0..65 {
+            builder.back(quad);
+        }
         builder.finish(Size::new(8.0, 8.0), &arena)
     };
     let old = chunk(Rgba::hex(0xff00_00ff));
-    let range = old.back();
+    let ranges: Vec<_> = old.back_ranges().collect();
+    assert_eq!(ranges.len(), 2);
+    // keep the final block partially occupied to reproduce both ranges.
+    let _guard = arena.upload(&[Instance::default(); 63]);
     script.handler_mut().app_mut().chunk = Some(old);
     assert_eq!(tick(&mut script), 1);
     script.handler_mut().app_mut().release = true;
@@ -103,11 +106,26 @@ fn an_elided_frame_releases_ranges_and_replacement_pixels_reach_the_target() {
     assert_eq!(arena.stats().pending, 0);
 
     let new = chunk(Rgba::hex(0x00ff_00ff));
-    assert_eq!(range, new.back());
+    assert!(new.back_ranges().eq(ranges));
     script.handler_mut().app_mut().chunk = Some(new);
     assert_eq!(tick(&mut script), 2);
     assert_eq!(script.handler().stats().layers_rebuilt, 0);
+    assert!(script.handler().stats().render.index_list_reused);
     assert_eq!(first_pixel(&mut script), [0, 255, 0, 255]);
+}
+
+#[test]
+fn an_elided_frame_reclaims_at_most_one_batch() {
+    use ev_draw::arena::COLLECT_BATCH;
+    let Some((mut script, arena, _)) = setup() else {
+        return;
+    };
+    assert_eq!(tick(&mut script), 1);
+    for _ in 0..=COLLECT_BATCH {
+        drop(arena.upload(&[Instance::default()]));
+    }
+    assert_eq!(tick(&mut script), 1);
+    assert_eq!(arena.reclaim_stats().frame_reclaims, COLLECT_BATCH);
 }
 
 #[test]

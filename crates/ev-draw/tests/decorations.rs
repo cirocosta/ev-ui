@@ -78,8 +78,8 @@ fn build(
     );
     let chunk = builder.finish(Size::new(400.0, 100.0), &arena);
     Built {
-        back: heap.read(chunk.back()),
-        fore: heap.read(chunk.fore()),
+        back: chunk.back_ranges().flat_map(|r| heap.read(r)).collect(),
+        fore: chunk.fore_ranges().flat_map(|r| heap.read(r)).collect(),
         lines,
     }
 }

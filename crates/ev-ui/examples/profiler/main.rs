@@ -7,6 +7,7 @@ mod canvas;
 mod native;
 mod record;
 mod stats;
+mod trace;
 mod view;
 
 use ev_draw::atlas::Atlas;
@@ -31,6 +32,7 @@ struct Profiler {
     history: History,
     view: View,
     fonts: Fonts,
+    viewport: [f32; 3],
     ns: [u64; Scope::ALL.len()],
     latency: Latency,
     screenshot: Option<PathBuf>,
@@ -43,6 +45,7 @@ impl Profiler {
             history: History::new(capacity),
             view: View::new(capacity),
             fonts: Fonts::new(shaper, atlas),
+            viewport: [0.; 3],
             ns: [0; Scope::ALL.len()],
             latency: Latency::default(),
             screenshot: None,
@@ -64,6 +67,8 @@ impl App for Profiler {
         timed(&mut self.ns[Scope::Analyze as usize], || {
             self.view.update(&self.history);
             self.latency = ui.latency();
+            let input = ui.input();
+            self.viewport = [input.size.w, input.size.h, input.scale.0];
         });
         ui.reserve(Id::new("profiler"), Role::None, Sizing::GROW, Sizing::GROW);
         if self.screenshot.is_some() {
@@ -91,8 +96,9 @@ impl App for Profiler {
 }
 
 fn write_png(path: &Path, pixels: &Capture) -> std::io::Result<()> {
-    let file = std::fs::File::create_new(path)?;
-    let mut image = png::Encoder::new(std::io::BufWriter::new(file), pixels.width, pixels.height);
+    use std::io::Write;
+    let mut file = std::io::BufWriter::new(std::fs::File::create_new(path)?);
+    let mut image = png::Encoder::new(&mut file, pixels.width, pixels.height);
     image.set_color(png::ColorType::Rgba);
     let mut rgba = pixels.bgra.clone();
     for p in rgba.as_chunks_mut::<4>().0 {
@@ -101,7 +107,7 @@ fn write_png(path: &Path, pixels: &Capture) -> std::io::Result<()> {
     let mut writer = image.write_header()?;
     writer.write_image_data(&rgba)?;
     writer.finish()?;
-    Ok(())
+    file.flush()
 }
 
 struct Session<P: Presenter>(Driver<Profiler, P>);
@@ -121,6 +127,7 @@ impl<P: Presenter> Handler for Session<P> {
                 if app.history.full() {
                     app.view.evict_first();
                 }
+                sample.viewport = app.viewport;
                 app.history.push(sample);
             }
         }
@@ -142,39 +149,83 @@ fn window_options() -> WindowOptions {
     }
 }
 
+#[derive(Default)]
+struct Output {
+    save: Option<PathBuf>,
+    screenshot: Option<PathBuf>,
+    compare: Option<PathBuf>,
+}
+
 fn main() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     #[cfg(target_os = "macos")]
     if args.len() == 0 {
         return native::run();
     }
-    let mut screenshot = None;
-    let mut frames = 1000;
-    let mut null = !cfg!(target_os = "macos");
+    let mut output = Output::default();
+    let mut frames = None;
+    let mut open = None;
+    let mut benchmark = false;
+    let mut null = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--benchmark" => (),
+            "--benchmark" => benchmark = true,
             "--null" => null = true,
-            "--screenshot" => {
-                screenshot = Some(PathBuf::from(
-                    args.next().ok_or("--screenshot needs a PNG path")?,
-                ));
-            }
-            "--frames" => {
-                frames = args
+            "--save" | "--screenshot" | "--open" | "--compare" => {
+                let slot = match arg.as_str() {
+                    "--save" => &mut output.save,
+                    "--screenshot" => &mut output.screenshot,
+                    "--compare" => &mut output.compare,
+                    _ => &mut open,
+                };
+                let path = args
                     .next()
-                    .and_then(|s| s.parse().ok())
-                    .filter(|n| (1..=65536).contains(n))
-                    .ok_or("--frames needs a count between 1 and 65536")?;
+                    .filter(|s| !s.starts_with("--"))
+                    .ok_or_else(|| format!("{arg} needs a file path"))?;
+                if slot.replace(PathBuf::from(path)).is_some() {
+                    return Err(format!("repeated {arg}"));
+                }
+            }
+            "--frames" | "--stress" => {
+                if frames.is_some() {
+                    return Err("choose --frames or --stress once".into());
+                }
+                frames = Some(if arg == "--stress" {
+                    81_920
+                } else {
+                    args.next()
+                        .and_then(|s| s.parse().ok())
+                        .filter(|n| (1..=trace::MAX_FRAMES).contains(n))
+                        .ok_or("--frames needs a count between 1 and 131072")?
+                });
             }
             "--help" | "-h" => {
-                println!("profiler [--benchmark [--frames N] [--null | --screenshot FILE.png]]");
+                println!(
+                    "profiler [--benchmark [--frames N | --stress] [--null | --screenshot FILE.png] [--save FILE] [--compare BASE]]\nprofiler --open FILE [--compare BASE]"
+                );
                 return Ok(());
             }
             _ => return Err(format!("unknown argument {arg}")),
         }
     }
-    bench::run(frames, null, screenshot.as_deref())
+    if let Some(path) = open {
+        if benchmark
+            || frames.is_some()
+            || null
+            || output.save.is_some()
+            || output.screenshot.is_some()
+        {
+            return Err("--open accepts only --compare".into());
+        }
+        let trace = trace::Trace::open(&path)?;
+        bench::report(trace.backend, &trace.history, output.compare.as_deref())?;
+        return Ok(());
+    }
+    bench::run(
+        frames.unwrap_or(1000),
+        null || !cfg!(target_os = "macos"),
+        &output,
+    )
 }
 
 #[cfg(test)]
