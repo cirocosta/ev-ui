@@ -75,6 +75,17 @@ fn a_full_atlas_starts_an_epoch_and_stale_slots_are_empty() {
 }
 
 #[test]
+fn the_glyph_that_starts_an_epoch_stays_cached() {
+    let atlas = Atlas::with_page_limit(16, 1);
+    atlas.glyph(key(1), &mut big(1));
+    let slot = atlas.glyph(key(2), &mut big(2));
+    assert_eq!(atlas.epoch(), 1);
+    let again = atlas.glyph(key(2), &mut |_| panic!("a new copy would evict the first"));
+    assert_eq!(again, slot);
+    assert_eq!(atlas.entry(slot).w, 10);
+}
+
+#[test]
 fn updates_tell_a_renderer_to_reset_once_and_start_at_the_new_base() {
     let atlas = Atlas::with_page_limit(16, 1);
     let mut up = AtlasUpdates::default();

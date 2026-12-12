@@ -12,7 +12,7 @@ use ev_host::{Button, Event, Host, PointerKind, Script, Window, WindowOptions};
 
 use super::*;
 use crate::surface::{Change, Pool, Prepare, PrepareCx, Prepared, Row, RowList, Surface};
-use crate::{App, Driver, PaintCx, Sizing, Style, SurfaceView, Theme, Ui};
+use crate::{App, Driver, PaintCx, Presentation, Sizing, Style, SurfaceView, Theme, Ui};
 
 const SURFACE: Id = Id::new("selection");
 const RANGE: Extent = [(1, 0, 0), (1, 0, 4)];
@@ -41,6 +41,10 @@ struct Tracking {
 }
 
 impl Presenter for Tracking {
+    fn retains_output(&self) -> bool {
+        true
+    }
+
     fn present(
         &mut self,
         _: &Frame,
@@ -113,10 +117,16 @@ fn drain_matches_late_reports_without_drawing() {
     let pointer = Pointer::new(PointerKind::Moved, (10.0, 10.0));
     applied(window, pointer, None, Some(RANGE));
     script.handler_mut().presenter_mut().skip = true;
-    for visible in [true, true, false, true] {
+    for (visible, outcome) in [
+        (true, Presentation::Unavailable),
+        (true, Presentation::Submitted),
+        (false, Presentation::Submitted),
+        (true, Presentation::Submitted),
+    ] {
         script.handler_mut().app_mut().visible = visible;
         script.host_mut().window(window).unwrap().request_frame();
         assert!(script.frame(window));
+        assert_eq!(script.handler().last_presentation(), Some(outcome));
     }
     let late = Time::from_nanos(30);
     let early = Time::from_nanos(20);
@@ -164,6 +174,7 @@ fn drain_matches_late_reports_without_drawing() {
 fn a_draw_only_trace_joins_a_serial_without_selection_or_idle_work() {
     let mut script = tracking_script();
     let window = script.windows()[0];
+    let previous = script.handler().presenter().serial();
     start_draws(window);
     let pointer = Pointer::new(PointerKind::Moved, (10.0, 10.0));
     script.send(window, Event::Pointer(pointer));
@@ -189,7 +200,9 @@ fn a_draw_only_trace_joins_a_serial_without_selection_or_idle_work() {
         panic!("expected one measured draw");
     };
     assert!(draw.highlight.is_none());
-    assert_eq!(draw.serial, Some(serial));
+    assert!(!draw.skipped, "a visible repeated draw was skipped");
+    assert_eq!(draw.serial, Some(previous + 1));
+    assert_eq!(draw.render_timing.unwrap().atlas_uploaded_bytes, 1);
     assert_eq!(draw.presented, Some(at));
 }
 

@@ -105,6 +105,10 @@ struct Delayed {
 }
 
 impl Presenter for Delayed {
+    fn retains_output(&self) -> bool {
+        true
+    }
+
     fn present(
         &mut self,
         _frame: &Frame,
@@ -223,6 +227,18 @@ impl Rig {
         let app = self.script.handler().app();
         (&app.early, &app.clicked)
     }
+}
+
+#[test]
+fn equal_pixels_do_not_merge_distinct_pointer_scenes() {
+    let mut rig = Rig::new(false);
+    rig.rebuild(false);
+    let serial = rig.script.handler().presenter().serial();
+    rig.rebuild(true);
+    assert_eq!(rig.script.handler().presenter().serial(), serial + 1);
+    assert_eq!(rig.script.handler().elided_frames(), 0);
+    rig.click(15);
+    assert_eq!(rig.finish(), (&[][..], &[][..]));
 }
 
 #[test]

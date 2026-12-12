@@ -92,8 +92,8 @@ fn a_higher_layer_paints_over_everything_of_a_lower_one() {
     assert_eq!(pixels.at(52, 20), GRAY, "layer 2 back over layer 1 back");
     assert_eq!(pixels.at(47, 7), GREEN, "layer 2 fore");
     assert_eq!(pixels.at(90, 50), WHITE);
-    // 4 + 3 + 2 segments in one block
-    assert_eq!(stats.draw_calls, 9);
+    // 4 + 3 + 2 segments and an opaque draw for each layer's back
+    assert_eq!(stats.draw_calls, 12);
 }
 
 #[test]
@@ -114,7 +114,7 @@ fn metal_paints_what_the_headless_draw_list_says() {
     let counted = null.render(&frame, &Palette::default());
     let expected = oracle(null.resolved(), 100, 60, 1.0, WHITE, &Palette::default());
     pixels.assert_same(&expected, "layers");
-    assert_eq!(metal.draw_calls, counted.draw_calls);
+    assert_eq!(metal.draw_calls, counted.draw_calls + 3);
     assert_eq!(metal.instances, counted.instances);
 }
 
@@ -165,6 +165,30 @@ fn the_index_list_is_reused_for_slot_changes_only() {
         after.at(22, 22),
         YELLOW,
         "and the picture follows the layers"
+    );
+}
+
+#[test]
+fn contiguous_back_entries_share_one_opaque_draw_across_layers() {
+    let Some(mut env) = env(64, 64) else {
+        return;
+    };
+    let base = env.quads(&[(Rect::new(0.0, 0.0, 30.0, 8.0), RED)]);
+    let panel = env.quads(&[(Rect::new(10.0, 0.0, 10.0, 8.0), GREEN)]);
+    env.begin(30.0, 8.0, 1.0, WHITE);
+    let slot = env.slot(0.0, 0.0);
+    env.frame.draw(&base, slot);
+    env.frame.over(quad(5.0, 0.0, 20.0, 8.0, BLUE), slot);
+    env.frame.layer();
+    env.frame.draw(&panel, slot);
+    let (pixels, stats) = env.render(&Palette::default());
+    for (x, color) in [(2, RED), (7, BLUE), (12, GREEN), (22, BLUE), (27, RED)] {
+        assert_eq!(pixels.at(x, 4), color);
+    }
+    assert_eq!(stats.instances, 3);
+    assert_eq!(
+        stats.draw_calls, 4,
+        "one opaque run and three blended draws"
     );
 }
 
@@ -244,7 +268,7 @@ fn an_empty_layer_draws_nothing_and_changes_nothing() {
     env.frame.layer();
     env.frame.draw(&chunks[2], s);
     let (pixels, stats) = env.render(&Palette::default());
-    assert_eq!(stats.draw_calls, 4);
+    assert_eq!(stats.draw_calls, 6);
     assert_eq!(pixels.at(5, 5), RED);
     assert_eq!(pixels.at(52, 20), GRAY);
 }

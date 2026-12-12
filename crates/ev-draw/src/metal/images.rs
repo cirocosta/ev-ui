@@ -178,6 +178,7 @@ pub(super) fn encode(
     encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
     texture: &MetalTexture,
     params: &Params,
+    preceding: u32,
 ) {
     // SAFETY: `params` is 64 bytes, copied by the call; the texture is
     // live and kept alive by the frame's retained images; the image
@@ -190,10 +191,14 @@ pub(super) fn encode(
             PARAMS,
         );
         encoder.setFragmentTexture_atIndex(Some(&texture.0), TEXTURE);
-        encoder.drawPrimitives_vertexStart_vertexCount(
+        // the single instance's id carries its position in retained
+        // paint order. Image coordinates still use vertex ids 0 through 3.
+        encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
             objc2_metal::MTLPrimitiveType::TriangleStrip,
             0,
             4,
+            1,
+            preceding as usize,
         );
     }
 }

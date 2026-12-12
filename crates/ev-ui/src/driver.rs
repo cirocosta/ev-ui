@@ -9,7 +9,7 @@
 //! frame shows the right one), **paint** (layer 0: the tree's retained
 //! chunks and transients, then `App::paint`; then one layer per float, in
 //! float order; see the `paint` module), **commit** (the geometry
-//! table is replaced by this frame's), the frame goes to the presenter,
+//! table is replaced by this frame's), the presenter draws or reuses it,
 //! and last the events nobody consumed go to `App::event`.
 //!
 //! Scheduling (an idle window draws nothing). The driver asks the host
@@ -49,13 +49,14 @@ use std::time::{Duration, Instant};
 
 use ev_draw::arena::Arena;
 use ev_draw::atlas::Atlas;
+use ev_draw::color::Palette;
 use ev_draw::frame::Frame;
 use ev_draw::geom::{Scale, Size};
 use ev_draw::render::RenderStats;
 use ev_draw::text::{Lines, Shaped, Shaper};
 use ev_host::{
-    Button, Command, Cursor, Event, FrameTime, Handler, Host, PointerKind, Scroll, ScrollPhase,
-    Time, Window, WindowId, WindowOptions,
+    Button, Command, Cursor, Event, FrameKind, FrameTime, Handler, Host, PointerKind, Scroll,
+    ScrollPhase, Time, Window, WindowId, WindowOptions,
 };
 
 use crate::core::Core;
@@ -326,7 +327,9 @@ impl EventCx<'_> {
 
     /// Routes the current key or text event from `pre_input` to a field
     /// that the next frame will declare. The owner still requests focus
-    /// and stops forwarding if another control takes input.
+    /// and stops forwarding if another control takes input. a forwarded
+    /// paste can read an image only for the registered field that already
+    /// held focus when the key arrived.
     pub fn forward_field_input(&mut self, field: Id) {
         self.disposition = InputDisposition::Field(field);
     }
@@ -388,7 +391,7 @@ pub struct FrameStats {
     /// Why this frame was drawn. It is known when the frame starts, so
     /// unlike the other fields the frame being built reads its own.
     pub cause: Cause,
-    /// Frames drawn so far.
+    /// Frames built so far, including those the presenter reused.
     pub frames: u64,
     /// Nodes declared, the implicit root included.
     pub nodes: u32,
@@ -409,7 +412,7 @@ pub struct FrameStats {
     pub layers_rebuilt: u32,
     /// Instances emitted: those of rebuilt chunks and the transients.
     pub instances_emitted: u32,
-    /// What the renderer reported.
+    /// What the renderer reported. A reused frame has only `skipped` set.
     pub render: RenderStats,
     /// Time per phase.
     pub phases: PhaseTimes,
@@ -435,6 +438,21 @@ enum PendingSubmission {
     Parked,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Revision {
+    serial: u64,
+    epoch: u64,
+}
+
+/// The old ranges are only comparison keys. Never read or resubmit them.
+#[derive(Default)]
+struct LastSubmission {
+    revision: Option<Revision>,
+    frame: Frame,
+    palette: Palette,
+    elided: u64,
+}
+
 /// Joins a host window, a presenter and an application.
 pub struct Driver<A: App, P: Presenter> {
     app: A,
@@ -454,6 +472,7 @@ pub struct Driver<A: App, P: Presenter> {
     frozen: Vec<bool>,
     laid: layout::Laid,
     frame: Frame,
+    last: Option<Box<LastSubmission>>,
     frame_wakes: FrameWakes,
     size: Size,
     scale: Scale,
@@ -473,6 +492,7 @@ pub struct Driver<A: App, P: Presenter> {
     input_nanos: u64,
     oldest_input: Option<ev_host::Time>,
     pending: Option<PendingSubmission>,
+    last_presentation: Option<Presentation>,
     /// One entry per frame attempt. Captures can advance the serial too.
     submissions: [Option<NonZeroU64>; 8],
     scene_guard: Option<Box<crate::scene_guard::SceneGuard>>,
@@ -505,6 +525,9 @@ impl<A: App, P: Presenter> Driver<A, P> {
         theme: Theme,
     ) -> Self {
         let scene_guard = presenter.has_pointer_scene().then(Box::default);
+        // identical pixels cannot prove that app-owned hit targets are
+        // still the ones associated with an event-time scene serial.
+        let last = (scene_guard.is_none() && presenter.retains_output()).then(Box::default);
         Self {
             app,
             presenter,
@@ -520,6 +543,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             frozen: Vec::new(),
             laid: layout::Laid::default(),
             frame: Frame::new(),
+            last,
             frame_wakes: FrameWakes::default(),
             size: Size::default(),
             scale: Scale::default(),
@@ -533,6 +557,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             input_nanos: 0,
             oldest_input: None,
             pending: None,
+            last_presentation: None,
             submissions: [None; 8],
             scene_guard,
         }
@@ -562,13 +587,35 @@ impl<A: App, P: Presenter> Driver<A, P> {
         &self.stats
     }
 
+    /// Frames built and painted that reused the previous submission.
+    pub fn elided_frames(&self) -> u64 {
+        self.last.as_ref().map_or(0, |last| last.elided)
+    }
+
+    /// Outcome of the last frame's on-screen attempt, before any capture.
+    /// `None` before the first frame and whenever the frame reused the
+    /// previous submission without an attempt.
+    pub fn last_presentation(&self) -> Option<Presentation> {
+        self.last_presentation
+    }
+
+    /// Force the next frame through the presenter, even for identical
+    /// content. This does not request a frame.
+    pub fn force_present(&mut self) {
+        if let Some(last) = &mut self.last {
+            last.revision = None;
+        }
+    }
+
     /// The presenter, for tests that read back what it drew.
     pub fn presenter(&self) -> &P {
         &self.presenter
     }
 
-    /// The presenter, mutably.
+    /// The presenter, mutably. Renderer settings may change, so the
+    /// next frame always goes through the presenter.
     pub fn presenter_mut(&mut self) -> &mut P {
+        self.force_present();
         &mut self.presenter
     }
 
@@ -590,6 +637,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
     /// in `Handler::start`: for an owner that needs the window's scale
     /// before it builds the application.
     pub fn adopt_window(&mut self, window: WindowId) {
+        self.force_present();
         self.frame_wakes.set_visible(true);
         self.window = Some(window);
     }
@@ -636,6 +684,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
     /// which makes it the reference for tests that compare what the
     /// retained path draws with what a rebuild draws.
     pub fn clear_caches(&mut self) {
+        self.force_present();
         self.core.texts = crate::text_cache::TextCache::new();
         self.core.prev.cached.clear();
         self.painter = Painter::new();
@@ -806,18 +855,24 @@ impl<A: App, P: Presenter> Driver<A, P> {
         }
         if events.len() >= EVENT_LIMIT {
             let oldest = events.pop_front().expect("full queue");
-            let clipboard = &mut self.core.clipboard;
-            if clipboard
-                .pastes
-                .pop_front_if(|(sample, _)| *sample == oldest.order)
-                .is_some()
-                && clipboard.pastes.is_empty()
-            {
-                // only the newest paste can own a pending image.
-                clipboard.image = None;
-            }
+            self.core.clipboard.evict_paste(oldest.order);
         }
         events.push_back_mut(UiEvent::new(event.clone(), order, target, consumed))
+    }
+
+    // sample before the host changes, after queue eviction has released
+    // the oldest paste's share of the budget. forwarding can route text
+    // to a new field, but cannot grant it access to the clipboard image.
+    fn sample_paste(&mut self, host: &mut dyn Host, order: usize, target: Option<Id>) {
+        let clipboard = &mut self.core.clipboard;
+        let text = host.clipboard_text();
+        if text.is_none()
+            && let Some(owner) = target
+            && self.core.inter.focus == Some(owner)
+        {
+            clipboard.read_image(order, owner, || host.clipboard_image());
+        }
+        clipboard.pastes.push_back((order, text));
     }
 
     fn queue_stationary(&mut self, scroll: &Scroll, target: Option<Id>, scroller: Id) {
@@ -1030,27 +1085,6 @@ impl<A: App, P: Presenter> Driver<A, P> {
                 wanted = self.magnify(event, m, under);
             }
             Event::Key(k) => {
-                // the host is out of reach while a frame is built, so a
-                // paste shortcut reads the clipboard now, for the field
-                // that will handle it in the build
-                let paste = crate::text_field::is_paste(k).then(|| {
-                    let text = host.clipboard_text();
-                    // a copied image has no text: it goes to whoever asks
-                    // for it in the frame (`Ui::take_pasted_image`)
-                    // and only while the widget that takes it has the keyboard:
-                    // reading costs the UI thread, and nobody else wants it
-                    let taker = core
-                        .inter
-                        .focus
-                        .filter(|focus| core.clipboard.accepted.contains(focus));
-                    let image = match taker {
-                        Some(field) if text.is_none() => {
-                            host.clipboard_image().map(|image| (field, image))
-                        }
-                        _ => None,
-                    };
-                    (text, image)
-                });
                 let routed = core.inter.key(&core.prev, &mut core.input, k, order);
                 match routed {
                     Routed::Consumed { changed, .. } => {
@@ -1062,12 +1096,11 @@ impl<A: App, P: Presenter> Driver<A, P> {
                     }
                     Routed::ToApp { target } => {
                         self.queue(event, target, false);
+                        if crate::text_field::is_paste(k) {
+                            self.sample_paste(host, order, target);
+                        }
                         wanted = true;
                     }
-                }
-                if let Some((text, image)) = paste {
-                    self.core.clipboard.pastes.push_back((order, text));
-                    self.core.clipboard.image = image;
                 }
             }
             _ => {}
@@ -1137,11 +1170,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             if let Event::Key(key) = event
                 && crate::text_field::is_paste(key)
             {
-                self.core
-                    .clipboard
-                    .pastes
-                    .push_back((order, host.clipboard_text()));
-                self.core.clipboard.image = None;
+                self.sample_paste(host, order, target.filter(|&id| id == field));
             }
             self.want(host, Cause::of("input"));
             self.note_input(event);
@@ -1433,8 +1462,15 @@ impl<A: App, P: Presenter> Driver<A, P> {
         } else {
             (self.pending == Some(PendingSubmission::Retry)).then_some(Cause::of("retry"))
         };
-        self.capture_requested();
-        self.presenter.finish_frame(&mut self.frame);
+        if self.last_presentation.is_some() {
+            self.capture_requested();
+            self.presenter.finish_frame(&mut self.frame);
+            if let Some(last) = &mut self.last
+                && last.revision.is_some()
+            {
+                std::mem::swap(&mut last.frame, &mut self.frame);
+            }
+        }
         self.after_frame(host, again, paint_at);
         #[cfg(feature = "perf")]
         if let Some(placement) = placement {
@@ -1442,7 +1478,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         }
     }
 
-    /// Hands the frame to the presenter and accounts for the submission.
+    /// Submit or reuse the frame and record the outcome before capture.
     fn present(
         &mut self,
         host: &mut dyn Host,
@@ -1457,9 +1493,27 @@ impl<A: App, P: Presenter> Driver<A, P> {
         });
         let palette = &self.core.theme.palette;
         let previous = self.presenter.serial();
+        // sample before the backend can take uploads. an atlas reset
+        // during presentation invalidates the next match.
+        let mut revision = self
+            .last
+            .as_ref()
+            .filter(|_| self.core.capture.is_none())
+            .map(|_| Revision {
+                serial: previous,
+                epoch: self.atlas.epoch(),
+            });
+        let mut elided = false;
         #[cfg(feature = "perf")]
         let mut render_timing = None;
         let stats = host.window(window).map(|w| {
+            // even a successful draw while hidden (such as a resize)
+            // cannot stand in for the next visible submission.
+            if revision.is_some() && !scene_visible(w) {
+                revision = None;
+            }
+            // a draw trace needs the presenter's actual outcome and timing
+            // even when the window could keep showing the same pixels.
             #[cfg(feature = "perf")]
             if measure_begin.is_some() {
                 let (stats, timing) =
@@ -1468,15 +1522,46 @@ impl<A: App, P: Presenter> Driver<A, P> {
                 render_timing = timing;
                 return stats;
             }
+            if let (Some(last), Some(current)) = (&mut self.last, revision)
+                && last.revision == Some(current)
+                && time.kind != FrameKind::Resize
+                && self.frame.same_draws(&last.frame)
+                && *palette == last.palette
+                && self
+                    .atlas
+                    .can_reuse(current.epoch, self.frame.atlas_slot_limit())
+                && self.presenter.reuse_frame(&mut self.frame, w)
+            {
+                last.elided += 1;
+                elided = true;
+                return RenderStats {
+                    skipped: true,
+                    ..RenderStats::default()
+                };
+            }
             self.presenter.present(&self.frame, palette, w, time)
         });
-        let disposition = stats.as_ref().map_or(Presentation::Failed, |stats| {
-            self.presenter.disposition(stats)
+        // None means there was no attempt to classify.
+        let disposition = (!elided).then(|| {
+            stats.as_ref().map_or(Presentation::Failed, |stats| {
+                self.presenter.disposition(stats)
+            })
         });
         self.stats.render = stats.unwrap_or_default();
         let serial = self.presenter.serial();
         let submitted =
-            (disposition == Presentation::Submitted && serial > previous).then_some(serial);
+            (disposition == Some(Presentation::Submitted) && serial > previous).then_some(serial);
+        let accepted = submitted.is_some()
+            || (disposition == Some(Presentation::Submitted) && previous == 0 && serial == 0);
+        if !elided && let Some(last) = &mut self.last {
+            last.revision = revision
+                .filter(|_| accepted)
+                .map(|r| Revision { serial, ..r });
+            // native placement may install the next theme before finish_frame.
+            if last.revision.is_some() {
+                last.palette.clone_from(palette);
+            }
+        }
         if let Some(guard) = &mut self.scene_guard {
             guard.commit(submitted, &self.core.prev);
         }
@@ -1499,14 +1584,32 @@ impl<A: App, P: Presenter> Driver<A, P> {
                 },
             );
         }
+        self.account_frame(host, window, disposition, submitted, accepted || elided);
+    }
+
+    /// Only new serials enter the latency ring. A reused frame still
+    /// consumes pending input and can carry a semantic update.
+    fn account_frame(
+        &mut self,
+        host: &mut dyn Host,
+        window: WindowId,
+        disposition: Option<Presentation>,
+        submitted: Option<u64>,
+        scene_current: bool,
+    ) {
+        self.last_presentation = disposition;
         self.stats.oldest_input = self.oldest_input;
         self.pending = match disposition {
-            Presentation::Submitted | Presentation::Failed => {
+            None | Some(Presentation::Submitted | Presentation::Failed) => {
                 self.oldest_input = None;
                 None
             }
-            Presentation::Unavailable if self.pending.is_none() => Some(PendingSubmission::Retry),
-            Presentation::Covered | Presentation::Unavailable => Some(PendingSubmission::Parked),
+            Some(Presentation::Unavailable) if self.pending.is_none() => {
+                Some(PendingSubmission::Retry)
+            }
+            Some(Presentation::Covered | Presentation::Unavailable) => {
+                Some(PendingSubmission::Parked)
+            }
         };
         let (presenter, latency) = (&self.presenter, &mut self.core.latency);
         if let Some(serial) = submitted {
@@ -1520,7 +1623,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         let Some(update) = &mut self.core.semantics else {
             return;
         };
-        if disposition == Presentation::Failed {
+        if disposition == Some(Presentation::Failed) {
             // a later draw may still show this change. only the one-shot
             // announcement belongs exclusively to the failed attempt.
             if let Some(snapshot) = update
@@ -1528,8 +1631,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             {
                 Arc::make_mut(snapshot).announcement.clear();
             }
-        } else if disposition == Presentation::Submitted
-            && (submitted.is_some() || (previous == 0 && serial == 0))
+        } else if scene_current
             && let Some(w) = host.window(window)
             && scene_visible(w)
         {
@@ -1591,11 +1693,9 @@ impl<A: App, P: Presenter> Driver<A, P> {
         } else if let Some((_, text)) = core.clipboard.pastes.pop_back() {
             core.clipboard.text = text;
         }
-        core.clipboard.pastes.clear();
-        // the paste that read an image was handled in this frame or by
-        // no one; what this frame declared takes the next paste
-        core.clipboard.image = None;
         let clipboard = &mut core.clipboard;
+        clipboard.pastes.clear();
+        clipboard.images.clear();
         std::mem::swap(&mut clipboard.accepted, &mut clipboard.accepting);
         clipboard.accepting.clear();
         let local_rect = core
@@ -1681,6 +1781,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
 
 impl<A: App, P: Presenter> Handler for Driver<A, P> {
     fn start(&mut self, host: &mut dyn Host) {
+        self.force_present();
         self.window = Some(host.open_window(self.options.clone()));
         self.ensure_started(host);
     }
@@ -1729,6 +1830,7 @@ impl<A: App, P: Presenter> Handler for Driver<A, P> {
         match &event {
             Event::Frame(time) => self.run_frame(host, time),
             Event::Resized { size, scale } => {
+                self.force_present();
                 let size = Size::new(size.0.max(0.0), size.1.max(0.0));
                 let scale = Scale(if *scale > 0.0 { *scale } else { 1.0 });
                 self.size = size;
@@ -1758,6 +1860,8 @@ impl<A: App, P: Presenter> Handler for Driver<A, P> {
                 if *visible {
                     self.pending = None;
                     self.want(host, Cause::of("visible"));
+                } else {
+                    self.force_present();
                 }
             }
             Event::Focus(true) => {}

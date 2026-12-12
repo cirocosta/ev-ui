@@ -447,6 +447,25 @@ impl Atlas {
         self.inner.epoch.load(Ordering::Acquire)
     }
 
+    /// Whether a draw from `epoch` with slots below `needed` can reuse
+    /// the atlas contents. A busy producer rules out reuse without waiting.
+    pub fn can_reuse(&self, epoch: u64, needed: u32) -> bool {
+        if needed == 0 {
+            return true;
+        }
+        let Some(core) = self.inner.core.try_lock() else {
+            return false;
+        };
+        // check the epoch under the queue lock. after a reset even the
+        // first pending batch may start beyond all the old slots.
+        if core.epoch != epoch {
+            return false;
+        }
+        // both queues are ordered by slot, with the open batch last.
+        let first = core.sealed.front().unwrap_or(&core.open);
+        first.first_slot >= needed || first.is_empty()
+    }
+
     /// Pages per kind, at most.
     pub fn page_limit(&self) -> u16 {
         self.inner.max_pages
@@ -499,7 +518,7 @@ impl Atlas {
             let mut map = shard.0.write();
             Arc::clone(map.entry(key).or_default())
         });
-        let r = cell.get_or_init(|| self.inner.produce(rasterize));
+        let r = cell.get_or_init(|| self.inner.produce(key, &cell, rasterize));
         (r.slot, r.entry)
     }
 
@@ -716,7 +735,12 @@ struct Placed<'a> {
 
 impl Inner {
     /// Rasterizes into a pooled buffer, then packs it.
-    fn produce(&self, rasterize: &mut dyn FnMut(&mut Bitmap)) -> Resolved {
+    fn produce(
+        &self,
+        key: GlyphKey,
+        cell: &Arc<OnceLock<Resolved>>,
+        rasterize: &mut dyn FnMut(&mut Bitmap),
+    ) -> Resolved {
         let mut bitmap = self.pool.lock().pop().unwrap_or_default();
         bitmap.reset();
         rasterize(&mut bitmap);
@@ -724,6 +748,7 @@ impl Inner {
         debug_assert!(bitmap.is_complete(), "rasterizer left too few pixels");
         let kind = if bitmap.color { COLOR } else { MASK };
         let mut core = self.core.lock();
+        let epoch = core.epoch;
         let entry = if bitmap.is_complete() {
             self.place(
                 &mut core,
@@ -743,6 +768,15 @@ impl Inner {
             }
         };
         let slot = core.push_entry(entry);
+        if core.epoch != epoch {
+            // placing this glyph cleared its own key. keep its new slot
+            // discoverable unless another producer has claimed the key.
+            self.shards[shard_of(&key)]
+                .0
+                .write()
+                .entry(key)
+                .or_insert_with(|| Arc::clone(cell));
+        }
         self.seal_if_full(&mut core);
         let unplaceable = bitmap.width != 0
             && bitmap.height != 0
@@ -1055,6 +1089,45 @@ mod tests {
         let atlas = Atlas::new(64);
         let at = |i: usize| &raw const atlas.inner.shards[i] as usize;
         assert!(at(1) - at(0) >= 128);
+    }
+
+    #[test]
+    fn a_reset_after_sampling_the_epoch_prevents_reuse() {
+        let atlas = Atlas::with_page_limit(4, 1);
+        assert_eq!(atlas.glyph(key(1), &mut boxed(4, 4)), GlyphSlot(0));
+        atlas.take_updates(&mut AtlasUpdates::default());
+        let submitted = atlas.epoch();
+        assert!(atlas.can_reuse(submitted, 1));
+
+        // the worker resets the page between the driver's epoch sample
+        // and its upload check. the new batch starts beyond the draw.
+        assert_eq!(atlas.glyph(key(2), &mut boxed(4, 4)), GlyphSlot(1));
+        assert_ne!(atlas.epoch(), submitted);
+        assert!(!atlas.can_reuse(submitted, 1));
+        atlas.take_updates(&mut AtlasUpdates::default());
+        assert!(!atlas.can_reuse(submitted, 1));
+    }
+
+    #[test]
+    fn required_uploads_follow_the_first_open_or_sealed_batch() {
+        let atlas = Atlas::new(64);
+        let epoch = atlas.epoch();
+        assert!(atlas.can_reuse(epoch, 1));
+        atlas.glyph(key(1), &mut boxed(5, 7));
+        assert!(!atlas.can_reuse(epoch, 1));
+        atlas.take_updates(&mut AtlasUpdates::default());
+        assert!(atlas.can_reuse(epoch, 1));
+        atlas.glyph(key(2), &mut boxed(5, 7));
+        assert!(atlas.can_reuse(epoch, 1));
+        assert!(!atlas.can_reuse(epoch, 2));
+        {
+            let mut core = atlas.inner.core.lock();
+            atlas.inner.seal(&mut core);
+            assert!(atlas.can_reuse(epoch, 0), "no slots need the queue");
+            assert!(!atlas.can_reuse(epoch, 1), "a busy producer prevents reuse");
+        }
+        assert!(atlas.can_reuse(epoch, 1));
+        assert!(!atlas.can_reuse(epoch, 2));
     }
 
     #[test]
