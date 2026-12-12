@@ -420,7 +420,7 @@ fn freed_text_slots_release_their_payloads_and_steady_frames_still_allocate_noth
 }
 
 #[test]
-fn a_held_view_can_change_grids_without_allocating_after_warmup() {
+fn a_sampled_view_can_change_grids_without_allocating_after_warmup() {
     use ev_draw::geom::{Rect, Scale, Size};
     use ev_ui::surface::{Prepare, PrepareCx, Prepared, Surface};
     use std::sync::Arc;
@@ -451,6 +451,34 @@ fn a_held_view_can_change_grids_without_allocating_after_warmup() {
         pool.run_pending(usize::MAX);
     }
     assert_eq!(surface.stats().chunks_retained, 768);
+    // alternating pixel centers discard 96 samples on each pass. an
+    // idle pool should have no references to retire for indexed rows.
+    for (n, y) in [0.25, 0.0].into_iter().cycle().take(64).enumerate() {
+        let (allocs, layout) =
+            allocations(|| surface.layout(Rect { y, ..rect }, Scale(1.0), Duration::ZERO));
+        assert!(!layout.needs_frame);
+        assert_eq!(
+            surface.shown_rows().nth(1).unwrap().id,
+            if n % 2 == 0 { 3 } else { 5 }
+        );
+        assert_eq!(allocs, 0, "layout move {}", n + 1);
+    }
+    // a splice can also move every presented row to another index.
+    // the extra prefix is outside both the view and overscan.
+    surface.set_reach(0.0, 0.0, 0.0);
+    let (longer, insert) = surface_support::insert(&rows, 0, vec![surface_support::row(769, 0)]);
+    let (_, remove) = surface_support::remove(&longer, 0..1);
+    for (list, change) in [(&longer, &insert), (&rows, &remove)]
+        .into_iter()
+        .cycle()
+        .take(64)
+    {
+        surface.set_rows(list.clone(), change);
+        let (allocs, layout) = allocations(|| surface.layout(rect, Scale(1.0), Duration::ZERO));
+        assert!(!layout.needs_frame);
+        assert_eq!(surface.shown_rows().next().unwrap().id, 1);
+        assert_eq!(allocs, 0, "shifted snapshot");
+    }
     let view = Rc::new(RefCell::new(ev_ui::SurfaceView::new(
         Id::new("held"),
         surface,

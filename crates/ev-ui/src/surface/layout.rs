@@ -282,13 +282,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
                 });
             },
         );
-        let mut old = std::mem::replace(&mut self.shown, shown);
-        // repeated moves can run while workers are held. do not queue a
-        // reference for retirement when the index still owns this chunk.
-        old.retain(|row| {
-            let indexed = self.index.get(row.index).and_then(|r| r.data.held.as_ref());
-            !matches!((&row.held, indexed), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
-        });
+        let old = std::mem::replace(&mut self.shown, shown);
         self.retire_shown(old);
         self.free_spent();
     }
@@ -827,23 +821,40 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         (visible, placeholders)
     }
 
-    /// Hands the chunk references of the table `old` to the pool, except
-    /// those the current table still holds, so that the last reference to
-    /// a chunk is never dropped on the UI thread.
+    /// hand references to workers unless the current table or the index
+    /// still owns the chunk. a fractional move can replace every sample
+    /// with no other work to drain the pool's retirement queue.
     fn retire_shown(&mut self, mut old: Vec<Shown>) {
         let mut from = 0;
         for shown in old.drain(..) {
             let Some(held) = shown.held else {
                 continue;
             };
-            // both tables are ordered by index. a move can send one extra
-            // reference to a worker, but never makes us rescan the table.
+            // both tables are ordered. only seek for disappearing chunks.
             while from < self.shown.len() && self.shown[from].index < shown.index {
                 from += 1;
             }
-            if !self.shown.get(from).is_some_and(|row| {
-                row.index == shown.index && row.held.as_ref().is_some_and(|h| Arc::ptr_eq(h, &held))
-            }) {
+            let same = |h: &HeldBox| Arc::ptr_eq(h, &held);
+            if self
+                .shown
+                .get(from)
+                .is_some_and(|row| row.index == shown.index && row.held.as_ref().is_some_and(same))
+            {
+                continue;
+            }
+            let indexed = self
+                .index
+                .get(shown.index)
+                .filter(|row| row.id == shown.id)
+                .or_else(|| {
+                    self.index
+                        .find_cursor(shown.id)
+                        .map(|at| self.index.row(&at))
+                });
+            if !indexed
+                .and_then(|row| row.data.held.as_ref())
+                .is_some_and(same)
+            {
                 self.batch.spent.push(held);
             }
         }
