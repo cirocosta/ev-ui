@@ -55,7 +55,7 @@ use std::sync::Arc;
 
 use ev_draw::arena::Arena;
 use ev_draw::atlas::{Atlas, GlyphMiss};
-use ev_draw::chunk::{Chunk, ChunkBuilder};
+use ev_draw::chunk::{Chunk, ChunkBuilder, PaintLines};
 use ev_draw::color::{Paint, Rgba};
 use ev_draw::frame::{Frame, Slot, SlotId};
 use ev_draw::geom::{Point, Rect, Scale, Size};
@@ -89,6 +89,22 @@ struct ChunkEntry {
 
 fn local_clip(unit: &Unit) -> Rect {
     unit.clip.translate(-unit.origin.x, -unit.origin.y)
+}
+
+// layout snapped the clip's edges to whole pixels. recover them before
+// subtracting the shader's slot shift, or a fractional scale can turn
+// two touching edges into overlapping ink.
+fn device_clip(unit: &Unit, scale: f32) -> Rect {
+    let edge = |x: f32| (x * scale).round();
+    let shift = |x: f32| (x * scale + 0.5).floor();
+    let x = edge(unit.clip.x);
+    let y = edge(unit.clip.y);
+    Rect::new(
+        x - shift(unit.origin.x),
+        y - shift(unit.origin.y),
+        edge(unit.clip.max().x) - x,
+        edge(unit.clip.max().y) - y,
+    )
 }
 
 fn text_clip(rect: Rect, lines: Size, clip: Rect) -> Option<Rect> {
@@ -520,15 +536,15 @@ impl Painter {
             }
             if t.has(i, flag::TEXT) && !only_decoration {
                 let (shaped, lines) = env.texts.parts(t.labels[t.decl[i].label as usize].slot);
-                match b.try_text_lines_with_clip(
+                match b.try_text_block_device_clip(
                     Point::new(rect.x, rect.y),
                     shaped,
-                    &lines.lines,
+                    [PaintLines::Whole(&lines.lines)],
                     env.shaper,
                     env.atlas,
                     Scale(env.scale),
                     &mut self.glyphs.remaining,
-                    text_clip(rect, lines.size, clip),
+                    text_clip(rect, lines.size, clip).map(|_| device_clip(unit, env.scale)),
                 ) {
                     Ok(retained) => omitted |= !retained,
                     Err(miss) => {

@@ -11,7 +11,7 @@ use ev_draw::frame::{Frame, SlotId};
 use ev_draw::geom::{Point, Rect, Scale, Size};
 use ev_draw::text::{Line, Lines, Shaped, ShapedGlyph};
 
-use super::{PaintEnv, Painter, local_clip};
+use super::{PaintEnv, Painter, device_clip};
 use crate::node::{NONE, Table, Unit, UnitKind};
 use crate::style::Direction;
 use crate::text_field::{BLOCK_GLYPHS, BLOCK_LINES, nearby_lines};
@@ -141,7 +141,7 @@ impl Painter {
                 cropped,
                 parts: std::mem::take(&mut retained.spare),
                 clip,
-                viewport: local_clip(unit),
+                viewport: device_clip(unit, env.scale),
                 origin,
                 scale: env.scale,
                 shaped: Arc::clone(shaped),
@@ -741,10 +741,10 @@ impl Layout {
         let block = &self.lines.lines[self.range(number)];
         let scale = Scale(self.scale);
         let complete = if block.iter().all(|line| line.glyphs.len() <= BLOCK_GLYPHS) {
-            builder.try_text_lines_with_clip(
+            builder.try_text_block_device_clip(
                 self.origin,
                 &self.shaped,
-                block,
+                [PaintLines::Whole(block)],
                 env.shaper,
                 env.atlas,
                 scale,
@@ -759,7 +759,7 @@ impl Layout {
                     PaintLines::Prefix(line, self.paint_end(line))
                 }
             });
-            builder.try_text_block(
+            builder.try_text_block_device_clip(
                 self.origin,
                 &self.shaped,
                 rows,

@@ -226,7 +226,7 @@ fn a_clipped_prefix_leaves_both_visible_glyphs_on_a_two_slot_page() {
     for pending in [None, Some('y')] {
         let atlas = Atlas::with_page_limit(16, 1);
         let worker = pending.map(|c| hold(&atlas, c, 40));
-        let mut rig = clipped_word(atlas.clone());
+        let mut rig = clipped_word(atlas.clone(), "xyz");
         if let Some(release) = worker {
             assert_eq!(drawn(&rig), []);
             let slot = release();
@@ -261,15 +261,66 @@ fn a_clipped_prefix_leaves_both_visible_glyphs_on_a_two_slot_page() {
     }
 }
 
-fn clipped_word(atlas: Atlas) -> Rig {
-    Rig::with_atlas(200.0, 100.0, 1.0, atlas, |ui| {
+fn clipped_word(atlas: Atlas, word: &'static str) -> Rig {
+    Rig::with_atlas(200.0, 100.0, 1.0, atlas, move |ui| {
         let id = Id::new("row");
         ui.set_scroll_offset(id, 6.0);
         let row = Style::row().size(Sizing::Fixed(12.0), Sizing::Fixed(12.0));
         ui.scroll(id, &row, |ui| {
-            ui.label(Id::new("label"), "xyz", &text(), false);
+            ui.label(Id::new("label"), word, &text(), false);
         });
     })
+}
+
+fn offset_word(atlas: Atlas) -> Rig {
+    Rig::with_atlas(200.0, 100.0, 1.25, atlas, |ui| {
+        ui.container(Id::new("outer"), &Style::row(), |ui| {
+            ui.spacer(Sizing::Fixed(16.0), Sizing::Fixed(1.0));
+            let id = Id::new("row");
+            ui.set_scroll_offset(id, 6.0);
+            let row = Style::row().size(Sizing::Fixed(12.0), Sizing::Fixed(12.0));
+            ui.scroll(id, &row, |ui| {
+                ui.label(Id::new("label"), "xyz", &text(), false);
+            });
+        });
+    })
+}
+
+#[test]
+fn a_fractional_scale_keeps_the_snapped_prefix_off_a_two_slot_page() {
+    let atlas = Atlas::with_page_limit(20, 1);
+    let key = GlyphKey {
+        font: text().font,
+        glyph: 'y'.into(),
+        size_q: 50,
+        subpixel: 2,
+    };
+    let release = hold_key(atlas.clone(), key, Arc::new(FixedShaper));
+    let mut rig = offset_word(atlas.clone());
+    let first = release();
+    assert!(rig.script.wake_pending());
+    let frames = rig.settle();
+    let ink = drawn(&rig);
+    assert_eq!(
+        ink.iter().map(|&s| atlas.entry(s).w).collect::<Vec<_>>(),
+        [8, 8]
+    );
+    assert_eq!(ink[0], first);
+    assert_eq!(frames, 1);
+    assert_eq!(atlas.stats().misses, 2);
+    assert_eq!(atlas.epoch(), 0);
+}
+
+#[test]
+fn a_fractional_scale_keeps_the_snapped_prefix_out_of_the_wake_set() {
+    let atlas = Atlas::default();
+    let release = hold(&atlas, 'x', 50);
+    let mut rig = offset_word(atlas);
+    let ink = drawn(&rig);
+    release();
+    assert_eq!(ink.len(), 2);
+    assert!(!rig.script.wake_pending());
+    assert!(!rig.frame());
 }
 
 #[test]
@@ -299,12 +350,30 @@ fn a_clipped_prefix_leaves_three_cold_budgets_for_visible_ink() {
 
 #[test]
 fn a_worker_at_the_left_clip_edge_cannot_defer_the_visible_word() {
+    for (word, first) in [("xyz", 'x'), (" yz", ' ')] {
+        let atlas = Atlas::default();
+        let release = hold(&atlas, first, 40);
+        let mut rig = clipped_word(atlas, word);
+        let visible = drawn(&rig);
+        let hidden = release();
+        assert_eq!(visible.len(), 2, "{word:?}");
+        assert!(!visible.contains(&hidden));
+        assert!(!rig.script.wake_pending());
+        assert!(!rig.frame());
+    }
+}
+
+#[test]
+fn a_worker_holding_an_empty_glyph_cannot_defer_an_unclipped_label() {
     let atlas = Atlas::default();
-    let release = hold(&atlas, 'x', 40);
-    let mut rig = clipped_word(atlas);
-    let hidden = release();
-    assert_eq!(drawn(&rig).len(), 2);
-    assert!(!drawn(&rig).contains(&hidden));
+    let release = hold(&atlas, '\u{200b}', 40);
+    let mut rig = Rig::with_atlas(200.0, 100.0, 1.0, atlas.clone(), |ui| {
+        ui.label(Id::new("label"), "y\u{200b}z", &text(), false);
+    });
+    let visible = drawn(&rig);
+    let empty = release();
+    assert_eq!(atlas.entry(empty).w, 0);
+    assert_eq!(visible.len(), 2);
     assert!(!rig.script.wake_pending());
     assert!(!rig.frame());
 }

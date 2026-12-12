@@ -612,8 +612,9 @@ impl ChunkBuilder {
 
     /// foreground variant of [`Self::text_lines`]. each absent glyph spends
     /// one unit of `remaining` on synchronous rasterization. if the budget
-    /// runs out or another producer owns a glyph, the builder keeps none
-    /// of this call's ink or decorations. retry the whole slice later.
+    /// runs out or another producer owns a glyph that may draw ink, the
+    /// builder keeps none of this call's ink or decorations. retry the
+    /// whole slice later.
     #[allow(
         clippy::too_many_arguments,
         reason = "same placement inputs as text_lines plus the frame budget"
@@ -680,12 +681,37 @@ impl ChunkBuilder {
         remaining: &mut usize,
         clip: Option<Rect>,
     ) -> Result<bool, GlyphMiss> {
+        let s = scale.0;
+        self.try_text_block_device_clip(
+            origin,
+            shaped,
+            lines,
+            backend,
+            atlas,
+            scale,
+            remaining,
+            clip.map(|c| Rect::new(c.x * s, c.y * s, c.w * s, c.h * s)),
+        )
+    }
+
+    /// like [`Self::try_text_block`] with the chunk-local clip already in
+    /// device pixels. use this when the viewport and slot snap separately.
+    #[allow(clippy::too_many_arguments)] // same inputs as try_text_block
+    pub fn try_text_block_device_clip<'a>(
+        &mut self,
+        origin: Point,
+        shaped: &Shaped,
+        lines: impl IntoIterator<Item = PaintLines<'a>, IntoIter: Clone>,
+        backend: &dyn Shaper,
+        atlas: &Atlas,
+        scale: Scale,
+        remaining: &mut usize,
+        clip: Option<Rect>,
+    ) -> Result<bool, GlyphMiss> {
         let (back, fore, epoch) = (self.back.len(), self.fore.len(), self.epoch);
         let lines = lines.into_iter();
         self.use_atlas(atlas);
-        let s = scale.0;
-        let clip = clip.map(|c| {
-            let device = Rect::new(c.x * s, c.y * s, c.w * s, c.h * s);
+        let clip = clip.map(|device| {
             // the shader rounds the slot and the bitmap separately after a
             // round trip through logical pixels. allow a rounding step per
             // scale, sum and conversion when distant coordinates can lose
@@ -741,11 +767,17 @@ impl ChunkBuilder {
                             }
                         }
                     }
-                    atlas
-                        .try_glyph_entry(key, remaining, &mut |bitmap| {
-                            backend.rasterize(key, bitmap);
-                        })
-                        .map(Some)
+                    match atlas.try_glyph_entry(key, remaining, &mut |bitmap| {
+                        backend.rasterize(key, bitmap);
+                    }) {
+                        Ok(slot) => Ok(Some(slot)),
+                        // a worker cannot change the layout or add pixels
+                        // for a glyph the shaper knows is empty.
+                        Err(GlyphMiss::Pending(_)) if backend.glyph_ink_bounds(key).is_empty() => {
+                            Ok(None)
+                        }
+                        Err(miss) => Err(miss),
+                    }
                 })?;
             }
             Ok(omitted)
