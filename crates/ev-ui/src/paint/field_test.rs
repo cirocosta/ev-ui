@@ -7,7 +7,7 @@ use ev_draw::arena::{Arena, HeapBlocks};
 use ev_draw::atlas::{Atlas, Bitmap, GlyphKey};
 use ev_draw::geom::Rect;
 use ev_draw::render::NullRenderer;
-use ev_draw::text::{FixedShaper, FontId, FontMetrics, ShapedGlyph, Shaper, StyleRun};
+use ev_draw::text::{FixedShaper, FontId, FontMetrics, LineMetrics, ShapedGlyph, Shaper, StyleRun};
 use ev_host::{Script, WindowOptions};
 
 use crate::node::UnitKind;
@@ -173,6 +173,8 @@ enum Shifted {
     Vertical,
     Tall,
     ExtraTall,
+    PaintedSpaces,
+    OffsetSpace,
 }
 
 impl Shaper for Shifted {
@@ -188,6 +190,14 @@ impl Shaper for Shifted {
         FixedShaper.shape(text, runs, out);
         for glyph in out {
             match (self, glyph.cluster) {
+                // spaces still hang in layout. rasterize them to make
+                // both clipping mistakes and excess work visible.
+                (Self::PaintedSpaces | Self::OffsetSpace, _) if glyph.glyph == u32::from(' ') => {
+                    glyph.glyph = u32::from('s');
+                    if matches!(self, Self::OffsetSpace) && glyph.cluster == 900 {
+                        glyph.x_offset = -5340.0;
+                    }
+                }
                 // lines 7 and 16 paint into lines 9 and 12.
                 (Self::Vertical, 70) => glyph.y_offset = 20.0,
                 (Self::Vertical, 161) => glyph.y_offset = -40.0,
@@ -237,12 +247,53 @@ impl Shaper for ExtraTall {
     }
 }
 
+/// sparse masks expose the stroke between glyphs. the underline can be
+/// far below every bitmap or the bitmap far to the right of its pen.
+struct DistantStroke {
+    left: i16,
+}
+
+impl Shaper for DistantStroke {
+    fn font(&self, name: &str, weight: u16, italic: bool) -> FontId {
+        FixedShaper.font(name, weight, italic)
+    }
+
+    fn metrics(&self, font: FontId) -> FontMetrics {
+        FixedShaper.metrics(font)
+    }
+
+    fn line_metrics(&self, font: FontId) -> LineMetrics {
+        let mut metrics = FixedShaper.line_metrics(font);
+        if self.left == 0 {
+            metrics.underline_position = 1.5;
+        }
+        metrics
+    }
+
+    fn shape(&self, text: &str, runs: &[StyleRun], out: &mut Vec<ShapedGlyph>) {
+        FixedShaper.shape(text, runs, out);
+    }
+
+    fn glyph_bounds(&self, _: u16) -> Rect {
+        Rect::new(f32::from(self.left), -8.0, 3.0, 10.0)
+    }
+
+    fn rasterize(&self, _: GlyphKey, out: &mut Bitmap) {
+        out.left = self.left;
+        out.top = 8;
+        out.width = 3;
+        out.height = 10;
+        out.data.resize(30, 255);
+    }
+}
+
 fn painted_field(
     full: bool,
     shaper: Arc<dyn Shaper>,
     text: &str,
     configure: impl FnOnce(&mut TextFieldStyle),
     width: f32,
+    scale: f32,
     delta: f32,
 ) -> (Script<Driver<Field, NullPresenter>>, Atlas) {
     let heap = Arc::new(HeapBlocks::new());
@@ -274,8 +325,8 @@ fn painted_field(
     let mut script = Script::new(driver);
     let window = script.windows()[0];
     for event in [
-        events::resized(width, 100.0, 1.0),
-        events::scroll(5.0, 5.0, 0.0, delta),
+        events::resized(width, 100.0, scale),
+        events::scroll(12.0, 8.0, 0.0, delta),
     ] {
         script.send(window, event);
         while script.frame(window) {}
@@ -300,6 +351,7 @@ fn shifted_glyphs(full: bool, shifted: Shifted) -> Vec<Rect> {
             style.single_line = single;
         },
         60.0,
+        1.0,
         if single { -2400.0 } else { -90.0 },
     );
     visible_glyphs(&script)
@@ -338,6 +390,7 @@ fn horizontal_clips_with_zero_width_glyphs_match_full_paint() {
                     style.text.size = 13.7;
                 },
                 300.0,
+                1.0,
                 delta,
             );
             if !full {
@@ -348,6 +401,68 @@ fn horizontal_clips_with_zero_width_glyphs_match_full_paint() {
         let expected = clipped(true);
         assert!(expected.len() >= 10);
         assert_eq!(clipped(false), expected, "scroll delta {delta}");
+    }
+}
+
+#[test]
+fn hanging_spaces_in_wrapped_lines_paint_only_near_the_viewport() {
+    for (prefix, shaper, count) in [
+        (12, Shifted::PaintedSpaces, 20),
+        (82, Shifted::PaintedSpaces, 40),
+        (12, Shifted::OffsetSpace, 21),
+    ] {
+        let text = "a".repeat(prefix) + &" ".repeat(4096);
+        let paint = |full| {
+            let (script, _) = painted_field(
+                full,
+                Arc::new(shaper),
+                &text,
+                |style| {
+                    style.text.size = 10.0;
+                    style.text.line_height = 10.0;
+                    style.padding = Edges::default();
+                    style.max_lines = 4;
+                },
+                60.0,
+                1.0,
+                -1e6,
+            );
+            if !full {
+                let instances = script.handler().stats().render.instances;
+                assert!(
+                    instances < 2048,
+                    "{prefix} leading letters, {instances} instances"
+                );
+            }
+            visible_glyphs(&script)
+        };
+        let expected = paint(true);
+        assert_eq!(expected.len(), count);
+        assert_eq!(paint(false), expected);
+    }
+}
+
+#[test]
+fn a_wider_viewport_exposes_more_of_the_same_hanging_line() {
+    let (mut script, _) = painted_field(
+        false,
+        Arc::new(Shifted::PaintedSpaces),
+        &" ".repeat(4096),
+        |style| {
+            style.text.size = 10.0;
+            style.text.line_height = 10.0;
+            style.padding = Edges::default();
+        },
+        60.0,
+        1.0,
+        0.0,
+    );
+    let window = script.windows()[0];
+    for (width, count) in [(60.0, 10), (1800.0, 300), (60.0, 10)] {
+        script.send(window, events::resized(width, 100.0, 1.0));
+        while script.frame(window) {}
+        assert_eq!(visible_glyphs(&script).len(), count);
+        assert!(script.handler().stats().render.instances < 512);
     }
 }
 
@@ -367,55 +482,131 @@ fn offset_glyphs_match_full_paint() {
     }
 }
 
+fn visible_strokes(full: bool, single: bool, marked: bool) -> Vec<Rect> {
+    let (mut script, _) = painted_field(
+        full,
+        Arc::new(DistantStroke {
+            left: if single { 2000 } else { 0 },
+        }),
+        &"a".repeat(1024),
+        |style| {
+            style.text.size = 10.0;
+            style.text.line_height = 10.0;
+            style.text.underline = !marked;
+            style.padding = Edges::default();
+            style.max_lines = 4;
+            style.single_line = single;
+        },
+        60.0,
+        1.0,
+        if single { -2400.0 } else { -90.0 },
+    );
+    if marked {
+        let window = script.windows()[0];
+        for event in [
+            events::pointer_down(2.0, 5.0),
+            events::pointer_up(2.0, 5.0),
+            events::compose("aaaaaaaaaa", (0, 0), Some((70, 80))),
+            events::scroll(12.0, 8.0, 0.0, 1e6),
+            events::scroll(12.0, 8.0, 0.0, -90.0),
+        ] {
+            script.send(window, event);
+            while script.frame(window) {}
+        }
+        assert_eq!(script.handler().app().state.composition(), Some((70, 80)));
+    }
+    script
+        .handler()
+        .presenter()
+        .0
+        .resolved()
+        .filter_map(|(instance, slot)| {
+            let [x, y, w, h] = slot.clip;
+            let rect = instance
+                .rect()
+                .translate(slot.offset[0], slot.offset[1])
+                .intersect(Rect::new(x, y, w, h));
+            (instance.glyph_slot().is_none() && (rect.h - 1.0).abs() < f32::EPSILON && rect.w > 1.0)
+                .then_some(rect)
+        })
+        .collect()
+}
+
+#[test]
+fn a_distant_underline_crossing_the_clip_matches_full_paint() {
+    let expected = visible_strokes(true, false, false);
+    assert_eq!(expected[0], Rect::new(0.0, 3.0, 60.0, 1.0));
+    assert_eq!(visible_strokes(false, false, false), expected);
+}
+
+#[test]
+fn a_distant_marked_underline_matches_full_paint() {
+    let expected = visible_strokes(true, false, true);
+    assert_eq!(expected, [Rect::new(0.0, 3.0, 60.0, 1.0)]);
+    assert_eq!(visible_strokes(false, false, true), expected);
+}
+
+#[test]
+fn horizontal_clipping_includes_the_stroke_under_distant_glyphs() {
+    let expected = visible_strokes(true, true, false);
+    assert_eq!(expected, [Rect::new(0.0, 9.0, 60.0, 1.0)]);
+    assert_eq!(visible_strokes(false, true, false), expected);
+}
+
 #[test]
 fn a_deep_horizontal_clip_preserves_the_full_paint_pen_origin() {
     use ev_draw::atlas::ReadyGlyph;
 
-    let mut text = "a".repeat(5300);
-    text.replace_range(5147..5148, "b");
-    let marker = |full| {
-        let (script, atlas) = painted_field(
-            full,
-            Arc::new(FixedShaper),
-            &text,
-            |style| {
-                style.single_line = true;
-                style.padding = Edges::all(4.5);
-                style.text.font = FontId(0);
-                style.text.size = 11.2;
-            },
-            300.0,
-            -34_500.0,
-        );
-        // after snapping, the pen starts at -1. adding that pixel only
-        // after accumulating advances moves b over a pixel boundary.
-        let (slot, phase) = (0..4)
-            .find_map(|subpixel| {
-                let key = GlyphKey {
-                    font: FontId(0),
-                    glyph: u32::from('b'),
-                    size_q: 45,
-                    subpixel,
-                };
-                match atlas.glyph_if_ready(key)? {
-                    ReadyGlyph::Slot(slot, _) => Some((slot, subpixel)),
-                    ReadyGlyph::Unplaceable => None,
-                }
-            })
-            .unwrap();
-        let x = script
-            .handler()
-            .presenter()
-            .0
-            .resolved()
-            .find_map(|(instance, transform)| {
-                (instance.glyph_slot() == Some(slot))
-                    .then(|| instance.rect().x + transform.offset[0])
-            })
-            .unwrap();
-        (x, phase)
-    };
-    let expected = marker(true);
-    assert_eq!(expected, (93.0, 0));
-    assert_eq!(marker(false), expected);
+    // both cancellation in the local origin and adding it only after
+    // accumulating advances can move b over a subpixel boundary.
+    for (scale, pad, size, size_q, delta, at, expected) in [
+        (1.0, 4.5, 11.2, 45, -34_500.0, 5147, (93.0, 0)),
+        (1.5, 5.0, 14.0, 84, -34_000.0, 4078, (260.0, 3)),
+    ] {
+        let mut text = "a".repeat(5300);
+        text.replace_range(at..=at, "b");
+        let marker = |full| {
+            let (script, atlas) = painted_field(
+                full,
+                Arc::new(FixedShaper),
+                &text,
+                |style| {
+                    style.single_line = true;
+                    style.padding = Edges::all(pad);
+                    style.text.font = FontId(0);
+                    style.text.size = size;
+                },
+                300.0,
+                scale,
+                delta,
+            );
+            let (slot, phase) = (0..4)
+                .find_map(|subpixel| {
+                    let key = GlyphKey {
+                        font: FontId(0),
+                        glyph: u32::from('b'),
+                        size_q,
+                        subpixel,
+                    };
+                    match atlas.glyph_if_ready(key)? {
+                        ReadyGlyph::Slot(slot, _) => Some((slot, subpixel)),
+                        ReadyGlyph::Unplaceable => None,
+                    }
+                })
+                .unwrap();
+            let x = script
+                .handler()
+                .presenter()
+                .0
+                .resolved()
+                .find_map(|(instance, transform)| {
+                    (instance.glyph_slot() == Some(slot))
+                        .then(|| instance.rect().x + transform.offset[0])
+                })
+                .unwrap();
+            (x, phase)
+        };
+        assert_eq!(marker(true), expected);
+        assert_eq!(marker(false), expected);
+    }
 }

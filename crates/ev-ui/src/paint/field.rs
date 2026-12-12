@@ -12,7 +12,8 @@ use ev_draw::text::{Line, Lines, Shaped};
 
 use super::{PaintEnv, Painter};
 use crate::node::{NONE, Table, Unit};
-use crate::text_field::{BLOCK_LINES, nearby_lines};
+use crate::style::Direction;
+use crate::text_field::{BLOCK_GLYPHS, BLOCK_LINES, nearby_lines};
 
 /// the viewport contains only paragraph labels and empty spacers.
 fn labels<'a>(table: &'a Table, unit: &Unit) -> impl Iterator<Item = usize> + 'a {
@@ -20,22 +21,38 @@ fn labels<'a>(table: &'a Table, unit: &Unit) -> impl Iterator<Item = usize> + 'a
     (root + 1..table.end(root)).filter(|&i| table.decl[i].label != NONE)
 }
 
-/// one font size per field, including marked runs. allow for the pen
-/// snapping down in x and to the nearest pixel in y in `text_lines`.
+/// one font and size per field, including marked runs. a rule follows the
+/// pen span and the font's line metrics, independently of bitmap bearings.
+/// allow for snapping down in x and to the nearest pixel in y.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // same clamped key as text_lines
 fn ink_bounds(env: &PaintEnv, shaped: &Shaped) -> Rect {
     let Some(glyph) = shaped.glyphs().first() else {
         return Rect::default();
     };
     let scale = env.scale;
-    let size = shaped.style(glyph.run).size;
+    let style = shaped.style(glyph.run);
+    let size = style.size;
     let size_q = (size * scale * 4.0).round().clamp(0.0, 65535.0) as u16;
     let rect = env.shaper.glyph_bounds(size_q);
+    let metrics = env.shaper.line_metrics(style.font);
+    let thickness = |value: f32| (value * size * scale).round().max(1.0);
+    let underline = metrics.underline_position * size * scale;
+    let center = -metrics.strike_position * size * scale;
+    let half = thickness(metrics.strike_thickness) * 0.5;
+    let top = rect.y.min(underline).min(center - half) - 0.5;
+    let bottom = rect
+        .max()
+        .y
+        .max(underline + thickness(metrics.underline_thickness))
+        .max(center + half)
+        + 0.5;
+    let left = (rect.x - 1.0).min(0.0);
+    let right = rect.max().x.max(0.0);
     Rect::new(
-        (rect.x - 1.0) / scale,
-        (rect.y - 0.5) / scale,
-        (rect.w + 1.0) / scale,
-        (rect.h + 1.0) / scale,
+        left / scale,
+        top / scale,
+        (right - left) / scale,
+        (bottom - top) / scale,
     )
 }
 
@@ -47,21 +64,22 @@ impl Painter {
         let t = env.table;
         let [width, height] = t.size[unit.root as usize];
         let size = Size::new(width, height);
+        let horizontal = t.style(unit.root as usize).direction == Direction::Row;
         for i in labels(t, unit) {
             let label = &t.labels[t.decl[i].label as usize];
             let (shaped, lines) = env.texts.parts(label.slot);
             let [x, y] = t.pos[i];
-            // both positions are snapped. subtract in device pixels so
-            // fractional scales don't change the key on a pure scroll.
-            let local = |pos: f32, base: f32| {
-                ((pos * env.scale).round() - (base * env.scale).round()) / env.scale
-            };
-            let origin = Point::new(local(x, unit.origin.x), local(y, unit.origin.y));
+            // use paint_unit's exact subtraction. converting both positions
+            // back to device pixels can change a distant glyph's phase.
+            let origin = Point::new(
+                horizontal_origin(shaped, lines, x - unit.origin.x, env.scale),
+                y - unit.origin.y,
+            );
             let top = unit.clip.y - y;
             let bottom = top + unit.clip.h;
             let ink = ink_bounds(env, shaped);
-            // line boxes cover decorations. a shifted or tall glyph can
-            // reach the viewport from several lines outside those boxes.
+            // line boxes cover backgrounds. glyphs and strokes can reach
+            // the viewport from several lines outside those boxes.
             let (up, down) = shaped.y_offsets();
             let rows = &lines.lines;
             let visible = nearby_lines(rows, top..bottom);
@@ -73,13 +91,18 @@ impl Painter {
             retained.seen = self.epoch;
             retained.fit(range.clone());
             let left = unit.clip.x - unit.origin.x;
+            let right = left + unit.clip.w - ink.x;
+            // only a horizontally scrolling field needs random access to
+            // distant glyphs. wrapped lines always paint from the start.
+            let fragment = if horizontal {
+                retained.fragment(shaped, lines, origin.x, left - ink.max().x..right)
+            } else {
+                retained.pens = Vec::new();
+                None
+            };
             let layout = Layout {
-                fragment: retained.fragment(
-                    shaped,
-                    lines,
-                    origin.x,
-                    left - ink.max().x..left + unit.clip.w - ink.x,
-                ),
+                fragment,
+                right,
                 origin,
                 scale: env.scale,
                 shaped: Arc::clone(shaped),
@@ -116,6 +139,31 @@ impl Painter {
     }
 }
 
+/// a fractional scroll can put the first pen a fraction of an ulp away
+/// from zero. keep the pen table only if the first glyph has the same
+/// pixel and phase, and every subsequent pen is exactly the same.
+#[allow(clippy::float_cmp)] // exact equality is required for reuse
+fn horizontal_origin(shaped: &Shaped, lines: &Lines, x: f32, scale: f32) -> f32 {
+    if x != 0.0
+        && let [line] = lines.lines.as_slice()
+        && let Some(g) = shaped.glyphs().first()
+    {
+        let first = shaped.style(g.run);
+        let phase = |pen: f32| ((pen + g.x_offset) * scale * 4.0).floor();
+        let pen = x + line.left;
+        if !first.underline
+            && !first.strike
+            && first.background.is_none()
+            && phase(pen) == phase(line.left)
+            && pen + g.advance == line.left + g.advance
+            && pen + line.width == line.left + line.width
+        {
+            return 0.0;
+        }
+    }
+    x
+}
+
 #[derive(Default)]
 pub(super) struct Paragraph {
     pub(super) seen: u64,
@@ -142,7 +190,7 @@ impl Paragraph {
         x: f32,
         clip: Range<f32>,
     ) -> Option<Line> {
-        const STEP: usize = 128;
+        const STEP: usize = BLOCK_GLYPHS;
         let [line] = lines.lines.as_slice() else {
             self.pens = Vec::new();
             return None;
@@ -151,11 +199,13 @@ impl Paragraph {
             return None;
         }
         let start = x + line.left;
-        if !self.layout.as_ref().is_some_and(|old| {
-            Arc::ptr_eq(shaped, &old.shaped)
-                && Arc::ptr_eq(lines, &old.lines)
-                && old.origin.x.to_bits() == x.to_bits()
-        }) {
+        if self.pens.is_empty()
+            || !self.layout.as_ref().is_some_and(|old| {
+                Arc::ptr_eq(shaped, &old.shaped)
+                    && Arc::ptr_eq(lines, &old.lines)
+                    && old.origin.x.to_bits() == x.to_bits()
+            })
+        {
             self.pens.clear();
             self.pens.reserve(shaped.glyphs().len().div_ceil(STEP));
             let mut pen = start;
@@ -214,6 +264,7 @@ impl Paragraph {
 
 struct Layout {
     fragment: Option<Line>,
+    right: f32,
     origin: Point,
     scale: f32,
     shaped: Arc<Shaped>,
@@ -221,6 +272,26 @@ struct Layout {
 }
 
 impl Layout {
+    /// stop at a group boundary beyond the last possible visible pen.
+    /// adding the advances in order preserves the builder's rounding.
+    fn paint_end(&self, line: &Line) -> u32 {
+        if self.fragment.is_some() || line.glyphs.len() <= BLOCK_GLYPHS {
+            return line.glyphs.end;
+        }
+        let mut pen = self.origin.x + line.left;
+        let start = line.glyphs.start as usize;
+        let glyphs = &self.shaped.glyphs()[start..line.glyphs.end as usize];
+        for (i, group) in glyphs.chunks(BLOCK_GLYPHS).enumerate() {
+            if pen - self.shaped.left_overhang() > self.right {
+                return u32::try_from(start + i * BLOCK_GLYPHS).unwrap();
+            }
+            for g in group {
+                pen += g.advance;
+            }
+        }
+        line.glyphs.end
+    }
+
     fn block(&self, number: usize) -> &[Line] {
         if let Some(fragment) = &self.fragment {
             return std::slice::from_ref(fragment);
@@ -230,14 +301,31 @@ impl Layout {
         &lines[start..(start + BLOCK_LINES).min(lines.len())]
     }
 
+    #[allow(clippy::float_cmp)] // compare actual placement inputs exactly
     fn matches(&self, old: &Self, number: usize) -> bool {
         if self.scale.to_bits() != old.scale.to_bits()
-            || self.origin != old.origin
+            || self.origin.x != old.origin.x
             || self.fragment != old.fragment
         {
             return false;
         }
-        if Arc::ptr_eq(&self.lines, &old.lines) && Arc::ptr_eq(&self.shaped, &old.shaped) {
+        // fractional scroll can change the subtraction but leave every
+        // baseline (and, for backgrounds, top) exactly where it was.
+        if self.origin.y != old.origin.y {
+            let background = self.shaped.style(0).background.is_some();
+            let same = |y: f32| self.origin.y + y == old.origin.y + y;
+            if self
+                .block(number)
+                .iter()
+                .any(|line| !same(line.baseline) || (background && !same(line.top)))
+            {
+                return false;
+            }
+        }
+        if (self.fragment.is_some() || self.right == old.right)
+            && Arc::ptr_eq(&self.lines, &old.lines)
+            && Arc::ptr_eq(&self.shaped, &old.shaped)
+        {
             return true;
         }
         // after a rewrap or edit compare just the inputs to text_lines.
@@ -247,7 +335,11 @@ impl Layout {
         }
         let mut run = None;
         for line in block {
-            let range = line.glyphs.start as usize..line.glyphs.end as usize;
+            let end = self.paint_end(line);
+            if end != old.paint_end(line) {
+                return false;
+            }
+            let range = line.glyphs.start as usize..end as usize;
             let glyphs = &self.shaped.glyphs()[range.clone()];
             if glyphs != &old.shaped.glyphs()[range] {
                 return false;
@@ -276,14 +368,26 @@ impl Layout {
         if self.fragment.is_some() {
             origin.x = 0.0;
         }
-        builder.text_lines(
-            origin,
-            &self.shaped,
-            self.block(number),
-            env.shaper,
-            env.atlas,
-            Scale(self.scale),
-        );
+        let mut paint = |lines: &[Line]| {
+            builder.text_lines(
+                origin,
+                &self.shaped,
+                lines,
+                env.shaper,
+                env.atlas,
+                Scale(self.scale),
+            );
+        };
+        let block = self.block(number);
+        if self.fragment.is_none() && block.iter().any(|line| line.glyphs.len() > BLOCK_GLYPHS) {
+            for line in block {
+                let mut prefix = line.clone();
+                prefix.glyphs.end = self.paint_end(line);
+                paint(std::slice::from_ref(&prefix));
+            }
+        } else {
+            paint(block);
+        }
         builder.finish(size, env.arena)
     }
 }
