@@ -92,8 +92,8 @@ fn a_higher_layer_paints_over_everything_of_a_lower_one() {
     assert_eq!(pixels.at(52, 20), GRAY, "layer 2 back over layer 1 back");
     assert_eq!(pixels.at(47, 7), GREEN, "layer 2 fore");
     assert_eq!(pixels.at(90, 50), WHITE);
-    // 4 + 3 + 2 segments in one block
-    assert_eq!(stats.draw_calls, 9);
+    // 4 + 3 + 2 segments and an opaque draw for each layer's back
+    assert_eq!(stats.draw_calls, 12);
 }
 
 #[test]
@@ -114,7 +114,7 @@ fn metal_paints_what_the_headless_draw_list_says() {
     let counted = null.render(&frame, &Palette::default());
     let expected = oracle(null.resolved(), 100, 60, 1.0, WHITE, &Palette::default());
     pixels.assert_same(&expected, "layers");
-    assert_eq!(metal.draw_calls, counted.draw_calls);
+    assert_eq!(metal.draw_calls, counted.draw_calls + 3);
     assert_eq!(metal.instances, counted.instances);
 }
 
@@ -181,7 +181,7 @@ fn an_empty_layer_draws_nothing_and_changes_nothing() {
     env.frame.layer();
     env.frame.draw(&chunks[2], s);
     let (pixels, stats) = env.render(&Palette::default());
-    assert_eq!(stats.draw_calls, 4);
+    assert_eq!(stats.draw_calls, 6);
     assert_eq!(pixels.at(5, 5), RED);
     assert_eq!(pixels.at(52, 20), GRAY);
 }
