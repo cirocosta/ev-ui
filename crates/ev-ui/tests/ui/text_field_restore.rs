@@ -1,8 +1,8 @@
 //! large draft interaction before the offscreen paragraphs are ready.
 
 use crate::common::events::{
-    compose, key_down, key_down_with, pointer_down, pointer_move, pointer_up, resized, scroll,
-    text_commit,
+    commit_replacing, compose, key_down, key_down_with, pointer_down, pointer_move, pointer_up,
+    resized, scroll, text_commit,
 };
 use crate::common::field::*;
 use ev_host::{Event, Key};
@@ -56,6 +56,33 @@ fn the_first_frame_shapes_only_the_page_and_accepts_immediate_input() {
         }
         assert!(frames > 0);
     }
+}
+
+#[test]
+fn settling_a_draft_keeps_the_input_method_snapshot_until_the_caret_moves() {
+    let at = PARAGRAPH.len() * 2048 + 25;
+    let mut f = restore(&PARAGRAPH.repeat(4096), at);
+    let id = f.rig.window;
+    let updates = |f: &Field| f.rig.script.window(id).unwrap().text_input_updates();
+    let count = updates(&f);
+    let input = f.text_input().unwrap();
+    assert!(f.rig.wants_frame());
+    while f.rig.frame() {
+        assert_eq!(f.text_input().unwrap(), input);
+        assert_eq!(updates(&f), count);
+    }
+
+    // a real change to the projected caret still reaches the host.
+    f.send(resized(300.0, 400.0, 1.0));
+    assert_eq!(f.text_input().unwrap().rect.x, Field::x_of(25));
+    assert_eq!(updates(&f), count + 1);
+
+    // offsets relative to the same window still name the original text.
+    let head = input.selection.1;
+    f.send(commit_replacing("!", (head - 1, head)));
+    assert_eq!(&f.text()[at - 1..=at], "!z");
+    assert_eq!(f.selection(), (at, at));
+    assert_eq!(updates(&f), count + 2);
 }
 
 #[test]

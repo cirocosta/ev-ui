@@ -495,8 +495,9 @@ impl TextFieldState {
         })
     }
 
-    /// `rect` is the caret in text coordinates. the driver supplies its
-    /// window rectangle after layout, even when the text stays the same.
+    /// measuring offscreen paragraphs can move `rect` in text coordinates
+    /// without moving the caret on screen. the driver compares the projected
+    /// rectangle after layout, even for `Publish::Keep`.
     pub(super) fn publish(&mut self, rect: Rect, generation: Option<u64>) -> Publish {
         let len = self.buf.len();
         let (mut base, mut end) = if len <= WHOLE {
@@ -527,7 +528,6 @@ impl TextFieldState {
             (base, end)
         };
         let mut now = Published {
-            rect,
             base,
             end,
             anchor: self.buf.anchor.clamp(base, end),

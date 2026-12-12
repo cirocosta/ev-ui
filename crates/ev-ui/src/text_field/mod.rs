@@ -305,10 +305,9 @@ struct Drag {
     origin: Range<usize>,
 }
 
-/// What an input method was told last, for the next frame to compare.
+/// Text and selection last published to the input method.
 #[derive(Clone, Debug, PartialEq)]
 struct Published {
-    rect: Rect,
     base: usize,
     end: usize,
     anchor: usize,
