@@ -248,7 +248,9 @@ impl Clock {
     }
 
     pub(super) fn set_lead(&self, lead: Option<Duration>) {
-        self.lead.set(lead);
+        if self.lead.replace(lead) != lead {
+            self.reset_feedback();
+        }
         if lead.is_none() {
             self.armed.set(None);
             self.with_link(Link::disarm);
@@ -312,6 +314,12 @@ impl WindowShared {
             return;
         }
         clock.submitted(frame, wait, || self.layer.displaySyncEnabled().then(now));
+        // With two drawables an extra queued refresh stalls acquisition
+        // through the target. Delayed compositor receipts alone cannot
+        // tell us to skip a frame, and need no polling on this path.
+        if !self.triple_buffered {
+            return;
+        }
         if frame.kind != FrameKind::Clock
             || clock.claimed.get().is_some()
             || !PLAUSIBLE.contains(&frame.interval)
@@ -319,8 +327,18 @@ impl WindowShared {
             clock.reset_feedback();
             return;
         }
+        // A late latch can hide the entire wait. At a normal lead, require
+        // acquisition pressure too. Receipts can shift a full tick while
+        // the layer still hands out fresh drawables immediately.
+        let short_lead = clock
+            .lead
+            .get()
+            .is_some_and(|lead| lead < Duration::from_nanos(frame.interval / 2));
+        let pressure = short_lead || wait >= Duration::from_nanos(frame.interval / 100);
         let mut feedback = clock.feedback.get();
-        if feedback.observe(frame, serial, presented_at) && self.layer.displaySyncEnabled() {
+        if feedback.observe(frame, serial, pressure, presented_at)
+            && self.layer.displaySyncEnabled()
+        {
             clock
                 .drain
                 .set(Some(frame.target + Duration::from_nanos(frame.interval)));
@@ -803,34 +821,85 @@ mod tests {
     }
 
     #[test]
-    fn an_extra_buffer_can_hide_a_full_queue_from_acquisition_timing() {
+    fn compositor_lag_alone_does_not_spend_a_tick() {
+        for interval in [8_333_333, 16_666_667] {
+            // two drawables routinely take a few percent of a tick.
+            // a third is usually free, with occasional slower calls.
+            let double = replay(interval, 2, None, |_| (2, 25));
+            let triple = replay(interval, 3, None, |i| {
+                let wait = if i % 5 == 0 { 30 } else { 2 };
+                (2, wait)
+            });
+            assert_eq!((double, triple), (vec![], vec![]));
+        }
+    }
+
+    #[test]
+    fn a_later_drawable_stall_still_reaches_a_drain() {
+        for interval in [8_333_333, 16_666_667] {
+            let skipped = replay(interval, 3, None, |i| if i < 40 { (2, 2) } else { (3, 25) });
+            assert_eq!(skipped.len(), 1);
+            assert!((42..=47).contains(&skipped[0]), "{skipped:?}");
+        }
+    }
+
+    #[test]
+    fn a_late_latch_can_hide_the_entire_wait() {
+        let lead = Some(Duration::from_millis(3));
+        for interval in [8_333_333, 16_666_667] {
+            let skipped = replay(interval, 3, lead, |_| (2, 2));
+            assert_eq!(skipped.len(), 1);
+        }
+    }
+
+    // (presentation delay past target in ticks, acquire in 1/1000 ticks).
+    fn replay(
+        interval: u64,
+        count: usize,
+        lead: Option<Duration>,
+        sample: impl Fn(u64) -> (u64, u64),
+    ) -> Vec<u64> {
         use objc2_quartz_core::CAMetalLayer;
 
-        for interval in [8_333_333, 16_666_667] {
-            let shared = WindowShared::new(crate::WindowId(1), CAMetalLayer::new());
-            shared.layer.setDisplaySyncEnabled(true);
-            let clock = &shared.clock;
-            clock.running.set(true);
-            let mut skipped = Vec::new();
-            for tick in 1..=64 {
-                let now = Time::from_nanos(tick * interval);
-                let frame = FrameTime::new(now, now + Duration::from_nanos(interval), interval);
-                shared.request_frame(|| false);
-                if clock.suppress_tick(now, frame.target, interval) {
-                    assert!(clock.requested.get());
-                    skipped.push(tick);
-                    continue;
-                }
-                assert!(shared.begin_frame(frame));
-                shared.frame_submitted(frame, Duration::from_micros(340), tick, |serial| {
-                    Some(Time::from_nanos((serial + 3) * interval))
-                });
-                shared.request_frame(|| false);
-                shared.end_frame();
+        let layer = CAMetalLayer::new();
+        layer.setMaximumDrawableCount(count);
+        layer.setDisplaySyncEnabled(true);
+        let shared = WindowShared::new(crate::WindowId(1), layer);
+        let clock = &shared.clock;
+        clock.running.set(true);
+        clock.set_lead(lead);
+        let mut skipped = Vec::new();
+        for tick in 1..=64 {
+            let target = Time::from_nanos((tick + 1) * interval);
+            let budget = lead.unwrap_or(Duration::from_nanos(interval));
+            let now =
+                Time::from_nanos(target.as_nanos() - u64::try_from(budget.as_nanos()).unwrap());
+            let frame = FrameTime::new(now, target, interval);
+            shared.request_frame(|| false);
+            if clock.suppress_tick(now, target, interval) {
+                assert!(clock.requested.get());
+                skipped.push(tick);
+                continue;
             }
-            // even a display that always takes an extra refresh gets one
+            assert!(shared.begin_frame(frame));
+            let wait = Duration::from_nanos(interval * sample(tick).1 / 1000);
+            shared.frame_submitted(frame, wait, tick, |serial| {
+                assert_eq!(count, 3, "two drawables need no receipt polling");
+                let shown = Time::from_nanos((serial + 1 + sample(serial).0) * interval);
+                (shown < now).then_some(shown)
+            });
+            shared.request_frame(|| false);
+            shared.end_frame();
+        }
+        skipped
+    }
+
+    #[test]
+    fn an_extra_buffer_can_hide_a_full_queue_from_acquisition_timing() {
+        for interval in [8_333_333, 16_666_667] {
+            // Even a display that always takes an extra refresh gets one
             // recovery attempt until there is evidence of healthy pacing.
-            assert_eq!(skipped, [7]);
+            assert_eq!(replay(interval, 3, None, |_| (2, 25)), [8]);
         }
     }
 

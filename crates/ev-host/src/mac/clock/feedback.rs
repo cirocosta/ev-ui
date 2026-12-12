@@ -3,6 +3,9 @@
 
 use crate::{FrameTime, Time};
 
+// Up to three drawables, a compositor interval and a tick for delivery.
+const DELAY: usize = 5;
+
 #[derive(Clone, Copy, Default)]
 enum State {
     #[default]
@@ -14,9 +17,8 @@ enum State {
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Feedback {
-    // at most three drawables, plus one tick for callback delivery. keep
-    // actual layer serials because captures can consume serials too.
-    history: [(Time, u64); 4],
+    // Keep actual layer serials. Captures can consume serials too.
+    history: [(Time, u64); DELAY],
     interval: u64,
     state: State,
 }
@@ -28,9 +30,10 @@ impl Feedback {
         &mut self,
         frame: FrameTime,
         serial: u64,
+        pressure: bool,
         presented_at: impl FnOnce(u64) -> Option<Time>,
     ) -> bool {
-        let (last, previous) = self.history[3];
+        let (last, previous) = self.history[DELAY - 1];
         let step = frame.target.as_nanos().saturating_sub(last.as_nanos());
         let tolerance = frame.interval / 100;
         if serial <= previous
@@ -38,7 +41,7 @@ impl Feedback {
             || step.abs_diff(frame.interval) > tolerance
         {
             // after a discontinuity only use targets on the new cadence.
-            self.history = [(Time::default(), 0); 4];
+            self.history.fill((Time::default(), 0));
             self.interval = frame.interval;
             if matches!(self.state, State::Late) {
                 self.state = State::Ready;
@@ -46,8 +49,14 @@ impl Feedback {
         }
         let (target, probe) = self.history[0];
         self.history.rotate_left(1);
-        self.history[3] = (frame.target, serial);
+        self.history[DELAY - 1] = (frame.target, serial);
         if probe == 0 {
+            return false;
+        }
+        // Skip the receipt lookup on an uncongested layer. After a drain
+        // we need one healthy receipt to allow another recovery.
+        if !pressure && !matches!(self.state, State::Drained) {
+            self.state = State::Ready;
             return false;
         }
         let Some(shown) = presented_at(probe) else {
@@ -79,7 +88,7 @@ impl Feedback {
 mod tests {
     use super::*;
 
-    // simulate four callbacks of delivery latency. a capture also advances
+    // simulate five callbacks of delivery latency. a capture also advances
     // the serial in every interval, without ever acquiring a drawable.
     fn run(periods: &[u64], delay: impl Fn(usize) -> Option<u64>) -> Vec<usize> {
         let mut feedback = Feedback::default();
@@ -91,10 +100,10 @@ mod tests {
             let frame = FrameTime::new(now, target, interval);
             let serial = u64::try_from(tick).unwrap() * 2 + 1;
             targets.push(target);
-            if feedback.observe(frame, serial, |id| {
-                assert!(tick >= 4);
-                assert_eq!(id, serial - 8);
-                let index = tick - 4;
+            if feedback.observe(frame, serial, true, |id| {
+                assert!(tick >= 5);
+                assert_eq!(id, serial - 10);
+                let index = tick - 5;
                 delay(index).map(|cycles| {
                     Time::from_nanos(targets[index].as_nanos() + periods[index] * cycles)
                 })
@@ -113,16 +122,28 @@ mod tests {
             let delay = |i| if i % 4 == 0 { Some(2) } else { healthy };
             assert_eq!(run(&frames, delay), []);
         }
-        assert_eq!(run(&frames, |_| Some(2)), [5]);
+        assert_eq!(run(&frames, |_| Some(2)), [6]);
         let delay = |i| Some(if (10..20).contains(&i) { 1 } else { 2 });
-        assert_eq!(run(&frames, delay), [5, 25]);
+        assert_eq!(run(&frames, delay), [6, 26]);
+    }
+
+    #[test]
+    fn free_drawables_do_not_poll_presentation() {
+        let mut feedback = Feedback::default();
+        let interval = 16_666_667;
+        for tick in 1..=64 {
+            let now = Time::from_nanos(interval * tick);
+            let target = Time::from_nanos(interval * (tick + 1));
+            let frame = FrameTime::new(now, target, interval);
+            assert!(!feedback.observe(frame, tick, false, |_| panic!("unexpected poll")));
+        }
     }
 
     #[test]
     fn split_feedback_on_a_refresh_change() {
         let mut frames = [16_666_667; 24];
         frames[5..].fill(8_333_333);
-        assert_eq!(run(&frames, |_| Some(2)), [10]);
+        assert_eq!(run(&frames, |_| Some(2)), [11]);
         // a continuously changing cadence cannot prove a backed-up queue.
         for (i, frame) in frames.iter_mut().enumerate() {
             if i % 2 == 0 {

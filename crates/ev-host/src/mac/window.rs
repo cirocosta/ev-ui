@@ -40,6 +40,8 @@ use crate::{
 pub(super) struct WindowShared {
     pub(super) id: WindowId,
     pub(super) layer: Retained<CAMetalLayer>,
+    /// Only a third drawable can hide an extra frame from acquisition.
+    pub(super) triple_buffered: bool,
     /// The frame clock.
     pub(super) clock: Clock,
     /// The input method description, `None` when text input is off.
@@ -85,6 +87,7 @@ impl WindowShared {
     pub(super) fn new(id: WindowId, layer: Retained<CAMetalLayer>) -> Rc<Self> {
         Rc::new(Self {
             id,
+            triple_buffered: layer.maximumDrawableCount() > 2,
             layer,
             clock: Clock::new(),
             input: RefCell::new(None),
