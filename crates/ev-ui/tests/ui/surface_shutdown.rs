@@ -160,3 +160,82 @@ fn a_stuck_window_does_not_delay_retirement_of_reopened_windows() {
         gate.finish();
     }
 }
+
+// an image layout may inspect the pool while its last chunk is released
+struct Layout(std::sync::Weak<Pool>, Sender<usize>);
+
+impl Drop for Layout {
+    fn drop(&mut self) {
+        if let Some(pool) = self.0.upgrade() {
+            self.1.send(pool.queued()).unwrap();
+        }
+    }
+}
+
+struct Image(std::sync::Weak<Pool>, Sender<usize>);
+
+impl Prepare for Image {
+    type Row = R;
+
+    fn estimate(&self, _: &R, _: f32) -> f32 {
+        32.0
+    }
+
+    fn prepare(&self, _: &R, cx: &mut PrepareCx<'_>) -> Prepared {
+        let size = ev_draw::geom::Size::new(cx.width, 32.0);
+        cx.builder.set_image_content(ev_draw::chunk::ImageContent {
+            key: ev_draw::image::ImageKey(1),
+            size,
+            raster: [1; 4],
+            factor: 1.0,
+            first: 0,
+            layout: Arc::new(Layout(self.0.clone(), self.1.clone())),
+        });
+        Prepared {
+            height: size.h,
+            chunk: cx.builder.finish(size, cx.arena),
+        }
+    }
+}
+
+fn inline_image() -> (
+    Arc<Pool>,
+    Surface<surface_support::TestList, Image>,
+    Receiver<usize>,
+) {
+    let pool = Arc::new(surface_support::Rig::new().inline_pool());
+    let (tx, rx) = mpsc::channel();
+    let mut surface = Surface::new(Arc::new(Image(Arc::downgrade(&pool), tx)), &pool);
+    let list = rows(1);
+    surface.set_rows(list.clone(), &everything(&list));
+    surface.layout(VIEW, Scale(2.0), Duration::ZERO);
+    assert_eq!(pool.run_pending(1), 1);
+    (pool, surface, rx)
+}
+
+#[test]
+fn a_closed_inline_surface_releases_unabsorbed_results_immediately() {
+    let (pool, surface, released) = inline_image();
+    drop(surface);
+    assert_eq!(released.try_recv(), Ok(0));
+    assert_eq!(pool.run_pending(0), 0);
+}
+
+#[test]
+fn inline_cleanup_can_inspect_the_queue() {
+    let (pool, mut surface, released) = inline_image();
+    // make the unabsorbed result stale and put its chunk on the grave
+    surface.set_rows(
+        rows(0),
+        &[ev_ui::surface::Change {
+            old: 0..1,
+            new: 0..0,
+        }],
+    );
+    surface.layout(VIEW, Scale(2.0), Duration::ZERO);
+    assert_eq!(released.try_recv(), Err(TryRecvError::Empty));
+    // keep the runner able to report a recursive lock
+    let cleanup = std::thread::spawn(move || pool.run_pending(0));
+    assert_eq!(released.recv_timeout(TIMEOUT), Ok(0));
+    assert_eq!(cleanup.join().unwrap(), 0);
+}

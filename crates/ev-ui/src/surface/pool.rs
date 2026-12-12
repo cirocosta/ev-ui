@@ -239,6 +239,7 @@ impl Queue {
 pub(super) struct Shared {
     queue: Mutex<Queue>,
     wake_workers: Condvar,
+    pub threaded: bool,
     pub shaper: Arc<dyn Shaper>,
     pub atlas: Atlas,
     pub arena: Arena,
@@ -355,6 +356,22 @@ impl Shared {
         self.ui_locked().cancel(handle)
     }
 
+    // a chunk can own application data whose destructor calls back into
+    // the pool. keep the buffer for the next batch when it is still free.
+    fn free_spent(&self) {
+        let mut q = locked(&self.queue);
+        if q.grave.is_empty() {
+            return;
+        }
+        let mut spent = std::mem::take(&mut q.grave);
+        drop(q);
+        spent.clear();
+        let mut q = locked(&self.queue);
+        if q.grave.is_empty() && q.grave.capacity() < spent.capacity() {
+            q.grave = spent;
+        }
+    }
+
     fn run(&self, target: &dyn Target, token: u32, builder: &mut ChunkBuilder) {
         let mut worker = Worker {
             builder,
@@ -445,6 +462,7 @@ impl Pool {
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue::new()),
             wake_workers: Condvar::new(),
+            threaded: threads != 0,
             shaper,
             atlas,
             arena,
@@ -474,7 +492,7 @@ impl Pool {
     /// order, and returns how many ran.
     pub fn run_pending(&self, max: usize) -> usize {
         let mut ran = 0;
-        locked(&self.shared.queue).grave.clear();
+        self.shared.free_spent();
         while ran < max {
             let Some((target, token)) = locked(&self.shared.queue).pop() else {
                 break;
