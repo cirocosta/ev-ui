@@ -1,0 +1,181 @@
+use crate::{
+    import::{Recording, read},
+    profile::{Kind, MAX_DEPTH, Profile, Unit},
+};
+use serde_json::{Value, json};
+use std::io::Write;
+
+fn load(input: &Value) -> Result<Profile, String> {
+    let Recording::Stacks(p) =
+        Recording::decode("profile.json", &serde_json::to_vec(input).unwrap())?
+    else {
+        panic!("expected a stack report")
+    };
+    Ok(p)
+}
+
+fn samply() -> Value {
+    json!({
+        "meta":{"preprocessedProfileVersion":75,"symbolicated":false,"sampleUnits":{"time":"ms"}},
+        "shared":{
+            "stringArray":["main","lib.so","0x2a","pulse","paint"],
+            "resourceTable":{"length":1,"name":[1]},
+            "funcTable":{"length":2,"name":[0,2],"resource":[0,0],"source":[0,0],"flags":[0,4]},
+            "frameTable":{"length":2,"func":[0,1]},
+            "stackTable":{"length":3,"prefixOffset":[0,1,1],"frame":[0,1,1]}
+        },
+        "threads":[
+            {"name":"app","pid":"42","tid":"42",
+             "samples":{"length":4,"stack":[null,2,1,0],"weightType":"samples","weight":[1,7,2,0],
+                        "timeDeltas":[1,0.000001,1.25,1],"threadCPUDelta":[1,0,0,0]}},
+            {"name":"worker","processName":"app","pid":"42","tid":43,
+             "samples":{"length":1,"stack":[2],"time":[0.5],"weight":null}},
+            {"name":"markers","pid":"42","tid":"44.1",
+             "markers":{"length":4,"phase":[0,1,2,3],"name":[3,4,4,4],
+                        "startTime":[-1,1,5,0],"endTime":[null,4,0,6]}}
+        ]
+    })
+}
+
+#[test]
+fn gzipped_shared_tables_keep_weights_recursion_and_marker_boundaries() {
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gzip.write_all(samply().to_string().as_bytes()).unwrap();
+    let bytes = read(gzip.finish().unwrap().as_slice()).unwrap();
+    let Recording::Stacks(p) = Recording::decode("profile.json.gz", &bytes).unwrap() else {
+        panic!()
+    };
+    let [main, worker, markers] = p.tracks.as_slice() else {
+        panic!()
+    };
+    assert_eq!(p.source, "Firefox / Samply");
+    assert_eq!(p.origin, -1_000_000);
+    assert_eq!(
+        (main.kind, main.unit, main.total),
+        (Kind::Points, Unit::Samples, 9)
+    );
+    assert_eq!(main.records.len(), 2);
+    assert_eq!((main.records[0].at, main.records[0].weight), (2_000_001, 7));
+    assert_eq!(main.records[1].at, 3_250_001);
+    let path = p.path(main.records[0].stack);
+    assert_eq!(path.len(), 3);
+    assert_eq!(path[1], path[2]);
+    assert_eq!(p.symbol(path[0]).name, "main");
+    assert!(p.symbol(path[0]).detail.is_empty());
+    assert_eq!(p.symbol(path[1]).name, "0x2a");
+    assert_eq!(p.symbol(path[1]).detail, "lib.so");
+    assert!(
+        worker.name.contains("app") && worker.name.contains("worker") && worker.name.contains("43")
+    );
+    assert_eq!((worker.records[0].at, worker.total), (1_500_000, 1));
+    assert_eq!(worker.records[0].stack, main.records[0].stack);
+    assert!(markers.records.is_empty());
+    assert_eq!(
+        markers
+            .marks
+            .iter()
+            .map(|m| (m.at, p.symbol(m.symbol).name.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (0, "pulse"),
+            (2_000_000, "paint (start)"),
+            (5_000_000, "paint (end)"),
+            (6_000_000, "paint (start)"),
+            (7_000_000, "paint (end)")
+        ]
+    );
+    assert!(p.notes.iter().any(|n| n.contains("without a stack")));
+    assert!(p.notes.iter().any(|n| n.contains("symbolicated")));
+}
+
+#[test]
+fn per_thread_tables_and_shared_strings_keep_source_locations_separate() {
+    for version in [49, 58] {
+        let mut p = json!({
+            "meta":{"preprocessedProfileVersion":version,"symbolicated":true},
+            "threads":[{"name":"main","pid":13,"tid":2,
+                "stackTable":{"length":2,"frame":[0,1],"prefix":[null,0]},
+                "frameTable":{"length":2,"func":[0,1]},
+                "funcTable":{"length":2,"name":[0,1],"resource":[-1,-1],"lineNumber":[null,8],"columnNumber":[null,3]},
+                "samples":{"length":1,"stack":[1],"time":[4.123456],"weight":[0.125],"weightType":"tracing-ms"} }]
+        });
+        let strings = json!(["root", "draw", "index.js"]);
+        if version == 49 {
+            p["threads"][0]["stringArray"] = strings;
+            p["threads"][0]["funcTable"]["fileName"] = json!([null, 2]);
+        } else {
+            p["shared"] = json!({"stringArray":strings,"sources":{"length":1,"filename":[2]}});
+            p["threads"][0]["funcTable"]["source"] = json!([null, 0]);
+        }
+        let out = load(&p).unwrap();
+        let t = &out.tracks[0];
+        assert_eq!(
+            (out.origin, t.kind, t.total, t.unit),
+            (4_123_456, Kind::Intervals, 125_000, Unit::Time)
+        );
+        let ids = out.path(t.records[0].stack);
+        assert_eq!(out.symbol(ids[0]).name, "root");
+        assert_eq!(out.symbol(ids[1]).detail, "index.js:8:3");
+    }
+}
+
+#[test]
+fn byte_weights_keep_the_clock_and_fractional_deltas_accumulate() {
+    let mut p = samply();
+    p["threads"] = json!([{"name":"memory","samples":{
+        "length":4, "weightType":"bytes", "stack":[0,null,0,2],
+        "timeDeltas":[0,4e-7,4e-7,4e-7],"weight":[512,128,64,8]
+    }}]);
+    let profile = load(&p).unwrap();
+    let track = &profile.tracks[0];
+    assert_eq!(
+        (track.kind, track.unit, track.total),
+        (Kind::Points, Unit::Bytes, 584)
+    );
+    assert_eq!(
+        track.records.iter().map(|r| r.at).collect::<Vec<_>>(),
+        [0, 1, 1]
+    );
+}
+
+#[test]
+fn missing_stacks_do_not_hide_invalid_weights() {
+    let mut p = samply();
+    p["threads"][0]["samples"]["weight"][0] = json!("secret");
+    assert!(load(&p).is_err());
+}
+
+#[test]
+fn rejects_corrupt_tables_and_non_measurements() {
+    for (path, bad) in [
+        ("/shared/stackTable/prefixOffset", json!([0, 2, 1])),
+        ("/shared/stackTable/frame", json!([1, 1, 2])),
+        ("/shared/frameTable/func", json!([0, 2])),
+        ("/shared/funcTable/name", json!([0, 50])),
+        ("/shared/funcTable/resource", json!([0, 3])),
+        ("/threads/0/samples/length", json!(4_000_001)),
+        ("/threads/0/tid", json!({"value":"secret"})),
+        ("/threads/0/samples/stack", json!([0, 1, 2, 4])),
+        ("/threads/0/samples/timeDeltas", json!([0, 1, 2])),
+        ("/threads/0/samples/timeDeltas", json!([0, 1, 2, 1e25])),
+        ("/threads/0/samples/weight", json!([1, -1, 1, 1])),
+        ("/threads/0/samples/weight", json!([1, 1.25, 1, 1])),
+        ("/threads/0/samples/weightType", json!("secret")),
+        ("/threads/2/markers/name", json!([3, 4, 4, 4, 4])),
+        ("/threads/2/markers/endTime", json!([0, 0, 0, 4])),
+        ("/threads/2/markers/phase", json!([0, 0, 2, 7])),
+        ("/meta/sampleUnits/time", json!("bytes")),
+        ("/meta/preprocessedProfileVersion", Value::Null),
+    ] {
+        let mut data = samply();
+        *data.pointer_mut(path).unwrap() = bad;
+        let message = load(&data).unwrap_err();
+        assert!(!message.contains("secret"), "{path} {message}");
+    }
+    let mut p = samply();
+    let mut offsets = vec![1; MAX_DEPTH + 1];
+    offsets[0] = 0;
+    p["shared"]["stackTable"] =
+        json!({"length":offsets.len(),"frame":vec![0;offsets.len()],"prefixOffset":offsets});
+    assert!(load(&p).unwrap_err().contains("depth"));
+}

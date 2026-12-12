@@ -2,6 +2,7 @@
 //! available memory, so the same bound applies on either side of the decoder.
 
 pub mod browser;
+mod firefox;
 pub mod instruments;
 mod json;
 mod speedscope;
