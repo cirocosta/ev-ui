@@ -259,6 +259,17 @@ fn classify(
         .unwrap_or("");
     // grapheme starts matter only where a mark can start its own cluster
     let starts: Vec<u32> = if body.is_ascii() {
+        // with one glyph at every byte, each unit is exactly one byte.
+        // matching counts alone would miss ligatures and repeated clusters.
+        if mine.iter().map(|g| g.cluster).eq(p.bytes.clone()) {
+            flags.extend(body.bytes().map(|byte| match byte {
+                // char::is_whitespace includes vertical tab
+                b' ' | b'\t'..=b'\r' => SPACE | BREAK_AFTER,
+                b'-' => BREAK_AFTER,
+                _ => 0,
+            }));
+            return;
+        }
         Vec::new()
     } else {
         body.grapheme_indices(true)
@@ -312,5 +323,74 @@ fn classify(
             }
         }
         k = j;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::color::Paint;
+    use crate::text::{FixedShaper, FontId};
+
+    fn shaped(text: &str) -> Shaped {
+        let style = TextStyle {
+            font: FontId(0),
+            size: 12.0,
+            line_height: 16.0,
+            paint: Paint::indexed(0),
+            underline: false,
+            strike: false,
+            background: None,
+        };
+        let len = u32::try_from(text.len()).unwrap();
+        let split = u32::try_from(text.find('\r').map_or(1, |at| at + 1)).unwrap();
+        shape(
+            &FixedShaper,
+            text,
+            &[
+                StyleRun { len: split, style },
+                StyleRun {
+                    len: len - split,
+                    style: TextStyle {
+                        underline: true,
+                        ..style
+                    },
+                },
+            ],
+        )
+    }
+
+    #[test]
+    fn ascii_break_flags_match_the_grapheme_path() {
+        // the non-ASCII prefix forces full grapheme classification on each
+        // paragraph. the run boundary falls between CR and LF.
+        let ascii: String = (0..=127u8).map(char::from).filter(|c| *c != '\n').collect();
+        let ascii = format!("start\r\n{ascii}\nend - ");
+        let unicode = format!("界{}", ascii.replace('\n', "\n界"));
+        let plain = shaped(&ascii);
+        let mixed = shaped(&unicode);
+        assert_eq!(plain.paragraphs.len(), mixed.paragraphs.len());
+        for (p, q) in plain.paragraphs.iter().zip(&mixed.paragraphs) {
+            assert_eq!(
+                &plain.flags[p.glyphs.start as usize..p.glyphs.end as usize],
+                &mixed.flags[q.glyphs.start as usize + 1..q.glyphs.end as usize]
+            );
+        }
+    }
+
+    #[test]
+    fn equal_byte_and_glyph_counts_can_still_have_ligatures() {
+        let text = "ffi- ";
+        let mut s = shaped(text);
+        s.glyphs[1].cluster = 0;
+        s.glyphs[2].cluster = 0;
+        let mut flags = Vec::new();
+        let mut splits = Vec::new();
+        classify(text, &s.paragraphs[0], &s.glyphs, &mut flags, &mut splits);
+        assert_eq!(
+            flags,
+            [SPLIT, JOINED, JOINED, BREAK_AFTER, SPACE | BREAK_AFTER]
+        );
+        assert_eq!(*splits[0].bounds, [1, 2]);
     }
 }
