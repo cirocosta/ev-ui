@@ -1,7 +1,7 @@
 //! The timeline is chronological. Flame widths sum the same frames by
 //! scope, preserving the uninstrumented part of each parent.
 
-use crate::record::{Sample, Scope};
+use crate::record::{Outcome, Sample, Scope};
 
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Summary {
@@ -14,6 +14,7 @@ pub struct Summary {
     pub worst: u64,
     pub over: usize,
     pub skipped: usize,
+    pub failed: usize,
     pub allocs: u64,
     pub bytes: u64,
     pub instructions: u64,
@@ -37,7 +38,11 @@ impl Summary {
                 *sum += n;
             }
             stats.over += usize::from(sample.interval_ns > 0 && ns > sample.interval_ns);
-            stats.skipped += usize::from(sample.skipped);
+            if sample.presentation == Outcome::Failed {
+                stats.failed += 1;
+            } else if !sample.submitted() {
+                stats.skipped += 1;
+            }
             stats.allocs += sample.allocs;
             stats.bytes += sample.bytes;
             stats.instructions += sample.instructions;

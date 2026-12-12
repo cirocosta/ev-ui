@@ -3,12 +3,14 @@
 
 mod support;
 
-use ev_draw::color::{Palette, Rgba};
+use ev_draw::chunk::ChunkBuilder;
+use ev_draw::color::{Paint, Palette, Rgba};
 use ev_draw::frame::Slot;
-use ev_draw::geom::{Point, Rect, Scale};
+use ev_draw::geom::{Point, Rect, Scale, Size};
+use ev_draw::image::{ImageDraw, ImageKey, ImageStore};
 use ev_draw::instance::Instance;
 use ev_draw::metal::{OffscreenTarget, Present, Target};
-use support::{BLUE, Env, GREEN, RED, WHITE, env, quad, text_chunk};
+use support::{BLUE, Env, GREEN, RED, WHITE, env, env_with_page_limit, quad, text_chunk};
 
 /// The reference comes last so it cannot interrupt the retained pair.
 fn compare(env: &mut Env, target: &mut OffscreenTarget, partial: bool, label: &str) {
@@ -100,16 +102,26 @@ fn scrolling_covers_both_clips_and_handles_opacity() {
 
 #[test]
 fn opening_and_closing_a_clipped_float_restores_the_underlay() {
-    let Some(mut env) = env(64, 64) else { return };
-    let float = env.quads(&[(Rect::new(0.0, 0.0, 60.0, 60.0), RED)]);
-    let mut target = env.target(100, 60);
+    let Some(mut env) = env(1, 64) else { return };
+    let size = Size::new(120.0, 90.0);
+    let mut builder = ChunkBuilder::new();
+    builder.back(quad(4.0, 3.0, 100.0, 80.0, WHITE).radius(8.0));
+    let card = builder.finish(size, &env.arena);
+    // the split float enables the depth pass for the rounded card too.
+    builder.back(quad(0.0, 0.0, 60.0, 60.0, RED));
+    builder.back(quad(8.0, 3.0, 10.0, 14.0, GREEN.with_alpha(94)));
+    builder.fore(quad(19.0, 6.0, 8.0, 6.0, BLUE.with_alpha(70)));
+    let float = builder.finish(size, &env.arena);
+    let glass = env.quads(&[(Rect::new(18.0, 0.0, 68.0, 45.0), BLUE.with_alpha(30))]);
+    let mut target = env.target(120, 90);
     let build = |env: &mut Env, visible| {
-        env.begin(100.0, 60.0, 1.0, BLUE);
+        env.begin(size.w, size.h, 1.0, BLUE);
         let slot = env.slot(0.0, 0.0);
+        env.frame.draw(&card, slot);
         env.frame
             .over(quad(5.0, 0.0, 55.0, 18.0, GREEN.with_alpha(53)), slot);
+        env.frame.layer();
         if visible {
-            env.frame.layer();
             let slot = env.frame.slot(Slot::new(
                 Point::default(),
                 Rect::new(9.0, 4.0, 21.0, 18.0),
@@ -117,6 +129,9 @@ fn opening_and_closing_a_clipped_float_restores_the_underlay() {
             ));
             env.frame.draw(&float, slot);
         }
+        env.frame.layer();
+        let top = env.slot(0.0, 0.0);
+        env.frame.draw(&glass, top);
     };
     for open in [true, false] {
         build(&mut env, !open);
@@ -128,7 +143,140 @@ fn opening_and_closing_a_clipped_float_restores_the_underlay() {
 }
 
 #[test]
-fn typing_and_a_streaming_append_that_upload_ranges_force_full() {
+fn removing_a_retained_clip_exposes_the_whole_chunk() {
+    let Some(mut env) = env(64, 64) else { return };
+    let mut target = env.target(100, 60);
+    let chunk = env.quads(&[(Rect::new(0.0, 0.0, 90.0, 58.0), BLUE)]);
+    env.begin(100.0, 60.0, 1.0, WHITE);
+    let slot = env.frame.slot(Slot::new(
+        Point::default(),
+        Rect::new(2.0, 2.0, 10.0, 10.0),
+        1.0,
+    ));
+    env.frame.draw(&chunk, slot);
+    env.render_into(&mut target, &Palette::default());
+    env.wait();
+    env.frame.slot_mut(slot).clip = [0.0; 4];
+    compare(&mut env, &mut target, false, "removed clip");
+}
+
+#[test]
+fn palette_or_glyph_epoch_changes_repaint_unchanged_text() {
+    for epoch in [false, true] {
+        let Some(mut env) = env_with_page_limit(64, 64, 1) else {
+            return;
+        };
+        let mut target = env.target(100, 60);
+        let mut palette = Palette::default();
+        let paint = if epoch {
+            RED.into()
+        } else {
+            palette.colors[0] = RED;
+            Paint::indexed(0)
+        };
+        let line = |env: &Env, s| {
+            text_chunk(
+                &env.arena,
+                &env.atlas,
+                s,
+                Point::default(),
+                Scale(1.0),
+                None,
+                paint,
+            )
+        };
+        let text = line(&env, "a");
+        env.begin(100.0, 60.0, 1.0, WHITE);
+        let slot = env.slot(0.0, 0.0);
+        env.frame.draw(&text, slot);
+        env.render_into(&mut target, &palette);
+        let before = env.read(&mut target);
+        assert!((0..20).any(|y| (0..10).any(|x| before.at(x, y) == RED)));
+        if epoch {
+            let _ = line(&env, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJ");
+            assert!(text.is_stale(&env.atlas));
+        }
+        env.frame.over(quad(60.0, 0.0, 1.0, 10.0, BLUE), slot);
+        compare(&mut env, &mut target, false, "unchanged text");
+    }
+}
+
+#[test]
+fn resolving_and_replacing_an_image_repaint_outside_the_caret() {
+    let Some(mut env) = env(64, 64) else { return };
+    let mut target = env.target(100, 60);
+    let store = ImageStore::new();
+    env.renderer.set_images(&store);
+    let key = ImageKey(1);
+    env.begin(100.0, 60.0, 1.0, WHITE);
+    let slot = env.slot(0.0, 0.0);
+    env.frame
+        .image(ImageDraw::new(Rect::new(0.0, 0.0, 8.0, 8.0), key), slot);
+    let caret = env.slot(0.0, 0.0);
+    env.frame.over(quad(60.0, 0.0, 1.0, 10.0, BLUE), caret);
+    for (x, color) in [(1.0, RED), (2.0, GREEN)] {
+        env.render_into(&mut target, &Palette::default());
+        env.wait();
+        store
+            .insert_rgba(key, 1, 1, color.pack().to_le_bytes().to_vec())
+            .unwrap();
+        env.frame.slot_mut(caret).offset[0] = x;
+        compare(&mut env, &mut target, false, "changed image");
+        assert_eq!(env.read(&mut target).at(2, 2), color);
+    }
+}
+
+#[test]
+fn reclaimed_ranges_change_pixels_and_a_stale_replay_invalidates_history() {
+    let Some(mut env) = env(1, 64) else { return };
+    let mut target = env.target(100, 60);
+    let palette = Palette::default();
+    let clip = Rect::new(2.0, 3.0, 10.0, 8.0);
+    let old = env.quads(&[(clip, RED)]);
+    env.begin(100.0, 60.0, 1.0, WHITE);
+    let slot = env.frame.slot(Slot::new(Point::default(), clip, 1.0));
+    env.frame.draw(&old, slot);
+    let overlay = env.slot(-2.0, 0.0);
+    env.frame.over(quad(42.0, 1.0, 2.0, 8.0, BLUE), overlay);
+    env.render_into(&mut target, &palette);
+    env.wait();
+    let stale = std::mem::take(&mut env.frame);
+    drop(old);
+    env.renderer.discard_frame(&mut env.frame);
+
+    // the index list is unchanged. a second, distant change would
+    // incorrectly limit the scissor to the transient alone.
+    let replacement = env.quads(&[(clip, GREEN)]);
+    assert_eq!(
+        replacement.back_ranges().next(),
+        Some(stale.back()[0].range)
+    );
+    env.begin(100.0, 60.0, 1.0, WHITE);
+    let slot = env.frame.slot(Slot::new(Point::default(), clip, 1.0));
+    env.frame.draw(&replacement, slot);
+    let overlay = env.slot(0.0, 0.0);
+    env.frame.over(quad(42.0, 1.0, 2.0, 8.0, BLUE), overlay);
+    let updated = env.render_into(&mut target, &palette);
+    let pixels = env.read(&mut target);
+    assert_eq!(pixels.at(3, 4), GREEN);
+    assert_eq!(pixels.at(42, 3), BLUE);
+    assert!(updated.index_list_reused);
+    assert_eq!(updated.draw_calls, 4, "the scissored clear and three draws");
+
+    env.renderer.render_to(
+        &stale,
+        &palette,
+        Target::Offscreen(&mut target),
+        Present::Now,
+    );
+    assert!(env.renderer.take_error().is_some());
+    assert_eq!(env.renderer.submitted_serial(), env.frames);
+    env.frame.slot_mut(overlay).offset = [2.0, 0.0];
+    compare(&mut env, &mut target, false, "after a failed replay");
+}
+
+#[test]
+fn new_glyphs_force_full_but_a_warm_streaming_append_is_bounded() {
     let Some(mut env) = env(64, 128) else { return };
     let mut target = env.target(100, 60);
     let line = |env: &Env, s| {
@@ -170,7 +318,7 @@ fn typing_and_a_streaming_append_that_upload_ranges_force_full() {
             1.0,
         ));
         env.frame.draw(&new, next);
-        compare(&mut env, &mut target, false, "new text");
+        compare(&mut env, &mut target, append, "new text");
     }
 }
 

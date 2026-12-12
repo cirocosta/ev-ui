@@ -47,7 +47,7 @@ fn a_dropped_chunk_keeps_its_range_until_its_frame_completes() {
     let Some(mut env) = env(64, 256) else { return };
     let mut texture = env.target(16, 16);
     let a = env.quads(&[(Rect::new(0.0, 0.0, 16.0, 16.0), RED)]);
-    let a_range = a.back();
+    let a_range = a.back_ranges().next().unwrap();
     env.begin(16.0, 16.0, 1.0, WHITE);
     let slot = env.slot(0.0, 0.0);
     env.frame.draw(&a, slot);
@@ -55,7 +55,10 @@ fn a_dropped_chunk_keeps_its_range_until_its_frame_completes() {
     // drop it while that frame may still be on the GPU, and write something else
     drop(a);
     let b = env.quads(&[(Rect::new(0.0, 0.0, 16.0, 16.0), BLUE)]);
-    assert_ne!(b.back(), a_range, "pending ranges are not reused");
+    assert!(
+        b.back_ranges().all(|r| r != a_range),
+        "pending ranges are not reused"
+    );
     env.wait();
     // the earlier frame's pixels are the chunk it drew, not the new one
     let earlier = env.read(&mut texture);
@@ -74,7 +77,10 @@ fn a_dropped_chunk_keeps_its_range_until_its_frame_completes() {
     env.wait();
     assert_eq!(env.arena.stats().pending, 0);
     let c = env.quads(&[(Rect::new(0.0, 0.0, 16.0, 16.0), GREEN)]);
-    assert_eq!(c.back(), a_range, "reused only after completion");
+    assert!(
+        c.back_ranges().eq([a_range]),
+        "reused only after completion"
+    );
 }
 
 #[test]
@@ -178,6 +184,58 @@ fn paint_order_holds_when_mask_and_color_glyphs_interleave() {
         assert_eq!(rgba(pixels.at(x, 5)), rgba(want), "x = {x}");
     }
     assert_eq!(rgba(pixels.at(14, 5)), rgba(WHITE));
+}
+
+#[test]
+fn only_frames_with_a_possible_opaque_back_need_depth() {
+    let Some(mut env) = env(64, 256) else { return };
+    let size = Size::new(16.0, 16.0);
+    let rect = Rect::new(0.0, 0.0, size.w, size.h);
+    let mut builder = ChunkBuilder::new();
+    builder.back(Instance::quad(rect, Paint::indexed(7)));
+    let indexed = builder.finish(size, &env.arena);
+    let mut palette = Palette::default();
+    env.begin(size.w, size.h, 1.0, WHITE);
+    let slot = env.slot(0.0, 0.0);
+    env.frame.draw_spans(&indexed, slot);
+    // a changed palette must not require a chunk or index list rebuild
+    for color in [Rgba::TRANSPARENT, GREEN] {
+        palette.set(PaletteIndex(7), color);
+        let (pixels, stats) = env.render(&palette);
+        assert_eq!(stats.draw_calls, 2);
+        assert_eq!(stats.index_list_reused, color == GREEN);
+        assert_eq!(pixels.at(8, 8), if color == GREEN { GREEN } else { WHITE });
+    }
+
+    for back in [
+        Instance::quad(rect, RED.into()).radius(2.0),
+        Instance::quad(rect, RED.with_alpha(254).into()),
+        Instance::quad(
+            rect,
+            Paint::Indexed {
+                index: PaletteIndex(7),
+                alpha: 254,
+            },
+        ),
+        Instance::quad(rect, RED.into()).border(1.0, BLUE.into()),
+        Instance::shadow(rect, RED.into(), 0.0, 2.0),
+        Instance::segment(Point::default(), Point::new(12.0, 12.0), 2.0, RED.into()),
+    ] {
+        builder.back(back);
+        builder.fore(Instance::quad(Rect::new(0.0, 0.0, 2.0, 2.0), BLACK.into()));
+        let blended = builder.finish(size, &env.arena);
+        env.begin(size.w, size.h, 1.0, WHITE);
+        let slot = env.slot(0.0, 0.0);
+        env.frame.draw(&blended, slot);
+        for x in [0.0, 1.0] {
+            env.frame.slot_mut(slot).offset[0] = x;
+            let (pixels, stats) = env.render(&palette);
+            assert_eq!(stats.draw_calls, 2, "only back and fore for {back:?}");
+            assert_eq!(stats.instances, 2);
+            assert_eq!(pixels.at(x as usize, 0), BLACK);
+            assert_ne!(pixels.at(8, 8), WHITE);
+        }
+    }
 }
 
 #[test]
@@ -291,8 +349,9 @@ fn spans_outside_their_block_or_slot_table_are_not_drawn() {
     let too_long = build(200);
     let filler = build(100);
     let past_the_end = build(10);
-    assert_eq!(past_the_end.back().start, 300);
-    assert_eq!(past_the_end.back().block, 0);
+    let range = past_the_end.back_ranges().next().unwrap();
+    assert_eq!(range.start, 300);
+    assert_eq!(range.block, 0);
 
     env.begin(40.0, 10.0, 1.0, WHITE);
     let slot = env.slot(0.0, 0.0);

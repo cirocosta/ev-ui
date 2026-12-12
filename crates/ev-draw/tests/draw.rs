@@ -134,7 +134,7 @@ fn draw_order_is_backs_then_mid_then_fores_then_over() {
 fn a_chunk_dropped_after_it_was_drawn_keeps_its_range_until_its_frame_is_done() {
     let mut env = env();
     let a = chunk(&env, &[1.0], &[]);
-    let a_range = a.back();
+    let a_range = a.back_ranges().next().unwrap();
     let mut frame = Frame::new();
     begin(&mut frame);
     let s = slot_at(&mut frame, 0.0);
@@ -144,12 +144,12 @@ fn a_chunk_dropped_after_it_was_drawn_keeps_its_range_until_its_frame_is_done() 
     env.renderer.render(&frame, &Palette::default());
     // that frame may still read the range, so a new chunk must go elsewhere
     let b = chunk(&env, &[2.0], &[]);
-    assert_ne!(b.back(), a_range);
+    assert!(b.back_ranges().all(|r| r != a_range));
     // the next frame treats the previous as complete, and frees the range
     begin(&mut frame);
     env.renderer.render(&frame, &Palette::default());
     let c = chunk(&env, &[3.0], &[]);
-    assert_eq!(c.back(), a_range);
+    assert!(c.back_ranges().eq([a_range]));
 }
 
 #[test]
@@ -251,7 +251,7 @@ fn a_late_latched_slot_changes_where_everything_draws() {
 fn dropping_a_chunk_frees_its_ranges_after_a_later_frame_completes() {
     let mut env = env();
     let a = chunk(&env, &[1.0, 2.0], &[3.0]);
-    let a_range = a.back();
+    let a_range = a.back_ranges().next().unwrap();
     let mut frame = Frame::new();
     begin(&mut frame);
     let s = slot_at(&mut frame, 0.0);
@@ -264,7 +264,7 @@ fn dropping_a_chunk_frees_its_ranges_after_a_later_frame_completes() {
 
     // frame 1 has not completed as far as the arena knows: no reuse yet
     let c = chunk(&env, &[4.0, 5.0], &[]);
-    assert_ne!(c.back().start, a_range.start);
+    assert!(c.back_ranges().all(|r| r.start != a_range.start));
 
     begin(&mut frame);
     let s = slot_at(&mut frame, 0.0);
@@ -275,7 +275,7 @@ fn dropping_a_chunk_frees_its_ranges_after_a_later_frame_completes() {
     env.renderer.render(&frame, &Palette::default()); // frame 3: frame 2 is done
     assert_eq!(env.arena.stats().pending, 0);
     let d = chunk(&env, &[6.0, 7.0], &[]);
-    assert_eq!(d.back(), a_range, "the freed range is reused");
+    assert!(d.back_ranges().eq([a_range]), "the freed range is reused");
 }
 
 #[test]
@@ -284,8 +284,8 @@ fn text_is_placed_on_the_device_grid() {
     // size 10: boxes are 6 x 10 with their top 8 above the baseline; the
     // line is 12 high, so the baseline is at 1 + 8 = 9 below the origin
     let c = text_chunk(&env, "ab", Point::new(3.5, 2.0), Scale(1.0));
-    assert_eq!(c.back().len, 0);
-    assert_eq!(c.fore().len, 2);
+    assert_eq!(c.back_ranges().len(), 0);
+    assert_eq!(c.fore_ranges().map(|r| r.len).sum::<u32>(), 2);
     let mut frame = Frame::new();
     begin(&mut frame);
     let s = slot_at(&mut frame, 0.0);
@@ -340,7 +340,7 @@ fn quarter_pixel_positions_pick_separate_atlas_slots() {
 fn spaces_emit_nothing_and_texts_are_kept() {
     let env = env();
     let c = text_chunk(&env, "a b", Point::default(), Scale(1.0));
-    assert_eq!(c.fore().len, 2);
+    assert_eq!(c.fore_ranges().map(|r| r.len).sum::<u32>(), 2);
     assert_eq!(c.texts().len(), 1);
     assert_eq!(c.texts()[0].lines.lines.len(), 1);
     assert_eq!(c.instance_count(), 2);

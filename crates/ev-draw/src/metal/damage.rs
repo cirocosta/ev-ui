@@ -17,7 +17,6 @@ pub(super) struct History {
     fence: Option<CommandBuffer>,
     frame: Frame,
     palette: Palette,
-    uploads: u64,
     atlas: (u32, u32),
     contrast: u32,
 }
@@ -38,7 +37,6 @@ impl MetalRenderer {
             return None;
         };
         let last = self.history.get_or_insert_with(Box::default);
-        let uploads = self.arena.uploads();
         // check the installed table. Workers can already be assembling
         // a later epoch than the renderer took for this frame.
         let atlas = (self.pages.slot_base(), self.pages.slot_count());
@@ -51,7 +49,6 @@ impl MetalRenderer {
             .zip(target.latest.as_deref())
             .is_some_and(|(a, b)| ptr::eq(a, b) && a.status() == MTLCommandBufferStatus::Completed);
         let rect = if same
-            && last.uploads == uploads
             && last.atlas == atlas
             && self.atlas_cost.uploaded_bytes == 0
             && last.contrast == contrast
@@ -63,7 +60,6 @@ impl MetalRenderer {
         };
         last.frame.copy_submission_from(frame);
         last.palette.clone_from(palette);
-        last.uploads = uploads;
         last.atlas = atlas;
         last.contrast = contrast;
         last.fence = Some(command.clone());
@@ -142,6 +138,8 @@ impl Area {
     // adding a transient can renumber every later slot without moving it.
     fn include_changes(&mut self, frame: &Frame, other: &Frame) -> Option<()> {
         let mut layers = other.layers();
+        let mut owners = frame.span_owners();
+        let mut prior_owners = other.span_owners();
         for layer in frame.layers() {
             let prior = layers.next().unwrap_or(Layer {
                 back: &[],
@@ -150,16 +148,27 @@ impl Area {
                 fore: &[],
                 over: &[],
             });
-            for (spans, before) in [(layer.back, prior.back), (layer.fore, prior.fore)] {
+            for (side, (spans, before)) in [(layer.back, prior.back), (layer.fore, prior.fore)]
+                .into_iter()
+                .enumerate()
+            {
                 for (index, span) in spans.iter().enumerate() {
                     let slot = frame.slots().get(span.slot.0 as usize)?;
-                    if before.get(index).is_some_and(|old| {
-                        old.range == span.range
-                            && other.slots().get(old.slot.0 as usize) == Some(slot)
-                    }) {
+                    // a reclaimed range can reappear with the same address
+                    // and slot but different contents. compare generations.
+                    let owner = owners[side].next()?;
+                    if let Some(old) = before.get(index)
+                        && prior_owners[side].next()? == owner
+                        && old.range == span.range
+                        && other.slots().get(old.slot.0 as usize) == Some(slot)
+                    {
                         continue;
                     }
                     self.clip(slot)?;
+                }
+                // leave both iterators at the next layer's first span.
+                for _ in spans.len()..before.len() {
+                    prior_owners[side].next()?;
                 }
             }
             for (draws, before) in [(layer.mid, prior.mid), (layer.over, prior.over)] {

@@ -77,11 +77,15 @@ impl Shaper for LigatureShaper {
 }
 
 fn shaped(text: &str) -> ev_draw::text::Shaped {
+    shaped_at(text, 10.0)
+}
+
+fn shaped_at(text: &str, size: f32) -> ev_draw::text::Shaped {
     let runs = [StyleRun {
         len: u32::try_from(text.len()).unwrap(),
         style: TextStyle {
             font: FontId(0),
-            size: 10.0,
+            size,
             line_height: 12.0,
             paint: Paint::Literal(Rgba::hex(0x0000_00ff)),
             underline: false,
@@ -117,6 +121,49 @@ fn bytes(lines: &Lines) -> Vec<(u32, u32)> {
         .iter()
         .map(|l| (l.bytes.start, l.bytes.end))
         .collect()
+}
+
+#[test]
+fn indexed_line_positions_match_sequential_units() {
+    // place a two-glyph unit across a checkpoint, then mix ligatures,
+    // shared and separate clusters, trailing spaces and reversed runs.
+    for text in [
+        format!(
+            "{}{}   ",
+            "x".repeat(127),
+            "ß ffi e\u{301}o\u{30a}".repeat(48)
+        ),
+        "abc\u{5d0}fi ".repeat(64),
+    ] {
+        let plain = shaped_at(&text, 13.7);
+        let indexed = shaped_at(&text, 13.7);
+        let lines = wrap(&plain, None);
+        let line = &lines.lines[0];
+        assert!(indexed.index_positions());
+        for offset in 0..=plain.len() {
+            let expected = lines.caret(&plain, offset, Affinity::Downstream);
+            assert_eq!(
+                lines.caret(&indexed, offset, Affinity::Downstream),
+                expected
+            );
+            assert_eq!(
+                line.selection(&indexed, offset..plain.len()),
+                line.selection(&plain, offset..plain.len())
+            );
+            for x in [
+                expected.x.next_down(),
+                expected.x,
+                expected.x.next_up(),
+                expected.x + 4.1,
+            ] {
+                assert_eq!(
+                    lines.index_at(&indexed, at(x)),
+                    lines.index_at(&plain, at(x))
+                );
+                assert_eq!(line.grapheme_at(&indexed, x), line.grapheme_at(&plain, x));
+            }
+        }
+    }
 }
 
 #[test]

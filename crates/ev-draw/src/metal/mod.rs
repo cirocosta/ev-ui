@@ -15,19 +15,25 @@
 //!   `[L0 back][L0 fore][L1 back][L1 fore]...` and rewritten only when the
 //!   spans or the layer boundaries change (`Frame::spans_signature`, then
 //!   an exact comparison). A pure scroll writes the slot table.
-//! - In the same render pass, a first draw per back run writes opaque
-//!   pixel-aligned fills and their depths. The blended draws then keep
-//!   paint order and skip covered fragments. Without depth storage or
-//!   above 2^24 retained entries the blended draws alone paint everything.
-//! - Only a completed, owned offscreen target can support partial redraw.
-//!   In debug builds set `EV_DRAW_VERIFY_DAMAGE=1` to render a second full
+//! - A potentially opaque plain back enables a first draw per back run
+//!   in the same render pass. It writes opaque pixel-aligned fills and
+//!   the solid centers of large rounded backs with their depths. The
+//!   blended draws keep paint order, including the antialiased rims,
+//!   and skip covered fragments. They run alone without a plain candidate
+//!   or depth storage, or above 2^24 retained entries.
+//! - only a completed submission to the same owned offscreen target
+//!   permits partial redraw. drawables, transactions, images, atlas
+//!   updates, failed or skipped submissions and changes to the palette,
+//!   contrast, size, scale or clear color require a full pass. so does
+//!   damage that cannot be bounded within half the target.
+//!   in debug builds set `EV_DRAW_VERIFY_DAMAGE=1` to render a second full
 //!   pass and synchronously compare every pixel of each partial frame.
-//! - Normal rendering never waits for the GPU. A completion handler on each
-//!   command buffer records the finished serial; the next call hands it to
-//!   `Arena::collect`, and picks per-frame buffers whose last frame is done.
+//! - normal rendering never waits for GPU completion. a handler on each
+//!   command buffer records the finished serial. the next submission hands it to
+//!   `Arena::collect_frame` and picks buffers whose last frame is done.
 //! - `Target::Layer` asks for the drawable last, just before the render pass
 //!   begins; a layer with none skips the frame (`RenderStats::skipped`).
-//!   A skipped frame is not a frame: it takes no serial (`begin_frame`
+//!   A skipped frame is not a frame: it takes no serial (`begin_submission`
 //!   runs only once the command buffer is certain to commit) and tags no
 //!   buffer, so repeated skips reuse the same buffers and
 //!   `submitted_serial` stays equal to the last committed frame. What it
@@ -92,7 +98,7 @@ use self::images::{MetalTexture, MetalTextures, Params};
 pub use self::offscreen::OffscreenTarget;
 use self::pipeline::{Pipeline, Pipelines};
 use self::presented::Presented;
-use crate::arena::{Arena, Completed};
+use crate::arena::{Arena, RendererClaim};
 use crate::atlas::{Atlas, BatchLimits, UploadBatch};
 use crate::color::{Palette, Rgba};
 use crate::frame::Frame;
@@ -195,8 +201,9 @@ pub enum Present {
 }
 
 /// What command buffer completion handlers tell the next frame.
-#[derive(Default)]
 struct Completion {
+    // command handlers retain this even after the renderer is gone.
+    claim: Arc<RendererClaim>,
     serial: AtomicU64,
     gpu_nanos: AtomicU64,
     /// The last presented time, as `f64` seconds bits; zero until one.
@@ -362,15 +369,18 @@ fn clear_color(clear: Rgba) -> MTLClearColor {
 }
 
 impl MetalRenderer {
-    /// The renderer for `device`. `blocks` must be the provider `arena`
-    /// was built on, and `atlas` the one chunks rasterize into. Compiles
-    /// the shader; the message of a compile error is in the `Err`.
+    /// builds the renderer for `device` and the atlas used to build chunks.
+    /// fails if `blocks` is not the provider of `arena`, the arena already
+    /// has a renderer or outstanding commands, or Metal setup fails.
     pub fn new(
         device: Device,
         arena: Arena,
         blocks: Arc<MetalBlocks>,
         atlas: Atlas,
     ) -> Result<Self, MetalError> {
+        let claim = arena
+            .claim_renderer(blocks.as_ref())
+            .map_err(MetalError::new)?;
         if usize::from(atlas.page_limit()) > atlas_pages::MAX_PAGES {
             return Err(MetalError::new(format!(
                 "the atlas allows {} pages per kind and the renderer binds {}",
@@ -410,7 +420,13 @@ impl MetalRenderer {
             pages: AtlasPages::new(&device)?,
             ring: Ring::default(),
             lists: IndexLists::default(),
-            completion: Arc::new(Completion::default()),
+            completion: Arc::new(Completion {
+                claim,
+                serial: AtomicU64::new(0),
+                gpu_nanos: AtomicU64::new(0),
+                presented: AtomicU64::new(0),
+                ring: Presented::default(),
+            }),
             serial: 0,
             track_presented: false,
             text_contrast: DEFAULT_TEXT_CONTRAST,
@@ -427,26 +443,42 @@ impl MetalRenderer {
         self.store = Some(store.clone());
     }
 
-    /// For a repeat of the last successful draw with no intervening render
-    /// attempts, check that every image still resolves to the same primary
-    /// texture. Missing or prefetched draws, fallbacks and deferred loads
-    /// need another ordinary resolve pass.
-    pub fn images_unchanged(&self, frame: &Frame) -> bool {
+    /// reuse the last successful draw with identical commands and no
+    /// intervening render attempts. on success, advance the image clock
+    /// and discard the frame. a reported drop, missing or prefetched
+    /// draws, fallbacks and new textures leave it intact for a new render.
+    pub fn reuse_frame(&mut self, frame: &mut Frame) -> bool {
+        if self.was_dropped(self.serial) {
+            return false;
+        }
         let draws = frame.image_draws();
         if draws.is_empty() {
-            return true;
+            if let Some(store) = &self.store {
+                store.advance_frame();
+            }
+        } else {
+            let Some(store) = &self.store else {
+                return false;
+            };
+            let resolved = self.images.all();
+            if self.images.deferred_at.is_some()
+                || resolved.len() != draws.len()
+                || resolved
+                    .iter()
+                    .any(|last| last.image.gpu::<MetalTexture>().is_none())
+                || !store.reuse_images(resolved)
+            {
+                return false;
+            }
         }
-        let Some(store) = &self.store else {
-            return false;
-        };
-        let resolved = self.images.all();
-        resolved.len() == draws.len()
-            && resolved.iter().zip(draws).all(|(last, (draw, _))| {
-                last.image.gpu::<MetalTexture>().is_some()
-                    && store
-                        .resolve(draw.key)
-                        .is_some_and(|now| last.image.same(&now))
-            })
+        self.discard_frame(frame);
+        true
+    }
+
+    /// a visible image was refused a queue slot and one has since opened.
+    /// check on a store wake. the next render replaces this demand.
+    pub fn images_need_retry(&self) -> bool {
+        self.images.needs_retry(self.store.as_ref())
     }
 
     /// The system's default device, or `None` without a Metal GPU.
@@ -492,8 +524,8 @@ impl MetalRenderer {
             .then(|| Duration::from_nanos(self.completion.gpu_nanos.load(Ordering::Relaxed)))
     }
 
-    /// The newest frame serial whose command buffer completed. Serials
-    /// count frames submitted, from 1, as `Arena::begin_frame` does.
+    /// the newest completed frame on this queue, or zero until its first
+    /// completion. serials count submissions across the arena's lifetime.
     pub fn completed_serial(&self) -> u64 {
         self.completion.serial.load(Ordering::Acquire)
     }
@@ -527,6 +559,13 @@ impl MetalRenderer {
             .map(Duration::from_secs_f64)
     }
 
+    /// true only for a tracked drawable explicitly reported dropped.
+    /// a later drop in the same slot (serial modulo 16) replaces it.
+    /// missing feedback, including offscreen draws, returns false.
+    pub fn was_dropped(&self, serial: u64) -> bool {
+        self.completion.ring.was_dropped(serial)
+    }
+
     /// The serial of the most recent frame `render_to` began (zero before
     /// the first). Once `completed_serial` reaches it, that frame is done.
     pub fn submitted_serial(&self) -> u64 {
@@ -554,15 +593,17 @@ impl MetalRenderer {
 
     /// Clears a frame after its last CPU reader, including offscreen capture.
     pub fn discard_frame(&mut self, frame: &mut Frame) {
-        frame.begin(frame.size(), frame.scale(), frame.clear());
-        let completed = self.completion.serial.load(Ordering::Acquire);
-        self.arena.collect_after_discard(Completed::new(completed));
+        frame.clear_draws();
+        let completed = self.completed_serial();
+        self.images.collect(completed);
+        self.arena
+            .collect_after_discard(self.completion.claim.completed(completed), &frame.reclaims);
     }
 
-    /// Draws `frame` into `target`. Never waits for the GPU, except for
-    /// [`Present::InTransaction`], which waits until the work is
-    /// scheduled. A failure skips the frame, returns empty stats, and is
-    /// kept for [`MetalRenderer::take_error`].
+    /// draws `frame` into `target`. [`Present::InTransaction`] waits for
+    /// scheduling on a drawable. only the opt-in debug damage check waits
+    /// for GPU completion. a failure skips the frame, returns empty stats
+    /// and is kept for [`MetalRenderer::take_error`].
     pub fn render_to(
         &mut self,
         frame: &Frame,
@@ -740,9 +781,6 @@ impl MetalRenderer {
         #[cfg(feature = "perf")] mut timing: Option<&mut RenderTiming>,
     ) -> Result<(RenderStats, Option<CommandBuffer>), MetalError> {
         let completed = self.completion.serial.load(Ordering::Acquire);
-        // the completion handlers recorded this serial after the GPU
-        // finished the command buffer of that frame and every earlier one
-        self.arena.collect(Completed::new(completed));
         self.sync_blocks();
 
         self.images.collect(completed);
@@ -821,6 +859,7 @@ impl MetalRenderer {
         #[cfg(debug_assertions)]
         let reference = self.reference(damage, &command_buffer, frame, input, size)?;
 
+        self.reserve_submission(frame, completed)?;
         self.finish(
             &command_buffer,
             drawable,
@@ -849,6 +888,22 @@ impl MetalRenderer {
         Ok((stats, Some(command_buffer)))
     }
 
+    // only a command buffer certain to commit gets a serial. reserve
+    // before collecting since a second encode of the same frame may
+    // still need ranges whose original reader just completed.
+    fn reserve_submission(&mut self, frame: &Frame, completed: u64) -> Result<(), MetalError> {
+        self.serial = self
+            .arena
+            .begin_submission(frame)
+            .map_err(MetalError::new)?;
+        self.arena
+            .collect_frame(self.completion.claim.completed(completed), &frame.reclaims);
+        self.images.retain(self.serial);
+        self.ring.mark_taken(self.serial);
+        self.lists.mark_current(self.serial);
+        Ok(())
+    }
+
     fn encode_pass(
         &mut self,
         command_buffer: &CommandBuffer,
@@ -859,7 +914,7 @@ impl MetalRenderer {
         #[cfg(feature = "perf")] timing: &mut Option<&mut RenderTiming>,
     ) -> Result<(u32, u32, u32), MetalError> {
         let instances = self.lists.entries_before(self.lists.runs.len());
-        let entries = if self.pipelines.depth.is_some() && !frame.back().is_empty() {
+        let entries = if self.pipelines.depth.is_some() && frame.opaque_candidate {
             instances
         } else {
             0
@@ -920,9 +975,7 @@ impl MetalRenderer {
         if let Some(depth) = depth {
             encoder.setRenderPipelineState(&depth.opaque);
             encoder.setDepthStencilState(Some(&depth.write));
-            for runs in &self.lists.layers {
-                self.draw_spans(&mut draws, list_buffer, &self.lists.runs[runs.back.clone()]);
-            }
+            self.draw_spans(&mut draws, list_buffer, self.lists.opaque_runs());
             encoder.setDepthStencilState(Some(&depth.read));
         }
         encoder.setRenderPipelineState(&blended.quad);
@@ -948,12 +1001,12 @@ impl MetalRenderer {
         let mut next = 0;
         for (n, (layer, runs)) in frame.layers().zip(&self.lists.layers).enumerate() {
             let back = &self.lists.runs[runs.back.clone()];
-            self.draw_spans(draws, list, back);
+            self.draw_spans(draws, list, back.iter().copied());
             self.draw_images(draws, n, frame.scale().0, viewport);
             let mid = Transients::new(&mut next, layer.mid.len());
             draw_transients(draws, buffer, layout, &mid);
             let fore = &self.lists.runs[runs.fore.clone()];
-            self.draw_spans(draws, list, fore);
+            self.draw_spans(draws, list, fore.iter().copied());
             let over = Transients::new(&mut next, layer.over.len());
             draw_transients(draws, buffer, layout, &over);
         }
@@ -974,7 +1027,12 @@ impl MetalRenderer {
         }
     }
 
-    fn draw_spans(&self, draws: &mut Draws<'_>, list: Option<&Buffer>, runs: &[Run]) {
+    fn draw_spans(
+        &self,
+        draws: &mut Draws<'_>,
+        list: Option<&Buffer>,
+        runs: impl Iterator<Item = Run>,
+    ) {
         let Some(list) = list else {
             return;
         };
@@ -988,22 +1046,14 @@ impl MetalRenderer {
         }
     }
 
-    /// Assigns the serial, registers completion, presents and commits.
+    /// Registers the completion handler, presents, and commits.
     fn finish(
-        &mut self,
+        &self,
         command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
         drawable: Option<&ProtocolObject<dyn CAMetalDrawable>>,
         present: Present,
         #[cfg(feature = "perf")] mut timing: Option<&mut RenderTiming>,
     ) {
-        // the frame is certain now: only a submitted frame gets a serial,
-        // and with it the buffers it reads. A skipped or failed one took
-        // none, so it leaves nothing that waits for a completion that
-        // never comes (`submitted_serial` stays at the last real frame).
-        self.serial = self.arena.begin_frame();
-        self.images.retain(self.serial);
-        self.ring.mark_taken(self.serial);
-        self.lists.mark_current(self.serial);
         let completion = Arc::clone(&self.completion);
         let serial = self.serial;
         let handler = RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
@@ -1023,9 +1073,14 @@ impl MetalRenderer {
         // touches the `Arc` it owns.
         unsafe { command_buffer.addCompletedHandler(RcBlock::as_ptr(&handler)) };
         if let (true, Some(drawable)) = (self.track_presented, drawable) {
-            let completion = Arc::clone(&self.completion);
+            // feedback can lag GPU completion. a retained drawable must
+            // not keep the arena claimed for the old queue.
+            let completion = Arc::downgrade(&self.completion);
             let presented =
                 RcBlock::new(move |drawable: NonNull<ProtocolObject<dyn MTLDrawable>>| {
+                    let Some(completion) = completion.upgrade() else {
+                        return;
+                    };
                     // SAFETY: Metal passes the presented drawable, alive for
                     // the duration of the handler.
                     let seconds = unsafe { drawable.as_ref() }.presentedTime();
@@ -1035,7 +1090,8 @@ impl MetalRenderer {
                     // a frame the system dropped reports no time
                     completion.ring.publish(serial, seconds);
                 });
-            // SAFETY: Metal copies the block; it only touches its own `Arc`.
+            // SAFETY: Metal copies the block. it accesses the ring only
+            // while it holds a strong reference to its owner.
             unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&presented)) };
         }
         match (drawable, present) {
@@ -1098,24 +1154,25 @@ fn fill_transients(buffer: &mut Mapped, layout: &Layout, frame: &Frame, lists: &
     if count == 0 {
         return;
     }
-    // in draw order: each layer's mid, then its over
-    let ordered = frame.layers().flat_map(|l| l.mid.iter().chain(l.over));
-    for (n, (instance, _)) in ordered.enumerate() {
-        buffer.write(layout.instances + n * size_of::<Instance>(), &[*instance]);
-    }
-    // the instance and pair already have the same index. Use the first
-    // word for depth instead, tagged above any arena index.
-    let mut pairs = buffer.pairs_mut(layout.index, count).iter_mut();
+    // write each layer's mid then over in draw order. each pair shares
+    // its instance's index, leaving its first word for the tagged depth.
+    let (pairs, instances) = buffer.transient_slices(layout.index, layout.instances, count);
+    let mut at = 0;
     for (layer, runs) in frame.layers().zip(&lists.layers) {
         for (entries, end) in [(layer.mid, runs.back.end), (layer.over, runs.fore.end)] {
             let order = TRANSIENT | lists.entries_before(end);
-            for ((_, slot), pair) in entries.iter().zip(pairs.by_ref()) {
+            let next = at + entries.len();
+            let outputs = instances[at..next].iter_mut().zip(&mut pairs[at..next]);
+            for ((instance, slot), (output, pair)) in entries.iter().zip(outputs) {
                 // a slot id the frame never made reads slot 0, in bounds
                 let slot = if (slot.0 as usize) < slots { slot.0 } else { 0 };
-                *pair = [order, slot];
+                output.write(*instance);
+                pair.write([order, slot]);
             }
+            at = next;
         }
     }
+    debug_assert_eq!(at, count);
 }
 
 /// A run of the frame buffer's transient entries.

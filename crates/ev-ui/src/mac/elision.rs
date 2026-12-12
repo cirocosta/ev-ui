@@ -6,7 +6,7 @@ use ev_draw::chunk::{Chunk, ChunkBuilder};
 use ev_draw::color::{Paint, Rgba};
 use ev_draw::frame::Slot;
 use ev_draw::geom::{Point, Rect, Size};
-use ev_draw::image::{ImageDraw, ImageKey};
+use ev_draw::image::{Budgets, ImageDraw, ImageKey, Pixels};
 use ev_draw::instance::Instance;
 use ev_draw::text::FixedShaper;
 use ev_host::Script;
@@ -16,6 +16,7 @@ struct Content {
     chunk: Option<Chunk>,
     release: bool,
     image: Option<ImageDraw>,
+    capture: bool,
 }
 
 impl App for Content {
@@ -32,6 +33,9 @@ impl App for Content {
         }
         if let Some(draw) = self.image {
             frame.image(draw, slot);
+        }
+        if self.capture {
+            cx.capture(7);
         }
     }
 }
@@ -81,6 +85,48 @@ fn first_pixel(script: &mut Bench) -> [u8; 4] {
     pixels[..4].try_into().unwrap()
 }
 
+#[cfg(feature = "perf")]
+#[test]
+fn a_draw_trace_measures_identical_frames_only_while_active() {
+    use crate::selection_measure;
+
+    let Some((mut script, _, _)) = setup() else {
+        return;
+    };
+    let window = script.windows()[0];
+    assert_eq!(tick(&mut script), 1);
+    assert_eq!(tick(&mut script), 1);
+    selection_measure::start_draws(window);
+    tick(&mut script);
+    tick(&mut script);
+    let report = selection_measure::stop().unwrap();
+    assert_eq!(report.draws.len(), 2);
+    for (draw, serial) in report.draws.iter().zip([2, 3]) {
+        assert!(!draw.skipped);
+        assert_eq!(draw.serial, Some(serial));
+        assert!(draw.render_timing.unwrap().commit.is_some());
+    }
+    assert!(!script.frame(window));
+    assert_eq!(tick(&mut script), 3);
+    assert_eq!(script.handler().elided_frames(), 2);
+}
+
+#[test]
+fn capture_serials_do_not_replace_the_last_window_submission() {
+    let Some((mut script, _, _)) = setup() else {
+        return;
+    };
+    assert_eq!(tick(&mut script), 1);
+    script.handler_mut().app_mut().capture = true;
+    // each request submits both the window frame and the readback.
+    assert_eq!(tick(&mut script), 3);
+    assert_eq!(tick(&mut script), 5);
+    script.handler_mut().app_mut().capture = false;
+    assert_eq!(tick(&mut script), 6);
+    assert_eq!(tick(&mut script), 6);
+    assert_eq!(script.handler().elided_frames(), 1);
+}
+
 #[test]
 fn an_elided_frame_releases_ranges_and_replacement_pixels_reach_the_target() {
     let Some((mut script, arena, _)) = setup() else {
@@ -88,14 +134,17 @@ fn an_elided_frame_releases_ranges_and_replacement_pixels_reach_the_target() {
     };
     let chunk = |color| {
         let mut builder = ChunkBuilder::new();
-        builder.back(Instance::quad(
-            Rect::new(0.0, 0.0, 8.0, 8.0),
-            Paint::Literal(color),
-        ));
+        let quad = Instance::quad(Rect::new(0.0, 0.0, 8.0, 8.0), Paint::Literal(color));
+        for _ in 0..65 {
+            builder.back(quad);
+        }
         builder.finish(Size::new(8.0, 8.0), &arena)
     };
     let old = chunk(Rgba::hex(0xff00_00ff));
-    let range = old.back();
+    let ranges: Vec<_> = old.back_ranges().collect();
+    assert_eq!(ranges.len(), 2);
+    // keep the final block partially occupied to reproduce both ranges.
+    let _guard = arena.upload(&[Instance::default(); 63]);
     script.handler_mut().app_mut().chunk = Some(old);
     assert_eq!(tick(&mut script), 1);
     script.handler_mut().app_mut().release = true;
@@ -103,11 +152,46 @@ fn an_elided_frame_releases_ranges_and_replacement_pixels_reach_the_target() {
     assert_eq!(arena.stats().pending, 0);
 
     let new = chunk(Rgba::hex(0x00ff_00ff));
-    assert_eq!(range, new.back());
+    assert!(new.back_ranges().eq(ranges));
     script.handler_mut().app_mut().chunk = Some(new);
     assert_eq!(tick(&mut script), 2);
     assert_eq!(script.handler().stats().layers_rebuilt, 0);
+    assert!(script.handler().stats().render.index_list_reused);
     assert_eq!(first_pixel(&mut script), [0, 255, 0, 255]);
+}
+
+#[test]
+fn an_elided_frame_reclaims_at_most_one_batch() {
+    use ev_draw::arena::COLLECT_BATCH;
+    let Some((mut script, arena, _)) = setup() else {
+        return;
+    };
+    assert_eq!(tick(&mut script), 1);
+    for _ in 0..=COLLECT_BATCH {
+        drop(arena.upload(&[Instance::default()]));
+    }
+    assert_eq!(tick(&mut script), 1);
+    assert_eq!(arena.reclaim_stats().frame_reclaims, COLLECT_BATCH);
+}
+
+#[test]
+fn unrelated_worker_uploads_do_not_redraw_the_visible_chunk() {
+    let Some((mut script, arena, _)) = setup() else {
+        return;
+    };
+    let chunk = |arena: &Arena| {
+        let mut builder = ChunkBuilder::new();
+        let quad = Instance::quad(Rect::new(0.0, 0.0, 1.0, 1.0), Paint::indexed(1));
+        builder.back(quad);
+        builder.fore(quad);
+        builder.finish(Size::new(1.0, 1.0), arena)
+    };
+    script.handler_mut().app_mut().chunk = Some(chunk(&arena));
+    assert_eq!(tick(&mut script), 1);
+    let prefetched = std::thread::spawn(move || chunk(&arena)).join().unwrap();
+    assert_eq!(tick(&mut script), 1);
+    script.handler_mut().app_mut().chunk = Some(prefetched);
+    assert_eq!(tick(&mut script), 2);
 }
 
 #[test]
@@ -143,4 +227,48 @@ fn fallback_resolution_replacement_and_renderer_changes_redraw() {
     store.remove(primary);
     assert_eq!(tick(&mut script), 6);
     assert_eq!(first_pixel(&mut script), [255, 0, 0, 255]);
+    // each of the eight ticks advances the clock once, including a reuse
+    // miss that falls through to a regular draw.
+    assert_eq!(store.advance_frame(), 9);
+}
+
+#[test]
+fn reused_frames_keep_visible_images_and_age_unused_images() {
+    let Some((mut script, _, store)) = setup() else {
+        return;
+    };
+    let key = ImageKey(1);
+    store.request(key, |_| Pixels::from_straight(1, 1, vec![255; 4]));
+    assert!(store.wait_idle(CAPTURE_WAIT));
+    script.handler_mut().app_mut().image = Some(ImageDraw::new(Rect::new(0.0, 0.0, 8.0, 8.0), key));
+    assert_eq!(tick(&mut script), 1);
+    let image = store.resolve(key).unwrap();
+    let submitted = image.handles();
+    store.set_budgets(Budgets {
+        decoded: 0,
+        textures: 0,
+    });
+    for _ in 0..3 {
+        assert_eq!(tick(&mut script), 1);
+        assert!(store.wait_idle(CAPTURE_WAIT));
+        assert_eq!(store.stats().ready, 1);
+    }
+    // keep the previous resolution but retire the completed submission.
+    assert_eq!(image.handles(), submitted - 1);
+    drop(image);
+
+    script.handler_mut().app_mut().image = None;
+    assert_eq!(tick(&mut script), 2);
+    assert!(store.wait_idle(CAPTURE_WAIT));
+    assert_eq!(store.stats().ready, 1, "protected through the next frame");
+    for _ in 0..3 {
+        assert_eq!(tick(&mut script), 2);
+    }
+    assert!(store.wait_idle(CAPTURE_WAIT));
+    let stats = store.stats();
+    assert!(store.contains(key));
+    assert_eq!(stats.texture_bytes, 0);
+    assert_eq!(stats.decoded_bytes, 0);
+    assert_eq!(stats.live_bytes, 0);
+    assert_eq!(store.advance_frame(), 9);
 }

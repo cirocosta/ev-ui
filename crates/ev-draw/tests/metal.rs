@@ -26,6 +26,117 @@ fn rgba(p: Rgba) -> [u8; 4] {
 }
 
 #[test]
+fn oversized_backs_keep_the_blended_coverage_inside_a_small_clip() {
+    let Some(mut env) = env(64, 64) else { return };
+    let wide = Rect::new(0.0, 0.0, 67_108_864.0, 8.0);
+    let tall = Rect::new(0.0, 0.0, 16.0, 67_108_864.0);
+    for (rect, clip) in [
+        (wide, Rect::new(0.0, 0.0, 1.0, 8.0)),
+        (tall, Rect::new(0.0, 0.0, 16.0, 1.0)),
+        (wide, Rect::new(0.375, 0.125, 1.25, 4.5)),
+    ] {
+        let chunk = env.quads(&[(rect, RED)]);
+        for scale in [1.0, 1.5, 2.0] {
+            let mut draw = |back| {
+                env.begin(16.0, 8.0, scale, Rgba::TRANSPARENT);
+                let slot = env.frame.slot(Slot::new(Point::default(), clip, 1.0));
+                if back {
+                    env.frame.draw(&chunk, slot);
+                } else {
+                    env.frame.mid(Instance::quad(rect, RED.into()), slot);
+                }
+                env.render(&Palette::default()).0
+            };
+            let blended = draw(false);
+            draw(true).assert_same(&blended, &format!("{rect:?} clip {clip:?} at {scale}"));
+        }
+    }
+}
+
+#[test]
+fn rounded_backs_over_a_page_match_blending_through_the_rim_and_clip() {
+    let Some(mut env) = env(64, 64) else { return };
+    let size = Size::new(112.0, 96.0);
+    // keep depth active even when the only card is translucent or off grid.
+    let page = env.quads(&[(Rect::new(0.0, 0.0, size.w, size.h), RED)]);
+    let mut builder = ChunkBuilder::new();
+    let mut palette = Palette::default();
+    let card = |rect| Instance::quad(rect, Paint::indexed(7)).radius(7.25);
+    let whole = card(Rect::new(8.0, 8.0, 96.0, 80.0));
+    let clip = Rect::new(3.25, 5.5, 86.375, 61.75);
+    for quad in [
+        whole,
+        whole.radius(0.25),
+        whole.border(12.0, BLUE.into()),
+        whole.round_ends(7.25, true, false),
+        card(Rect::new(8.25, 8.0, 96.5, 80.0)),
+        // expose opposite edges on either side of the precision limit.
+        card(Rect::new(-8_388_507.0, 8.0, 8_388_607.0, 80.0)),
+        card(Rect::new(8.0, 8.0, 96.0, 67_108_864.0)),
+    ] {
+        builder.back(quad);
+        let chunk = builder.finish(size, &env.arena);
+        for scale in [1.0, 1.5, 2.0] {
+            for (alpha, opacity, bounds) in [
+                (255, 1.0, Rect::default()),
+                (255, 1.0, clip),
+                (254, 1.0, clip),
+                (255, 0.9995, clip),
+                (255, 0.5, clip),
+            ] {
+                palette.set(PaletteIndex(7), GREEN.with_alpha(alpha));
+                let mut draw = |back| {
+                    env.begin(size.w, size.h, scale, Rgba::TRANSPARENT);
+                    let base = env.slot(0.0, 0.0);
+                    env.frame.draw(&page, base);
+                    let slot = env.slot(0.0, 0.0);
+                    if back {
+                        env.frame.draw(&chunk, slot);
+                    } else {
+                        env.frame.mid(quad, slot);
+                    }
+                    *env.frame.slot_mut(slot) = Slot::new(Point::new(0.375, -1.5), bounds, opacity);
+                    let (pixels, stats) = env.render(&palette);
+                    assert_eq!(stats.instances, 2);
+                    assert_eq!(stats.draw_calls, if back { 2 } else { 3 });
+                    pixels
+                };
+                let blended = draw(false);
+                draw(true).assert_same(
+                    &blended,
+                    &format!("{quad:?} scale {scale} alpha {alpha} opacity {opacity} {bounds:?}"),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_plain_middle_between_two_rounded_caps_can_enable_depth_on_its_own() {
+    let Some(mut env) = env(64, 64) else { return };
+    let mut builder = ChunkBuilder::new();
+    let piece = |y, h| quad(0.0, y, 128.0, h, RED);
+    builder.back_at(
+        0,
+        [
+            piece(0.0, 12.0).round_ends(6.0, true, false),
+            piece(12.0, 40.0),
+            piece(52.0, 12.0).round_ends(6.0, false, true),
+        ],
+    );
+    let card = builder.finish(Size::new(128.0, 64.0), &env.arena);
+    env.begin(128.0, 64.0, 1.0, Rgba::TRANSPARENT);
+    let slot = env.slot(0.0, 0.0);
+    env.frame.draw(&card, slot);
+    let (pixels, stats) = env.render(&Palette::default());
+    assert_eq!((stats.instances, stats.draw_calls), (3, 2));
+    env.begin(128.0, 64.0, 1.0, Rgba::TRANSPARENT);
+    let slot = env.slot(0.0, 0.0);
+    env.frame.mid(piece(0.0, 64.0).radius(6.0), slot);
+    pixels.assert_same(&env.render(&Palette::default()).0, "a split card");
+}
+
+#[test]
 fn a_solid_quad_has_exact_edges_at_scale_1_and_2() {
     let Some(mut env) = env(1 << 12, 256) else {
         return;

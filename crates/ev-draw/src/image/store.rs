@@ -355,6 +355,7 @@ struct Shared {
     clock: AtomicU64,
     maintenance_at: AtomicU64,
     generation: AtomicU64,
+    capacity_epoch: AtomicU64,
     scoped_ready: AtomicU64,
     decoded_budget: AtomicUsize,
     texture_budget: AtomicUsize,
@@ -387,6 +388,10 @@ impl Shared {
 
     fn now(&self) -> u64 {
         self.clock.load(Ordering::Relaxed)
+    }
+
+    fn tick(&self) -> u64 {
+        self.clock.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     fn make_image(
@@ -484,6 +489,16 @@ impl Shared {
         self.notify();
     }
 
+    // publish before releasing the queue lock. another caller may take
+    // the slot before the wake arrives and arm a new generation of waiters.
+    fn capacity_opened(&self, queue: &mut Queue) -> bool {
+        if !std::mem::take(&mut queue.jobs.retry_demand) {
+            return false;
+        }
+        self.capacity_epoch.fetch_add(1, Ordering::Release);
+        true
+    }
+
     // the table lock serializes removal with admission. return a deferred
     // wake to the caller so it can run application code outside both locks.
     fn cancel(&self, key: ImageKey, entry: &Entry) -> bool {
@@ -491,8 +506,7 @@ impl Shared {
         let retry = match (entry.class, entry.kind) {
             (Class::Normal, Kind::Queued(slot)) => {
                 queue = self.queue.lock();
-                queue.jobs.cancel(slot, entry.incarnation)
-                    && std::mem::take(&mut queue.jobs.retry_demand)
+                queue.jobs.cancel(slot, entry.incarnation) && self.capacity_opened(&mut queue)
             }
             (Class::Isolated, Kind::Loading) => {
                 queue = self.queue.lock();
@@ -552,7 +566,7 @@ impl Shared {
                     };
                     if let Some(job) = next {
                         queue.running += 1;
-                        if class == Class::Normal && std::mem::take(&mut queue.jobs.retry_demand) {
+                        if class == Class::Normal && self.capacity_opened(&mut queue) {
                             drop(queue);
                             self.notify();
                         }
@@ -763,6 +777,7 @@ impl ImageStore {
             clock: AtomicU64::new(0),
             maintenance_at: AtomicU64::new(eviction::NEVER),
             generation: AtomicU64::new(0),
+            capacity_epoch: AtomicU64::new(0),
             scoped_ready: AtomicU64::new(0),
             decoded_budget: AtomicUsize::new(budgets.decoded),
             texture_budget: AtomicUsize::new(budgets.textures),
@@ -1076,6 +1091,10 @@ impl ImageStore {
         }
     }
 
+    pub(crate) fn capacity_epoch(&self) -> u64 {
+        self.shared().capacity_epoch.load(Ordering::Acquire)
+    }
+
     /// forgets `key` and frees any queue slot immediately. running loaders
     /// and frames in flight keep their handles. a failed key can be
     /// requested again after removal.
@@ -1131,9 +1150,32 @@ impl ImageStore {
     /// number, starting at 1, without waiting for reclamation.
     pub fn advance_frame(&self) -> u64 {
         let s = self.shared();
-        let now = s.clock.fetch_add(1, Ordering::SeqCst) + 1;
+        let now = s.tick();
         s.request_maintenance(now);
         now
+    }
+
+    // only advance once every primary still matches. keep replacement and
+    // eviction out until all the visible images have the new timestamp.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn reuse_images(&self, resolved: &[super::ResolvedImage]) -> bool {
+        let s = self.shared();
+        let table = s.table.read();
+        for last in resolved {
+            let current = table.map.get(&last.draw.key).and_then(|e| e.image.as_ref());
+            if !current.is_some_and(|image| image.same(&last.image)) {
+                return false;
+            }
+        }
+        let now = s.tick();
+        for last in resolved {
+            table.map[&last.draw.key]
+                .used
+                .fetch_max(now, Ordering::Relaxed);
+        }
+        drop(table);
+        s.request_maintenance(now);
+        true
     }
 
     /// Counts and bytes, for reports and tests.

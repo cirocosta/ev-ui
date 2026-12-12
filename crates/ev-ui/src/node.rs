@@ -19,6 +19,7 @@
 //! frame (more styles share the last one).
 
 use ev_draw::geom::{Point, Rect};
+use rustc_hash::FxHashMap;
 
 use crate::id::Id;
 use crate::style::{Anchor, Role, Style};
@@ -93,8 +94,7 @@ pub(crate) struct Decl {
 #[derive(Copy, Clone, PartialEq)]
 pub(crate) struct Label {
     pub node: u32,
-    /// The text cache slot, and the revision of its glyphs and lines when
-    /// the label was declared.
+    /// the text cache slot and revision of the current glyphs and lines
     pub slot: u32,
     pub rev: u64,
     /// Natural width, longest unbreakable segment, and height after
@@ -105,14 +105,39 @@ pub(crate) struct Label {
 }
 
 /// A scroll container of the frame.
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub(crate) struct ScrollNode {
     pub node: u32,
-    /// The offset asked for, then the one applied (clamped and rounded
-    /// to device pixels).
+    /// requested offset, clamped by layout without losing fractional input.
+    pub logical: f64,
+    /// displacement used by both child positions and the paint unit.
     pub offset: f32,
+    /// scroll limit before the viewport edges are rounded.
+    pub max: f32,
     /// The content extent along the main axis.
     pub content: f32,
+}
+
+impl ScrollNode {
+    pub fn clamp(&self, logical: f64) -> f64 {
+        logical.max(0.0).min(f64::from(self.max))
+    }
+
+    #[allow(clippy::cast_possible_truncation)] // placement uses f32 coordinates
+    fn snapped(logical: f64, scale: f32) -> f32 {
+        (logical as f32 * scale).round() / scale
+    }
+
+    pub fn same_pixel(&self, logical: f64, scale: f32) -> bool {
+        self.logical.to_bits() == logical.to_bits()
+            || Self::snapped(self.clamp(logical), scale).to_bits() == self.offset.to_bits()
+    }
+
+    pub fn place(&mut self, max: f32, scale: f32) {
+        self.max = max;
+        self.logical = self.clamp(self.logical);
+        self.offset = Self::snapped(self.logical, scale);
+    }
 }
 
 /// An open-addressing map from id to node index. Clearing is one
@@ -220,7 +245,7 @@ pub(crate) struct Table {
     pub flows: crate::logical_flow::FrameFlows,
     pub text_claim: Option<crate::logical_flow::TextClaim>,
     pub flow_overlays: Vec<crate::text_field::FieldOverlay>,
-    pub flow_overlay_rects: Vec<Rect>,
+    pub flow_overlay_rects: Vec<crate::text_field::FieldRects>,
     pub hot: Vec<Hot>,
     pub decl: Vec<Decl>,
     /// Each distinct style of the frame once.
@@ -230,7 +255,7 @@ pub(crate) struct Table {
     pub strings: String,
     pub units: Vec<Unit>,
     pub floats: Vec<Float>,
-    pub cached: Vec<CachedRec>,
+    pub cached: CachedRanges,
     /// Absolute namespaces declared or claimed by cached ranges this frame.
     pub absolute_claims: Vec<Id>,
     pub spans: Vec<Span>,
@@ -267,7 +292,7 @@ impl Table {
             strings: String::new(),
             units: Vec::new(),
             floats: Vec::new(),
-            cached: Vec::new(),
+            cached: CachedRanges::new(),
             absolute_claims: Vec::new(),
             spans: Vec::new(),
             intrinsic: Vec::new(),
@@ -305,26 +330,29 @@ impl Table {
         self.hot.len()
     }
 
-    /// Whether everything layout reads is the same as in `other`, so that
-    /// `other`'s layout results hold for this table too. The declared
-    /// scroll offsets of this table are what the other one applied.
-    pub fn same_inputs(&self, other: &Table) -> bool {
-        self.same_measure_inputs(other)
-            && self
-                .flows
-                .active()
-                .iter()
-                .zip(other.flows.active())
-                .all(|(a, b)| {
-                    a.offset.to_bits() == b.offset.to_bits()
-                        && a.blocks
-                            .iter()
-                            .zip(&b.blocks)
-                            .all(|(l, r)| l.virtual_extent == r.virtual_extent)
-                })
+    pub fn cache_position(&self) -> CachePosition {
+        CachePosition {
+            node: u32::try_from(self.len()).expect("node index"),
+            unit: u32::try_from(self.units.len()).expect("unit index"),
+            float: u32::try_from(self.floats.len()).expect("float index"),
+            scroll: u32::try_from(self.scrolls.len()).expect("scroll index"),
+            overlay: u32::try_from(self.flow_overlays.len()).expect("overlay index"),
+            claim: u32::try_from(self.absolute_claims.len()).expect("identity claim index"),
+        }
     }
 
-    pub fn same_measure_inputs(&self, other: &Table) -> bool {
+    /// the same tree has the same scrollers in declaration order. a new
+    /// fraction can reuse placement while it stays on the same pixel.
+    pub fn same_offsets(&self, other: &Table, scale: f32) -> bool {
+        self.scrolls
+            .iter()
+            .zip(&other.scrolls)
+            .all(|(a, b)| b.same_pixel(a.logical, scale))
+    }
+
+    /// the tree, styles and anchors must match before comparing individual
+    /// labels and scroll offsets
+    pub fn same_tree(&self, other: &Table) -> bool {
         let (left, right) = (self.flows.active(), other.flows.active());
         self.hot == other.hot
             && left.len() == right.len()
@@ -339,19 +367,33 @@ impl Table {
             // follows from the structure or does not reach layout or paint
             && self.decl.iter().zip(&other.decl).all(|(a, b)| a.id == b.id)
             && self.styles == other.styles
-            && self.labels == other.labels
+            && self.labels.len() == other.labels.len()
             && self.floats == other.floats
             && self.scrolls.len() == other.scrolls.len()
             && self
                 .scrolls
                 .iter()
                 .zip(&other.scrolls)
-                .all(|(a, b)| a.node == b.node && a.offset.to_bits() == b.offset.to_bits())
+                .all(|(a, b)| a.node == b.node)
     }
 
-    /// Takes `other`'s layout results, which hold for this table when
-    /// `same_inputs` is true. `other` is left with this table's old
-    /// results, which nothing reads.
+    /// take the exact sizes for positioning. keep the previous snapped
+    /// geometry available for anchors and the paint hash comparison.
+    pub fn take_measurements(&mut self, other: &mut Table) {
+        std::mem::swap(&mut self.intrinsic, &mut other.intrinsic);
+        std::mem::swap(&mut self.min, &mut other.min);
+        std::mem::swap(&mut self.size, &mut other.xsize);
+        self.resize_geometry();
+    }
+
+    pub fn resize_geometry(&mut self) {
+        let n = self.len();
+        self.xsize.resize(n, [0.0; 2]);
+        self.pos.resize(n, [0.0; 2]);
+        self.clip.resize(n, Rect::default());
+    }
+
+    /// take all layout results when the offsets also match
     pub fn take_layout(&mut self, other: &mut Table) {
         std::mem::swap(&mut self.intrinsic, &mut other.intrinsic);
         std::mem::swap(&mut self.min, &mut other.min);
@@ -360,7 +402,10 @@ impl Table {
         std::mem::swap(&mut self.pos, &mut other.pos);
         std::mem::swap(&mut self.clip, &mut other.clip);
         for (a, b) in self.scrolls.iter_mut().zip(&other.scrolls) {
-            a.content = b.content;
+            *a = ScrollNode {
+                logical: b.clamp(a.logical),
+                ..*b
+            };
         }
     }
 
@@ -578,9 +623,19 @@ pub(crate) enum UnitKind {
     /// A clipping subtree: its own decoration is painted by the parent
     /// unit, its children into a chunk that a slot clips and offsets.
     Clip,
+    /// a clipping field viewport with independently retained text blocks.
+    Field,
+    /// a field of short paragraphs that can share a chunk when they fit.
+    FieldIfClipped,
 }
 
-/// A subtree painted into one retained chunk.
+impl UnitKind {
+    pub fn clips(self) -> bool {
+        matches!(self, Self::Clip | Self::Field | Self::FieldIfClipped)
+    }
+}
+
+/// a subtree sharing a paint origin and a clip.
 pub(crate) struct Unit {
     pub root: u32,
     pub id: Id,
@@ -594,30 +649,88 @@ pub(crate) struct Unit {
     pub reuse: u32,
 }
 
+/// All inputs that distinguish two ranges, including the exact bits of
+/// the window dimensions and scale.
+#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct CacheKey {
+    pub id: Id,
+    pub key: u64,
+    pub window: [u32; 2],
+    pub scale: u32,
+    pub in_float: bool,
+    pub presentation_visible: bool,
+}
+
+/// The first record per id answers interaction queries. Most ids have
+/// only one range, so only duplicates need a second index by full key.
+pub(crate) struct CachedRanges {
+    pub records: Vec<CachedRec>,
+    pub duplicate_nodes: bool,
+    first: IdMap,
+    variants: FxHashMap<CacheKey, u32>,
+}
+
+impl CachedRanges {
+    fn new() -> Self {
+        Self {
+            records: Vec::new(),
+            duplicate_nodes: false,
+            first: IdMap::new(),
+            variants: FxHashMap::default(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.records.clear();
+        self.duplicate_nodes = false;
+        self.first.clear();
+        self.variants.clear();
+    }
+
+    pub fn push(&mut self, rec: CachedRec) {
+        let at = u32::try_from(self.records.len()).expect("cached range index");
+        if self.first.insert(rec.key.id.raw(), at).is_some() {
+            self.variants.entry(rec.key).or_insert(at);
+        }
+        self.records.push(rec);
+    }
+
+    pub fn first(&self, id: Id) -> Option<&CachedRec> {
+        Some(&self.records[self.first.get(id.raw())? as usize])
+    }
+
+    pub fn find(&self, key: CacheKey) -> Option<&CachedRec> {
+        let first = self.first(key.id)?;
+        if first.key == key {
+            Some(first)
+        } else {
+            Some(&self.records[*self.variants.get(&key)? as usize])
+        }
+    }
+}
+
+/// These tables advance together during a declaration or copy.
+/// A nested range records its own pair of positions inside its parent's.
+#[derive(Copy, Clone)]
+pub(crate) struct CachePosition {
+    pub node: u32,
+    pub unit: u32,
+    pub float: u32,
+    pub scroll: u32,
+    pub overlay: u32,
+    pub claim: u32,
+}
+
 /// A subtree range of `Ui::cached`, declared or copied.
 #[derive(Copy, Clone)]
 pub(crate) struct CachedRec {
-    pub id: Id,
-    pub key: u64,
-    pub start: u32,
-    pub end: u32,
-    /// The range's claims in `Table::absolute_claims`.
-    pub claims: (u32, u32),
-    /// What the range was built against: the window and the scale.
-    pub window: [f32; 2],
-    pub scale: f32,
-    /// Whether the parent was inside a float.
-    pub in_float: bool,
-    /// Whether the declaring scope was presented.
-    pub presentation_visible: bool,
+    pub key: CacheKey,
+    pub start: CachePosition,
+    pub end: CachePosition,
     /// Copied from the frame on screen rather than declared.
     pub copied: bool,
     /// Where the range started in that frame.
     pub from: u32,
-    /// Exact position of the range's first node after layout, and the
-    /// one it had in the frame it was copied from.
-    pub exact: [f32; 2],
-    pub from_exact: [f32; 2],
 }
 
 /// A copied range during layout: what is known to be the same as in the

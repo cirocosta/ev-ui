@@ -62,6 +62,7 @@ constant uint MODE_ROUND = 1;  // signed distance: rounded corners and/or border
 constant uint MODE_MASK = 2;   // glyph coverage from an R8 page, tinted by fill
 constant uint MODE_COLOR = 3;  // premultiplied RGBA8 page, paint ignored
 constant uint MODE_SEGMENT = MODE_ROUND | (2u << 2);
+constant uint MODE_ROUND_FILL = MODE_ROUND | (4u << 2);
 constant uint MODE_IMAGE_GLYPH = 1u << 31;
 
 struct VertexOut {
@@ -69,7 +70,7 @@ struct VertexOut {
   float2 local;           // device pixels from the rectangle's center
   float4 fill [[flat]];   // premultiplied, opacity applied
   float4 border [[flat]]; // border paint, or the segment's device-space clip
-  float4 geometry [[flat]];  // half width, half height, radius, border width
+  float4 geometry [[flat]];  // half-size (inner for MODE_ROUND_FILL), radius, border width
   uint4 texels [[flat]];     // glyph x, y, w, h in its page
   uint mode [[flat]];        // mode, page layer, and image-glyph bit
 };
@@ -128,19 +129,32 @@ vertex OpaqueOut opaque_vertex(uint vertex_id [[vertex_id]],
   out.position = float4(2.0, 2.0, 0.0, 1.0);
   uint2 pair = index[entry_id];
   Instance in = instances[pair.x];
-  // only plain fills. The low 24 bits encode radius and border width.
-  if (in.glyph != 0 || (in.shape & (SOFT | SEGMENT | 0xFFFFFFu)) != 0) {
+  // allow ordinary rounded cards in an already active depth pass.
+  if (in.glyph != 0 || (in.shape & (SOFT | SEGMENT | SQUARE_TOP | SQUARE_BOTTOM | 0xFF0000u)) != 0) {
     return out;
   }
   Slot slot = slots[pair.y];
   out.fill = paint(in.fill, (in.shape & FILL_INDEXED) != 0, palette) * slot.opacity;
   float4 rect = float4(in.rect) * u.scale;
-  if (out.fill.a != 1.0 || any(rect != floor(rect))) {
+  // keep half-pixel precision across the unclipped extent. At 2^23
+  // float spacing reaches one pixel. Even a tiny clip can then expose
+  // different edge coverage in the blended shader's local coordinates.
+  if (out.fill.a != 1.0 || any(rect.zw >= 8388608.0) || any(rect != floor(rect))) {
     return out;
   }
   // no antialiasing outset here. Every covered pixel writes depth.
   float2 low = rect.xy + floor(float2(slot.offset) * u.scale + 0.5);
   float2 high = low + rect.zw;
+  if ((in.shape & 0xFFFFu) != 0) {
+    float radius = float(in.shape & 0xFFFFu) * (1.0 / 16.0) * u.scale;
+    if (!all(rect.zw > 4.0 * radius) || rect.z * rect.w < 6400.0) {
+      return out;
+    }
+    // leave the original blended geometry in charge of the full rim.
+    float inset = ceil(max(radius, 1.0)) + 1.0;
+    low += inset;
+    high -= inset;
+  }
   if (!clip_quad(low, high, slot, u.scale)) {
     return out;
   }
@@ -280,8 +294,15 @@ vertex VertexOut quad_vertex(uint vertex_id [[vertex_id]],
     out.geometry.w = blur;
     out.mode = MODE_ROUND | (1u << 2);
   } else if (radius > 0.0 || border_width > 0.0) {
-    out.border = paint(in.border, (in.shape & BORDER_INDEXED) != 0, palette) * slot.opacity;
     out.mode = MODE_ROUND | (in.shape & (SQUARE_TOP | SQUARE_BOTTOM));
+    // use the scaled, clamped radius. below half a pixel the inner
+    // rectangle still contains partially covered pixels.
+    if (out.mode == MODE_ROUND && border_width == 0.0 && radius >= 0.5) {
+      out.mode = MODE_ROUND_FILL;
+      out.geometry.xy = half_size - radius;
+    } else {
+      out.border = paint(in.border, (in.shape & BORDER_INDEXED) != 0, palette) * slot.opacity;
+    }
   } else {
     out.mode = MODE_PLAIN;
   }
@@ -304,6 +325,15 @@ fragment float4 quad_fragment(VertexOut in [[stage_in]],
     return in.fill * (reach.x * reach.y);
   }
   if (mode == MODE_ROUND) {
+    if (in.mode == MODE_ROUND_FILL) {
+      // the min term in round_distance is nonzero only inside the
+      // inner rectangle, where coverage already saturates to one.
+      float2 q = abs(in.local) - in.geometry.xy;
+      float d = length(max(q, 0.0)) - in.geometry.z;
+      // folding this test into saturate changes edge bytes at half opacity on M6.
+      if (d <= -0.5) return in.fill;
+      return in.fill * saturate(0.5 - d);
+    }
     float2 half_size = in.geometry.xy;
     uint square_end = in.local.y < 0.0 ? SQUARE_TOP : SQUARE_BOTTOM;
     float radius = (in.mode & square_end) != 0 ? 0.0 : in.geometry.z;

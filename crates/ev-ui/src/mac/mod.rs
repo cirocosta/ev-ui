@@ -181,11 +181,16 @@ impl Presenter for MetalPresenter {
         {
             return false;
         }
-        if !self.renderer.images_unchanged(frame) {
-            return false;
-        }
-        self.renderer.discard_frame(frame);
-        true
+        self.renderer.reuse_frame(frame)
+    }
+
+    fn images_need_retry(&self) -> bool {
+        // image resolution precedes drawable acquisition. a missed
+        // drawable can leave a visible scene parked with a deferred key.
+        matches!(
+            self.disposition,
+            Presentation::Submitted | Presentation::Unavailable
+        ) && self.renderer.images_need_retry()
     }
 
     fn disposition(&self, _stats: &RenderStats) -> Presentation {
@@ -239,6 +244,10 @@ impl Presenter for MetalPresenter {
         ))
     }
 
+    fn was_dropped(&self, serial: u64) -> bool {
+        self.renderer.was_dropped(serial)
+    }
+
     fn gpu_time(&self) -> Option<Duration> {
         self.renderer.last_gpu_time()
     }
@@ -288,8 +297,11 @@ pub struct WindowConfig {
     /// TrueType or OpenType files registered in order before app creation.
     /// Registration failures fall back to system fonts.
     pub fonts: Vec<&'static [u8]>,
-    /// Instances per arena block. A retained chunk must fit in one block.
+    /// Instances per arena block. Large retained chunks span blocks.
     /// Each instance takes 32 bytes. More blocks are allocated on demand.
+    /// the default block holds 4,194,304 instances. preparation workers
+    /// [help reclaim](Arena::with_worker_uploads) up to 65,536 proven ranges
+    /// per upload. a longer backlog can still require another block.
     pub arena_block_instances: NonZeroU32,
     /// Background workers for preparing surface rows in this window.
     pub prepare_threads: NonZeroUsize,
@@ -404,14 +416,13 @@ impl WindowConfig {
         register_fonts(&*shaper, &fonts);
         let cache = Arc::new(ShapeCache::new(DEFAULT_CACHE_BYTES));
         let waker = host.waker();
-        let wake = waker.clone();
         let pool = Arc::new(
-            Pool::try_new(
+            Pool::try_for_window(
                 prepare_threads.get(),
                 Arc::clone(&shaper),
                 atlas.clone(),
                 arena.clone(),
-                Arc::new(move || wake.wake()),
+                waker.clone(),
             )
             .map_err(|e| format!("unable to start surface preparation workers ({e})"))?,
         );
