@@ -184,7 +184,7 @@ impl Demand {
             budget.background = budget.background.max(1);
         }
         let limit = frame.atlas_slot_limit();
-        if limit > core.open.first_slot && !core.open.is_empty() {
+        if limit > core.open.first_slot && !core.open.entries.is_empty() {
             atlas.inner.seal(&mut core);
         }
         #[cfg(all(target_os = "macos", feature = "perf"))]
@@ -377,6 +377,26 @@ mod tests {
         assert!(!checkout(&mut demand, &atlas, &slots, 0, &mut out));
         assert!(out.is_empty());
         assert!(demand.slots.is_empty(), "the warm prefix needs no lookup");
+    }
+
+    #[test]
+    fn a_future_slot_cannot_separate_a_reset_from_its_first_entry() {
+        let atlas = Atlas::new(256);
+        let mut demand = Demand::default();
+        let mut out = Vec::new();
+        atlas
+            .inner
+            .new_epoch(&mut atlas.inner.core.lock(), None, None);
+        let future = GlyphSlot(0);
+        assert!(!checkout(&mut demand, &atlas, &[future], 0, &mut out));
+        assert!(out.is_empty());
+
+        let slot = atlas.image(1, 1, &[255; 4]);
+        assert_eq!(slot, future);
+        assert!(!checkout(&mut demand, &atlas, &[slot], 0, &mut out));
+        assert_eq!(out.len(), 1);
+        assert!(out[0].reset);
+        assert_eq!(out[0].entries, [(slot, atlas.entry(slot))]);
     }
 
     #[test]

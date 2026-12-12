@@ -806,7 +806,7 @@ impl Inner {
     fn place(&self, core: &mut Core, bitmap: &Placed, producer: Option<GlyphKey>) -> SlotEntry {
         // a large asset seals a batch on its own. keep it out of a small
         // open run so it cannot hold earlier glyphs across opportunities.
-        if !core.open.is_empty()
+        if !core.open.entries.is_empty()
             && bitmap.w <= self.page_size
             && bitmap.h <= self.page_size
             && usize::from(bitmap.w) * usize::from(bitmap.h) * bytes_per_pixel(bitmap.kind)
@@ -824,14 +824,16 @@ impl Inner {
     }
 
     /// Queues the open batch and starts the next one, from a spent batch's
-    /// buffers when there is one.
+    /// buffers when there is one. a reset without entries shares the next
+    /// batch's key, so only seal it for an immediate drain.
     fn seal(&self, core: &mut Core) {
         let mut next = self.spent.lock().pop().unwrap_or_default();
         next.epoch = core.epoch;
         next.slot_base = core.base;
         next.first_slot = core.base + u32::try_from(core.entries.len()).unwrap_or(u32::MAX);
         let full = std::mem::replace(&mut core.open, next);
-        core.sealed.insert(full.first_slot, full);
+        let replaced = core.sealed.insert(full.first_slot, full);
+        debug_assert!(replaced.is_none());
     }
 
     fn seal_if_full(&self, core: &mut Core) {
@@ -1127,6 +1129,32 @@ mod tests {
         let atlas = Atlas::new(64);
         let at = |i: usize| &raw const atlas.inner.shards[i] as usize;
         assert!(at(1) - at(0) >= 128);
+    }
+
+    #[test]
+    fn a_rollover_retry_reports_one_reset_even_with_a_large_first_glyph() {
+        for drain_first in [true, false] {
+            let atlas = Atlas::with_page_limit(256, 1);
+            let mut updates = AtlasUpdates::default();
+            atlas.glyph(key(1), &mut boxed(256, 256));
+            atlas.take_updates(&mut updates);
+            atlas.glyph(key(2), &mut boxed(1, 1));
+            assert!(atlas.local_rollover(atlas.epoch()).unwrap().retry());
+
+            if drain_first {
+                atlas.take_updates(&mut updates);
+                assert!(updates.reset);
+                assert_eq!(updates.entries, []);
+            }
+            let slot = atlas.glyph(key(3), &mut boxed(256, 256));
+            atlas.take_updates(&mut updates);
+            assert_eq!(updates.reset, !drain_first, "drain_first={drain_first}");
+            assert_eq!(updates.slot_base, slot.0);
+            assert_eq!(updates.entries, [(slot, atlas.entry(slot))]);
+            assert_eq!(updates.bytes.len(), 256 * 256);
+            atlas.take_updates(&mut updates);
+            assert!(updates.is_empty());
+        }
     }
 
     #[test]
