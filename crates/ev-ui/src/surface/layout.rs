@@ -660,18 +660,21 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             if y < start + self.index.row(&cursor).height {
                 return Some(Pick { cursor, top });
             }
-            // an earlier row can reach past this top after rounding.
-            // allow one step for the two indexed tops before subtracting
-            // a large scroll, then one each for projection and translation.
+            // an earlier row's indexed top and end share the same
+            // partial chunk. each adds at most one sibling per level,
+            // rounding by half a step at most. allow two more steps
+            // for adding the row height and subtracting the scroll.
+            let depth = self.index.chunk_count().next_power_of_two().ilog2();
+            let indexed = f64::from(depth + 2) * (top.next_up() - top);
             let spacing = |v: f32| f64::from(v.next_up() - v);
             let local = window_y(0.0, top, scroll);
-            let margin =
-                (top.next_up() - top) + spacing(local) + spacing(start.abs().max(origin.abs()));
+            let margin = indexed + spacing(local) + spacing(start.abs().max(origin.abs()));
             if local <= 0.0 || f64::from(y) - f64::from(start) > margin {
                 return None;
             }
-            // a miss skips the entire group sharing this projected top.
-            // the tallest-row summary also skips whole collapsed chunks.
+            // the next candidate must cover y at this start. another
+            // miss therefore skips the whole group at this projected
+            // top and moves to a distinct earlier one in the margin.
             if !self.index.previous_reaching(&mut cursor, start, y) {
                 return None;
             }

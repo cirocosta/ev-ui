@@ -1850,40 +1850,30 @@ fn a_pixel_center_can_skip_a_run_of_rounded_empty_rectangles() {
 
 #[test]
 fn collapsed_rows_after_a_pixel_cannot_displace_its_covering_row() {
-    struct Fractional;
-    impl Prepare for Fractional {
-        type Row = R;
-        fn estimate(&self, row: &R, _: f32) -> f32 {
-            match row.id {
-                1 => 32.0_f32.next_down(),
-                2 => 0.000_004,
-                5003 => 32.0,
-                _ => 1.0e-9,
-            }
-        }
-        fn prepare(&self, row: &R, cx: &mut PrepareCx<'_>) -> Prepared {
-            let height = self.estimate(row, cx.width);
-            cx.builder
-                .hit(Rect::new(0.0, 0.0, cx.width, height), row.id);
-            let chunk = cx.builder.finish(Size::new(cx.width, height), cx.arena);
-            Prepared { height, chunk }
-        }
-    }
-    let pool = Rig::new().inline_pool();
-    let mut surface = Surface::new(Arc::new(Fractional), &pool);
-    let rows = crate::surface_support::rows(5003);
-    surface.set_rows(rows.clone(), &crate::surface_support::everything(&rows));
     let view = Rect {
         y: 32.0,
         h: 128.0,
         ..VIEW
     };
     let scale = Scale(1.0 / 128.0);
-    surface.layout(view, scale, Duration::ZERO);
-    pool.run_pending(usize::MAX);
-    surface.layout(view, scale, Duration::ZERO);
-    let hit = surface.hit(Point::new(4.0, 64.0)).unwrap();
-    assert_eq!((hit.id, hit.hit), (2, Some(2)));
+    for (count, tiny) in [(5000, 1.0e-9), (50_000, 1.0e-10)] {
+        let mut heights = vec![32.0_f32.next_down(), 0.000_004];
+        heights.resize(count + 2, tiny);
+        heights.push(32.0);
+        let pool = Rig::new().inline_pool();
+        let rows = crate::surface_support::rows(heights.len());
+        let mut surface = Surface::new(Arc::new(Heights(heights)), &pool);
+        surface.set_rows(rows.clone(), &crate::surface_support::everything(&rows));
+        surface.reset_index_steps();
+        surface.layout(view, scale, Duration::ZERO);
+        let steps = surface.index_steps();
+        eprintln!("collapsed rows={count}, steps={steps}");
+        assert!(steps < 2000, "count={count}, steps={steps}");
+        pool.run_pending(usize::MAX);
+        surface.layout(view, scale, Duration::ZERO);
+        let hit = surface.hit(Point::new(4.0, 64.0)).unwrap();
+        assert_eq!((hit.id, hit.hit), (2, Some(2)));
+    }
 }
 
 #[test]
@@ -2104,32 +2094,38 @@ fn a_center_after_a_large_scroll_keeps_monotone_chunk_boundaries() {
 
 #[test]
 fn a_center_after_a_large_scroll_keeps_the_earlier_covering_row() {
-    let mut heights = vec![0.125; 1024];
-    heights[..256].fill(2_097_152.0);
-    heights[256..259].copy_from_slice(&[
-        f32::from_bits(0x3d7f_fff0),
-        f32::from_bits(0x3dd5_555e),
-        f32::from_bits(0x3300_0000),
-    ]);
-    let pool = Rig::new().inline_pool();
-    let rows = crate::surface_support::rows(heights.len());
-    let mut surface = Surface::new(Arc::new(Heights(heights)), &pool);
-    surface.set_rows(rows.clone(), &crate::surface_support::everything(&rows));
-    surface.scroll_to(Anchor::Row {
-        id: 257,
-        offset: 0.0,
-    });
-    let point = Point::new(4.0, 0.5 / 3.0);
-    for h in [4.0, 68.0, 4.0] {
-        surface.layout(Rect { h, ..VIEW }, Scale(3.0), Duration::ZERO);
-        assert!(surface.row_rect(258).unwrap().contains(point));
-        assert!(!surface.row_rect(259).unwrap().contains(point));
-        assert!(surface.shown_rows().any(|row| row.id == 258));
-        assert_eq!(
-            surface.hit(point).map(|hit| hit.id),
-            Some(258),
-            "height={h}"
-        );
+    // one, two and three left siblings on the path to the anchor.
+    for (tiny, first, height, a, b) in [
+        (0, 256, 2_097_152.0, 0x3d7f_fff0, 0x3dd5_555e),
+        (128, 192, 8_388_608.0, 0x3d7f_ffd2, 0x3dd5_555f),
+        (384, 448, 8_388_608.0, 0x3d7f_ffd2, 0x3dd5_555f),
+    ] {
+        let mut heights = vec![0.125; 1024];
+        heights[..tiny].fill(2.0_f32.powi(-31));
+        heights[tiny..first].fill(height);
+        heights[first..first + 3].copy_from_slice(&[
+            f32::from_bits(a),
+            f32::from_bits(b),
+            f32::from_bits(0x3300_0000),
+        ]);
+        let pool = Rig::new().inline_pool();
+        let rows = crate::surface_support::rows(heights.len());
+        let mut surface = Surface::new(Arc::new(Heights(heights)), &pool);
+        surface.set_rows(rows.clone(), &crate::surface_support::everything(&rows));
+        let id = u64::try_from(first).unwrap() + 1;
+        surface.scroll_to(Anchor::Row { id, offset: 0.0 });
+        let point = Point::new(4.0, 0.5 / 3.0);
+        for h in [4.0, 68.0, 4.0] {
+            surface.layout(Rect { h, ..VIEW }, Scale(3.0), Duration::ZERO);
+            assert!(surface.row_rect(id + 1).unwrap().contains(point));
+            assert!(!surface.row_rect(id + 2).unwrap().contains(point));
+            assert_eq!(
+                surface.hit(point).map(|hit| hit.id),
+                Some(id + 1),
+                "anchor={id}, height={h}"
+            );
+            assert!(surface.shown_rows().any(|row| row.id == id + 1));
+        }
     }
 }
 
