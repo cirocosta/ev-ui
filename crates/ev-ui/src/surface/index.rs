@@ -333,19 +333,18 @@ impl<T> HeightIndex<T> {
             let chunk = &self.chunks[leaf];
             let mut last = None;
             for (k, r) in chunk.core.iter().enumerate() {
-                if !chunk.visible(k) {
+                if !chunk.visible(k) || r.h <= 0.0 {
                     continue;
                 }
+                // subtracting the prefix can round to the end of the
+                // last positive row. trailing zeroes contain no offset.
                 last = Some(k);
                 if rest < f64::from(r.h) {
                     break;
                 }
                 rest -= f64::from(r.h);
-                last = None;
             }
-            // rounding can leave `rest` at the chunk's end: take its last row
-            let at = last.or_else(|| (0..chunk.core.len()).rev().find(|&k| chunk.visible(k)))?;
-            (leaf, at)
+            (leaf, last?)
         };
         let start = self.tree.prefix(chunk).1;
         Some(Cursor {

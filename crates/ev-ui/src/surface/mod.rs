@@ -17,6 +17,8 @@
 //!   zero stays invisible until the revision, width or scale changes.
 //! - **Selection**. each round walks at most 512 positive rows. denser
 //!   views keep both edges and seek by projected device pixel center.
+//!   invalid scales sample at 1x. the grid spans at most
+//!   [`ev_draw::image::MAX_SIDE`] centers across the viewport.
 //!   a rounded-empty run can require a second seek at the original offset.
 //!   rows retain their exact indexed rectangles. subpixel positions
 //!   between samples require unchanged geometry and carry no action id.

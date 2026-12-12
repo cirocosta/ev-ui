@@ -421,6 +421,14 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         self.view.sampled = true;
         self.view.rows.truncate(1);
         let scale = f64::from(self.scale.0);
+        // invalid scales must still advance. cap the sampling grid at
+        // the renderer's longest texture side before converting centers.
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        let scale = scale.min(f64::from(ev_draw::image::MAX_SIDE) / f64::from(self.viewport.h));
         // a center just below an edge in f64 can round onto it in f32.
         let first_center = |y: f32| {
             let pixel = (f64::from(y) * scale - 0.5).ceil() + 0.5;
@@ -431,7 +439,8 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             }
         };
         let mut pixel = first_center(self.viewport.y);
-        while let Some(last) = self.view.rows.last() {
+        for _ in 0..ev_draw::image::MAX_SIDE {
+            let last = self.view.rows.last().expect("first visible row");
             let end =
                 window_y(self.viewport.y, last.top, scroll) + self.index.row(&last.cursor).height;
             pixel = pixel.max(first_center(end));

@@ -905,6 +905,68 @@ fn every_pixel_in_a_tall_view_keeps_its_row() {
 }
 
 #[test]
+fn invalid_and_extreme_scales_still_sample_bounded_positive_rows() {
+    for scale in [-1.0, 0.0, f32::NAN, f32::INFINITY, 1.0e20, f32::MAX] {
+        let (pool, mut surface, _) = fixture(513, 1.0, false);
+        let view = Rect { h: 600.0, ..VIEW };
+        let layout = surface.layout(view, Scale(scale), Duration::ZERO);
+        assert_eq!(layout.visible_rows, 513, "scale={scale}");
+        assert_eq!(pool.queued(), 512);
+    }
+}
+
+struct Heights(Vec<f32>);
+
+impl Prepare for Heights {
+    type Row = R;
+
+    fn estimate(&self, row: &R, _: f32) -> f32 {
+        self.0[usize::try_from(row.id).unwrap() - 1]
+    }
+
+    fn allow_inline(&self, _: &R) -> bool {
+        false
+    }
+
+    fn prepare(&self, row: &R, cx: &mut PrepareCx<'_>) -> Prepared {
+        let height = self.estimate(row, cx.width);
+        cx.builder
+            .hit(Rect::new(0.0, 0.0, cx.width, height), row.id);
+        let chunk = cx.builder.finish(Size::new(cx.width, height), cx.arena);
+        Prepared { height, chunk }
+    }
+}
+
+fn measured_heights(heights: Vec<f32>, view: Rect) -> Surface<TestList, Heights> {
+    let pool = Rig::new().inline_pool();
+    let rows = crate::surface_support::rows(heights.len());
+    let mut surface = Surface::new(Arc::new(Heights(heights)), &pool);
+    let changes = crate::surface_support::everything(&rows);
+    surface.set_rows(rows, &changes);
+    surface.scroll_to_top();
+    for _ in 0..16 {
+        if !surface.layout(view, Scale(1.0), BUDGET).needs_frame {
+            assert_eq!(pool.queued(), 0);
+            return surface;
+        }
+        pool.run_pending(usize::MAX);
+    }
+    panic!("the sampled rows did not settle");
+}
+
+#[test]
+fn a_rounded_bottom_edge_cannot_select_a_zero_height_tail() {
+    let mut heights = vec![2.0_f32.powi(-80); 512];
+    heights.extend([3.0 * 2.0_f32.powi(-50), 10.0]);
+    heights.resize(576, 0.0);
+    let mut surface = measured_heights(heights, VIEW);
+    let last = surface.layout(VIEW, Scale(1.0), BUDGET);
+    assert_eq!(last.rows_in_view.end, 514);
+    assert!(!last.needs_frame);
+    assert_eq!(surface.stats().prepares_pool, 576);
+}
+
+#[test]
 fn a_rounded_offset_into_the_last_chunk_cannot_select_a_padding_leaf() {
     struct Fractional;
     impl Prepare for Fractional {
