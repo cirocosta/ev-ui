@@ -8,7 +8,10 @@ use ev_host::Waker;
 
 /// the UI thread changes the generation. workers can only set its low bit.
 #[derive(Default)]
-pub(crate) struct FrameWakes(Arc<AtomicU64>);
+pub(crate) struct FrameWakes {
+    owner: Arc<AtomicU64>,
+    hidden: bool,
+}
 
 /// a completion can request a frame until its owner repaints or goes away.
 #[derive(Clone)]
@@ -22,19 +25,29 @@ impl FrameWakes {
     pub(crate) fn begin(&self, host: Waker) -> FrameWake {
         FrameWake {
             generation: self.invalidate(),
-            owner: Arc::downgrade(&self.0),
+            // a queued frame may still run after the host hid its window.
+            owner: if self.hidden {
+                Weak::new()
+            } else {
+                Arc::downgrade(&self.owner)
+            },
             host,
         }
     }
 
-    pub(crate) fn invalidate(&self) -> u64 {
-        let next = (self.0.load(Ordering::Relaxed) & !1).wrapping_add(2);
-        self.0.store(next, Ordering::Release);
+    pub(crate) fn set_visible(&mut self, visible: bool) {
+        self.hidden = !visible;
+        self.invalidate();
+    }
+
+    fn invalidate(&self) -> u64 {
+        let next = (self.owner.load(Ordering::Relaxed) & !1).wrapping_add(2);
+        self.owner.store(next, Ordering::Release);
         next
     }
 
     pub(crate) fn take(&self) -> bool {
-        if self.0.load(Ordering::Acquire) & 1 == 0 {
+        if self.owner.load(Ordering::Acquire) & 1 == 0 {
             return false;
         }
         // a frame is now requested. no further wakes are needed before it.

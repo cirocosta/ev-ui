@@ -78,8 +78,14 @@ pending input before checking for unsaved edits. Call
 wakes are process-wide. forward them to each driver's `Handler::wake`.
 `SurfaceView` requests a frame only for the window waiting for a visible
 row. return true from `App::wake` for changes to the application's own
-state. when painting a `Surface` directly, call `surface.request_progress(cx)`
-after layout or external placement while the surface is visible.
+state.
+
+when painting a visible `Surface` directly, use
+`surface.layout_in(cx, rect, budget)`. for separate layout and paint passes,
+call `surface.request_progress(cx)` on every visible paint after layout
+or successful external placement. both paths schedule the next frame.
+`layout.needs_frame` stays true while a row is pending. requesting a frame
+unconditionally while `layout.awaiting_worker` is true will poll the worker.
 
 By default, `App::command` accepts a system quit request. An override
 owns that decision. Save state before calling `cx.host().quit()` because
@@ -99,9 +105,10 @@ animating. Keep blocking work off the UI thread.
 The default renderer uses two drawables and no frame lead. Each window
 has its own arena and preparation pool. For small windows, set
 `arena_block_instances` to `NonZeroU32::new(1 << 17).unwrap()` for 4 MiB
-blocks instead of the default 128 MiB. Size blocks for the largest single
-retained chunk. Set `prepare_threads` to a `NonZeroUsize` to budget workers
-across windows. Both settings apply only at startup.
+blocks instead of the default 128 MiB. Large retained chunks span blocks.
+Smaller blocks can require more draw calls. Set `prepare_threads` to a
+`NonZeroUsize` to budget workers across windows. Both settings apply only
+at startup.
 
 ## Develop and measure
 

@@ -204,6 +204,88 @@ fn a_steady_frame_allocates_nothing() {
 }
 
 #[test]
+fn tracking_and_draining_delayed_presentation_reports_allocates_nothing() {
+    use std::sync::Arc;
+
+    use common::events::{at, scroll};
+    use ev_draw::arena::{Arena, HeapBlocks};
+    use ev_draw::atlas::Atlas;
+    use ev_draw::color::Palette;
+    use ev_draw::frame::Frame;
+    use ev_draw::render::RenderStats;
+    use ev_draw::text::FixedShaper;
+    use ev_host::{FrameTime, Script, Time, Window, WindowOptions};
+    use ev_ui::{App, Driver, Presenter, Theme};
+
+    struct Empty;
+    impl App for Empty {
+        fn build(&mut self, _: &mut Ui) {}
+    }
+
+    #[derive(Default)]
+    struct Delayed {
+        serial: u64,
+        ready: bool,
+    }
+    impl Presenter for Delayed {
+        fn present(
+            &mut self,
+            _: &Frame,
+            _: &Palette,
+            _: &mut dyn Window,
+            _: &FrameTime,
+        ) -> RenderStats {
+            self.ready = false;
+            self.serial += 1;
+            RenderStats::default()
+        }
+
+        fn serial(&self) -> u64 {
+            self.serial
+        }
+
+        fn presented_at(&self, serial: u64) -> Option<Time> {
+            (self.ready && serial.is_multiple_of(2)).then(|| Time::from_nanos(serial * 100))
+        }
+
+        fn was_dropped(&self, serial: u64) -> bool {
+            self.ready && !serial.is_multiple_of(2)
+        }
+    }
+
+    let mut script = Script::new(Driver::new(
+        Empty,
+        Delayed::default(),
+        Arc::new(FixedShaper),
+        Atlas::default(),
+        Arena::new(Arc::new(HeapBlocks::new()), 64),
+        WindowOptions::default(),
+        Theme::dark(&FixedShaper),
+    ));
+    let window = script.windows()[0];
+    while script.frame(window) {}
+    for batch in 1..=70 {
+        let (count, (counts, summary)) = allocations(|| {
+            for _ in 0..10 {
+                script.send(window, at(scroll(10.0, 10.0, 0.0, 1.0), 1));
+                assert!(script.frame(window));
+            }
+            let driver = script.handler_mut();
+            driver.presenter_mut().ready = true;
+            (driver.poll_latency(), driver.latency())
+        });
+        if batch > 2 {
+            assert_eq!(count, 0, "batch {batch}");
+        }
+        assert_eq!(counts.presented, batch * 4);
+        assert_eq!(counts.dropped, batch * 4);
+        assert_eq!(counts.evicted, batch * 2);
+        assert_eq!(counts.pending, 0);
+        assert_eq!(u64::from(summary.samples), counts.presented.min(256));
+    }
+}
+
+#[test]
 fn a_static_logical_page_allocates_nothing_and_stops_requesting_frames() {
     let mut w = logical_flow_support::Window::new(16_777_216.5, 2.0);
     w.script.handler_mut().app_mut().cache = true;
@@ -366,6 +448,18 @@ fn a_frame_that_copies_cached_subtrees_allocates_nothing() {
         assert_eq!(steady_frame(&mut rig), 0, "frame {n}");
         assert!(rig.stats().nodes_cached > 60);
     }
+    for n in 0..35 {
+        let (count, drawn) = allocations(|| {
+            rig.send(common::events::scroll(10.0, 10.0, 0.0, -0.2));
+            rig.frame()
+        });
+        assert!(drawn);
+        if n >= 5 {
+            assert_eq!(count, 0, "fractional scroll frame {n}");
+            assert!(rig.stats().nodes_cached > 60);
+            assert_eq!(rig.stats().layers_rebuilt, 0);
+        }
+    }
 }
 
 #[test]
@@ -514,5 +608,38 @@ fn absolute_resource_scopes_reuse_ancestry_after_moves_and_hiding() {
     for n in 0..20 {
         assert_eq!(steady_frame(&mut rig), 0, "cached resource frame {n}");
         assert!(rig.stats().nodes_cached > 0);
+    }
+}
+
+#[test]
+fn warm_cached_rows_allocate_nothing_in_either_order() {
+    const ROWS: u32 = 600;
+    let mut reverse = false;
+    let mut rig = Rig::new(400.0, 800.0, 1.0, move |ui: &mut Ui| {
+        reverse = !reverse;
+        for at in 0..ROWS {
+            let i = u64::from(if reverse { ROWS - 1 - at } else { at });
+            // two keys per range id exercise both forms of lookup
+            let cache = Id::new("row").with(i / 2);
+            ui.cached(cache, i, |ui| {
+                ui.container(
+                    Id::new("item").with(i),
+                    &Style::column().size(Sizing::GROW, Sizing::Fixed(1.0)),
+                    |_| {},
+                );
+            });
+        }
+    });
+    for _ in 0..2 {
+        for _ in 0..5 {
+            steady_frame(&mut rig);
+        }
+        for n in 0..20 {
+            assert_eq!(steady_frame(&mut rig), 0, "reordered frame {n}");
+            assert_eq!(rig.stats().nodes_cached, ROWS);
+        }
+        rig.driver_mut().clear_caches();
+        steady_frame(&mut rig);
+        assert_eq!(rig.stats().nodes_cached, 0);
     }
 }

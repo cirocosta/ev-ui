@@ -30,6 +30,8 @@ use ev_ui::surface::{
 };
 use ev_ui::{FrameRequest, Id, LINK, Sizing, Style, SurfaceView, Ui, ViewResponse};
 
+mod waits;
+
 const ROW: f32 = 40.0;
 const VIEW: Id = Id::new("feed");
 
@@ -642,10 +644,8 @@ fn inherited_clip_surface_slots_preserve_full_rows_and_reject_hidden_hits() {
     let (anchor, retained) = {
         let view = env.view.borrow();
         let surface = view.surface();
-        (
-            surface.anchor(),
-            surface.shown_rows().next().unwrap().chunk.unwrap().fore(),
-        )
+        let chunk = surface.shown_rows().next().unwrap().chunk.unwrap();
+        (surface.anchor(), chunk.back_ranges().collect::<Vec<_>>())
     };
     width.set(0.0);
     env.rig.send(Event::Visibility(true));
@@ -676,16 +676,8 @@ fn inherited_clip_surface_slots_preserve_full_rows_and_reject_hidden_hits() {
     assert!(slots(&env.rig).iter().all(|clip| clip[2] == 80.0));
     let view = env.view.borrow();
     assert_eq!(view.surface().anchor(), anchor);
-    assert_eq!(
-        view.surface()
-            .shown_rows()
-            .next()
-            .unwrap()
-            .chunk
-            .unwrap()
-            .fore(),
-        retained
-    );
+    let chunk = view.surface().shown_rows().next().unwrap().chunk.unwrap();
+    assert!(chunk.back_ranges().eq(retained));
 }
 
 #[test]

@@ -1,13 +1,13 @@
-//! Chunks: an immutable run of instances in local coordinates, with its
-//! hit regions and text layouts beside it. A chunk has two sublayers,
+//! A chunk holds an immutable list of instances in local coordinates,
+//! hit regions and text layouts. A chunk has two sublayers,
 //! `back` (backgrounds) and `fore` (text and icons), and its instances live
 //! in the arena, so a frame refers to them by range and never copies them.
 //! Dropping a chunk releases its ranges; the arena frees them once the
 //! frames that could still read them are done.
 //!
-//! A [`ChunkBuilder`] is reusable: keep one per prepare thread. `finish`
-//! allocates only the boxed slices that the chunk keeps (hits, texts and
-//! image draws), and nothing when a chunk has none.
+//! Reuse one [`ChunkBuilder`] per prepare thread. `finish` keeps each
+//! sublayer's lease inline unless the instances exceed a block. In that
+//! case the chunk owns a boxed slice of leases in paint order.
 //!
 //! Staleness: glyph and image instances name atlas slots, and an atlas that
 //! runs out of pages starts a new epoch (see `crate::atlas`), after which
@@ -99,11 +99,83 @@ impl ImageContent {
     }
 }
 
-/// An immutable run of instances in local coordinates.
+// keep an ordinary sublayer the size of a lease. only the final range of
+// a split sublayer can be shorter than a block.
+enum Runs {
+    Single(Lease),
+    Split(Box<[Lease]>),
+}
+
+impl Runs {
+    fn upload(arena: &Arena, instances: &[Instance]) -> Self {
+        let capacity = arena.block_capacity() as usize;
+        if instances.len() <= capacity {
+            Self::Single(arena.upload(instances))
+        } else {
+            Self::Split(
+                instances
+                    .chunks(capacity)
+                    .map(|run| arena.upload(run))
+                    .collect(),
+            )
+        }
+    }
+
+    fn ranges(&self) -> impl ExactSizeIterator<Item = Range> {
+        let leases: &[Lease] = match self {
+            Self::Single(lease) if lease.range().is_empty() => &[],
+            Self::Single(lease) => std::slice::from_ref(lease),
+            Self::Split(leases) => leases,
+        };
+        leases.iter().map(Lease::range)
+    }
+
+    fn leases_mut(&mut self) -> &mut [Lease] {
+        match self {
+            Self::Single(lease) if lease.range().is_empty() => &mut [],
+            Self::Single(lease) => std::slice::from_mut(lease),
+            Self::Split(leases) => leases,
+        }
+    }
+
+    fn single(&self) -> Option<Range> {
+        match self {
+            Self::Single(lease) => Some(lease.range()),
+            Self::Split(_) => None,
+        }
+    }
+
+    fn len(&self) -> u32 {
+        match self {
+            Self::Single(lease) => lease.range().len,
+            Self::Split(leases) => {
+                let (last, full) = leases.split_last().unwrap();
+                let blocks = u32::try_from(full.len()).expect("arena block count fits in u32");
+                blocks * full[0].range().len + last.range().len
+            }
+        }
+    }
+}
+
+/// an immutable list of instances in local coordinates. each sublayer may
+/// span several blocks. read it with [`Chunk::back_ranges`] or [`Chunk::fore_ranges`].
+///
+/// when migrating from `back()` or `fore()`, visit every range in order.
+/// the iterator's `len()` counts ranges. sum their lengths to count instances.
+///
+/// ```
+/// # fn inspect(chunk: &ev_draw::chunk::Chunk, heap: &ev_draw::arena::HeapBlocks) {
+/// let backgrounds: u32 = chunk.back_ranges().map(|range| range.len).sum();
+/// let foreground: Vec<_> = chunk.fore_ranges().flat_map(|range| heap.read(range)).collect();
+/// # }
+/// ```
 pub struct Chunk {
     // each lease releases its range when the chunk drops
-    back: Lease,
-    fore: Lease,
+    back: Runs,
+    fore: Runs,
+    // the arena can recycle the ranges. only this immutable chunk
+    // can draw them with this identity.
+    pub(crate) instance_id: u64,
     size: Size,
     hits: Box<[Hit]>,
     texts: Box<[PlacedText]>,
@@ -116,16 +188,49 @@ pub struct Chunk {
     slot_limit: u32,
     #[cfg(all(target_os = "linux", feature = "linux-preview"))]
     slot_min: u32,
+    #[cfg(target_os = "macos")]
+    pub(crate) opaque_candidate: bool,
     conditional_copy: bool,
 }
 
 impl Chunk {
-    pub fn back(&self) -> Range {
-        self.back.range()
+    pub(crate) fn arena(&self) -> &Arena {
+        match &self.back {
+            Runs::Single(lease) => lease.arena(),
+            Runs::Split(leases) => leases[0].arena(),
+        }
     }
 
+    /// nonempty background ranges in paint order.
+    pub fn back_ranges(&self) -> impl ExactSizeIterator<Item = Range> {
+        self.back.ranges()
+    }
+
+    /// nonempty foreground ranges in paint order.
+    pub fn fore_ranges(&self) -> impl ExactSizeIterator<Item = Range> {
+        self.fore.ranges()
+    }
+
+    /// the single background range, or [`Range::EMPTY`] for no backgrounds.
+    ///
+    /// # Panics
+    /// panics if backgrounds span blocks. use [`Self::back_ranges`] for arbitrary chunks.
+    #[deprecated(note = "iterate back_ranges() to read backgrounds across all arena blocks")]
+    pub fn back(&self) -> Range {
+        self.back
+            .single()
+            .expect("multiple background ranges, use Chunk::back_ranges")
+    }
+
+    /// the single foreground range, or [`Range::EMPTY`] for no foregrounds.
+    ///
+    /// # Panics
+    /// panics if foregrounds span blocks. use [`Self::fore_ranges`] for arbitrary chunks.
+    #[deprecated(note = "iterate fore_ranges() to read foregrounds across all arena blocks")]
     pub fn fore(&self) -> Range {
-        self.fore.range()
+        self.fore
+            .single()
+            .expect("multiple foreground ranges, use Chunk::fore_ranges")
     }
 
     pub fn size(&self) -> Size {
@@ -202,7 +307,7 @@ impl Chunk {
 
     /// Instances in both sublayers.
     pub fn instance_count(&self) -> u32 {
-        self.back.range().len + self.fore.range().len
+        self.back.len() + self.fore.len()
     }
 }
 
@@ -214,6 +319,32 @@ struct LinePlace {
     /// Where the line's last glyph that is not a hanging space ends.
     end: f32,
     scale: f32,
+}
+
+/// part of one line for [`ChunkBuilder::text_fragments`]. all pens
+/// are chunk-local logical x coordinates, accumulated from the original
+/// line start in glyph order, including the text's origin.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LineFragment {
+    /// a nonempty subrange of the source line's glyphs.
+    pub glyphs: std::ops::Range<u32>,
+    /// pen at the first included glyph.
+    pub pen: f32,
+    /// pen at the start of the first included style run on this line.
+    pub run_start: f32,
+    /// pen after the last included style run, including hanging spaces.
+    pub run_end: f32,
+}
+
+/// a piece of a text block for [`ChunkBuilder::try_text_block`].
+#[derive(Clone, Copy)]
+pub enum PaintLines<'a> {
+    /// an uninterrupted slice of lines.
+    Whole(&'a [Line]),
+    /// a line shortened to an exclusive glyph index inside its range.
+    Prefix(&'a Line, u32),
+    /// disjoint ranges with the original pens and decoration edges.
+    Fragments(&'a Line, &'a [LineFragment]),
 }
 
 /// Collects instances, hit regions and texts for one chunk at a time.
@@ -375,7 +506,7 @@ impl ChunkBuilder {
     /// Runs whose style asks for them also get a background, into `back`:
     /// a rectangle as tall as the line, from the run's first glyph to its
     /// last (hanging spaces at a line's end excluded). And an underline
-    /// or strikethrough, into `fore` after the line's glyphs: a rectangle
+    /// or strikethrough, into `fore` after the run's glyphs: a rectangle
     /// over the same span, placed by the font's [`crate::text::LineMetrics`] times the
     /// size, in the run's paint. Its vertical edges snap to whole device
     /// pixels and it is at least one device pixel thick, so it stays
@@ -423,8 +554,56 @@ impl ChunkBuilder {
         atlas: &Atlas,
         scale: Scale,
     ) {
+        self.place_lines(
+            origin,
+            shaped,
+            PaintLines::Whole(lines),
+            backend,
+            atlas,
+            scale,
+        );
+    }
+
+    /// paints disjoint fragments of one `line` as in [`Self::text_lines`].
+    /// pass the original line and origin, including its full width so
+    /// decorations stop before hanging spaces. a run's strokes follow
+    /// all its glyphs, even when some groups were skipped.
+    ///
+    /// supply [`LineFragment`]s in glyph order. their exact run edges
+    /// preserve device rounding when only part of a decoration is in
+    /// view. the caller must clip away omitted glyphs and whole runs.
+    #[allow(clippy::too_many_arguments)] // the source line accompanies its fragments
+    pub fn text_fragments(
+        &mut self,
+        origin: Point,
+        shaped: &Shaped,
+        line: &Line,
+        fragments: &[LineFragment],
+        backend: &dyn Shaper,
+        atlas: &Atlas,
+        scale: Scale,
+    ) {
+        self.place_lines(
+            origin,
+            shaped,
+            PaintLines::Fragments(line, fragments),
+            backend,
+            atlas,
+            scale,
+        );
+    }
+
+    fn place_lines(
+        &mut self,
+        origin: Point,
+        shaped: &Shaped,
+        lines: PaintLines<'_>,
+        backend: &dyn Shaper,
+        atlas: &Atlas,
+        scale: Scale,
+    ) {
         self.use_atlas(atlas);
-        let Ok(()) = self.place_lines(origin, shaped, lines, backend, scale, |key, _| {
+        let Ok(()) = self.place_ink(origin, shaped, lines, backend, scale, |key, _| {
             Ok::<_, std::convert::Infallible>(Some(
                 atlas.glyph_entry(key, &mut |bitmap| backend.rasterize(key, bitmap)),
             ))
@@ -474,14 +653,57 @@ impl ChunkBuilder {
         remaining: &mut usize,
         clip: Option<Rect>,
     ) -> Result<bool, GlyphMiss> {
+        self.try_text_block(
+            origin,
+            shaped,
+            [PaintLines::Whole(lines)],
+            backend,
+            atlas,
+            scale,
+            remaining,
+            clip,
+        )
+    }
+
+    /// like [`Self::try_text_lines_with_clip`], but mix complete rows,
+    /// prefixes and fragments with the same rollback point. the iterator
+    /// must yield the same placements when cloned for a second pass.
+    #[allow(clippy::too_many_arguments)] // same inputs as try_text_lines_with_clip
+    pub fn try_text_block<'a>(
+        &mut self,
+        origin: Point,
+        shaped: &Shaped,
+        lines: impl IntoIterator<Item = PaintLines<'a>, IntoIter: Clone>,
+        backend: &dyn Shaper,
+        atlas: &Atlas,
+        scale: Scale,
+        remaining: &mut usize,
+        clip: Option<Rect>,
+    ) -> Result<bool, GlyphMiss> {
         let (back, fore, epoch) = (self.back.len(), self.fore.len(), self.epoch);
+        let lines = lines.into_iter();
         self.use_atlas(atlas);
         let s = scale.0;
-        let clip = clip.map(|c| Rect::new(c.x * s, c.y * s, c.w * s, c.h * s));
+        let clip = clip.map(|c| {
+            let device = Rect::new(c.x * s, c.y * s, c.w * s, c.h * s);
+            // the shader rounds the slot and the bitmap separately after a
+            // round trip through logical pixels. allow a rounding step per
+            // scale, sum and conversion when distant coordinates can lose
+            // a whole pixel. ordinary clips keep their exact edges.
+            let slack = |at: f32, end: f32| (4.0 * f32::EPSILON * at.abs().max(end.abs())).round();
+            let x = slack(device.x, device.max().x);
+            let y = slack(device.y, device.max().y);
+            Rect::new(
+                device.x - x,
+                device.y - y,
+                device.w + 2.0 * x,
+                device.h + 2.0 * y,
+            )
+        });
         let mut pass = |builder: &mut Self| {
             let mut omitted = None;
-            builder
-                .place_lines(origin, shaped, lines, backend, scale, |key, pen| {
+            for group in lines.clone() {
+                builder.place_ink(origin, shaped, group, backend, scale, |key, pen| {
                     if let Some(clip) = clip {
                         // a warm block needs no ink bounds or clip tests.
                         if omitted.is_none()
@@ -503,8 +725,9 @@ impl ChunkBuilder {
                             backend.rasterize(key, bitmap);
                         })
                         .map(Some)
-                })
-                .map(|()| omitted)
+                })?;
+            }
+            Ok(omitted)
         };
         let mut result = pass(self);
         // visible rows can warm the key omitted in earlier overscan.
@@ -525,11 +748,11 @@ impl ChunkBuilder {
     }
 
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // pixel values, clamped
-    fn place_lines<E>(
+    fn place_ink<E>(
         &mut self,
         origin: Point,
         shaped: &Shaped,
-        lines: &[Line],
+        lines: PaintLines<'_>,
         backend: &dyn Shaper,
         scale: Scale,
         mut lookup: impl FnMut(GlyphKey, Point) -> Result<Option<(GlyphSlot, SlotEntry)>, E>,
@@ -537,8 +760,12 @@ impl ChunkBuilder {
         let origin = Point::new(origin.x, origin.y + self.dy);
         let s = scale.0;
         let inverse = 1.0 / s;
+        let (lines, prefix, fragments) = match lines {
+            PaintLines::Whole(lines) => (lines, None, None),
+            PaintLines::Prefix(line, end) => (std::slice::from_ref(line), Some(end), None),
+            PaintLines::Fragments(line, parts) => (std::slice::from_ref(line), None, Some(parts)),
+        };
         for line in lines {
-            let range = line.glyphs.start as usize..line.glyphs.end as usize;
             let mut x = origin.x + line.left;
             let place = LinePlace {
                 top: origin.y + line.top,
@@ -550,43 +777,64 @@ impl ChunkBuilder {
             let mut run = u16::MAX;
             let mut run_start = x;
             let (mut size_q, mut paint) = (0u16, crate::color::Paint::indexed(0));
-            for g in &shaped.glyphs()[range] {
-                if g.run != run {
+            let whole = LineFragment {
+                glyphs: line.glyphs.start..prefix.unwrap_or(line.glyphs.end),
+                pen: x,
+                run_start: x,
+                run_end: place.end,
+            };
+            for part in fragments.unwrap_or(std::slice::from_ref(&whole)) {
+                let range = part.glyphs.start as usize..part.glyphs.end as usize;
+                // the same style can resume after an omitted run.
+                if run_start.to_bits() != part.run_start.to_bits() {
                     self.decorate(shaped, backend, run, (run_start, x), &place);
-                    run_start = x;
-                    run = g.run;
-                    let style = shaped.style(run);
-                    size_q = (style.size * s * 4.0).round().clamp(0.0, 65535.0) as u16;
-                    paint = style.paint;
+                    run = u16::MAX;
                 }
-                let pen_x = (x + g.x_offset) * s;
-                let pen_y = ((origin.y + line.baseline + g.y_offset) * s).round();
-                x += g.advance;
-                let whole = pen_x.floor();
-                let key = GlyphKey {
-                    font: g.font,
-                    glyph: g.glyph,
-                    size_q,
-                    subpixel: (((pen_x - whole) * 4.0) as u8).min(3),
-                };
-                let Some((slot, entry)) = lookup(key, Point::new(whole, pen_y))? else {
-                    continue;
-                };
-                if entry.w == 0 || entry.h == 0 {
-                    continue;
+                let mut pen = part.pen;
+                let mut start = part.run_start;
+                for g in &shaped.glyphs()[range] {
+                    if g.run != run {
+                        self.decorate(shaped, backend, run, (run_start, x), &place);
+                        run_start = start;
+                        run = g.run;
+                        let style = shaped.style(run);
+                        size_q = (style.size * s * 4.0).round().clamp(0.0, 65535.0) as u16;
+                        paint = style.paint;
+                    }
+                    let pen_x = (pen + g.x_offset) * s;
+                    let pen_y = ((origin.y + line.baseline + g.y_offset) * s).round();
+                    pen += g.advance;
+                    x = pen;
+                    start = pen;
+                    let whole = pen_x.floor();
+                    let key = GlyphKey {
+                        font: g.font,
+                        glyph: g.glyph,
+                        size_q,
+                        subpixel: (((pen_x - whole) * 4.0) as u8).min(3),
+                    };
+                    let Some((slot, entry)) = lookup(key, Point::new(whole, pen_y))? else {
+                        continue;
+                    };
+                    if entry.w == 0 || entry.h == 0 {
+                        continue;
+                    }
+                    let rect = Rect::new(
+                        (whole + f32::from(entry.left)) * inverse,
+                        (pen_y - f32::from(entry.top)) * inverse,
+                        f32::from(entry.w) * inverse,
+                        f32::from(entry.h) * inverse,
+                    );
+                    let instance = Instance::glyph(rect, slot, paint);
+                    self.fore.push(if entry.kind == 1 {
+                        instance.color_bitmap()
+                    } else {
+                        instance
+                    });
                 }
-                let rect = Rect::new(
-                    (whole + f32::from(entry.left)) * inverse,
-                    (pen_y - f32::from(entry.top)) * inverse,
-                    f32::from(entry.w) * inverse,
-                    f32::from(entry.h) * inverse,
-                );
-                let instance = Instance::glyph(rect, slot, paint);
-                self.fore.push(if entry.kind == 1 {
-                    instance.color_bitmap()
-                } else {
-                    instance
-                });
+                if fragments.is_some() {
+                    x = part.run_end;
+                }
             }
             self.decorate(shaped, backend, run, (run_start, x), &place);
         }
@@ -668,7 +916,12 @@ impl ChunkBuilder {
     /// Uploads the instances to `arena`, returns the chunk, and resets the
     /// builder for the next one, keeping its capacity.
     pub fn finish(&mut self, size: Size, arena: &Arena) -> Chunk {
-        let glyphs = self.back.iter().chain(&self.fore).map(|item| item.glyph);
+        let back = self.back.iter();
+        #[cfg(target_os = "macos")]
+        let mut opaque_candidate = false;
+        #[cfg(target_os = "macos")]
+        let back = back.inspect(|item| opaque_candidate |= item.opaque_candidate());
+        let glyphs = back.chain(&self.fore).map(|item| item.glyph);
         #[cfg(not(all(target_os = "linux", feature = "linux-preview")))]
         let slot_limit = glyphs.max().unwrap_or(0);
         #[cfg(all(target_os = "linux", feature = "linux-preview"))]
@@ -678,8 +931,9 @@ impl ChunkBuilder {
                 .fold((u32::MAX, 0), |(lo, hi), id| (lo.min(id), hi.max(id)));
             (if hi == 0 { 0 } else { lo }, hi)
         };
-        let back = arena.upload(&self.back);
-        let fore = arena.upload(&self.fore);
+        let mut back = Runs::upload(arena, &self.back);
+        let mut fore = Runs::upload(arena, &self.fore);
+        let instance_id = arena.own_chunk(back.leases_mut(), fore.leases_mut());
         self.back.clear();
         self.fore.clear();
         let hits = Box::from(self.hits.as_slice());
@@ -693,6 +947,7 @@ impl ChunkBuilder {
         Chunk {
             back,
             fore,
+            instance_id,
             size,
             hits,
             texts,
@@ -704,6 +959,8 @@ impl ChunkBuilder {
             slot_limit,
             #[cfg(all(target_os = "linux", feature = "linux-preview"))]
             slot_min,
+            #[cfg(target_os = "macos")]
+            opaque_candidate,
             conditional_copy: std::mem::take(&mut self.conditional_copy),
         }
     }

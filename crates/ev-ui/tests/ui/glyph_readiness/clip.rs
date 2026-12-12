@@ -1,8 +1,11 @@
-use ev_draw::atlas::Atlas;
-use ev_host::Event;
-use ev_ui::{Id, Sizing, Style, TextFieldState};
+use std::sync::Arc;
 
-use super::{Rig, drawn, hold, text};
+use ev_draw::atlas::{Atlas, GlyphKey};
+use ev_draw::text::FixedShaper;
+use ev_host::Event;
+use ev_ui::{Edges, Id, Sizing, Style, TextFieldState};
+
+use super::{Rig, drawn, hold, hold_key, text};
 use crate::common::{events::scroll, field};
 
 fn panel() -> Style {
@@ -119,6 +122,103 @@ fn field_overscan_cannot_hide_visible_neighbors_or_request_a_wake() {
         assert_eq!(rig.settle(), 1);
         assert!(drawn(&rig).contains(&slot));
     }
+}
+
+#[test]
+fn clipped_fields_rearm_each_visible_window_across_repeated_rollovers() {
+    let atlas = Atlas::with_page_limit(32, 1);
+    let mut release = hold(&atlas, 'k', 40);
+    let open = |at| {
+        let mut state = TextFieldState::new();
+        state.set_text(&format!("{}kk{}", "a".repeat(at), "a".repeat(4096)));
+        state.select(0, 0);
+        Rig::with_atlas(200.0, 100.0, 1.0, atlas.clone(), move |ui| {
+            ui.text_field(field::FIELD, &mut state, "", &field::single_style());
+        })
+    };
+    let mut visible = [2, 4, 6, 8].map(open);
+    let mut hidden = open(64);
+    assert_ne!(drawn(&hidden).len(), 0);
+    assert!(visible.iter().all(|rig| drawn(rig).is_empty()));
+
+    // fill the color page, then force three resets while the same
+    // clipped mask is being rasterized. no window gets any input.
+    let fill = || atlas.image(32, 32, &[0; 32 * 32 * 4]);
+    fill();
+    for epoch in 1..=3 {
+        fill();
+        assert_eq!(atlas.epoch(), epoch);
+        let next = hold(&atlas, 'k', 40);
+        for rig in &mut visible {
+            assert!(rig.script.wake_pending());
+            assert_eq!(rig.settle(), 1);
+            assert_eq!(drawn(rig), []);
+        }
+        assert_eq!(atlas.entry(release()).w, 0);
+        release = next;
+        assert!(!hidden.script.wake_pending());
+        for rig in &mut visible {
+            assert!(
+                !rig.script.wake_pending(),
+                "a stale worker woke this window"
+            );
+            assert!(!rig.wants_frame());
+        }
+    }
+    let ready = release();
+    assert_eq!(atlas.entry(ready).w, 6);
+    for rig in &mut visible {
+        assert!(rig.script.wake_pending());
+        assert!(!rig.script.wake_pending());
+        assert_eq!(rig.settle(), 1);
+        assert_eq!(drawn(rig).iter().filter(|&&slot| slot == ready).count(), 2);
+        assert_eq!(rig.stats().layers_rebuilt, 1);
+    }
+    assert!(!hidden.script.wake_pending());
+    assert!(!hidden.wants_frame());
+}
+
+#[test]
+fn a_deep_field_fragment_retries_the_exact_subpixel_key_on_wake() {
+    let atlas = Atlas::default();
+    let mut style = field::single_style();
+    style.padding = Edges::all(5.0);
+    style.text.size = 14.0;
+    // this pen lands on phase 3 when accumulated from the original
+    // line start. restarting the pen inside the viewport would miss it.
+    let key = GlyphKey {
+        font: style.text.font,
+        glyph: u32::from('k'),
+        size_q: 84,
+        subpixel: 3,
+    };
+    let release = hold_key(atlas.clone(), key, Arc::new(FixedShaper));
+    let mut line = "a".repeat(5300);
+    line.replace_range(4078..=4078, "k");
+    let mut state = TextFieldState::new();
+    state.set_text(&line);
+    state.select(0, 0);
+    let mut rig = Rig::with_atlas(300.0, 100.0, 1.5, atlas, move |ui| {
+        ui.text_field(field::FIELD, &mut state, "", &style);
+    });
+    assert_ne!(drawn(&rig).len(), 0);
+    rig.send(scroll(12.0, 8.0, 0.0, -34_000.0));
+    assert_eq!(rig.settle(), 1);
+    assert_eq!(drawn(&rig), [], "a partial block leaked ink");
+    let ready = release();
+    assert!(rig.script.wake_pending());
+    assert_eq!(rig.settle(), 1);
+    let x = rig
+        .driver()
+        .presenter()
+        .0
+        .resolved()
+        .filter(|(glyph, _)| glyph.glyph_slot() == Some(ready))
+        .map(|(glyph, slot)| glyph.rect().x + slot.offset[0])
+        .collect::<Vec<_>>();
+    assert_eq!(x, [260.0]);
+    assert!(drawn(&rig).len() < 1024, "painted the entire line");
+    assert!(!rig.script.wake_pending());
 }
 
 #[test]

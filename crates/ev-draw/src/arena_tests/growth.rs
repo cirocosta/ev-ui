@@ -3,9 +3,12 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::arena::{Arena, Block, Blocks, Completed, HeapBlocks, Lease};
+use crate::arena::{
+    Arena, Block, Blocks, COLLECT_BATCH, Completed, DEFAULT_BLOCK_CAPACITY, FrameReclaims,
+    GROWTH_HANDOFF, HeapBlocks, Lease,
+};
 use crate::instance::Instance;
 
 /// How long a test waits for something that must happen before it calls
@@ -67,6 +70,257 @@ impl Blocks for Slow {
 
 fn instances(n: usize) -> Vec<Instance> {
     vec![Instance::default(); n]
+}
+
+#[test]
+fn worker_retries_an_eligible_fit_before_opening_a_block() {
+    for capacity in [512, 4096, DEFAULT_BLOCK_CAPACITY] {
+        for held in [false, true] {
+            let arena = Arena::new(Arc::new(HeapBlocks::new()), capacity);
+            let _held = held.then(|| arena.hold_reclaimer());
+            let all: Vec<_> = (0..capacity)
+                .map(|_| arena.upload(&[Instance::default()]))
+                .collect();
+            drop(all);
+            arena.collect(Completed::new(arena.begin_frame()));
+            if !held {
+                arena.wait_for_reclaims();
+            }
+            let data = instances(capacity as usize);
+            let (full, elapsed) = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let start = Instant::now();
+                        let full = arena.with_worker_uploads(|| arena.upload(&data));
+                        (full, start.elapsed())
+                    })
+                    .join()
+                    .unwrap()
+            });
+            let counts = arena.reclaim_stats();
+            eprintln!(
+                "capacity={capacity} held={held} block={} upload={elapsed:?} {counts:?}",
+                full.range().block
+            );
+            assert_eq!(counts.frame_reclaims, COLLECT_BATCH);
+            if held {
+                assert_eq!(counts.worker_reclaims, 0);
+                assert_eq!(
+                    counts.growth_reclaims,
+                    u64::from(capacity) - COLLECT_BATCH as u64
+                );
+            } else {
+                assert_eq!(counts.growth_reclaims, 0);
+            }
+            assert_eq!(
+                full.range().block,
+                0,
+                "an eligible full block must be reused"
+            );
+            assert_eq!(counts.blocks_opened, 1);
+            assert_eq!(counts.eligible, 0);
+        }
+    }
+}
+
+#[test]
+fn growth_assistance_is_bounded_and_scoped_to_the_worker_and_arena() {
+    let arena = Arena::new(Arc::new(HeapBlocks::new()), 1024);
+    let other = Arena::new(Arc::new(HeapBlocks::new()), 1024);
+    let held = arena.hold_reclaimer();
+    let pending: Vec<_> = (0..768)
+        .map(|_| arena.upload(&[Instance::default()]))
+        .collect();
+    let _in_flight = arena.upload(&instances(256));
+    drop(pending);
+    arena.collect(Completed::new(arena.begin_frame()));
+    let _first_batch = arena.upload(&instances(256));
+    let full = instances(1024);
+    let _unrelated = other.with_worker_uploads(|| arena.upload(&full));
+    assert_eq!(arena.reclaim_stats().eligible, 512);
+    let worker = arena.with_worker_uploads(|| arena.upload(&[Instance::default()]));
+    assert_eq!(worker.range().block, 0);
+    assert_eq!(
+        arena.reclaim_stats().eligible,
+        256,
+        "stop at the first batch that fits"
+    );
+    let _inline = arena.upload(&full);
+    assert_eq!(arena.reclaim_stats().eligible, 256);
+    drop(held);
+    arena.wait_for_reclaims();
+    let counts = arena.reclaim_stats();
+    assert_eq!(counts.growth_reclaims, 256);
+    assert_eq!(counts.worker_reclaims, 256);
+}
+
+#[test]
+fn growth_assistance_does_not_wait_for_a_slow_provider() {
+    check_slow_provider(Assist::Alone);
+}
+
+#[test]
+fn growth_handoff_rechecks_a_fit_left_by_another_collector() {
+    check_slow_provider(Assist::LastBatch);
+}
+
+#[test]
+fn growth_handoff_rechecks_a_hidden_fit_left_by_another_collector() {
+    check_slow_provider(Assist::HiddenFit);
+}
+
+#[test]
+fn worker_checks_a_hidden_fit_when_the_collector_finished_first() {
+    check_slow_provider(Assist::AlreadyCollected);
+}
+
+#[test]
+fn growth_handoff_takes_a_fit_before_helping_with_more_releases() {
+    check_slow_provider(Assist::MoreBatches);
+}
+
+#[derive(Clone, Copy)]
+enum Assist {
+    Alone,
+    LastBatch,
+    HiddenFit,
+    AlreadyCollected,
+    MoreBatches,
+}
+
+fn check_slow_provider(case: Assist) {
+    let (capacity, request) = match case {
+        Assist::Alone => (4096, 4096),
+        Assist::LastBatch => (768, 768),
+        Assist::HiddenFit | Assist::AlreadyCollected => (17 * 769, 769),
+        Assist::MoreBatches => (1024, 768),
+    };
+    let handoff = !matches!(case, Assist::Alone | Assist::AlreadyCollected);
+    let slow = Arc::new(Slow {
+        heap: HeapBlocks::new(),
+        gate: Gate::default(),
+        created: AtomicU32::new(0),
+    });
+    let arena = Arena::new(slow.clone(), capacity);
+    let _held = arena.hold_reclaimer();
+    let mut separators = Vec::new();
+    if matches!(case, Assist::HiddenFit | Assist::AlreadyCollected) {
+        // the first 752 releases form a run of 769. the next 16 put
+        // undersized runs of the same class ahead of it in the list.
+        for _ in 0..751 {
+            drop(arena.upload(&[Instance::default()]));
+        }
+        drop(arena.upload(&instances(18)));
+        for _ in 0..16 {
+            separators.push(arena.upload(&[Instance::default()]));
+            drop(arena.upload(&instances(768)));
+        }
+    } else {
+        for _ in 0..capacity {
+            drop(arena.upload(&[Instance::default()]));
+        }
+    }
+    let grower = {
+        let arena = arena.clone();
+        std::thread::spawn(move || arena.upload(&[Instance::default()]))
+    };
+    slow.gate.wait_for_arrival();
+    let done_serial = Completed::new(arena.begin_frame());
+    arena.collect(done_serial);
+    if matches!(case, Assist::AlreadyCollected) {
+        arena.collect(done_serial);
+        arena.collect(done_serial);
+        assert_eq!(arena.reclaim_stats().eligible, 0);
+    }
+    let (done, finished) = mpsc::channel();
+    let worker = {
+        let arena = arena.clone();
+        std::thread::spawn(move || {
+            if handoff {
+                let other = arena.clone();
+                GROWTH_HANDOFF.set(Some(Box::new(move || {
+                    let left = if matches!(case, Assist::MoreBatches) {
+                        256
+                    } else {
+                        0
+                    };
+                    assert_eq!(other.reclaim_stats().growth_reclaims, 256);
+                    assert_eq!(other.reclaim_stats().eligible, left + 256);
+                    other.collect(done_serial);
+                    assert_eq!(other.reclaim_stats().eligible, left);
+                })));
+            }
+            let full = arena.with_worker_uploads(|| arena.upload(&instances(request)));
+            done.send(full).unwrap();
+        })
+    };
+    let reused = finished.recv_timeout(WATCHDOG);
+    slow.gate.open();
+    worker.join().unwrap();
+    let _grown = grower.join().unwrap();
+    assert_eq!(reused.expect("worker waited for growth").range().block, 0);
+    assert_eq!(slow.created.load(Ordering::SeqCst), 2);
+    if handoff {
+        assert_eq!(arena.reclaim_stats().growth_reclaims, 256);
+    }
+}
+
+#[test]
+fn workers_stop_after_one_default_block_of_releases() {
+    let capacity = 2 * DEFAULT_BLOCK_CAPACITY;
+    let arena = Arena::new(Arc::new(HeapBlocks::new()), capacity);
+    let _held = arena.hold_reclaimer();
+    for _ in 0..capacity {
+        drop(arena.upload(&[Instance::default()]));
+    }
+    arena.collect(Completed::new(arena.begin_frame()));
+    let data = instances(capacity as usize);
+    let start = Instant::now();
+    let full = arena.with_worker_uploads(|| arena.upload(&data));
+    let elapsed = start.elapsed();
+    let counts = arena.reclaim_stats();
+    eprintln!("capacity={capacity} upload={elapsed:?} {counts:?}");
+    assert_eq!(full.range().block, 1);
+    assert_eq!(counts.blocks_opened, 2);
+    assert_eq!(counts.frame_reclaims, COLLECT_BATCH);
+    assert_eq!(counts.growth_reclaims, u64::from(DEFAULT_BLOCK_CAPACITY));
+    assert_eq!(
+        counts.eligible,
+        DEFAULT_BLOCK_CAPACITY as usize - COLLECT_BATCH
+    );
+}
+
+#[test]
+fn worker_does_not_reuse_a_later_drop_with_the_discarded_tag() {
+    let heap = Arc::new(HeapBlocks::new());
+    let arena = Arena::new(heap.clone(), 4096);
+    let _held = arena.hold_reclaimer();
+    for _ in 0..4095 {
+        drop(arena.upload(&[Instance::default()]));
+    }
+    let marker = Instance {
+        rect: [17.0; 4],
+        ..Instance::default()
+    };
+    let later = arena.upload(&[marker]);
+    let protected = later.range();
+    arena.collect_after_discard(Completed::new(0), &FrameReclaims::default());
+    drop(later);
+    let full = instances(4096);
+    let next = arena.with_worker_uploads(|| arena.upload(&full));
+    assert_eq!(next.range().block, 1);
+    assert_eq!(arena.stats().pending, 1);
+    assert_eq!(arena.reclaim_stats().eligible, 0);
+    assert_eq!(heap.read(protected), [marker]);
+    arena.collect(Completed::new(arena.begin_frame()));
+    assert_eq!(
+        arena
+            .with_worker_uploads(|| arena.upload(&full))
+            .range()
+            .block,
+        0
+    );
+    assert_eq!(arena.stats().blocks, 2);
 }
 
 #[test]

@@ -1,5 +1,8 @@
 //! An opt-in trace of pointer input, painted selections, and reported
 //! presentation times. One native measurement owns the UI thread's trace.
+//! While either trace is active, each requested frame of the observed
+//! window calls the presenter even for unchanged content. Tracing does
+//! not request frames or override the presenter's visibility checks.
 
 use std::cell::RefCell;
 use std::collections::HashSet;

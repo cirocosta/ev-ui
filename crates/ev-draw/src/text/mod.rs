@@ -197,6 +197,9 @@ pub trait Shaper: Send + Sync {
     /// glyph offsets and flooring x and rounding y. a bitmap starts at
     /// `(left, -top)` in these coordinates.
     ///
+    /// query after shaping. the bound may grow as new faces, including
+    /// fallback fonts, are identified by the shaper.
+    ///
     /// clipped paint can skip glyphs outside this bound. override it
     /// for a rasterizer with ink farther from the pen than two em plus
     /// two pixels of rounding and antialiasing on any side.

@@ -23,7 +23,7 @@
 //! steady frame allocates nothing. Layers share flat vectors with
 //! per-layer start indexes, not a vector each.
 
-use crate::arena::Range;
+use crate::arena::{FrameReclaims, Range};
 use crate::chunk::Chunk;
 use crate::color::Rgba;
 use crate::geom::{Point, Rect, Scale, Size};
@@ -146,7 +146,16 @@ pub struct Span {
 const SEED: u64 = 0x243F_6A88_85A3_08D3;
 
 /// What one window draws.
+///
+/// drawing records descriptions, without keeping chunks alive. a frame
+/// can be submitted repeatedly while its chunks live. after a chunk
+/// drops, a submission still protects its ranges through GPU completion
+/// if the arena has not reclaimed any of them. once a range is reclaimed,
+/// the whole submission fails. rebuild the frame from current chunks.
+/// Metal reports the error via `take_error`, Linux returns an error and
+/// the headless renderer sets `RenderStats::skipped`.
 pub struct Frame {
+    pub(crate) reclaims: FrameReclaims,
     size: Size,
     scale: Scale,
     clear: Rgba,
@@ -154,6 +163,13 @@ pub struct Frame {
     /// Every layer's spans and transients, one after another.
     back: Vec<Span>,
     fore: Vec<Span>,
+    // one immutable owner per pair of back and fore spans. the low bits
+    // mark which sides exist. index lists only depend on span addresses.
+    pub(crate) owners: Vec<u64>,
+    // owner tickets are local to an arena. zero with owners means mixed.
+    pub(crate) arena_id: u64,
+    pub(crate) arena_epoch: u64,
+    block_capacity: u32,
     mid: Vec<(Instance, SlotId)>,
     over: Vec<(Instance, SlotId)>,
     images: Vec<(ImageDraw, SlotId)>,
@@ -165,6 +181,9 @@ pub struct Frame {
     slot_limit: u32,
     #[cfg(all(target_os = "linux", feature = "linux-preview"))]
     slot_min: u32,
+    /// A retained back might write depth. No instance scan at submission.
+    #[cfg(target_os = "macos")]
+    pub(crate) opaque_candidate: bool,
 }
 
 impl Default for Frame {
@@ -190,12 +209,17 @@ impl Frame {
     // Caller must reserve their lifetime before it hands this away.
     #[cfg(all(target_os = "linux", feature = "linux-preview"))]
     pub(crate) fn copy_submission_from(&mut self, src: &Self) {
+        self.reclaims = FrameReclaims::default();
         self.size = src.size;
         self.scale = src.scale;
         self.clear = src.clear;
         self.slots.clone_from(&src.slots);
         self.back.clone_from(&src.back);
         self.fore.clone_from(&src.fore);
+        self.owners.clone_from(&src.owners);
+        self.arena_id = src.arena_id;
+        self.arena_epoch = src.arena_epoch;
+        self.block_capacity = src.block_capacity;
         self.mid.clone_from(&src.mid);
         self.over.clone_from(&src.over);
         self.images.clone_from(&src.images);
@@ -207,12 +231,17 @@ impl Frame {
 
     pub fn new() -> Self {
         Self {
+            reclaims: FrameReclaims::default(),
             size: Size::default(),
             scale: Scale::default(),
             clear: Rgba::TRANSPARENT,
             slots: Vec::new(),
             back: Vec::new(),
             fore: Vec::new(),
+            owners: Vec::new(),
+            arena_id: 0,
+            arena_epoch: 0,
+            block_capacity: 0,
             mid: Vec::new(),
             over: Vec::new(),
             images: Vec::new(),
@@ -221,18 +250,32 @@ impl Frame {
             slot_limit: 0,
             #[cfg(all(target_os = "linux", feature = "linux-preview"))]
             slot_min: 0,
+            #[cfg(target_os = "macos")]
+            opaque_candidate: false,
         }
     }
 
     /// Starts a frame for a window of `size` logical pixels, keeping the
     /// buffers' capacity. The frame has one layer, layer 0.
+    /// render attempts, capture and discard share one arena reclamation
+    /// budget until the next call to `begin`.
     pub fn begin(&mut self, size: Size, scale: Scale, clear: Rgba) {
+        self.reclaims = FrameReclaims::default();
         self.size = size;
         self.scale = scale;
         self.clear = clear;
+        self.clear_draws();
+    }
+
+    /// discard invalidates CPU references without starting a fresh budget.
+    pub(crate) fn clear_draws(&mut self) {
         self.slots.clear();
         self.back.clear();
         self.fore.clear();
+        self.owners.clear();
+        self.arena_id = 0;
+        self.arena_epoch = 0;
+        self.block_capacity = 0;
         self.mid.clear();
         self.over.clear();
         self.images.clear();
@@ -240,6 +283,10 @@ impl Frame {
         self.starts.push(Start::default());
         self.signature = SEED;
         self.slot_limit = 0;
+        #[cfg(target_os = "macos")]
+        {
+            self.opaque_candidate = false;
+        }
         #[cfg(all(target_os = "linux", feature = "linux-preview"))]
         {
             self.slot_min = 0;
@@ -298,22 +345,59 @@ impl Frame {
     }
 
     /// Appends the chunk's back and fore ranges to the current layer,
-    /// skipping empty ones.
+    /// skipping empty ones. use chunks from the renderer's arena as
+    /// described by [`Self::draw_spans`].
+    #[inline]
     pub fn draw(&mut self, chunk: &Chunk, slot: SlotId) {
         self.draw_spans(chunk, slot);
         self.images(chunk.images(), slot);
     }
 
+    /// appends all instance ranges in paint order, leaving images to the caller.
+    ///
+    /// the first nonempty chunk selects the arena. a different renderer
+    /// arena or mixed ownership rejects the whole submission. as with
+    /// out-of-bounds spans in Metal, subsequent foreign chunks whose
+    /// ranges all extend past the block capacity are culled instead.
+    #[inline]
     pub fn draw_spans(&mut self, chunk: &Chunk, slot: SlotId) {
-        let (back, fore) = (chunk.back(), chunk.fore());
+        let backs = chunk.back_ranges();
+        let fores = chunk.fore_ranges();
+        if chunk.instance_id != 0 {
+            let arena = chunk.arena();
+            if self.owners.is_empty() {
+                self.arena_id = arena.id();
+                self.arena_epoch = arena.epoch();
+                self.block_capacity = arena.block_capacity();
+            } else if self.arena_id != arena.id() {
+                if chunk
+                    .back_ranges()
+                    .chain(chunk.fore_ranges())
+                    .all(|r| r.start + r.len > self.block_capacity)
+                {
+                    return;
+                }
+                self.arena_id = 0;
+            }
+            self.owners.push(chunk.instance_id);
+            // a split sublayer can continue after its partner ends.
+            for i in 1..backs.len().max(fores.len()) {
+                let sides = u64::from(i < backs.len()) | (u64::from(i < fores.len()) << 1);
+                self.owners.push((chunk.instance_id & !3) | sides);
+            }
+        }
         self.slot_limit = self.slot_limit.max(chunk.atlas_slot_limit());
         #[cfg(all(target_os = "linux", feature = "linux-preview"))]
         self.note_slot_min(chunk.atlas_slot_min());
-        if !back.is_empty() {
+        #[cfg(target_os = "macos")]
+        {
+            self.opaque_candidate |= chunk.opaque_candidate;
+        }
+        for back in backs {
             self.back.push(Span { range: back, slot });
             self.signature = fold(self.signature, 1, back, slot);
         }
-        if !fore.is_empty() {
+        for fore in fores {
             self.fore.push(Span { range: fore, slot });
             self.signature = fold(self.signature, 2, fore, slot);
         }
@@ -336,6 +420,7 @@ impl Frame {
 
     /// A transient instance of the current layer, between its backs and
     /// its fores, such as a selection or hover highlight.
+    #[inline]
     pub fn mid(&mut self, instance: Instance, slot: SlotId) {
         self.note_glyph(&instance);
         self.mid.push((instance, slot));
@@ -343,11 +428,13 @@ impl Frame {
 
     /// A transient instance of the current layer, above its fores, such as
     /// a caret or focus ring. A higher layer still draws above it.
+    #[inline]
     pub fn over(&mut self, instance: Instance, slot: SlotId) {
         self.note_glyph(&instance);
         self.over.push((instance, slot));
     }
 
+    #[inline]
     fn note_glyph(&mut self, instance: &Instance) {
         self.slot_limit = self.slot_limit.max(instance.glyph);
         #[cfg(all(target_os = "linux", feature = "linux-preview"))]
@@ -382,6 +469,37 @@ impl Frame {
     /// also compare the spans and the layers' span counts themselves.
     pub fn spans_signature(&self) -> u64 {
         self.signature
+    }
+
+    /// compares the commands, layer boundaries and chunk identities
+    /// without reading arena memory. the caller must separately check
+    /// atlas, image and palette changes.
+    pub fn same_draws(&self, other: &Self) -> bool {
+        fn bits(slot: &Slot) -> [u32; 8] {
+            let Slot {
+                offset: [dx, dy],
+                clip: [left, top, width, height],
+                opacity,
+                _pad: pad,
+            } = *slot;
+            [dx, dy, left, top, width, height, opacity, pad].map(f32::to_bits)
+        }
+        self.signature == other.signature
+            && self.arena_id == other.arena_id
+            && (self.arena_id != 0 || self.owners.is_empty())
+            && self.size == other.size
+            && self.scale == other.scale
+            && self.clear == other.clear
+            && self.slot_limit == other.slot_limit
+            && self.starts == other.starts
+            && self.slots.len() == other.slots.len()
+            && self.slots.iter().map(bits).eq(other.slots.iter().map(bits))
+            && self.back == other.back
+            && self.fore == other.fore
+            && self.owners == other.owners
+            && self.mid == other.mid
+            && self.over == other.over
+            && self.images == other.images
     }
 
     pub fn slots(&self) -> &[Slot] {
@@ -448,6 +566,34 @@ mod tests {
     }
 
     #[test]
+    #[expect(deprecated, reason = "verify single-range compatibility")]
+    fn single_range_getters_preserve_empty_and_inline_ranges() {
+        let arena = Arena::new(Arc::new(HeapBlocks::new()), 4);
+        let a = chunk(&arena, 4, 0);
+        assert!(a.back_ranges().eq([a.back()]));
+        assert_eq!(a.fore(), Range::EMPTY);
+        let b = chunk(&arena, 0, 4);
+        assert_eq!(b.back(), Range::EMPTY);
+        assert!(b.fore_ranges().eq([b.fore()]));
+    }
+
+    #[test]
+    #[expect(deprecated, reason = "verify single-range compatibility")]
+    #[should_panic(expected = "use Chunk::back_ranges")]
+    fn single_background_range_never_returns_a_prefix() {
+        let arena = Arena::new(Arc::new(HeapBlocks::new()), 1);
+        chunk(&arena, 2, 1).back();
+    }
+
+    #[test]
+    #[expect(deprecated, reason = "verify single-range compatibility")]
+    #[should_panic(expected = "use Chunk::fore_ranges")]
+    fn single_foreground_range_never_returns_a_prefix() {
+        let arena = Arena::new(Arc::new(HeapBlocks::new()), 1);
+        chunk(&arena, 1, 2).fore();
+    }
+
+    #[test]
     fn custom_image_append_keeps_retained_draws_unchanged() {
         use crate::image::ImageKey;
         let arena = Arena::new(Arc::new(HeapBlocks::new()), 64);
@@ -504,9 +650,145 @@ mod tests {
     }
 
     #[test]
+    fn owner_bits_align_each_span_with_its_chunk() {
+        let arena = Arena::new(Arc::new(HeapBlocks::new()), 16);
+        let back = chunk(&arena, 1, 0);
+        let fore = chunk(&arena, 0, 1);
+        let both = chunk(&arena, 1, 1);
+        let mut frame = Frame::new();
+        let slot = frame.slot(Slot::default());
+        frame.draw(&back, slot);
+        frame.draw(&chunk(&arena, 0, 0), slot);
+        frame.draw(&fore, slot);
+        frame.layer();
+        frame.draw_spans(&both, slot);
+        assert_eq!(
+            frame.owners,
+            [back.instance_id, fore.instance_id, both.instance_id]
+        );
+        let ids = |bit| frame.owners.iter().copied().filter(move |id| id & bit != 0);
+        assert!(ids(1).eq([back.instance_id, both.instance_id]));
+        assert!(ids(2).eq([fore.instance_id, both.instance_id]));
+        frame.begin(Size::default(), Scale(1.0), Rgba::TRANSPARENT);
+        assert_eq!(frame.owners, [] as [u64; 0]);
+    }
+
+    #[test]
+    fn split_owners_align_even_when_only_one_sublayer_continues() {
+        let arena = Arena::new(Arc::new(HeapBlocks::new()), 2);
+        let a = chunk(&arena, 5, 3);
+        let b = chunk(&arena, 1, 6);
+        let mut frame = Frame::new();
+        let slot = frame.slot(Slot::default());
+        frame.draw(&a, slot);
+        frame.layer();
+        frame.draw_spans(&b, slot);
+        let (a, b) = (a.instance_id & !3, b.instance_id & !3);
+        assert_eq!(frame.owners, [a | 3, a | 3, a | 1, b | 3, b | 2, b | 2]);
+        assert_eq!((frame.back().len(), frame.fore().len()), (4, 5));
+    }
+
+    #[test]
+    fn local_tickets_at_the_same_address_in_different_arenas_are_distinct() {
+        let make = |chunk: &Chunk| {
+            let mut frame = Frame::new();
+            let slot = frame.slot(Slot::default());
+            frame.draw(chunk, slot);
+            frame
+        };
+        let a = Arena::new(Arc::new(HeapBlocks::new()), 16);
+        let b = Arena::new(Arc::new(HeapBlocks::new()), 16);
+        let a = chunk(&a, 1, 1);
+        let b = chunk(&b, 1, 1);
+        let mut first = make(&a);
+        let second = make(&b);
+        assert_eq!(first.owners, second.owners);
+        assert_eq!(first.back(), second.back());
+        assert!(!first.same_draws(&second));
+        first.begin(Size::default(), Scale::default(), Rgba::TRANSPARENT);
+        let slot = first.slot(Slot::default());
+        first.draw(&b, slot);
+        assert!(first.same_draws(&second));
+    }
+
+    #[test]
+    fn recycled_ranges_keep_index_layout_but_change_draws() {
+        use crate::arena::Completed;
+        let make = |chunk: &Chunk| {
+            let mut frame = Frame::new();
+            let slot = frame.slot(Slot::default());
+            frame.draw(chunk, slot);
+            frame.layer();
+            frame.draw_spans(chunk, slot);
+            frame
+        };
+        for (back, fore) in [(1, 0), (0, 1), (1, 1), (17, 0), (0, 17)] {
+            let arena = Arena::new(Arc::new(HeapBlocks::new()), 16);
+            let old = chunk(&arena, back, fore);
+            // leave the split run's final block with room only for its
+            // one-instance tail so the full block gets the same address.
+            let _guard = (back + fore > 16).then(|| arena.upload(&[Instance::default(); 15]));
+            let prior = make(&old);
+            assert!(prior.same_draws(&make(&old)));
+            drop(old);
+            arena.collect_after_discard(Completed::new(0), &prior.reclaims);
+            let replacement = chunk(&arena, back, fore);
+            let next = make(&replacement);
+            assert_eq!(prior.back(), next.back());
+            assert_eq!(prior.fore(), next.fore());
+            assert_eq!(prior.spans_signature(), next.spans_signature());
+            assert!(!prior.same_draws(&next));
+            drop(replacement);
+            arena.collect_after_discard(Completed::new(0), &next.reclaims);
+        }
+    }
+
+    #[test]
+    fn matching_signatures_still_compare_every_draw_and_layer_boundary() {
+        use crate::image::ImageKey;
+        let arena = Arena::new(Arc::new(HeapBlocks::new()), 16);
+        let retained = chunk(&arena, 1, 1);
+        let make = || {
+            let mut frame = Frame::new();
+            frame.begin(Size::new(20.0, 20.0), Scale(2.0), Rgba::TRANSPARENT);
+            let slot = frame.slot(Slot::new(Point::default(), Rect::default(), 1.0));
+            frame.draw(&retained, slot);
+            frame.image(
+                ImageDraw::new(Rect::new(1.0, 1.0, 4.0, 4.0), ImageKey(1)),
+                slot,
+            );
+            frame.mid(Instance::default(), slot);
+            frame.over(Instance::default(), slot);
+            frame.layer();
+            frame
+        };
+        let original = make();
+        assert!(original.same_draws(&make()));
+        // changing the stored lists without recomputing the hash simulates
+        // a collision, including the case where only a layer split moves.
+        let changed = |edit: fn(&mut Frame)| {
+            let mut next = make();
+            edit(&mut next);
+            assert_eq!(original.spans_signature(), next.spans_signature());
+            assert!(!original.same_draws(&next));
+        };
+        changed(|f| f.size.w += 1.0);
+        changed(|f| f.scale.0 = 1.0);
+        changed(|f| f.clear.a = 255);
+        changed(|f| f.slots[0].offset[0] = -0.0);
+        changed(|f| f.back[0].range.start += 1);
+        changed(|f| f.fore[0].slot.0 += 1);
+        changed(|f| f.mid[0].0.fill += 1);
+        changed(|f| f.over[0].0.rect[0] += 1.0);
+        changed(|f| f.images[0].0.key = ImageKey(2));
+        changed(|f| f.starts[1].mid = 0);
+        changed(|f| f.starts[1].image = 0);
+    }
+
+    #[test]
     fn the_atlas_slot_limit_follows_chunks_and_transients_and_resets() {
         use crate::atlas::GlyphSlot;
-        let arena = Arena::new(Arc::new(HeapBlocks::new()), 64);
+        let arena = Arena::new(Arc::new(HeapBlocks::new()), 1);
         let glyph = |slot| {
             Instance::glyph(
                 Rect::new(0.0, 0.0, 1.0, 1.0),
@@ -515,7 +797,10 @@ mod tests {
             )
         };
         let mut builder = ChunkBuilder::new();
+        // both bounds come from later runs.
+        builder.back(glyph(6));
         builder.back(glyph(4));
+        builder.fore(glyph(8));
         builder.fore(glyph(9));
         let chunk = builder.finish(Size::new(1.0, 1.0), &arena);
         assert_eq!(chunk.atlas_slot_limit(), 10);
@@ -530,6 +815,8 @@ mod tests {
         assert_eq!(frame.atlas_slot_limit(), 0);
         frame.draw(&chunk, slot);
         assert_eq!(frame.atlas_slot_limit(), 10);
+        #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+        assert_eq!(frame.atlas_slot_bounds(), (5, 10));
         frame.mid(glyph(30), slot);
         assert_eq!(frame.atlas_slot_limit(), 31);
         frame.over(glyph(12), slot);

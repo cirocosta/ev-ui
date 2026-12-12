@@ -92,17 +92,23 @@ use crate::ui::Ui;
 
 use buffer::Buffer;
 use edit::History;
-pub(crate) use view::FieldOverlay;
+pub(crate) use view::{FieldOverlay, FieldRects};
 use view::{Layout, Mask};
 
 /// the lines retained together when a field needs more than one chunk.
 pub(crate) const BLOCK_LINES: usize = 8;
+
+/// a wrapped line can also contain a long tail of hanging spaces.
+pub(crate) const BLOCK_GLYPHS: usize = 128;
 
 /// include both partial lines and a neighbor on either side for glyphs
 /// that overhang the line box and for device pixel rounding.
 pub(crate) fn nearby_lines(lines: &[Line], view: Range<f32>) -> Range<usize> {
     let first = lines.partition_point(|line| line.top + line.height <= view.start);
     let end = lines.partition_point(|line| line.top < view.end);
+    if first >= end {
+        return 0..0;
+    }
     first.saturating_sub(1)..(end + 1).min(lines.len())
 }
 
@@ -301,7 +307,6 @@ pub struct TextFieldState {
     /// Newlines were turned into spaces up to this revision.
     clean_at: u64,
     work: view::Work,
-    scratch: Vec<Rect>,
     /// The field holds a secret: see [`TextFieldState::set_secret`].
     secret: bool,
     /// A secret's real glyphs are drawn: see [`TextFieldState::set_revealed`].
@@ -669,38 +674,60 @@ impl Ui<'_> {
         }
     }
 
-    /// The clipboard's image, encoded, when the newest paste
-    /// shortcut found an image and no text. It is taken once and is gone
-    /// after the frame that saw the shortcut: a widget that wants it
-    /// takes it only while it holds focus. Copying its bytes and decoding
-    /// them are for a worker.
+    /// takes the first available image for the focused field. use
+    /// [`Ui::drain_pasted_images_for`] to handle a burst in one build.
     pub fn take_pasted_image(&mut self) -> Option<ev_host::ClipboardImage> {
         let focus = self.core.inter.focus?;
         self.take_pasted_image_for(focus)
     }
 
-    /// Takes the image for its focused field, or for the field whose accepted
-    /// paste is being replayed on an overlay's opening frame.
+    /// takes one image from [`Ui::drain_pasted_images_for`] in input order.
     pub fn take_pasted_image_for(&mut self, field: Id) -> Option<ev_host::ClipboardImage> {
-        let owns_paste = if self.core.input_suppressed {
-            self.core.clipboard.pastes.last().is_some_and(|(order, _)| {
-                self.core.events.iter().any(|event| {
-                    event.order == *order && event.forwarded && event.target == Some(field)
-                })
-            })
-        } else {
-            self.core.inter.focus == Some(field)
-        };
-        // the image is the field's that read it, and only while it still
-        // takes images this frame: it is not passed on to another
+        self.drain_pasted_images_for(field).next()
+    }
+
+    /// yields each encoded image for `field` once, in paste order. draining
+    /// is empty until this build declares the widget and registers its scoped
+    /// id with [`Ui::accept_pasted_image`]. the field must still have focus,
+    /// except for its own edits replayed by
+    /// [`Ui::without_input_replaying_edits`] when an overlay opens.
+    ///
+    /// a custom widget drains before consuming its paste keys. for a text
+    /// field, drain after [`Ui::text_field`] replays its edits. a shortcut
+    /// consumed by the app or a field hook yields no image. the field's
+    /// own image paste remains available even though it consumed the key.
+    ///
+    /// text takes precedence for each shortcut. a window holds up to 16
+    /// images and 128 MiB of encoded bytes. an image that would exceed
+    /// either limit is skipped. stopping early leaves later images available
+    /// until their event is evicted or the frame ends. send the handles to
+    /// a worker to copy and decode the bytes.
+    pub fn drain_pasted_images_for(
+        &mut self,
+        field: Id,
+    ) -> impl Iterator<Item = ev_host::ClipboardImage> + '_ {
         let clipboard = &mut self.core.clipboard;
-        let held = clipboard
-            .image
-            .as_ref()
-            .is_some_and(|(owner, _)| *owner == field && clipboard.accepting.contains(&field));
-        (owns_paste && held)
-            .then(|| clipboard.image.take().map(|(_, image)| image))
-            .flatten()
+        let replay = self.core.input_suppressed;
+        let eligible = !clipboard.images.is_empty()
+            && (replay || self.core.inter.focus == Some(field))
+            && clipboard.accepting.contains(&field)
+            && self.core.table.find(field).is_some();
+        let events = &self.core.events;
+        clipboard
+            .images
+            .extract_if(.., move |paste| {
+                eligible
+                    && paste.owner == field
+                    && events
+                        .binary_search_by_key(&paste.order, |event| event.order)
+                        .is_ok_and(|i| {
+                            let event = &events[i];
+                            event.target == Some(field)
+                                && (!replay || event.forwarded)
+                                && (!event.consumed() || paste.handled_by_field)
+                        })
+            })
+            .map(|paste| paste.image)
     }
 
     /// Puts `text` on the system clipboard. The driver hands it to the
@@ -856,16 +883,6 @@ impl Ui<'_> {
         for (at, e) in events.iter().filter(|e| e.is_public()).enumerate() {
             let mine = e.target == Some(full);
             let keyboard = mine && (focused || e.forwarded);
-            let cx = Cx {
-                shaper: self.shaper,
-                style,
-                width: wrap_to,
-                now,
-                page,
-                clipboard: earlier_copy
-                    .as_deref()
-                    .or_else(|| self.clipboard_sample_at(e.order)),
-            };
             if keyboard
                 && !e.consumed()
                 && !self.core.input_suppressed
@@ -879,6 +896,16 @@ impl Ui<'_> {
                 }
                 continue;
             }
+            let cx = Cx {
+                shaper: self.shaper,
+                style,
+                width: wrap_to,
+                now,
+                page,
+                clipboard: earlier_copy
+                    .as_deref()
+                    .or_else(|| self.clipboard_sample_at(e.order)),
+            };
             match &e.event {
                 Event::Key(k) if k.state == KeyState::Down && keyboard => {
                     // Escape in a modal is the toolkit's too: both see it
@@ -889,6 +916,11 @@ impl Ui<'_> {
                         ended_composition |= matches!(cmd, keys::Cmd::Undo | keys::Cmd::Redo)
                             && state.composition.is_some();
                         state.run(cmd, &cx, &mut out);
+                        // replay may supply text from a local copy or cut
+                        // even when the host had an image on arrival.
+                        if cmd == keys::Cmd::Paste && cx.clipboard.is_none() {
+                            self.core.clipboard.field_pasted_image(e.order);
+                        }
                         // the toolkit keeps no copy of a pasted secret
                         if state.secret && cmd == keys::Cmd::Paste {
                             self.core.clipboard.forget_paste(e.order);
@@ -1153,7 +1185,7 @@ impl Ui<'_> {
             clip_to: None,
         });
         if let Some(s) = self.core.table.scroll_of_mut(at) {
-            s.offset = state.scroll;
+            s.logical = f64::from(state.scroll);
         }
         let empty = state.buf.text.is_empty() && state.buf.comp.is_none();
         if empty {
@@ -1173,8 +1205,14 @@ impl Ui<'_> {
                 .get(visible.end.saturating_sub(1))
                 .map_or(0.0, |p| p.top + p.height);
             self.spacer_of(TOP, top);
+            let mut rows = 0;
             for k in visible.clone() {
-                self.paragraph(k, &paras[k]);
+                rows += self.paragraph(k, &paras[k]);
+            }
+            let t = &mut self.core.table;
+            let unit = &mut t.units[t.decl[at].unit as usize];
+            if rows > BLOCK_LINES && unit.kind == UnitKind::Clip {
+                unit.kind = UnitKind::FieldIfClipped;
             }
             self.spacer_of(BOTTOM, state.layout.height() - after);
         }
@@ -1201,8 +1239,8 @@ impl Ui<'_> {
         self.core.close();
     }
 
-    /// A label for paragraph `k`, whose glyphs and lines the field made.
-    fn paragraph(&mut self, k: usize, p: &view::Para) {
+    /// declare paragraph `k` with its existing layout and return its row count.
+    fn paragraph(&mut self, k: usize, p: &view::Para) -> usize {
         let spec = Spec {
             id: PARA.with(k as u64),
             role: Role::None,
@@ -1230,8 +1268,10 @@ impl Ui<'_> {
         let t = &mut c.table;
         t.decl[at].label = u32::try_from(t.labels.len()).unwrap_or(NONE);
         t.hot[at].flags |= flag::TEXT;
-        if p.lines.lines.len() > BLOCK_LINES
-            || (p.lines.lines.len() == 1 && p.shaped.index_positions())
+        let lines = &p.lines.lines;
+        if lines.len() > BLOCK_LINES
+            || (lines.len() == 1 && p.shaped.index_positions())
+            || lines.iter().any(|line| line.glyphs.len() > BLOCK_GLYPHS)
         {
             t.units[t.decl[at].unit as usize].kind = UnitKind::Field;
         }
@@ -1244,6 +1284,7 @@ impl Ui<'_> {
             h: sizes.height,
         });
         self.core.close();
+        lines.len()
     }
 
     /// Records the selection and the caret for the painter, and asks for
@@ -1263,8 +1304,6 @@ impl Ui<'_> {
         } else {
             state.layout.visible(state.scroll, height)
         };
-        let top = if single { 0.0 } else { state.scroll };
-        let viewport_y = top..top + height;
         // a pill reaches a little past its glyphs on each side, less than
         // the space between words
         let bleed = (style.text.size * 0.15).min(3.0);
@@ -1285,25 +1324,15 @@ impl Ui<'_> {
             if start >= shown.end || end <= shown.start {
                 continue;
             }
-            state.layout.selection(
-                start..end,
-                visible.clone(),
-                viewport_y.clone(),
-                0.0,
-                &mut state.scratch,
-            );
-            if state.scratch.is_empty() {
-                continue;
-            }
             let rects = &mut self.core.inter.overlay_rects;
             let from = u32::try_from(rects.len()).unwrap_or(u32::MAX);
-            rects.extend(
-                state
-                    .scratch
-                    .iter()
-                    .map(|r| Rect::new(r.x - bleed, r.y + 1.0, r.w + 2.0 * bleed, r.h - 2.0)),
-            );
+            state
+                .layout
+                .selection(start..end, visible.clone(), 0.0, rects);
             let to = u32::try_from(rects.len()).unwrap_or(u32::MAX);
+            if from == to {
+                continue;
+            }
             self.push_overlay(FieldOverlay {
                 viewport,
                 rects: from..to,
@@ -1313,6 +1342,7 @@ impl Ui<'_> {
                 wrapped_to,
                 wraps: !single,
                 radius: state.mark_radius,
+                bleed,
                 marks: true,
             });
         }
@@ -1320,14 +1350,9 @@ impl Ui<'_> {
         let rects = &mut self.core.inter.overlay_rects;
         let from = u32::try_from(rects.len()).unwrap_or(u32::MAX);
         if !range.is_empty() {
-            state.layout.selection(
-                range,
-                visible,
-                viewport_y,
-                style.text.size * 0.3,
-                &mut state.scratch,
-            );
-            rects.extend_from_slice(&state.scratch);
+            state
+                .layout
+                .selection(range, visible, style.text.size * 0.3, rects);
         }
         let to = u32::try_from(rects.len()).unwrap_or(u32::MAX);
         let mut caret = None;
@@ -1352,6 +1377,7 @@ impl Ui<'_> {
             wrapped_to,
             wraps: !single,
             radius: 0.0,
+            bleed: 0.0,
             marks: false,
         });
     }

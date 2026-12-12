@@ -29,8 +29,37 @@ pub struct Capture {
     pub bgra: Vec<u8>,
 }
 
+/// Outcome of one on-screen attempt, before any offscreen capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Presentation {
+    /// Accepted for drawing. Display time may still be unknown.
+    Submitted,
+    /// Confirmed occlusion. A visibility change will request a fresh scene.
+    Covered,
+    /// The drawable was temporarily unavailable. Allow a paced retry.
+    Unavailable,
+    /// This attempt failed permanently. Drop its input attribution.
+    Failed,
+}
+
 /// Draws frames for a window.
 pub trait Presenter {
+    /// Opt in at driver creation if the target retains its last submitted
+    /// pixels. Leave submitted frame metadata intact in `finish_frame`.
+    /// Event-time pointer routing always needs a fresh scene serial.
+    fn retains_output(&self) -> bool {
+        false
+    }
+
+    /// Called only for an identical visible frame after opting in. Return
+    /// false without changing the frame if the target or renderer state
+    /// requires another draw. On true, release any resources for the
+    /// unsubmitted frame here. Neither `present` nor `finish_frame` runs.
+    /// Image draws require a backend check for newly resolved textures.
+    fn reuse_frame(&mut self, frame: &mut Frame, _window: &mut dyn Window) -> bool {
+        frame.image_draws().is_empty()
+    }
+
     /// Draws one frame for a window. `time.kind` says how to present: a
     /// `Resize` frame must be presented inside the resize transaction.
     fn present(
@@ -53,8 +82,26 @@ pub trait Presenter {
         (self.present(frame, palette, window, time), None)
     }
 
-    /// The serial of the frame the last `present` submitted, counting
-    /// from 1; zero when the presenter does not track frames.
+    /// Classifies the result immediately after `present` or `present_measured`.
+    /// By default a skip means a missing drawable. Presenters that can
+    /// detect occlusion or terminal failure must distinguish those cases
+    /// here so the driver can park or abandon the pending submission.
+    fn disposition(&self, stats: &RenderStats) -> Presentation {
+        if stats.skipped {
+            Presentation::Unavailable
+        } else {
+            Presentation::Submitted
+        }
+    }
+
+    /// whether a visible image turned away by the queue can now retry.
+    /// the driver checks this on a host wake, without polling the store.
+    fn images_need_retry(&self) -> bool {
+        false
+    }
+
+    /// The most recent submission serial. Advance only for submitted
+    /// frames, counting from 1. Return zero without submission tracking.
     fn serial(&self) -> u64 {
         0
     }
@@ -63,6 +110,13 @@ pub trait Presenter {
     /// presenter tracks presentation.
     fn presented_at(&self, _serial: u64) -> Option<Time> {
         None
+    }
+
+    /// true only if the display explicitly reported dropping this serial.
+    /// leave this false when feedback is missing, delayed or unsupported.
+    /// the driver checks this only when [`Self::presented_at`] returns none.
+    fn was_dropped(&self, _serial: u64) -> bool {
+        false
     }
 
     /// Opt in only if pointer events and display feedback use one clock
@@ -96,6 +150,20 @@ pub trait Presenter {
 pub struct NullPresenter(pub NullRenderer);
 
 impl Presenter for NullPresenter {
+    fn disposition(&self, stats: &RenderStats) -> Presentation {
+        // headless rendering has no drawable to wait for. a skip means
+        // the frame named stale or foreign ranges that a retry cannot fix.
+        if stats.skipped {
+            Presentation::Failed
+        } else {
+            Presentation::Submitted
+        }
+    }
+
+    fn images_need_retry(&self) -> bool {
+        self.0.images_need_retry()
+    }
+
     fn present(
         &mut self,
         frame: &Frame,

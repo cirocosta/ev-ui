@@ -456,16 +456,18 @@ impl Ui<'_> {
             "",
         ));
         if let Some(s) = self.core.table.scroll_of_mut(at) {
-            s.offset = offset;
+            s.logical = offset;
         }
         children(self);
         self.core.close();
     }
 
-    /// The retained offset of the scroll container `id`.
+    /// the retained offset of the scroll container `id` in logical pixels.
+    /// layout clamps it to the content. only placement rounds to device pixels.
+    #[allow(clippy::cast_possible_truncation)] // match the public layout coordinates
     pub fn scroll_offset_of(&mut self, id: Id) -> f32 {
         let full = self.core.scoped(id);
-        self.core.scroll_offset(full)
+        self.core.scroll_offset(full) as f32
     }
 
     /// Sets the retained offset of the scroll container `id` (declared in
@@ -658,14 +660,17 @@ impl Ui<'_> {
         response
     }
 
-    /// A subtree that is declared again only when `key` changes. When
-    /// `key` equals the one the previous frame had for this `id`, and the
-    /// window and the scale are the same, `children` is not called: the
-    /// nodes it declared are copied from the frame on screen (their ids,
-    /// styles, texts, retained state, layout results and paint hashes
-    /// carry over), which is much cheaper than declaring them. The nodes
-    /// are declared in the current parent like any others; `id` only
-    /// names the subtree and adds no node or scope.
+    /// Reuses the first nonempty range from the previous frame matching
+    /// the scoped `id`, `key`, window size, scale, presentation visibility
+    /// and whether the parent is in a float. Lookup takes expected constant
+    /// time even if the ranges move. A hit skips `children` and copies its
+    /// nodes into the current parent. Their ids, styles, texts, retained
+    /// state, layout results and paint hashes carry over. The range `id`
+    /// adds no node or scope.
+    ///
+    /// Only ranges visited this frame can be reused next frame. Copying
+    /// an outer range skips its nested calls. Logical pages must declare
+    /// their metadata each frame, so cache blocks inside the page.
     ///
     /// Contract: `key` must change whenever anything `children` reads
     /// changes (data, theme, anything of the application). The responses
@@ -674,15 +679,17 @@ impl Ui<'_> {
     /// to rebuild the subtree when the user touches it. A cached subtree
     /// should not depend on the window size except through layout.
     pub fn cached(&mut self, id: Id, key: u64, children: impl FnOnce(&mut Ui)) {
-        let full = self.core.scoped(id);
-        if self.core.copy_cached(full, key) {
+        let Some(key) = self.core.cache_key(id, key) else {
+            children(self);
+            return;
+        };
+        if self.core.copy_cached(key) {
             return;
         }
-        let start = self.core.table.len();
-        let claims_start = self.core.table.absolute_claims.len();
+        let start = self.core.table.cache_position();
         self.core.claim_current_absolute_scope();
         children(self);
-        self.core.record_cached(full, key, start, claims_start);
+        self.core.record_cached(key, start);
     }
 
     /// An id namespace, for repeated groups.
@@ -900,6 +907,12 @@ impl Ui<'_> {
         self.core.latency.summary()
     }
 
+    /// input submission counts through the last poll. see
+    /// [`Driver::latency_counts`](crate::Driver::latency_counts).
+    pub fn latency_counts(&self) -> crate::LatencyCounts {
+        self.core.latency.counts
+    }
+
     /// The timing of this frame: when it began, the refresh it aims for,
     /// the display's interval, and why it comes.
     pub fn frame_time(&self) -> &ev_host::FrameTime {
@@ -1024,6 +1037,13 @@ impl Ui<'_> {
     /// [`UiEvent::consume`]; the application gets the rest in
     /// `App::event` after the build, except pointer moves. Edits replayed
     /// while the underlay is suppressed are private to text fields.
+    ///
+    /// a built-in scroll container keeps the latest consumed sample in a
+    /// run with no offset or interaction change and the same hit, phase,
+    /// unit, modifiers and inversion. gesture boundaries stay separate.
+    /// at 4,096 entries, stationary samples give way to other input before
+    /// the oldest events are evicted. [`crate::App::pre_input`] sees every
+    /// wheel sample before routing.
     pub fn events(&self) -> impl Iterator<Item = &UiEvent> {
         self.core
             .events
@@ -1062,10 +1082,16 @@ impl Ui<'_> {
         self.core.text_input = Some((self.core.scoped(id), input));
     }
 
-    /// Replaces what a screen reader sees of the window with `semantics`
-    /// (`None`: the content alone). The driver hands it to the host after
-    /// the frame. Publish it when its meaning or focus changed, not every
-    /// frame; see [`ev_host::Window::set_semantics`].
+    /// stages a screen reader snapshot for this scene. `None` clears it.
+    /// the latest request waits for a visible submission. a skipped frame
+    /// keeps its announcement too. a terminal failure drops the announcement
+    /// and waits for new demand without scheduling a retry. submission does
+    /// not establish when the pixels reach the screen.
+    ///
+    /// call when meaning, geometry or focus changes. omitting the call keeps
+    /// the previous request, including one awaiting retry. to report a change
+    /// to the already submitted scene without drawing, use
+    /// [`ev_host::Window::set_semantics`] directly.
     pub fn set_semantics(&mut self, semantics: Option<std::sync::Arc<ev_host::Semantics>>) {
         self.core.semantics = Some(semantics);
     }
@@ -1097,7 +1123,7 @@ impl Ui<'_> {
     }
 
     /// Whether something happened to the node `id` or inside its subtree,
-    /// or inside the range of `Ui::cached` under `id` (hover, press,
+    /// or inside the first range of `Ui::cached` under `id` (hover, press,
     /// focus, a click) according to the frame on screen. It is also true
     /// for an `id` that frame did not have, since nothing is known then.
     /// A cached subtree is not rebuilt, so its widgets' responses are not
@@ -1109,8 +1135,8 @@ impl Ui<'_> {
         }
         let id = self.core.scoped(id);
         let t = &self.core.prev;
-        let range = match t.cached.iter().find(|r| r.id == id) {
-            Some(r) => Some(r.start as usize..r.end as usize),
+        let range = match t.cached.first(id) {
+            Some(r) => Some(r.start.node as usize..r.end.node as usize),
             None => t.find(id).map(|i| i..t.end(i)),
         };
         // a subtree the frame on screen lacks cannot be told apart from a

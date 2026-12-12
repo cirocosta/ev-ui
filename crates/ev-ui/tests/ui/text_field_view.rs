@@ -459,6 +459,29 @@ fn selecting_a_long_paragraph_keeps_the_full_range_and_paints_nearby_rectangles(
 }
 
 #[test]
+fn a_tall_field_only_submits_selection_and_marks_inside_the_window() {
+    let mut style = style();
+    style.max_lines = 2048;
+    let selection = style.selection;
+    let mut f = Field::with(style, 1.0, false);
+    f.focus();
+    let text = "a".repeat(65_536);
+    f.state
+        .borrow_mut()
+        .set_marks(&[(0..text.len(), selection)], 3.0);
+    f.set(&text, 0, text.len());
+    for (height, rows, marks) in [(400.0, 29, 29), (117.0, 9, 8), (810.0, 58, 58)] {
+        f.rig.send(resized(300.0, height, 1.0));
+        assert!(f.rig.frame());
+        let drawn = f.drawn.borrow();
+        let marked = drawn.selection.iter().filter(|r| r[3] < LINE).count();
+        assert_eq!(drawn.selection.len() - marked, rows, "height {height}");
+        assert_eq!(marked, marks, "height {height}");
+        assert_eq!(f.state.borrow().selected_text(), text);
+    }
+}
+
+#[test]
 fn replacing_a_long_paragraph_with_a_new_field_state_forgets_old_glyphs() {
     let mut f = Field::new();
     let mut first = None;
@@ -566,6 +589,25 @@ fn fractional_scale_scroll_keeps_the_same_field_block() {
 }
 
 #[test]
+fn a_selection_can_reach_the_clip_after_the_slot_rounds_in_device_pixels() {
+    for (len, size, at, offset) in [
+        (1_048_576, 10.0, 1_000_000, 6_000_006.0),
+        (65_536, 14.0, 62_383, 524_300.0 + 11.0 / 16.0),
+    ] {
+        let mut style = single_style();
+        style.text.size = size;
+        let mut f = Field::with(style, 1.5, false);
+        f.set(&"x".repeat(len), at, at + 1);
+        let dx = f.state.borrow().scroll_offset() - offset;
+        f.send(scroll(12.0, 12.0, dx, 0.0));
+        assert_eq!(f.state.borrow().scroll_offset(), offset);
+        assert_eq!(f.drawn.borrow().selection.len(), 1, "offset {offset}");
+        f.send(scroll(12.0, 12.0, -4.0, 0.0));
+        assert!(f.drawn.borrow().selection.is_empty(), "offset {offset}");
+    }
+}
+
+#[test]
 fn scrolling_past_a_half_pixel_origin_keeps_the_line_clipped() {
     let mut style = single_style();
     style.padding = ev_ui::Edges::all(4.5);
@@ -627,6 +669,131 @@ fn the_first_frame_before_wrap_width_is_known_bounds_glyphs() {
     assert!(script.frame(window));
     let instances = script.handler().stats().render.instances;
     assert!((40..1024).contains(&instances), "{instances} instances");
+}
+
+fn visible_field_glyphs(rig: &Rig) -> usize {
+    rig.script
+        .handler()
+        .presenter()
+        .0
+        .resolved()
+        .filter(|(glyph, slot)| {
+            let [x, y, w, h] = slot.clip;
+            glyph.glyph_slot().is_some()
+                && !glyph
+                    .rect()
+                    .translate(slot.offset[0], slot.offset[1])
+                    .intersect(ev_draw::geom::Rect::new(x, y, w, h))
+                    .is_empty()
+        })
+        .count()
+}
+
+fn check_tall_field(paragraphs: usize, columns: usize) {
+    let mut style = style();
+    style.max_lines = 2048;
+    let mut state = TextFieldState::new();
+    state.set_text(&vec!["a".repeat(columns); paragraphs].join("\n"));
+    state.select(0, 0);
+    let root = Id::new("root");
+    let offset = Rc::new(RefCell::new(0.0));
+    let parent = Rc::clone(&offset);
+    let mut rig = Rig::new(300.0, 400.0, 1.0, move |ui| {
+        ui.set_scroll_offset(root, *parent.borrow());
+        ui.scroll(root, &ev_ui::Style::column().grow(), |ui| {
+            ui.text_field(FIELD, &mut state, "", &style);
+        });
+    });
+    for scroll in [0.0, 1e6, 0.0] {
+        *offset.borrow_mut() = scroll;
+        rig.send(Event::Visibility(true));
+        rig.settle();
+        let field = rig.rect(path(&[root, FIELD])).unwrap();
+        assert_eq!(field.y < 0.0, scroll > 0.0);
+        assert_eq!(visible_field_glyphs(&rig), 29 * 48);
+        let instances = rig.stats().render.instances;
+        // at most one extra eight-line block at either edge.
+        assert!(instances <= (29 + 16) * 48 + 1, "{instances} at {scroll}");
+    }
+}
+
+#[test]
+fn a_tall_field_skips_wrapped_paragraphs_above_and_below_the_clip() {
+    check_tall_field(128, 480);
+}
+
+#[test]
+fn a_tall_field_also_clips_many_short_paragraphs() {
+    check_tall_field(128, 384);
+    check_tall_field(1024, 48);
+}
+
+#[test]
+fn short_paragraphs_share_a_chunk_when_the_whole_field_fits_again() {
+    let mut style = style();
+    style.max_lines = 64;
+    let mut field = Field::with(style, 1.0, false);
+    field.set(&vec!["a".repeat(48); 24].join("\n"), 0, 0);
+    for height in [400.0, 100.0, 400.0] {
+        field.send(resized(300.0, height, 1.0));
+        if height > 100.0 {
+            assert_eq!(visible_field_glyphs(&field.rig), 24 * 48);
+            assert!(field.rig.stats().layers_rebuilt <= 2);
+        } else {
+            assert_eq!(visible_field_glyphs(&field.rig), 7 * 48);
+            assert!(field.rig.stats().render.instances < 10 * 48);
+        }
+    }
+}
+
+#[test]
+fn an_outer_horizontal_scroll_clips_a_wide_multiline_field() {
+    let root = Id::new("root");
+    let mut state = TextFieldState::new();
+    state.set_text(&"x".repeat(65_536));
+    let rig = Rig::new(300.0, 400.0, 1.0, move |ui| {
+        ui.set_scroll_offset(root, 1e6);
+        ui.scroll(root, &ev_ui::Style::row().grow(), |ui| {
+            ui.text_field(FIELD, &mut state, "", &style());
+        });
+    });
+    let field = rig.rect(path(&[root, FIELD])).unwrap();
+    assert!(field.x < -390_000.0, "{field:?}");
+    assert_eq!(visible_field_glyphs(&rig), 50);
+    let instances = rig.stats().render.instances;
+    assert!((40..1024).contains(&instances), "{instances} instances");
+}
+
+#[test]
+fn an_outer_horizontal_scroll_clips_each_wrapped_row() {
+    use ev_ui::{Sizing, Style};
+
+    let root = Id::new("root");
+    let wrapper = Id::new("wrapper");
+    let mut state = TextFieldState::new();
+    state.set_text(&"x".repeat(65_536));
+    let offset = Rc::new(RefCell::new(1e6));
+    let parent = Rc::clone(&offset);
+    let mut rig = Rig::new(300.0, 400.0, 1.0, move |ui| {
+        ui.set_scroll_offset(root, *parent.borrow());
+        ui.scroll(root, &Style::row().grow(), |ui| {
+            let wide = Style::column().size(Sizing::Fixed(98_312.0), Sizing::GROW);
+            ui.container(wrapper, &wide, |ui| {
+                ui.text_field(FIELD, &mut state, "", &style());
+            });
+        });
+    });
+    let field = rig.rect(path(&[root, wrapper, FIELD])).unwrap();
+    assert_eq!(field.h, 4.0 * LINE + 2.0 * PAD);
+    assert!(field.x < -98_000.0, "{field:?}");
+    assert_eq!(visible_field_glyphs(&rig), 200);
+    let instances = rig.stats().render.instances;
+    assert!((180..2048).contains(&instances), "{instances} instances");
+    *offset.borrow_mut() = -field.x - 1.0;
+    rig.send(Event::Visibility(true));
+    rig.settle();
+    assert_eq!(visible_field_glyphs(&rig), 200);
+    assert_eq!(rig.stats().layers_rebuilt, 0);
 }
 
 #[test]

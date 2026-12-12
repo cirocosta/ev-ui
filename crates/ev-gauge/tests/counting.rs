@@ -47,14 +47,16 @@ fn other_threads_do_not_leak_in() {
 fn an_armed_trap_keeps_where_the_first_allocation_came_from() {
     #[inline(never)]
     fn allocates_here() -> Vec<u8> {
-        std::hint::black_box(Vec::with_capacity(32))
+        // keep this distinct from once so optimized builds retain both sites.
+        std::hint::black_box(Vec::with_capacity(31))
     }
     let before = alloc::thread_counts();
     alloc::arm_trap();
     let first = allocates_here();
     let second = std::hint::black_box(Vec::<u8>::with_capacity(8));
     // the backtrace's own allocations are not counted
-    assert_eq!(alloc::thread_counts().0 - before.0, 2);
+    let after = alloc::thread_counts();
+    assert_eq!((after.0 - before.0, after.1 - before.1), (2, 31 + 8));
     let trace = alloc::take_trap().expect("the allocation was trapped");
     assert!(trace.contains("allocates_here"), "{trace}");
     drop((first, second));

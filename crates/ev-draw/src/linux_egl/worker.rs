@@ -9,7 +9,7 @@ use super::{
     sdl::{Sdl, SdlCursor, SdlSize, SdlStamped, SdlWake},
     surface::{Configure, Surface},
 };
-use crate::arena::Arena;
+use crate::arena::{Arena, RendererClaim};
 use crate::atlas::Atlas;
 use crate::color::Palette;
 use crate::frame::Frame;
@@ -24,6 +24,7 @@ struct Packet {
     serial: u64,
     configure: Configure,
     report: Option<Result<SubmissionReport, String>>,
+    deferred_at: Option<u64>,
 }
 
 /// GL completion and resource retirement, not display presentation.
@@ -62,12 +63,18 @@ impl SubmissionReport {
 /// Only shutdown waits for the thread; no UI frame waits for GL.
 pub struct GraphicsWorker {
     arena: Arena,
+    // the producer can still reserve serials after the GL thread exits.
+    // keep the claim through the join in Drop.
+    _claim: Arc<RendererClaim>,
     surface: Arc<Surface>,
     tx: Option<mpsc::SyncSender<Box<Packet>>>,
     rx: mpsc::Receiver<Box<Packet>>,
     thread: Option<JoinHandle<()>>,
     free: [Option<Box<Packet>>; SLOTS],
     window: Sdl,
+    images: ImageStore,
+    newest: u64,
+    deferred_at: Option<u64>,
 }
 
 pub struct GraphicsConfig {
@@ -81,11 +88,13 @@ pub struct GraphicsConfig {
 impl GraphicsWorker {
     /// SDL owns the window and event pump on the calling thread; only
     /// the detached GL context binds to the worker.
+    /// fails before opening a window if the arena already has a renderer
+    /// or was built on a different block provider.
     ///
     /// # Safety
     /// Call on the process's initial thread, before SDL video or Xlib use.
     /// No outside code may touch the window or context while it is owned
-    /// here, or render to the same arena while this worker retires frames.
+    /// here.
     pub unsafe fn start_x11_with_title(
         config: GraphicsConfig,
         title: &std::ffi::CStr,
@@ -116,6 +125,7 @@ impl GraphicsWorker {
             pixel_size,
             images,
         } = config;
+        let claim = arena.claim_renderer(blocks.as_ref())?;
         let surface = Arc::new(Surface::new(pixel_size)?);
         // SAFETY: the caller provides the native video contract; the checkout
         // detaches and the thread joins before the owner can destroy it.
@@ -123,6 +133,8 @@ impl GraphicsWorker {
             unsafe { Sdl::new_x11_checkout(pixel_size.0, pixel_size.1, title)? };
         let published = surface.clone();
         let graphics_arena = arena.clone();
+        let graphics_claim = Arc::clone(&claim);
+        let image_store = images.clone();
         let (tx, incoming) = mpsc::sync_channel::<Box<Packet>>(SLOTS);
         let (outgoing, rx) = mpsc::sync_channel(SLOTS);
         let (boot, checked) = mpsc::sync_channel(1);
@@ -133,6 +145,7 @@ impl GraphicsWorker {
                     checkout,
                     blocks,
                     graphics_arena,
+                    graphics_claim,
                     atlas,
                     pixel_size.0,
                     pixel_size.1,
@@ -149,7 +162,7 @@ impl GraphicsWorker {
                 while let Ok(mut packet) = incoming.recv() {
                     #[cfg(test)]
                     before_draw();
-                    let result = draw(&mut renderer, &published, &packet);
+                    let result = draw(&mut renderer, &published, &mut packet);
                     let failed = result.is_err();
                     packet.report = Some(result);
                     // Only two packets exist; there is room to return this one.
@@ -166,11 +179,15 @@ impl GraphicsWorker {
         match checked.recv() {
             Ok(Ok(())) => Ok(Self {
                 arena,
+                _claim: claim,
                 surface,
                 tx: Some(tx),
                 rx,
                 thread: Some(thread),
                 window,
+                images: image_store,
+                newest: 0,
+                deferred_at: None,
                 free: std::array::from_fn(|_| Some(Box::default())),
             }),
             result => {
@@ -222,10 +239,9 @@ impl GraphicsWorker {
         let Some(slot) = self.free.iter_mut().find(|s| s.is_some()) else {
             return Ok(None);
         };
+        // a rejected replay consumes neither a packet nor a serial.
+        let serial = self.arena.begin_submission(frame).map_err(str::to_owned)?;
         let mut packet = slot.take().expect("checked free packet");
-        // Protect borrowed frame metadata before the foreground can drop
-        // its last chunk and reuse a retained range.
-        let serial = self.arena.begin_frame();
         packet.serial = serial;
         packet.configure = configure;
         packet.frame.copy_submission_from(frame);
@@ -235,7 +251,17 @@ impl GraphicsWorker {
             .expect("worker is open")
             .try_send(packet)
             .map_err(|_| "graphics worker unavailable".to_owned())?;
+        self.newest = serial;
+        self.deferred_at = None;
         Ok(Some(serial))
+    }
+
+    /// after reaping, check whether the newest scene needs a redraw for
+    /// a visible image refused a slot. a packet completion alone need
+    /// not cause another frame while the queue remains full.
+    pub fn images_need_retry(&self) -> bool {
+        self.deferred_at
+            .is_some_and(|epoch| self.images.capacity_epoch() != epoch)
     }
 
     /// Returns an available report and its packet to the free pool.
@@ -249,6 +275,11 @@ impl GraphicsWorker {
 
     fn reclaim(&mut self, mut packet: Box<Packet>) -> Result<SubmissionReport, String> {
         let report = packet.report.take().expect("completed packet");
+        if let Ok(done) = &report
+            && done.serial == self.newest
+        {
+            self.deferred_at = packet.deferred_at.take();
+        }
         *self
             .free
             .iter_mut()
@@ -261,8 +292,9 @@ impl GraphicsWorker {
 fn draw(
     renderer: &mut RetainedGl,
     surface: &Surface,
-    packet: &Packet,
+    packet: &mut Packet,
 ) -> Result<SubmissionReport, String> {
+    packet.deferred_at = None;
     let mut report = SubmissionReport::for_packet(packet);
     if surface.current() != packet.configure {
         renderer.discard_reserved(packet.serial);
@@ -292,6 +324,7 @@ fn draw(
         return Ok(report);
     }
     report.image_upload_pending = outcome.image_upload_pending;
+    packet.deferred_at = outcome.deferred_at;
     #[cfg(test)]
     if !report.image_upload_pending {
         #[allow(clippy::cast_sign_loss)] // the drawable dimensions are positive
@@ -350,6 +383,27 @@ mod tests {
 
     #[test]
     #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
+    fn the_producer_keeps_the_timeline_after_the_gl_thread_exits() {
+        let blocks = Arc::new(RetainedBlocks::default());
+        let arena = Arena::new(blocks.clone(), 256);
+        let mut worker = start_held(
+            blocks.clone(),
+            arena.clone(),
+            Atlas::default(),
+            (16, 16),
+            || {},
+            || {},
+        )
+        .unwrap();
+        drop(worker.tx.take());
+        worker.thread.take().unwrap().join().unwrap();
+        assert!(arena.claim_renderer(blocks.as_ref()).is_err());
+        drop(worker);
+        assert!(arena.claim_renderer(blocks.as_ref()).is_ok());
+    }
+
+    #[test]
+    #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
     fn held_worker_does_not_block_admission_or_lose_the_last_frame() {
         let blocks = Arc::new(RetainedBlocks::default());
         let arena = Arena::new(blocks.clone(), 256);
@@ -389,8 +443,10 @@ mod tests {
             color(0x1100_00ff).into(),
         ));
         let chunk = chunk.finish(size, &arena);
-        let queued_range = chunk.back();
+        let queued_range = chunk.back_ranges().next().unwrap();
         f.draw(&chunk, slot);
+        let mut stale = Frame::new();
+        stale.copy_submission_from(&f);
         let first = worker.try_submit(&f, &p);
         entered.recv_timeout(Duration::from_secs(2)).unwrap();
         drop(chunk);
@@ -424,6 +480,8 @@ mod tests {
         }
         let reused = arena.upload(&[Instance::default()]);
         assert_eq!(reused.range(), queued_range, "old range was not retired");
+        assert!(worker.try_submit(&stale, &p).is_err());
+        assert!(worker.free.iter().all(Option::is_some));
         assert_eq!(worker.try_submit(&f, &p).unwrap(), Some(3));
         let packet = worker.rx.recv_timeout(Duration::from_secs(2)).unwrap();
         let report = worker.reclaim(packet).unwrap();

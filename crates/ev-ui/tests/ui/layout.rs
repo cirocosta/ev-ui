@@ -1,6 +1,9 @@
 //! Layout, case by case, with exact rectangles. Text uses the fixed
 //! shaper: at size 10 every character is 6 wide and a line is 12 high.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use crate::common;
 
 use common::events::{scroll, scroll_lines};
@@ -8,6 +11,7 @@ use common::{Rig, assert_rect};
 use ev_draw::color::Paint;
 use ev_draw::geom::Point;
 use ev_draw::text::{FontId, TextStyle};
+use ev_host::Event;
 use ev_ui::{Align, Anchor, Direction, Edges, Id, Side, Sizing, Style, Ui};
 
 const A: Id = Id::new("a");
@@ -425,6 +429,95 @@ fn a_scroll_container_offsets_and_clamps() {
     rig.send(scroll_lines(10.0, 10.0, -1.0));
     rig.settle();
     assert_eq!(ys(&rig)[0], Some(-40.0));
+}
+
+fn scroll_batch(scale: f32, row: bool, start: f32, delta: f32, grouped: bool) -> (f32, f32) {
+    let offset = Rc::new(Cell::new(0.0));
+    let seen = offset.clone();
+    let mut initial = Some(start);
+    let mut rig = Rig::new(100.0, 100.0, scale, move |ui| {
+        if let Some(value) = initial.take() {
+            ui.set_scroll_offset(BOX, value);
+        }
+        seen.set(ui.scroll_offset_of(BOX));
+        ui.cached(C, 0, |ui| {
+            let style = if row { Style::row() } else { Style::column() };
+            ui.scroll(BOX, &style.grow(), |ui| leaf(ui, A, 200.0, start + 200.0));
+        });
+    });
+    let (dx, dy) = if row { (delta, 0.0) } else { (0.0, delta) };
+    for _ in 0..10 {
+        rig.send(scroll(10.0, 10.0, dx, dy));
+        if !grouped {
+            assert!(rig.frame());
+        }
+    }
+    rig.settle();
+    // read the committed offset again without new wheel input.
+    rig.send(Event::Visibility(true));
+    assert!(rig.frame());
+    assert_eq!(rig.stats().nodes_cached, 2);
+    let r = rig.rect(A).unwrap();
+    (offset.get(), if row { -r.x } else { -r.y })
+}
+
+#[test]
+fn fractional_scroll_is_independent_of_frame_boundaries() {
+    for scale in [1.0, 1.5, 2.0] {
+        for delta in [-0.2, -0.3, 0.2, 0.3] {
+            let start = if delta < 0.0 { 0.0 } else { 12.0 };
+            for row in [false, true] {
+                let grouped = scroll_batch(scale, row, start, delta, true);
+                let separate = scroll_batch(scale, row, start, delta, false);
+                assert_eq!(separate, grouped, "scale {scale}, delta {delta}, row {row}");
+                let expected = start - delta * 10.0;
+                assert_eq!(grouped.0, expected);
+                assert!((grouped.1 * scale - (expected * scale).round()).abs() < 1e-5);
+            }
+        }
+    }
+}
+
+#[test]
+fn fractional_scroll_accumulates_at_large_offsets() {
+    let result = scroll_batch(2.0, false, 8_388_608.0, -0.2, false);
+    assert_eq!(result, (8_388_610.0, 8_388_610.0));
+}
+
+#[test]
+fn fractional_scroll_clamps_before_snapping() {
+    let request = Rc::new(Cell::new(None));
+    let offset = Rc::new(Cell::new(0.0));
+    let (set, seen) = (request.clone(), offset.clone());
+    let mut rig = Rig::new(100.0, 100.0, 2.0, move |ui| {
+        if let Some(value) = set.take() {
+            ui.set_scroll_offset(BOX, value);
+        }
+        seen.set(ui.scroll_offset_of(BOX));
+        let style = Style::column().size(Sizing::GROW, Sizing::Fixed(50.25));
+        ui.scroll(BOX, &style, |ui| leaf(ui, A, 100.0, 100.0));
+    });
+    let mut check = |event, logical: f32, applied| {
+        rig.send(event);
+        rig.settle();
+        rig.send(Event::Visibility(true));
+        assert!(rig.frame());
+        assert!((offset.get() - logical).abs() < 1e-5, "{}", offset.get());
+        assert_eq!(-rig.rect(A).unwrap().y, applied);
+    };
+    let wheel = |dy| scroll(10.0, 10.0, 0.0, dy);
+    // the viewport rounds up to 50.5, but the logical limit is 49.75.
+    check(wheel(-100.0), 49.75, 50.0);
+    check(wheel(0.1), 49.65, 49.5);
+    check(wheel(100.0), 0.0, 0.0);
+    request.set(Some(0.2));
+    check(Event::Visibility(true), 0.2, 0.0);
+    check(wheel(-0.1), 0.3, 0.5);
+    request.set(Some(f32::INFINITY));
+    check(Event::Visibility(true), 49.75, 50.0);
+    request.set(Some(49.8));
+    check(Event::Visibility(true), 49.75, 50.0);
+    check(wheel(0.1), 49.65, 49.5);
 }
 
 #[test]
