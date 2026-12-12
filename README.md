@@ -129,6 +129,18 @@ on macOS. Use a quiet machine and compare the same workload and build.
 For input-to-presentation latency, run the gallery with `-- --latency`
 on a visible display. Offscreen timing cannot measure presentation.
 
+To measure presentation during a resize on macOS, keep the window visible
+and run a ten-second sweep. The summary goes to stderr.
+
+```sh
+cargo run --release -p ev-ui --features perf --example resize_present -- timer > resize.csv
+```
+
+Use `grow` to start small, `hold` for a fixed-size control, or `drag` to
+measure a corner drag. The summary separates changing and held frames.
+Dropped, skipped and missing frames count against the presentation rate.
+The largest gap compares consecutive display times in refresh intervals.
+
 For a local change across repositories, use Cargo's
 [patch configuration](https://doc.rust-lang.org/cargo/reference/overriding-dependencies.html#the-patch-section)
 in the consumer. Patch each directly used toolkit crate to its local
