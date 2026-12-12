@@ -1,0 +1,48 @@
+# Frame pacing on macOS
+
+Build the release example, then run it on a visible display. Keep the
+test window uncovered. Each run animates a single color and forces real
+render calls with the toolkit's optional `perf` measurement hooks.
+
+```sh
+cargo build -p ev-ui --locked --release --features perf --example frame_pacing --example profiler
+target/release/examples/frame_pacing miss --trace miss.json --check
+target/release/examples/profiler load miss.json --track 1 --timeline
+target/release/examples/frame_pacing idle --trace idle.json --check
+target/release/examples/frame_pacing steady --seconds 10 --lead-us 4000 --drawables 2
+```
+
+Use a new trace path for each run. The first argument selects the trigger.
+
+| Run | What happens once after warm-up |
+| --- | --- |
+| `steady` | Keep requesting a frame on each refresh. |
+| `miss` | Sleep through a clock target before calling the driver. |
+| `wake` | Pause, request an immediate frame and send data before its target. The immediate frame also requests another draw. |
+| `idle` | Send the same wake with no outstanding request after the immediate frame. |
+
+The probe checks that the trigger submitted and that data arrived in
+the same refresh. It counts distinct presentation timestamps in a fixed
+window starting at the trigger. The longest gap includes both edges of
+the window. Render and drawable acquisition medians and dispatch-to-screen
+p95 use frames dispatched **after** the trigger. Display latency is measured
+from the host's dispatch timestamp. It excludes time waiting for input
+delivery. The probe lets feedback drain for 250 ms after demand stops.
+
+The default duration is 60 seconds. Use `--seconds 2` through `--seconds 60`
+for shorter tests or displays that would overflow the 8,192-record trace.
+The other options override the window's frame lead in microseconds and
+its drawable count (2 or 3). A shorter lead buys time for input but leaves
+less time for submission.
+
+`--check` requires a stable refresh interval within 1%, a render median
+under 1 ms and dispatch-to-screen p95 under 2.1 refreshes. It rejects
+drops, missing feedback and unsubmitted draws after the trigger, and
+allows two presentations of slack for the deliberate miss and the
+measurement boundaries. A short run cannot establish sustained throughput.
+
+The Chrome trace includes half a second of context before the trigger.
+On the UI thread track, inspect `nextDrawable` under `render` to see time
+blocked on the layer. The display track shows actual presentation intervals,
+including idle gaps. Neither track samples CPU usage. All file output
+happens once collection has stopped.

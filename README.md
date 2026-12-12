@@ -129,6 +129,18 @@ on macOS. Use a quiet machine and compare the same workload and build.
 For input-to-presentation latency, run the gallery with `-- --latency`
 on a visible display. Offscreen timing cannot measure presentation.
 
+On macOS, keep the [frame pacing example](crates/ev-ui/examples/frame_pacing)
+visible to measure one minute of redraws after a single missed refresh.
+
+```sh
+cargo run -p ev-ui --locked --release --example frame_pacing --features perf -- miss --check --trace miss.json
+cargo run -p ev-ui --locked --release --example profiler -- load miss.json --track 1 --timeline
+```
+
+`steady` leaves the clock alone. `wake` sends data after an immediate draw
+that requested another frame. `idle` wakes a window that would have gone
+idle. See the example for the measurement boundaries.
+
 For a local change across repositories, use Cargo's
 [patch configuration](https://doc.rust-lang.org/cargo/reference/overriding-dependencies.html#the-patch-section)
 in the consumer. Patch each directly used toolkit crate to its local
