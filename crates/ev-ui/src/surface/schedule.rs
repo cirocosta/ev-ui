@@ -54,6 +54,7 @@ pub(super) struct Done {
 pub(super) struct Results {
     queue: Mutex<Vec<Done>>,
     ready: AtomicBool,
+    closed: AtomicBool,
 }
 
 impl Results {
@@ -61,13 +62,23 @@ impl Results {
     pub fn push(&self, done: Done, wake: &(dyn Fn() + Send + Sync)) {
         let first = {
             let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.closed.load(Ordering::Relaxed) {
+                return;
+            }
             q.push(done);
+            self.ready.store(true, Ordering::Release);
             q.len() == 1
         };
-        self.ready.store(true, Ordering::Release);
-        if first {
+        if first && !self.closed.load(Ordering::Acquire) {
             wake();
         }
+    }
+
+    /// stop delivery before cancellation and take the unabsorbed results.
+    pub fn close(&self) -> Vec<Done> {
+        self.closed.store(true, Ordering::Release);
+        let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut *q)
     }
 
     /// Moves the results into `into` (which must be empty), without a lock
@@ -124,6 +135,9 @@ impl<R, P> Exchange<R, P> {
 
 impl<R: Row, P: Prepare<Row = R>> Target for Exchange<R, P> {
     fn run(&self, token: u32, w: &mut Worker<'_>) {
+        if self.results.closed.load(Ordering::Acquire) {
+            return;
+        }
         let parked = {
             let mut parked = self.parked.lock().unwrap_or_else(PoisonError::into_inner);
             parked[token as usize].take()

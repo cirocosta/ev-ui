@@ -61,6 +61,7 @@ mod surface_memory;
 mod surface_move_up;
 mod surface_reveal_inset;
 mod surface_sched;
+mod surface_shutdown;
 mod surface_view;
 mod surface_work;
 mod text_field_caret;
