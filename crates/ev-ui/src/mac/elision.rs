@@ -1,0 +1,146 @@
+//! check the last submitted target without issuing a separate capture.
+
+use super::*;
+use crate::{PaintCx, Ui};
+use ev_draw::chunk::{Chunk, ChunkBuilder};
+use ev_draw::color::{Paint, Rgba};
+use ev_draw::frame::Slot;
+use ev_draw::geom::{Point, Rect, Size};
+use ev_draw::image::{ImageDraw, ImageKey};
+use ev_draw::instance::Instance;
+use ev_draw::text::FixedShaper;
+use ev_host::Script;
+
+#[derive(Default)]
+struct Content {
+    chunk: Option<Chunk>,
+    release: bool,
+    image: Option<ImageDraw>,
+}
+
+impl App for Content {
+    fn build(&mut self, _: &mut Ui) {}
+
+    fn paint(&mut self, cx: &mut PaintCx) {
+        let frame = cx.frame();
+        let slot = frame.slot(Slot::new(Point::default(), Rect::default(), 1.0));
+        if let Some(chunk) = &self.chunk {
+            frame.draw(chunk, slot);
+        }
+        if self.release {
+            self.chunk = None;
+        }
+        if let Some(draw) = self.image {
+            frame.image(draw, slot);
+        }
+    }
+}
+
+type Bench = Script<Driver<Content, MetalPresenter>>;
+
+fn setup() -> Option<(Bench, Arena, ImageStore)> {
+    let Some(device) = MetalRenderer::system_device() else {
+        eprintln!("skipped without a Metal device");
+        return None;
+    };
+    let blocks = Arc::new(MetalBlocks::new(device.clone()));
+    let arena = Arena::new(blocks.clone(), 64);
+    let atlas = Atlas::default();
+    let store = ImageStore::new();
+    let mut renderer =
+        MetalRenderer::new(device.clone(), arena.clone(), blocks, atlas.clone()).unwrap();
+    renderer.set_images(&store);
+    let presenter = MetalPresenter::offscreen(device, renderer, 16, 16).unwrap();
+    let driver = Driver::new(
+        Content::default(),
+        presenter,
+        Arc::new(FixedShaper),
+        atlas,
+        arena.clone(),
+        WindowOptions {
+            size: (8.0, 8.0),
+            ..WindowOptions::default()
+        },
+        Theme::dark(&FixedShaper),
+    );
+    Some((Script::new(driver), arena, store))
+}
+
+fn tick(script: &mut Bench) -> u64 {
+    let window = script.windows()[0];
+    script.command(Command::Menu(1));
+    assert!(script.frame(window));
+    let presenter = script.handler().presenter();
+    assert!(presenter.wait_idle());
+    presenter.serial()
+}
+
+fn first_pixel(script: &mut Bench) -> [u8; 4] {
+    let presenter = script.handler_mut().presenter_mut();
+    let pixels = presenter.offscreen.as_mut().unwrap().read().unwrap();
+    pixels[..4].try_into().unwrap()
+}
+
+#[test]
+fn an_elided_frame_releases_ranges_and_replacement_pixels_reach_the_target() {
+    let Some((mut script, arena, _)) = setup() else {
+        return;
+    };
+    let chunk = |color| {
+        let mut builder = ChunkBuilder::new();
+        builder.back(Instance::quad(
+            Rect::new(0.0, 0.0, 8.0, 8.0),
+            Paint::Literal(color),
+        ));
+        builder.finish(Size::new(8.0, 8.0), &arena)
+    };
+    let old = chunk(Rgba::hex(0xff00_00ff));
+    let range = old.back();
+    script.handler_mut().app_mut().chunk = Some(old);
+    assert_eq!(tick(&mut script), 1);
+    script.handler_mut().app_mut().release = true;
+    assert_eq!(tick(&mut script), 1);
+    assert_eq!(arena.stats().pending, 0);
+
+    let new = chunk(Rgba::hex(0x00ff_00ff));
+    assert_eq!(range, new.back());
+    script.handler_mut().app_mut().chunk = Some(new);
+    assert_eq!(tick(&mut script), 2);
+    assert_eq!(script.handler().stats().layers_rebuilt, 0);
+    assert_eq!(first_pixel(&mut script), [0, 255, 0, 255]);
+}
+
+#[test]
+fn fallback_resolution_replacement_and_renderer_changes_redraw() {
+    let Some((mut script, _, store)) = setup() else {
+        return;
+    };
+    let (primary, fallback) = (ImageKey(1), ImageKey(2));
+    store
+        .insert_rgba(fallback, 1, 1, vec![0, 0, 255, 255])
+        .unwrap();
+    let draw = ImageDraw::new(Rect::new(0.0, 0.0, 8.0, 8.0), primary).fallback(fallback);
+    script.handler_mut().app_mut().image = Some(draw);
+    assert_eq!(tick(&mut script), 1);
+    // unresolved primary draws must retry demand, even with a good fallback.
+    assert_eq!(tick(&mut script), 2);
+    store
+        .insert_rgba(primary, 1, 1, vec![255, 0, 0, 255])
+        .unwrap();
+    assert_eq!(tick(&mut script), 3);
+    assert_eq!(tick(&mut script), 3);
+    store
+        .insert_rgba(primary, 1, 1, vec![0, 255, 0, 255])
+        .unwrap();
+    assert_eq!(tick(&mut script), 4);
+    assert_eq!(tick(&mut script), 4);
+    script
+        .handler_mut()
+        .presenter_mut()
+        .renderer_mut()
+        .set_text_contrast(0.0);
+    assert_eq!(tick(&mut script), 5);
+    store.remove(primary);
+    assert_eq!(tick(&mut script), 6);
+    assert_eq!(first_pixel(&mut script), [255, 0, 0, 255]);
+}

@@ -5,8 +5,9 @@
 //!
 //! A sample is one full frame as the UI thread pays for it: the scripted
 //! host delivers the frame, the driver builds, lays out, paints and
-//! encodes it. The GPU is awaited after the sample, outside the timing, so
-//! the ring of frame buffers stays at its steady size. Notes carry the
+//! encodes it unless the last submission still applies. Waiting for the GPU
+//! after each submission keeps the buffer ring at its steady size and
+//! the wait outside the timing. Notes carry the
 //! average of each phase, the GPU time, the draw calls and the instances.
 //! Prepared rows come from an inline pool that runs between samples, so
 //! a sample never waits for a worker.
@@ -57,6 +58,7 @@ pub const CASES: &[Case] = &[
     Case::new("ui.window.tab_switch", 3000, tab_switch),
     Case::new("ui.window.resize", 4000, resize),
     Case::new("ui.window.hover", 80, hover).zero_alloc(),
+    Case::new("ui.window.surface_move", 30, surface_move).zero_alloc(),
     Case::new("ui.row.prepare_cold", 800, prepare_cold),
     Case::new("ui.row.prepare_warm", 400, prepare_warm),
 ];
@@ -208,7 +210,11 @@ fn steady(run: &mut Run) {
     with_world(run, |w, run| {
         let mut sums = Sums::default();
         for _ in 0..SAMPLES * 2 {
-            w.frame(run, &mut sums, |_| {});
+            w.frame(run, &mut sums, |w| w.script.handler_mut().force_present());
+            assert_eq!(
+                w.script.handler().last_presentation(),
+                Some(crate::Presentation::Submitted)
+            );
         }
         w.finish(run, &sums);
     });
@@ -324,6 +330,42 @@ fn hover(run: &mut Run) {
             w.script.handler().presenter().wait_idle();
         }
         w.finish(run, &sums);
+    });
+}
+
+fn surface_move(run: &mut Run) {
+    with_world(run, |w, run| {
+        let window = w.window;
+        let moved = |x| {
+            Event::Pointer(ev_host::Pointer::new(
+                ev_host::PointerKind::Moved,
+                (x, 200.0),
+            ))
+        };
+        w.script.send(window, moved(400.0));
+        w.settle();
+        assert!(w.script.handler().presenter().wait_idle());
+        let before = w.script.handler().presenter().renderer().submitted_serial();
+        let elided = w.script.handler().elided_frames();
+        let mut sums = Sums::default();
+        let mut render = [0; SAMPLES];
+        for (n, cost) in render.iter_mut().enumerate() {
+            w.script.send(window, moved(401.0 + n as f32));
+            assert!(run.sample(|| w.script.frame(window)));
+            sums.add(w.script.handler().stats());
+            *cost = w.script.handler().stats().phases.render;
+        }
+        let submitted = w.script.handler().presenter().renderer().submitted_serial() - before;
+        assert_eq!(submitted, 0);
+        assert_eq!(w.script.handler().elided_frames() - elided, SAMPLES as u64);
+        // use the median so a preempted thread cannot fail a round.
+        let median = *render.select_nth_unstable(SAMPLES / 2).1;
+        if !cfg!(debug_assertions) {
+            assert!(median < 5_000, "unchanged render took {median} ns at p50");
+        }
+        sums.note(run);
+        run.note("render_p50_us", median as f64 / 1000.0);
+        run.note("gpu_frames", submitted as f64);
     });
 }
 

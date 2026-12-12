@@ -171,6 +171,23 @@ impl MetalPresenter {
 }
 
 impl Presenter for MetalPresenter {
+    fn retains_output(&self) -> bool {
+        true
+    }
+
+    fn reuse_frame(&mut self, frame: &mut Frame, window: &mut dyn Window) -> bool {
+        if self.offscreen.is_none()
+            && metal_layer(window).map(|layer| std::ptr::from_ref(&*layer).addr()) != self.layer
+        {
+            return false;
+        }
+        if !self.renderer.images_unchanged(frame) {
+            return false;
+        }
+        self.renderer.discard_frame(frame);
+        true
+    }
+
     fn disposition(&self, _stats: &RenderStats) -> Presentation {
         self.disposition
     }
@@ -507,6 +524,9 @@ pub fn run_with_fonts<A: App + 'static>(
     }
     std::process::exit(0)
 }
+
+#[cfg(test)]
+mod elision;
 
 #[cfg(test)]
 mod tests {
