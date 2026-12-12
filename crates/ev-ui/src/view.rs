@@ -554,13 +554,17 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
     }
 
     /// Whether all staged rows are ready for presentation.
+    /// After a change to the rows or viewport, stage again before checking.
     pub fn reflow_ready(&self) -> bool {
         self.surface.reflow_ready()
     }
 
     /// Publishes the staged rows. Call only after checking all peers' readiness.
+    /// If the stage is no longer ready, the previous presentation stays in place.
     pub fn commit_reflow(&mut self) {
-        self.last = Some(self.surface.commit_reflow());
+        if self.reflow_ready() {
+            self.last = Some(self.surface.commit_reflow());
+        }
     }
 
     /// Lays the surface out for the node's rectangle and draws it. Call it

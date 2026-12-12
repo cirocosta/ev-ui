@@ -161,6 +161,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         self.sync_layout_inputs(viewport, cx.scale());
         let scroll = self.resolve_scroll();
         self.pick_view(scroll);
+        self.view.staged_index = Some(self.external.index_revision());
         self.dirty = true;
         self.schedule(0);
         let (_, _, immediate) = self.frame_demand(false);
@@ -176,6 +177,9 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     /// Checks the live atlas as well as the staged rows. A worker result
     /// does not change readiness until the next staging pass absorbs it.
     pub(crate) fn reflow_ready(&self) -> bool {
+        if self.view.staged_index != Some(self.external.index_revision()) {
+            return false;
+        }
         let mut ready = true;
         self.survey(|_, _| ready = false);
         ready

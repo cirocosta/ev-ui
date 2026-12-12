@@ -161,6 +161,8 @@ pub(super) struct Pick {
 pub(super) struct View {
     pub scroll: f64,
     pub rows: Vec<Pick>,
+    /// only a staged reflow can survey these cursors across calls.
+    pub staged_index: Option<u64>,
     pub sampled: bool,
     /// the interval where skipped estimates may still grow into view.
     pub measure: Range<usize>,
@@ -169,6 +171,7 @@ pub(super) struct View {
 impl View {
     pub fn clear(&mut self) {
         self.rows.clear();
+        self.staged_index = None;
         self.sampled = false;
         self.measure = 0..0;
     }
@@ -380,6 +383,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
 
     /// Marks what the last layout and the planned jobs saw as out of date.
     pub(super) fn touch(&mut self) {
+        self.view.staged_index = None;
         self.dirty = true;
         self.warm_dirty = true;
     }
@@ -505,9 +509,8 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             }
         }
         self.bounds = bounds;
-        // `view.rows` is of the old shape now, and only a layout reads
-        // it after picking it again; input and paint use the presented
-        // table, which holds what the reader saw
+        // staged cursors belong to the old index revision. input and
+        // paint still use the presented table until the next layout.
         self.resume_sweep(sweep_row, changes);
         self.fix_anchor(before, changes, scroll_before);
         self.retire_bulk();
