@@ -10,7 +10,7 @@ use ev_ui::{Driver, NullPresenter, Presenter, Theme};
 use std::sync::Arc;
 
 use crate::stats::Summary;
-use crate::{History, Profiler, Scope, Session, VISIBLE, window_options};
+use crate::{Profiler, Scope, Session, VISIBLE, window_options};
 
 fn start<P: Presenter>(
     presenter: P,
@@ -19,10 +19,7 @@ fn start<P: Presenter>(
     arena: Arena,
     capacity: usize,
 ) -> Script<Session<P>> {
-    let app = Profiler {
-        history: History::new(capacity),
-        timeline_ns: 0,
-    };
+    let app = Profiler::new(shaper.clone(), atlas.clone(), capacity);
     let theme = Theme::dark(&*shaper);
     Script::new(Session(Driver::new(
         app,
@@ -76,10 +73,17 @@ fn metal(capacity: usize) -> Result<Script<Session<ev_ui::MetalPresenter>>, Stri
     ))
 }
 
-pub fn run(frames: usize, null: bool) -> Result<(), String> {
+pub fn run(
+    frames: usize,
+    null: bool,
+    screenshot: Option<std::path::PathBuf>,
+) -> Result<(), String> {
     let capacity = frames.max(VISIBLE);
     if null {
-        return measure(headless(capacity), frames, "Null", |_| true);
+        if screenshot.is_some() {
+            return Err("--screenshot requires Metal".into());
+        }
+        return measure(headless(capacity), frames, "Null", |_| true, None);
     }
     #[cfg(target_os = "macos")]
     return measure(
@@ -87,6 +91,7 @@ pub fn run(frames: usize, null: bool) -> Result<(), String> {
         frames,
         "Metal offscreen",
         ev_ui::MetalPresenter::wait_idle,
+        screenshot,
     );
     #[cfg(not(target_os = "macos"))]
     Err("Metal requires macOS".into())
@@ -97,6 +102,7 @@ fn measure<P: Presenter>(
     frames: usize,
     backend: &str,
     idle: impl Fn(&P) -> bool,
+    screenshot: Option<std::path::PathBuf>,
 ) -> Result<(), String> {
     let window = *script
         .windows()
@@ -166,5 +172,18 @@ fn measure<P: Presenter>(
         "Rust heap      {} requests, {} bytes over {frames} callbacks",
         stats.allocs, stats.bytes
     );
+    if let Some(path) = screenshot {
+        script.handler_mut().0.app_mut().screenshot = Some(path);
+        if !script.frame(window) {
+            return Err("missing capture frame".into());
+        }
+        return script
+            .handler_mut()
+            .0
+            .app_mut()
+            .written
+            .take()
+            .ok_or("no capture returned")?;
+    }
     Ok(())
 }

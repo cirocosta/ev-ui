@@ -131,8 +131,8 @@ pub(crate) struct Core {
     pub cursor: Option<Cursor>,
     /// The input method description a node published this frame.
     pub text_input: Option<(Id, TextInput)>,
-    /// A screen reader snapshot the application published this frame, to
-    /// replace the host's (`Some(None)` clears it); `None` leaves it.
+    /// latest screen reader update awaiting submission. `Some(None)`
+    /// clears the host's snapshot. a retry can leave this untouched.
     #[allow(
         clippy::option_option,
         reason = "unset, cleared and replaced are three different requests"

@@ -81,7 +81,15 @@ mod tests {
             .rev()
             .map(|number| Sample {
                 number,
-                ns: [number * 10, number, 0, 0, number * 6, number, number * 4],
+                ns: {
+                    let mut ns = [0; Scope::ALL.len()];
+                    ns[Scope::Frame as usize] = number * 10;
+                    ns[Scope::Build as usize] = number;
+                    ns[Scope::Paint as usize] = number * 6;
+                    ns[Scope::Present as usize] = number;
+                    ns[Scope::Timeline as usize] = number * 4;
+                    ns
+                },
                 interval_ns: 950,
                 ..Sample::default()
             })

@@ -478,6 +478,16 @@ fn nanos(since: Instant) -> u64 {
     u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
+/// a hide during this frame can precede its visibility event. use the
+/// same startup exception as Metal until `AppKit` confirms occlusion.
+fn scene_visible(window: &mut dyn Window) -> bool {
+    #[cfg(target_os = "macos")]
+    if window.as_any().is::<ev_host::mac::MacWindow>() {
+        return !ev_host::mac::is_confirmed_occluded(window);
+    }
+    window.is_visible()
+}
+
 impl<A: App, P: Presenter> Driver<A, P> {
     /// A driver for one window. `atlas` and `arena` must be the ones the
     /// presenter draws from.
@@ -1445,6 +1455,26 @@ impl<A: App, P: Presenter> Driver<A, P> {
         self.stats.presented = self.submissions.map(|s| presenter.presented_at(s?.get()));
         self.submissions.rotate_right(1);
         self.submissions[0] = submitted.and_then(NonZeroU64::new);
+        let Some(update) = &mut self.core.semantics else {
+            return;
+        };
+        if disposition == Presentation::Failed {
+            // a later draw may still show this change. only the one-shot
+            // announcement belongs exclusively to the failed attempt.
+            if let Some(snapshot) = update
+                && !snapshot.announcement.is_empty()
+            {
+                Arc::make_mut(snapshot).announcement.clear();
+            }
+        } else if disposition == Presentation::Submitted
+            && (submitted.is_some() || (previous == 0 && serial == 0))
+            && let Some(w) = host.window(window)
+            && scene_visible(w)
+        {
+            let snapshot = update.take();
+            self.core.semantics = None;
+            w.set_semantics(snapshot);
+        }
     }
 
     /// Reads the frame back for a capture the application asked for.
@@ -1469,11 +1499,6 @@ impl<A: App, P: Presenter> Driver<A, P> {
         }
         if let Some(menus) = core.menus.take() {
             host.set_menus(&menus);
-        }
-        if let Some(semantics) = core.semantics.take()
-            && let Some(w) = self.window.and_then(|id| host.window(id))
-        {
-            w.set_semantics(semantics);
         }
     }
 

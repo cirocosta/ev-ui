@@ -5,6 +5,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use super::*;
 
+mod admission;
+
 const WAIT: Duration = Duration::from_secs(10);
 const SIZE: (u32, u32) = (3, 5);
 const BYTES: usize = 3 * 5 * 4;
@@ -30,13 +32,52 @@ fn replacement(_: &LoadCtx<'_>) -> Result<Pixels, String> {
 /// unchanged, and every step returns only after installation was processed.
 fn stepped() -> ImageStore {
     let store = ImageStore::new();
-    store.shared().started.store(true, Ordering::Relaxed);
+    store.shared().queue.lock().jobs.started = true;
     store
 }
 
 fn step(store: &ImageStore) {
     let job = store.shared().queue.lock().jobs.pop().unwrap();
     store.shared().run(job);
+}
+
+#[test]
+fn expiration_leaves_eviction_to_the_worker_and_rechecks_a_fresh_draw() {
+    let store = stepped();
+    store.advance_frame();
+    let first = ImageKey(1);
+    let second = ImageKey(2);
+    for k in [first, second] {
+        store.request(k, replacement);
+        step(&store);
+    }
+    store.set_budgets(Budgets {
+        textures: BYTES,
+        decoded: BYTES,
+    });
+    store.advance_frame();
+    assert!(store.wait_idle(Duration::ZERO));
+    store.advance_frame();
+    assert_eq!(store.stats().evictions, 0, "the frame evicted a resident");
+    assert!(
+        !store.wait_idle(Duration::ZERO),
+        "maintenance must be pending"
+    );
+
+    // the oldest key wins the tie, but it came back into view before
+    // the worker could run. no more frames arrive after this draw.
+    let in_flight = store.resolve(first).unwrap();
+    let shared = Arc::clone(store.shared());
+    let worker = std::thread::spawn(move || shared.work_loop(Class::Normal));
+    assert!(store.wait_idle(WAIT));
+    let stats = store.stats();
+    assert_eq!((stats.ready, stats.evictions), (1, 2));
+    assert_eq!((stats.texture_bytes, stats.decoded_bytes), (BYTES, BYTES));
+    assert!(store.resolve(first).is_some());
+    assert!(store.resolve(second).is_none());
+    assert_eq!(in_flight.size(), SIZE);
+    drop(store);
+    worker.join().unwrap();
 }
 
 struct Pause {
@@ -78,6 +119,74 @@ impl Pause {
         self.entered.send(()).unwrap();
         self.resume.lock().recv_timeout(WAIT).unwrap();
     }
+}
+
+#[test]
+fn a_blocked_texture_drop_releases_both_locks_before_the_next_victim() {
+    struct Factory(Mutex<Option<Arc<Pause>>>);
+    struct Texture(Option<Arc<Pause>>);
+
+    impl TextureFactory for Factory {
+        fn create(&self, _: &Pixels) -> Result<Box<dyn Any + Send + Sync>, String> {
+            Ok(Box::new(Texture(self.0.lock().take())))
+        }
+    }
+
+    impl Drop for Texture {
+        fn drop(&mut self) {
+            if let Some(pause) = &self.0 {
+                pause.wait();
+            }
+        }
+    }
+
+    let store = ImageStore::with_threads(Budgets::default(), 1);
+    let (pause, mut release, entered) = Pause::new();
+    store.attach_textures(Arc::new(Factory(Mutex::new(Some(pause)))));
+    store.advance_frame();
+    store.request(ImageKey(1), replacement);
+    assert!(store.wait_idle(WAIT));
+    let register = || {
+        store
+            .register_scoped(ImageKey(2), Some(SIZE), replacement)
+            .unwrap()
+    };
+    let old = register();
+    store.demand(old.key());
+    for k in 3..=8 {
+        store.request(ImageKey(k), replacement);
+    }
+    assert!(store.wait_idle(WAIT));
+    store.set_budgets(Budgets {
+        textures: 2 * BYTES,
+        decoded: 2 * BYTES,
+    });
+    store.advance_frame();
+    store.advance_frame();
+    entered.recv_timeout(WAIT).unwrap();
+    assert!(store.shared().table.try_write().is_some());
+    assert!(store.shared().queue.try_lock().is_some());
+    assert!(!store.wait_idle(Duration::ZERO));
+    assert_eq!(store.stats().evictions, 2, "only one victim was detached");
+    assert!(store.resolve(ImageKey(1)).is_none());
+
+    // two other candidates change before retirement can resume
+    drop(old);
+    let new = register();
+    store.demand(new.key());
+    let drawn = store.resolve(ImageKey(3)).unwrap();
+    release.open();
+    assert!(store.wait_idle(WAIT));
+    let stats = store.stats();
+    assert_eq!((stats.ready, stats.evictions), (2, 12));
+    assert_eq!(
+        (stats.texture_bytes, stats.decoded_bytes),
+        (2 * BYTES, 2 * BYTES)
+    );
+    assert!(store.resolve(new.key()).is_some());
+    assert!(store.resolve(ImageKey(3)).unwrap().same(&drawn));
+    drop(new);
+    assert!(!store.contains(ImageKey(2)));
 }
 
 #[derive(Clone, Copy)]
@@ -163,9 +272,10 @@ fn a_popped_old_job_cannot_capture_a_recreated_loader() {
 }
 
 #[test]
-fn an_old_queued_job_cannot_duplicate_a_running_replacement() {
+fn an_old_popped_job_cannot_duplicate_a_running_replacement() {
     let store = stepped();
     store.request(key(), |_| panic!("the removed loader must not start"));
+    let old_job = store.shared().queue.lock().jobs.pop().unwrap();
     store.remove(key());
     let calls = Arc::new(AtomicUsize::new(0));
     let (held, release, entered) = Pause::new();
@@ -178,9 +288,7 @@ fn an_old_queued_job_cannot_duplicate_a_running_replacement() {
             replacement(cx)
         }
     });
-    // Real LIFO pops the new token first, leaving the removed entry's token.
     let new_job = store.shared().queue.lock().jobs.pop().unwrap();
-    let old_job = store.shared().queue.lock().jobs.pop().unwrap();
     std::thread::scope(|threads| {
         let mut release = release;
         let new = threads.spawn(|| store.shared().run(new_job));
@@ -558,7 +666,7 @@ fn retiring_ready_scoped_owners_skips_an_unrelated_backlog() {
     assert_eq!(store.stats().texture_bytes, 0);
     let queue = store.shared().queue.lock();
     assert_eq!(queue.jobs.len(), 64);
-    assert_eq!(queue.scoped_retire_visits, 0);
+    assert_eq!(queue.jobs.cancel_probes, 0);
 }
 
 #[test]
@@ -575,7 +683,7 @@ fn retiring_scoped_owners_removes_queued_admissions() {
         drop(queue);
         assert!(!store.contains(key));
     }
-    assert_eq!(store.shared().queue.lock().scoped_retire_visits, 1000);
+    assert_eq!(store.shared().queue.lock().jobs.cancel_probes, 1000);
 }
 
 #[test]
@@ -679,7 +787,7 @@ fn report_layout_and_retained_queue_storage() {
         store.request(ImageKey::of(&[n]), replacement);
     }
     let queue = store.shared().queue.lock();
-    let item = std::mem::size_of_val(&queue.jobs[0]);
+    let item = queue.jobs.bytes() / queue.jobs.capacity();
     println!(
         "image store layout: arch={} debug={} Entry={} Table={} Queue={} LoadCtx={} item={} len={} capacity={} retained_bytes={}",
         std::env::consts::ARCH,
@@ -691,6 +799,6 @@ fn report_layout_and_retained_queue_storage() {
         item,
         queue.jobs.len(),
         queue.jobs.capacity(),
-        item * queue.jobs.capacity(),
+        queue.jobs.bytes(),
     );
 }
