@@ -341,6 +341,35 @@ fn gigantic_immediate_fixed_height_is_rejected_before_style_sanitization() {
 }
 
 #[test]
+fn cached_fields_keep_all_marks_for_their_viewport_only() {
+    use ev_draw::color::Paint;
+
+    let mut w = Window::new(2048.0, 2.0);
+    let app = w.script.handler_mut().app_mut();
+    let colors = [Paint::indexed(70), Paint::indexed(71), Paint::indexed(72)];
+    app.cache = true;
+    app.input.set_text("one two");
+    app.input
+        .set_marks(&[(0..3, colors[0]), (4..7, colors[1])], 1.0);
+    app.other.set_text("three");
+    app.other.set_marks(&[(0..5, colors[2])], 1.0);
+    for pass in 0..3 {
+        w.frame();
+        assert_eq!(w.script.handler().stats().nodes_cached > 0, pass > 0);
+        let marks: Vec<_> = w
+            .script
+            .handler()
+            .presenter()
+            .0
+            .resolved()
+            .map(|(i, _)| i.fill_paint())
+            .filter(|color| colors.contains(color))
+            .collect();
+        assert_eq!(marks, colors);
+    }
+}
+
+#[test]
 fn a_copied_focused_field_preserves_its_blink_timer_without_continuous_frames() {
     let mut w = Window::new(16_777_216.5, 2.0);
     w.focus();
@@ -405,7 +434,17 @@ fn sibling_flows_resolve_and_scroll_independently() {
                                 ui.flow_block(
                                     BEFORE,
                                     &Style::column().size(Sizing::GROW, Sizing::Fixed(24.5)),
-                                    |_| {},
+                                    |ui| {
+                                        ui.floating(
+                                            POPUP,
+                                            ev_ui::Anchor::Point(ev_draw::geom::Point::new(
+                                                280.0, 40.0,
+                                            )),
+                                            &Style::column()
+                                                .size(Sizing::Fixed(10.0), Sizing::Fixed(10.0)),
+                                            |_| {},
+                                        );
+                                    },
                                 );
                             });
                             ui.virtual_span(FIRST, 1000.0, Role::List);
@@ -489,4 +528,14 @@ fn sibling_flows_resolve_and_scroll_independently() {
     let retired = geometry.get(Id::within(CONTAINER, PAGES[0])).unwrap();
     assert!(retired.clip().is_empty());
     assert!(!retired.interactive());
+
+    // discarding the left float shifted the right page's float in the
+    // previously committed frame, after the cached ranges were recorded
+    script.send(window, ev_host::Event::Visibility(true));
+    assert!(script.frame(window));
+    let popup = crate::common::path(&[CONTAINER, PAGES[1], BEFORE, POPUP]);
+    assert_eq!(
+        script.handler().geometry().rect(popup),
+        Some(Rect::new(280.0, 40.0, 10.0, 10.0))
+    );
 }
