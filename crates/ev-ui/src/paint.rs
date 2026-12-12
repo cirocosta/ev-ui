@@ -152,6 +152,7 @@ const COLD_GLYPHS: usize = 128;
 #[derive(Default)]
 struct Glyphs {
     remaining: usize,
+    waiting: usize,
     spent: u64,
     more: bool,
     epoch: u64,
@@ -164,6 +165,7 @@ impl Glyphs {
         match miss {
             GlyphMiss::Absent => self.more = true,
             GlyphMiss::Pending(glyph) => {
+                self.waiting += 1;
                 let wake = self.wake.get_or_insert_with(|| {
                     let frame = env.frame_wake.clone();
                     Arc::new(move || frame.wake())
@@ -419,7 +421,11 @@ impl Painter {
         self.spare = std::mem::replace(&mut self.hashes, fresh);
     }
 
-    pub fn build(&mut self, env: &PaintEnv) {
+    /// A worker can publish after this frame retired the previous wake.
+    /// Count whole labels and field blocks, since each miss rolls back
+    /// its block. Some can appear while others still need a wake.
+    pub fn build(&mut self, env: &PaintEnv) -> bool {
+        let waiting = self.glyphs.waiting;
         let budget = self
             .recovery
             .as_mut()
@@ -434,7 +440,7 @@ impl Painter {
         self.glyphs.epoch = after;
         self.glyphs.spent = (budget - self.glyphs.remaining) as u64;
         if after == epoch && !self.glyphs.more {
-            return;
+            return self.glyphs.waiting < waiting;
         }
         let recovery = self
             .recovery
@@ -444,6 +450,7 @@ impl Painter {
             // once with the remaining budget and rearm visible interests.
             self.glyphs.more = false;
             self.glyphs.wake = None;
+            self.glyphs.waiting = 0;
             let fresh = recovery.repair_order(env.atlas, epoch, after, self.glyphs.spent);
             let start = after.wrapping_add(u64::from(fresh));
             self.build_units(env);
@@ -451,6 +458,7 @@ impl Painter {
             self.glyphs.epoch = env.atlas.epoch();
             self.glyphs.repair = self.glyphs.epoch != start || (!fresh && self.glyphs.more);
         }
+        self.glyphs.waiting < waiting
     }
 
     /// app paint or another producer can invalidate the slots after

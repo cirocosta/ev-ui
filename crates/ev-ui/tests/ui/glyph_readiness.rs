@@ -21,7 +21,7 @@ use crate::common::{
     field,
 };
 
-fn text() -> TextStyle {
+pub(crate) fn text() -> TextStyle {
     TextStyle {
         font: FontId(0),
         size: 10.0,
@@ -33,7 +33,7 @@ fn text() -> TextStyle {
     }
 }
 
-fn hold(atlas: &Atlas, letter: char, size_q: u16) -> impl FnOnce() -> GlyphSlot + use<> {
+pub(crate) fn hold(atlas: &Atlas, letter: char, size_q: u16) -> impl FnOnce() -> GlyphSlot + use<> {
     let key = GlyphKey {
         font: text().font,
         glyph: u32::from(letter),

@@ -1545,7 +1545,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         phases.hash = nanos(t);
 
         let t = Instant::now();
-        self.painter.build(&paint_env);
+        let mut worker_progress = self.painter.build(&paint_env);
         self.frame
             .begin(self.size, self.scale, core.theme.clear_color());
         self.painter.assign(&core.table);
@@ -1559,7 +1559,6 @@ impl<A: App, P: Presenter> Driver<A, P> {
         );
         let mut paint_request = None;
         let mut paint_at = None;
-        let mut worker_progress = false;
         core.trace.surfaces.clear();
         if let Some(guard) = &mut self.scene_guard {
             guard.begin_paint();

@@ -307,6 +307,62 @@ fn a_staged_row_completed_during_a_retry_only_arms_when_published() {
 }
 
 #[test]
+fn only_newly_visible_glyphs_renew_the_drop_watch() {
+    use crate::glyph_readiness::{hold, text};
+
+    for (ready, partial) in [(true, false), (true, true), (false, false)] {
+        let atlas = Atlas::default();
+        let mut script = script_with(false, atlas.clone());
+        let window = after_startup(&mut script);
+        let mut release = Some(hold(&atlas, 'k', 80));
+        let other = partial.then(|| hold(&atlas, 'z', 80));
+        let app = script.handler_mut().app_mut();
+        app.build = Box::new(move |ui| {
+            ui.label(Id::new("pending"), "kk", &text(), false);
+            if partial {
+                ui.label(Id::new("other"), "zz", &text(), false);
+            }
+        });
+        assert!(script.frame(window));
+        assert!(!script.wake_pending());
+        script.handler().presenter().report_drop(2);
+        assert!(script.wake_pending());
+        if ready {
+            let mut finish = release.take();
+            script.handler_mut().app_mut().after_build = Some(Box::new(move |_| {
+                finish.take().unwrap()();
+            }));
+        }
+        assert!(script.frame(window));
+        script.handler_mut().app_mut().after_build = None;
+        assert!(!script.wake_pending());
+        assert_eq!(
+            script
+                .handler()
+                .presenter()
+                .inner
+                .resolved()
+                .filter(|(i, _)| i.glyph_slot().is_some())
+                .count(),
+            if ready { 2 } else { 0 }
+        );
+        script.handler().presenter().report_drop(3);
+        assert_eq!(script.wake_pending(), ready, "partial={partial}");
+        if ready {
+            assert!(script.frame(window));
+            script.handler().presenter().report_drop(4);
+            assert!(!script.wake_pending());
+        }
+        assert!(!script.frame(window));
+        if let Some(finish) = release.or(other) {
+            finish();
+            assert!(script.wake_pending());
+            assert!(script.frame(window));
+        }
+    }
+}
+
+#[test]
 fn a_coalesced_image_retry_arms_the_new_submission() {
     image_retry(Arrival::BeforeWake);
 }
