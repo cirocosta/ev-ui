@@ -1,11 +1,10 @@
 //! A complete binary tree of aggregates over the index's chunks.
 //!
 //! Each node sums the visible height, counts visible rows and all rows,
-//! and keeps the shallowest depth below it. Every query walks one root to
-//! leaf path or one leaf to root path: O(log m) for m chunks. Sums are
-//! recomputed from the children, never adjusted by deltas, so they do not
-//! drift. `steps` counts the nodes the queries visit, so tests can state
-//! bounds.
+//! and keeps the shallowest depth below it. a point query visits O(log m)
+//! nodes for m chunks. `last_start` can make O(log² m) additions while
+//! retracing sibling sums at each split. `steps` counts node visits only.
+//! recomputing sums from the children prevents drift from repeated edits.
 
 #[cfg(feature = "probe")]
 use std::cell::Cell;

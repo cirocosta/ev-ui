@@ -2,9 +2,8 @@
 //! rows it does not own: the application gives it a [`RowList`] (a cheap
 //! handle on an immutable snapshot) and tells it what changed between
 //! snapshots. The surface keeps a height per row, and for rows near the
-//! view a prepared chunk. A frame only picks the chunks in view, so the UI
-//! thread's cost grows with the rows in view, never with the list's length
-//! or with how much text a row has.
+//! view a prepared chunk. A frame uses the index to pick visible chunks
+//! without walking the full list.
 //!
 //! Contract:
 //!
@@ -50,16 +49,20 @@
 //!   kept for every row.
 //!
 //! costs below use n rows, v selected rows, w scheduling candidates
-//! and m index chunks. a seek or a skip across chunks costs O(log m).
-//! each queued or cancelled job also repairs one shared heap path.
+//! and m index chunks. an ordinary seek across chunks costs O(log m).
+//! for dense views, add O(log² m) additions per sampled center. the
+//! index recomputes each split in prefix order so floating-point ties
+//! agree with ordinary row placement. each extra candidate checked for
+//! a rounded tie costs O(log m). each queued or cancelled job also
+//! repairs one shared heap path.
 //!
 //! | call | cost |
 //! | --- | --- |
 //! | `layout`, nothing changed | O(1) |
-//! | `layout`, scrolled | O((v + w + 1) log m) worst case, plus prepares |
+//! | `layout`, scrolled | O((v + w + 1) log m), plus sampling and prepares |
 //! | `warm`, nothing changed | O(1) |
-//! | `warm`, changed | O((v + w + 1) log m) worst case |
-//! | `paint`, `hit` | O(v), `hit` also O(log m) |
+//! | `warm`, changed | O((v + w + 1) log m), plus sampling |
+//! | `paint`, `hit` | O(v), `hit` also pays for a seek or sample |
 //! | `set_rows` | O(rows in the changes, each with log m) |
 //! | `fill` (on a worker) | O(n log m) |
 //! | `adopt` | O(rows visited, each with log m + chunk size), at most `CARRY` |

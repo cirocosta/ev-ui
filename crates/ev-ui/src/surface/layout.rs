@@ -8,8 +8,8 @@
 //! the rows around the view. When nothing changed since the last frame it
 //! returns the last answer without touching a row.
 //!
-//! ordinary rows share a linear walk. zero-height runs and sparse samples
-//! use logarithmic seeks. see the module contract for the per-pass limits.
+//! ordinary rows share a linear walk. the index skips zero-height runs
+//! and locates dense samples. see the module contract for per-pass limits.
 
 use std::sync::Arc;
 use std::time::Duration;
