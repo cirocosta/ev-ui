@@ -501,12 +501,6 @@ impl WindowShared {
                 self.layer.setPresentsWithTransaction(true);
             }
             FrameKind::Immediate if clock.deferred.get() == Some(Deferred::Resize) => return false,
-            FrameKind::Clock
-                if clock.live_resize.get()
-                    && matches!(clock.deferred.get(), Some(Deferred::Input { .. })) =>
-            {
-                return false;
-            }
             FrameKind::Immediate | FrameKind::Clock => {
                 if !clock.requested.replace(false) {
                     return false;
@@ -584,13 +578,10 @@ impl WindowShared {
         if clock.suppress_tick(now, target, interval) {
             return;
         }
-        if clock.live_resize.get() {
-            if !matches!(clock.deferred.get(), Some(Deferred::Input { .. })) {
-                self.deliver_clock(target, interval);
-            }
-            return;
-        }
-        if !matches!(clock.deferred.get(), Some(Deferred::Input { .. }))
+        // a drag can start while input waits for the clock, then hold
+        // the original size indefinitely. a real tick can serve both.
+        if !clock.live_resize.get()
+            && !matches!(clock.deferred.get(), Some(Deferred::Input { .. }))
             && let Some(lead) = clock.lead.get()
         {
             let at = target.since(now).saturating_sub(lead);
@@ -648,6 +639,47 @@ mod tests {
         assert!(!wheel_waits_for_clock(now, recent, ms(85), interval));
         assert!(!wheel_waits_for_clock(now, waiting, ms(0), interval));
         assert!(!wheel_waits_for_clock(now, waiting, ms(101), interval));
+    }
+
+    #[test]
+    fn deferred_input_can_draw_while_a_resize_holds_its_size() {
+        use objc2_quartz_core::CAMetalLayer;
+
+        for fallback in [None, Some(7)] {
+            let shared = WindowShared::new(crate::WindowId(1), CAMetalLayer::new());
+            let clock = &shared.clock;
+            clock.running.set(true);
+            clock.requested.set(true);
+            clock.deferred.set(Some(Deferred::Input { fallback }));
+            shared.set_live_resize(true);
+            shared.request_frame(|| false);
+            let frame = shared.frame_time(FrameKind::Clock);
+            assert!(shared.begin_frame(frame));
+            shared.end_frame();
+            assert!(!clock.running.get());
+            assert!(!shared.begin_input_fallback(7));
+            assert!(!shared.begin_frame(frame));
+        }
+    }
+
+    #[test]
+    fn a_hidden_input_fallback_waits_for_the_end_of_live_resize() {
+        use objc2_quartz_core::CAMetalLayer;
+
+        let shared = WindowShared::new(crate::WindowId(1), CAMetalLayer::new());
+        let clock = &shared.clock;
+        clock.requested.set(true);
+        clock
+            .deferred
+            .set(Some(Deferred::Input { fallback: Some(7) }));
+        shared.set_live_resize(true);
+        assert!(!shared.begin_input_fallback(7));
+        assert!(clock.requested.get());
+        assert!(matches!(
+            clock.deferred.get(),
+            Some(Deferred::Input { fallback: None })
+        ));
+        assert!(!shared.begin_input_fallback(7));
     }
 
     #[test]
