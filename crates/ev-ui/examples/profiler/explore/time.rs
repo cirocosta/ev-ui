@@ -44,6 +44,7 @@ impl Explorer {
     pub(super) fn choose_mark(&mut self, i: usize, zoom: bool) {
         self.selection.mark = Some(i);
         self.selection.record = None;
+        self.selection.focus = None;
         self.show_event(self.active().marks[i].at, None, zoom);
         self.reveal_event(Item::Mark(i));
     }

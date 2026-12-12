@@ -110,31 +110,40 @@ impl Explorer {
             );
             return;
         }
-        let x = canvas.text(
-            x + 16.,
-            134.,
-            Small,
-            MUTED,
-            buf.format(format_args!(
-                "{} {}",
-                self.selection.costs.records.len(),
-                active.kind.label()
-            )),
-        );
-        let desc = match (active.kind, active.unit) {
-            (Kind::Points, Unit::Time) => "sample weight",
-            (Kind::Aggregate, Unit::Time) => "recorded time",
-            (Kind::Intervals, _) => "active time",
-            (_, unit) => unit.label(),
+        let costs = &self.selection.costs;
+        let x = if active.records.is_empty() || !costs.marks.is_empty() {
+            canvas.text(
+                x + 16.,
+                134.,
+                Small,
+                ACCENT,
+                buf.format(format_args!("{} markers", costs.marks.len())),
+            )
+        } else {
+            x
         };
-        let x = canvas.text(
-            x + 16.,
-            134.,
-            Small,
-            TEXT,
-            amount(&mut buf, active.unit, self.selection.costs.total()),
-        );
-        canvas.text(x + 7., 134., Small, MUTED, desc);
+        if !active.records.is_empty() {
+            let label = buf.format(format_args!(
+                "{} {}",
+                costs.records.len(),
+                active.kind.label()
+            ));
+            let x = canvas.text(x + 16., 134., Small, MUTED, label);
+            let desc = match (active.kind, active.unit) {
+                (Kind::Points, Unit::Time) => "sample weight",
+                (Kind::Aggregate, Unit::Time) => "recorded time",
+                (Kind::Intervals, _) => "active time",
+                (_, unit) => unit.label(),
+            };
+            let x = canvas.text(
+                x + 16.,
+                134.,
+                Small,
+                TEXT,
+                amount(&mut buf, active.unit, costs.total()),
+            );
+            canvas.text(x + 7., 134., Small, MUTED, desc);
+        }
         let w = canvas.area.w;
         self.button(
             canvas,
@@ -250,19 +259,29 @@ impl Explorer {
                 buf.format(format_args!("{}", i + 1)),
             );
             canvas.fit(r.x + 48., r.y + 19., r.w - 191., Normal, TEXT, &t.name);
+            let markers = t.records.is_empty();
+            let count = if markers {
+                t.marks.len()
+            } else {
+                t.records.len()
+            };
             canvas.right(
                 r.max().x - 95.,
                 r.y + 18.,
                 Small,
                 MUTED,
-                buf.format(format_args!("{}", t.records.len())),
+                buf.format(format_args!("{count}")),
             );
             canvas.right(
                 r.max().x - 10.,
                 r.y + 18.,
                 Small,
-                BLUE,
-                amount(&mut buf, t.unit, t.total),
+                if markers { ACCENT } else { BLUE },
+                if markers {
+                    "markers"
+                } else {
+                    amount(&mut buf, t.unit, t.total)
+                },
             );
             self.hits.push((r, Action::Track(i)));
         }
@@ -284,8 +303,10 @@ impl Explorer {
             y + 18.,
             Small,
             MUTED,
-            if self.chart == super::Chart::Time {
-                "Scroll depth     Pinch to zoom     Left / right sample     Enter use range     G flame graph"
+            if self.active().records.is_empty() {
+                "Pinch to zoom     Left / right marker     Enter use range     [ ] track"
+            } else if self.chart == super::Chart::Time {
+                "Scroll depth     Pinch to zoom     Left / right step     Enter use range     G flame graph"
             } else if self.active().kind == Kind::Aggregate {
                 "Scroll depth     Pinch to zoom     Double-click to focus     Esc back     [ ] track"
             } else {
@@ -293,6 +314,7 @@ impl Explorer {
             },
         );
         let label = match self.active().kind {
+            _ if self.active().records.is_empty() => "Markers",
             Kind::Points => "Sampled stacks",
             Kind::Aggregate => "Unclocked stacks",
             Kind::Intervals => "Exclusive spans",

@@ -111,7 +111,7 @@ impl Explorer {
         let selected_view = &self.selection;
         let top = self.layout.table.y;
         let track = &self.profile.tracks[self.track];
-        let intervals = track.kind == Kind::Intervals;
+        let intervals = track.kind == Kind::Intervals && !track.records.is_empty();
         let mut stream = Page::seek(
             track,
             selected_view.costs.records.clone(),
@@ -134,7 +134,9 @@ impl Explorer {
         for (x, label) in [(PAD, start), (when, "Type"), (name, "Name")] {
             canvas.text(x, top + 52., Small, MUTED, label);
         }
-        canvas.right(weight, top + 52., Small, MUTED, value);
+        if !track.records.is_empty() {
+            canvas.right(weight, top + 52., Small, MUTED, value);
+        }
         let mut buf = Label::new();
         for (index, _) in rows.enumerate() {
             let y = top + 63. + ROW * index as f32;

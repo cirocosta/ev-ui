@@ -297,6 +297,71 @@ fn interval_focus_skips_gaps_and_marker_flags_copy_event_names() {
 }
 
 #[test]
+fn marker_navigation_starts_from_the_flag_outside_the_event_table() {
+    let (mut rig, w) = inspect();
+    rig.send(w, key(Key::char(']')));
+    rig.send(w, key(Key::char('g')));
+    draw(&mut rig, w);
+    assert_eq!(inspect_view(&rig).selection.rows.tab, Tab::Bottom);
+    for (direction, expected) in [(1, 1), (-1, 0)] {
+        activate(&mut rig, w, Action::Mark(0));
+        activate(&mut rig, w, Action::Step(direction));
+        let s = &inspect_view(&rig).selection;
+        assert_eq!(s.record, Some(expected));
+        assert_eq!(s.mark, None);
+    }
+    let view = rig.handler_mut().0.app_mut().explorer.as_mut().unwrap();
+    view.select_range(20..60);
+    rig.send(w, key(Key::Right));
+    draw(&mut rig, w);
+    assert_eq!(inspect_view(&rig).selection.mark, Some(0));
+}
+
+#[test]
+fn marker_only_tracks_open_the_event_list_and_step_coincident_flags() {
+    let mut b = Builder::new("markers");
+    let t = b.track("flags", Kind::Intervals, Unit::Time).unwrap();
+    let f = b.symbol("a", "").unwrap();
+    let g = b.symbol("b", "").unwrap();
+    b.mark(t, 0, f).unwrap();
+    b.mark(t, 0, g).unwrap();
+    b.mark(t, 80, f).unwrap();
+    let worker = b.track("tasks", Kind::Intervals, Unit::Time).unwrap();
+    let stack = b.stack(&[f]).unwrap();
+    b.span(worker, 0..80, stack).unwrap();
+    let mut rig = bench::headless(2);
+    let w = rig.windows()[0];
+    rig.handler_mut().0.app_mut().explorer = Some(Box::new(Explorer::new(
+        b.finish().unwrap(),
+        "flags".into(),
+        0,
+        0..81,
+    )));
+    draw(&mut rig, w);
+    assert_eq!(inspect_view(&rig).chart, Chart::Time);
+    assert_eq!(inspect_view(&rig).selection.rows.tab, Tab::Events);
+    let bins = &inspect_view(&rig).overview.bins;
+    assert_eq!((bins[0], bins[80 * bins.len() / 81]), (2, 1));
+    activate(&mut rig, w, Action::Mark(0));
+    activate(&mut rig, w, Action::Step(1));
+    assert_eq!(inspect_view(&rig).selection.mark, Some(1));
+    rig.send(w, key(Key::Right));
+    draw(&mut rig, w);
+    assert_eq!(inspect_view(&rig).selection.mark, Some(2));
+    activate(&mut rig, w, Action::Step(-1));
+    assert_eq!(inspect_view(&rig).selection.mark, Some(1));
+    rig.send(w, key(Key::char(']')));
+    draw(&mut rig, w);
+    activate(&mut rig, w, Action::Tab(Tab::Bottom));
+    activate(&mut rig, w, Action::Chart(Chart::Flame));
+    rig.send(w, key(Key::char('[')));
+    rig.send(w, key(Key::char('g')));
+    draw(&mut rig, w);
+    assert_eq!(inspect_view(&rig).chart, Chart::Time);
+    assert_eq!(inspect_view(&rig).selection.rows.tab, Tab::Events);
+}
+
+#[test]
 fn event_log_aligns_clipped_intervals_and_includes_the_marker_in_the_gap() {
     use super::events::Item;
     let (mut rig, w) = inspect();

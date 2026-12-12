@@ -170,7 +170,11 @@ impl Explorer {
                     self.select_range(range);
                 }
             }
-            Action::Step(direction) if self.selection.rows.tab == Tab::Events => {
+            Action::Step(direction)
+                if self.selection.rows.tab == Tab::Events
+                    || self.selection.mark.is_some()
+                    || self.selection.costs.records.is_empty() =>
+            {
                 self.step_event(direction);
             }
             Action::Step(direction) => self.step_record(direction),
