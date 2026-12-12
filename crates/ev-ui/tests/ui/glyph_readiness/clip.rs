@@ -1,9 +1,9 @@
 use ev_draw::atlas::Atlas;
 use ev_host::Event;
-use ev_ui::{Id, Sizing, Style};
+use ev_ui::{Id, Sizing, Style, TextFieldState};
 
 use super::{Rig, drawn, hold, text};
-use crate::common::events::scroll;
+use crate::common::{events::scroll, field};
 
 fn panel() -> Style {
     Style::column().size(Sizing::Fixed(200.0), Sizing::Fixed(12.0))
@@ -89,4 +89,57 @@ fn overhanging_ink_outside_the_line_box_still_arms_and_paints() {
     assert!(rig.script.wake_pending());
     assert_eq!(rig.settle(), 1);
     assert_eq!(drawn(&rig), [slot]);
+}
+
+#[test]
+fn field_overscan_cannot_hide_visible_neighbors_or_request_a_wake() {
+    for style in [field::single_style(), field::style()] {
+        let atlas = Atlas::default();
+        let release = hold(&atlas, 'k', 40);
+        let mut state = TextFieldState::new();
+        // 32 columns and at most four lines in view. the held glyph
+        // falls inside the retained span but outside the viewport.
+        let at = if style.single_line { 64 } else { 32 * 6 };
+        state.set_text(&format!("{}k{}", "a".repeat(at), "a".repeat(4096)));
+        state.select(0, 0);
+        let mut rig = Rig::with_atlas(200.0, 100.0, 1.0, atlas, move |ui| {
+            ui.text_field(field::FIELD, &mut state, "", &style);
+        });
+        let initial = drawn(&rig);
+        let slot = release();
+        assert_ne!(initial.len(), 0, "visible field was blank at {at}");
+        assert!(!initial.contains(&slot));
+        assert!(!rig.script.wake_pending());
+        let (dx, dy) = if style.single_line {
+            (-360.0, 0.0)
+        } else {
+            (0.0, -70.0)
+        };
+        rig.send(scroll(20.0, 10.0, dx, dy));
+        assert_eq!(rig.settle(), 1);
+        assert!(drawn(&rig).contains(&slot));
+    }
+}
+
+#[test]
+fn cold_fields_and_labels_share_one_allowance_without_warming_overscan() {
+    let atlas = Atlas::default();
+    let mut rig = Rig::with_atlas(1160.0, 100.0, 1.0, atlas.clone(), |_| {});
+    // 96 wide glyphs in the label, 96 visible in the field. the rest
+    // of the unwrapped line has distinct cold glyphs outside the clip.
+    let label: String = (0x4e00..0x4e00 + 96).filter_map(char::from_u32).collect();
+    let line: String = (0x5000..0x6000).filter_map(char::from_u32).collect();
+    let mut state = TextFieldState::new();
+    state.set_text(&line);
+    state.select(0, 0);
+    rig.app().build = Box::new(move |ui| {
+        ui.label(Id::new("label"), &label, &text(), false);
+        ui.text_field(field::FIELD, &mut state, "", &field::single_style());
+    });
+    rig.send(Event::Visibility(true));
+    assert!(rig.frame());
+    assert_eq!(atlas.stats().misses, 128);
+    assert_eq!(rig.settle(), 1);
+    assert_eq!(atlas.stats().misses, 192);
+    assert_eq!(drawn(&rig).len(), 192);
 }

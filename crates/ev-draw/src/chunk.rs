@@ -476,33 +476,52 @@ impl ChunkBuilder {
     ) -> Result<bool, GlyphMiss> {
         let (back, fore, epoch) = (self.back.len(), self.fore.len(), self.epoch);
         self.use_atlas(atlas);
-        let mut complete = true;
         let s = scale.0;
         let clip = clip.map(|c| Rect::new(c.x * s, c.y * s, c.w * s, c.h * s));
-        let result = self.place_lines(origin, shaped, lines, backend, scale, |key, pen| {
-            if let Some(clip) = clip {
-                let ink = backend.glyph_bounds(key.size_q).translate(pen.x, pen.y);
-                if ink.intersect(clip).is_empty() {
-                    if complete {
-                        match atlas.glyph_if_ready(key) {
-                            Some(ReadyGlyph::Slot(slot, entry)) => return Ok(Some((slot, entry))),
-                            Some(ReadyGlyph::Unplaceable) => {}
-                            None => complete = false,
+        let mut pass = |builder: &mut Self| {
+            let mut omitted = None;
+            builder
+                .place_lines(origin, shaped, lines, backend, scale, |key, pen| {
+                    if let Some(clip) = clip {
+                        // a warm block needs no ink bounds or clip tests.
+                        if omitted.is_none()
+                            && let Some(ready) = atlas.glyph_if_ready(key)
+                        {
+                            return Ok(match ready {
+                                ReadyGlyph::Slot(slot, entry) => Some((slot, entry)),
+                                ReadyGlyph::Unplaceable => None,
+                            });
+                        }
+                        let ink = backend.glyph_bounds(key.size_q).translate(pen.x, pen.y);
+                        if ink.intersect(clip).is_empty() {
+                            omitted.get_or_insert(key);
+                            return Ok(None);
                         }
                     }
-                    return Ok(None);
-                }
-            }
-            atlas
-                .try_glyph_entry(key, remaining, &mut |bitmap| backend.rasterize(key, bitmap))
-                .map(Some)
-        });
+                    atlas
+                        .try_glyph_entry(key, remaining, &mut |bitmap| {
+                            backend.rasterize(key, bitmap);
+                        })
+                        .map(Some)
+                })
+                .map(|()| omitted)
+        };
+        let mut result = pass(self);
+        // visible rows can warm the key omitted in earlier overscan.
+        // restore full scroll reuse in one pass with the same budget.
+        if let Ok(Some(key)) = result
+            && atlas.glyph_if_ready(key).is_some()
+        {
+            self.back.truncate(back);
+            self.fore.truncate(fore);
+            result = pass(self);
+        }
         if result.is_err() {
             self.back.truncate(back);
             self.fore.truncate(fore);
             self.epoch = epoch;
         }
-        result.map(|()| complete)
+        result.map(|omitted| omitted.is_none())
     }
 
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // pixel values, clamped

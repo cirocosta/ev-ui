@@ -11,7 +11,7 @@ use ev_draw::frame::{Frame, SlotId};
 use ev_draw::geom::{Point, Rect, Scale, Size};
 use ev_draw::text::{Line, Lines, Shaped};
 
-use super::{PaintEnv, Painter};
+use super::{PaintEnv, Painter, local_clip};
 use crate::node::{NONE, Table, Unit};
 use crate::text_field::{BLOCK_LINES, nearby_lines};
 
@@ -79,18 +79,18 @@ impl Painter {
                     left - ink.max().x..left + unit.clip.w - ink.x,
                 ),
                 origin,
+                clip: local_clip(unit),
                 scale: env.scale,
                 shaped: Arc::clone(shaped),
                 lines: Arc::clone(lines),
             };
             for (number, slot) in range.zip(&mut retained.blocks) {
-                if slot
-                    .as_ref()
-                    .is_some_and(|chunk| !chunk.is_stale(env.atlas))
+                if let Some(block) = slot
+                    && !block.chunk.is_stale(env.atlas)
                     && retained
                         .layout
                         .as_ref()
-                        .is_some_and(|old| layout.matches(old, number))
+                        .is_some_and(|old| layout.matches(old, number, block.clipped))
                 {
                     continue;
                 }
@@ -101,10 +101,10 @@ impl Painter {
                     size,
                     &mut self.glyphs.remaining,
                 ) {
-                    Ok(chunk) => {
+                    Ok(block) => {
                         self.rebuilt += 1;
-                        self.emitted += chunk.instance_count();
-                        *slot = Some(chunk);
+                        self.emitted += block.chunk.instance_count();
+                        *slot = Some(block);
                     }
                     Err(miss) => {
                         *slot = None;
@@ -120,8 +120,8 @@ impl Painter {
 
     pub(super) fn draw_field(&self, t: &Table, unit: &Unit, frame: &mut Frame, slot: SlotId) {
         for i in labels(t, unit) {
-            for chunk in self.paragraphs[&t.decl[i].id].blocks.iter().flatten() {
-                frame.draw(chunk, slot);
+            for block in self.paragraphs[&t.decl[i].id].blocks.iter().flatten() {
+                frame.draw(&block.chunk, slot);
             }
         }
     }
@@ -132,8 +132,14 @@ pub(super) struct Paragraph {
     pub(super) seen: u64,
     layout: Option<Layout>,
     first: usize,
-    blocks: VecDeque<Option<Chunk>>,
+    blocks: VecDeque<Option<Block>>,
     pens: Vec<Pen>,
+}
+
+struct Block {
+    chunk: Chunk,
+    // cold glyphs in overscan were skipped. revisit them on scroll.
+    clipped: bool,
 }
 
 struct Pen {
@@ -226,6 +232,7 @@ impl Paragraph {
 struct Layout {
     fragment: Option<Line>,
     origin: Point,
+    clip: Rect,
     scale: f32,
     shaped: Arc<Shaped>,
     lines: Arc<Lines>,
@@ -241,8 +248,9 @@ impl Layout {
         &lines[start..(start + BLOCK_LINES).min(lines.len())]
     }
 
-    fn matches(&self, old: &Self, number: usize) -> bool {
+    fn matches(&self, old: &Self, number: usize, clipped: bool) -> bool {
         if self.scale.to_bits() != old.scale.to_bits()
+            || (clipped && self.clip != old.clip)
             || self.origin != old.origin
             || self.fragment != old.fragment
         {
@@ -282,13 +290,13 @@ impl Layout {
         env: &PaintEnv,
         size: Size,
         remaining: &mut usize,
-    ) -> Result<Chunk, GlyphMiss> {
+    ) -> Result<Block, GlyphMiss> {
         // a horizontal fragment already includes origin.x in its pen.
         let mut origin = self.origin;
         if self.fragment.is_some() {
             origin.x = 0.0;
         }
-        builder.try_text_lines(
+        let complete = builder.try_text_lines_with_clip(
             origin,
             &self.shaped,
             self.block(number),
@@ -296,7 +304,11 @@ impl Layout {
             env.atlas,
             Scale(self.scale),
             remaining,
+            Some(self.clip),
         )?;
-        Ok(builder.finish(size, env.arena))
+        Ok(Block {
+            chunk: builder.finish(size, env.arena),
+            clipped: !complete,
+        })
     }
 }
