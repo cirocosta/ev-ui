@@ -15,16 +15,6 @@
 //! is `Evicted`: asking for it again runs its loader again, off-thread.
 //! Images from [`ImageStore::insert_rgba`] have no loader and are never
 //! evicted; [`ImageStore::remove`] drops them.
-//!
-//! workers reclaim eligible bytes before accepting another load. beyond
-//! the configured budgets, pinned images, external reservations and images
-//! protected in the last two logical frames, at most one new installation
-//! per worker can await reclamation. a budget cut or an expired protection
-//! window can also leave previously held bytes to drain. eligible work
-//! finishes without more frames. an idle clock does not age a visible image.
-//!
-//! handles outside the store keep their texture alive past eviction.
-//! [`ImageStats::live_bytes`] includes frames still in flight.
 
 use std::any::Any;
 use std::collections::VecDeque;
@@ -134,7 +124,20 @@ impl Drop for DecodedReservation {
 /// should hold a blob reference rather than megabytes of bytes.
 pub type Loader = Arc<dyn Fn(&LoadCtx<'_>) -> Result<Pixels, String> + Send + Sync>;
 
-/// How many bytes of images the store holds.
+/// independent byte targets for textures and decoded pixels.
+///
+/// the store reclaims the least recently used part first, breaking ties by
+/// [`ImageKey`]. entries used or installed in the last two logical
+/// frames stay protected even over budget. pinned images and
+/// existing external reservations also stay resident. a new reservation
+/// must fit the decoded budget, see [`LoadCtx::reserve_decoded`].
+///
+/// a worker reclaims eligible bytes after each installation. beyond these
+/// protected bytes and any previous overage that just became reclaimable,
+/// at most one new result per worker can await reclamation. workers drain
+/// eligible bytes even if no more frames arrive. an idle clock preserves
+/// protection. frames in flight can keep evicted textures alive, as
+/// counted by [`ImageStats::live_bytes`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Budgets {
     /// CPU copies of decoded images, including externally retained backing.
@@ -462,6 +465,9 @@ impl Shared {
                         queue.running += 1;
                         break Some(job);
                     }
+                    // no load was waiting for a turn. after parking, newly
+                    // expired bytes take priority over a new reservation.
+                    maintained = false;
                     #[cfg(test)]
                     self.waiting(class).fetch_add(1, Ordering::Relaxed);
                     #[cfg(test)]
@@ -1051,10 +1057,12 @@ impl ImageStore {
         self.shared().table.read().map.contains_key(&key)
     }
 
-    /// waits for loads, retirement and eligible eviction work to finish
-    /// or for `limit` to pass. protected images can remain over budget.
+    /// waits until no worker load, retirement or eviction is queued or
+    /// running, or until `limit` passes. a concurrent [`Self::set_budgets`]
+    /// caller can still be releasing handles. protected images may remain
+    /// over budget.
     ///
-    /// returns whether the store went idle. For tests, reports, and
+    /// returns whether the workers went idle. for tests, reports and
     /// capture runs, never for the UI thread.
     pub fn wait_idle(&self, limit: Duration) -> bool {
         let s = self.shared();
