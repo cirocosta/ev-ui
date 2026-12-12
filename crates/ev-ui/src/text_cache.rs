@@ -94,6 +94,8 @@ struct Entry {
     /// The width the lines were broken for; NaN when they are not.
     key: f32,
     rev: u64,
+    // recoloring changes the paint revision but keeps the glyphs and lines.
+    glyph_rev: u64,
     /// For an entry whose shaped text and lines come from the owner (a
     /// text field's paragraphs): the owner's number for them.
     external: Option<u64>,
@@ -435,6 +437,7 @@ impl TextCache {
             e.min_content = e.natural;
             e.key = f32::NAN;
             e.rev = rev;
+            e.glyph_rev = rev;
         }
         TextSizes {
             slot,
@@ -482,6 +485,7 @@ impl TextCache {
             min_content: 0.0,
             key: f32::NAN,
             rev: 0,
+            glyph_rev: 0,
             external: None,
         };
         let slot = if let Some(slot) = self.free.pop() {
@@ -639,6 +643,7 @@ impl TextCache {
         e.key = e.natural;
         e.lines = Arc::new(Self::cut_lines(e, None));
         e.rev = rev;
+        e.glyph_rev = rev;
     }
 
     /// The lines of a truncating entry for `width`: the whole text when it
@@ -736,6 +741,7 @@ impl TextCache {
         e.shaped.wrap(width, &mut lines);
         e.lines = Arc::new(lines);
         e.rev = rev;
+        e.glyph_rev = rev;
     }
 
     /// Breaks a wrapping label for `width` and returns the text's height.
@@ -752,6 +758,7 @@ impl TextCache {
                 e.key = key;
                 e.lines = Arc::new(Self::cut_lines(e, if fits { None } else { Some(key) }));
                 e.rev = rev;
+                e.glyph_rev = rev;
                 self.wrapped += 1;
             }
         } else if e.wrap {
@@ -772,6 +779,11 @@ impl TextCache {
     /// The revision that identifies this entry's glyphs and lines.
     pub fn rev(&self, slot: u32) -> u64 {
         self.entries[slot as usize].rev
+    }
+
+    /// the last shape or line break, excluding paint-only recolors.
+    pub fn glyph_rev(&self, slot: u32) -> u64 {
+        self.entries[slot as usize].glyph_rev
     }
 
     /// The shaped text and its lines, for painting.

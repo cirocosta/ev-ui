@@ -89,15 +89,43 @@ fn local_clip(unit: &Unit) -> Rect {
     unit.clip.translate(-unit.origin.x, -unit.origin.y)
 }
 
-fn label_clips(table: &Table) -> impl Iterator<Item = Rect> {
-    table.labels.iter().map(|label| {
-        let unit = &table.units[table.decl[label.node as usize].unit as usize];
+fn text_clip(rect: Rect, lines: Size, clip: Rect) -> Option<Rect> {
+    // an unwrapped label can extend beyond its layout box.
+    let bounds = Rect {
+        w: rect.w.max(lines.w),
+        h: rect.h.max(lines.h),
+        ..rect
+    };
+    (bounds.intersect(clip) != bounds).then_some(clip)
+}
+
+// only a recovery frame compares demand. a scroll can expose new ink
+// with the same unit hash, and unrelated decoration can change that hash.
+fn label_demand(env: &PaintEnv) -> u64 {
+    let t = env.table;
+    let mut h = u64::from(env.scale.to_bits());
+    for label in &t.labels {
+        let i = label.node as usize;
+        let unit = &t.units[t.decl[i].unit as usize];
         if unit.clip.is_empty() {
-            Rect::default()
-        } else {
-            local_clip(unit)
+            continue;
         }
-    })
+        let rect = Rect::new(
+            t.pos[i][0] - unit.origin.x,
+            t.pos[i][1] - unit.origin.y,
+            t.size[i][0],
+            t.size[i][1],
+        );
+        h = mix(h, env.texts.glyph_rev(label.slot));
+        h = mix(h, pack(rect.x, rect.y));
+        let (_, lines) = env.texts.parts(label.slot);
+        if let Some(clip) = text_clip(rect, lines.size, local_clip(unit)) {
+            let bits = |a: f32, b: f32| u64::from(a.to_bits()) << 32 | u64::from(b.to_bits());
+            h = mix(h, bits(clip.x, clip.y));
+            h = mix(h, bits(clip.w, clip.h));
+        }
+    }
+    h
 }
 
 /// Which layer of the frame the painter works on.
@@ -182,6 +210,7 @@ impl Recovery {
 
 #[derive(Default)]
 struct Glyphs {
+    demand: Option<u64>,
     remaining: usize,
     spent: u64,
     more: bool,
@@ -441,21 +470,19 @@ impl Painter {
             let kept = self.hashes.get(unit.reuse as usize).copied();
             fresh.push(kept.unwrap_or_else(|| unit_hash(env, u)));
         }
-        if self.recovery.is_some() && self.hashes != fresh {
-            self.recovery = None;
-        }
         self.spare = std::mem::replace(&mut self.hashes, fresh);
     }
 
-    pub fn build(&mut self, env: &PaintEnv, previous: &Table) {
-        // scrolls can expose different glyphs while keeping every hash.
-        if self.recovery.is_some() && label_clips(env.table).ne(label_clips(previous)) {
+    pub fn build(&mut self, env: &PaintEnv) {
+        let demand = self.recovery.as_ref().map(|_| label_demand(env));
+        if self.glyphs.demand.is_some() && self.glyphs.demand != demand {
             self.recovery = None;
         }
         let yielding = self.recovery.as_ref().is_some_and(|r| r.yield_left != 0);
         let before = self.recovery.as_ref().map(|_| env.atlas.submissions());
         let budget = if yielding { 0 } else { COLD_GLYPHS };
         self.glyphs = Glyphs {
+            demand,
             remaining: budget,
             ..Glyphs::default()
         };
@@ -474,6 +501,9 @@ impl Painter {
             self.build_units(env);
             self.glyphs.epoch = env.atlas.epoch();
             self.glyphs.repair = self.glyphs.epoch != after || self.glyphs.more;
+        }
+        if self.glyphs.more || self.glyphs.repair {
+            self.glyphs.demand.get_or_insert_with(|| label_demand(env));
         }
         self.glyphs.spent = (budget - self.glyphs.remaining) as u64;
         if let Some((start, images)) = before {
@@ -633,12 +663,6 @@ impl Painter {
             }
             if t.has(i, flag::TEXT) && !only_decoration {
                 let (shaped, lines) = env.texts.parts(t.labels[t.decl[i].label as usize].slot);
-                // an unwrapped label can extend beyond its layout box.
-                let bounds = Rect {
-                    w: rect.w.max(lines.size.w),
-                    h: rect.h.max(lines.size.h),
-                    ..rect
-                };
                 match b.try_text_lines_with_clip(
                     Point::new(rect.x, rect.y),
                     shaped,
@@ -647,7 +671,7 @@ impl Painter {
                     env.atlas,
                     Scale(env.scale),
                     &mut self.glyphs.remaining,
-                    (bounds.intersect(clip) != bounds).then_some(clip),
+                    text_clip(rect, lines.size, clip),
                 ) {
                     Ok(retained) => omitted |= !retained,
                     Err(miss) => {

@@ -1426,7 +1426,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         phases.hash = nanos(t);
 
         let t = Instant::now();
-        self.painter.build(&paint_env, &core.prev);
+        self.painter.build(&paint_env);
         self.frame
             .begin(self.size, self.scale, core.theme.clear_color());
         self.painter.assign(&core.table);

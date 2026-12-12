@@ -458,6 +458,8 @@ fn unrelated_clips_cannot_restart_an_oversized_label() {
         offset = 8.0 - offset;
         ui.set_scroll_offset(id, offset);
         ui.scroll(id, &row, |ui| {
+            ui.spacer(Sizing::Fixed(24.0), Sizing::Fixed(12.0));
+            ui.label(Id::new("stationary"), "x", &text(), false);
             ui.spacer(Sizing::Fixed(192.0), Sizing::Fixed(12.0));
         });
     });
@@ -776,4 +778,46 @@ fn late_mask_uploads_cannot_strand_cold_text() {
 #[test]
 fn late_image_uploads_cannot_strand_color_glyphs() {
     late_worker_fill(true);
+}
+
+#[test]
+fn unrelated_fills_cannot_restart_an_oversized_label() {
+    let mut rig = cold_text(Atlas::with_page_limit(16, 1));
+    let line: String = (0x4e00..0x4e00 + 321).filter_map(char::from_u32).collect();
+    let mut dark = false;
+    rig.app().build = Box::new(move |ui| {
+        ui.label(Id::new("cold"), &line, &text(), false);
+        dark = !dark;
+        let style = Style::row()
+            .size(Sizing::Fixed(10.0), Sizing::Fixed(10.0))
+            .fill(Paint::indexed(if dark { 1 } else { 2 }));
+        ui.container(Id::new("unrelated"), &style, |_| {});
+    });
+    for _ in 0..64 {
+        if !rig.frame() {
+            break;
+        }
+    }
+    assert!(!rig.wants_frame(), "still retrying after 64 callbacks");
+}
+
+#[test]
+fn recoloring_cannot_restart_an_oversized_label() {
+    let mut rig = cold_text(Atlas::with_page_limit(16, 1));
+    let line: String = (0x4e00..0x4e00 + 321).filter_map(char::from_u32).collect();
+    let mut dark = false;
+    rig.app().build = Box::new(move |ui| {
+        dark = !dark;
+        let style = TextStyle {
+            paint: Paint::indexed(if dark { 1 } else { 2 }),
+            ..text()
+        };
+        ui.label(Id::new("cold"), &line, &style, false);
+    });
+    for _ in 0..64 {
+        if !rig.frame() {
+            break;
+        }
+    }
+    assert!(!rig.wants_frame(), "still retrying after 64 callbacks");
 }
