@@ -220,7 +220,7 @@ pub(super) struct Paragraph {
     pub(super) seen: u64,
     layout: Option<Layout>,
     blocks: VecDeque<(usize, Block)>,
-    vertical: Vec<Displaced>,
+    vertical: Vec<Displaced<Vec<f32>>>,
     spare: Vec<LineFragment>,
 }
 
@@ -241,23 +241,21 @@ struct Fragments {
 
 /// a group whose ink can reach the clip from outside its usual span.
 #[derive(Debug, PartialEq)]
-struct Displaced {
+struct Displaced<T> {
     number: usize,
-    min: f32,
-    max: f32,
+    ink: T,
 }
 
 /// merge the ordinary range with displaced groups in document order.
 /// a distant mark does not pull all the intervening groups into paint.
-fn groups(
+fn groups<'a, T>(
     range: Range<usize>,
-    displaced: &[Displaced],
-    clip: Range<f32>,
-) -> impl Iterator<Item = usize> + '_ {
+    displaced: &'a [Displaced<T>],
+    visible: impl Fn(&T) -> bool + Copy + 'a,
+) -> impl Iterator<Item = usize> + 'a {
     let before = displaced.partition_point(|d| d.number < range.start);
     let after = displaced.partition_point(|d| d.number < range.end);
-    let touches =
-        move |d: &Displaced| (d.max >= clip.start && d.min <= clip.end).then_some(d.number);
+    let touches = move |d: &Displaced<T>| visible(&d.ink).then_some(d.number);
     displaced[..before]
         .iter()
         .filter_map(touches)
@@ -268,7 +266,7 @@ fn groups(
 #[derive(Default, Debug, PartialEq)]
 struct Pens {
     x: Vec<f32>,
-    displaced: Vec<Displaced>,
+    displaced: Vec<Displaced<(f32, f32)>>,
     // a field has one style unless composition introduces run edges.
     // keep the exact pen at each change, relative to the line's glyphs.
     changes: Vec<(usize, f32)>,
@@ -333,8 +331,7 @@ impl Pens {
                 }
                 let bounds = Displaced {
                     number: i,
-                    min,
-                    max,
+                    ink: (min, max),
                 };
                 if present {
                     self.displaced[extra] = bounds;
@@ -404,6 +401,7 @@ impl Fragments {
         let glyphs = &shaped.glyphs()[line.glyphs.start as usize..line.glyphs.end as usize];
         self.refresh(glyphs, x + line.left, ordered);
         let pens = &self.pens.x;
+        let visible = |&(min, max): &(f32, f32)| max >= clip.start && min <= clip.end;
         let range = if ordered {
             let first = pens
                 .partition_point(|&pen| pen < clip.start)
@@ -413,12 +411,12 @@ impl Fragments {
         } else {
             // for backwards advances, keep the contiguous range covering
             // all visible pens so a decoration can double back too.
-            let mut hits = groups(0..0, &self.pens.displaced, clip.clone());
+            let mut hits = groups(0..0, &self.pens.displaced, visible);
             let first = hits.next().unwrap_or(0);
             first..hits.last().unwrap_or(first) + 1
         };
         let first_part = parts.len();
-        for number in groups(range, &self.pens.displaced, clip) {
+        for number in groups(range, &self.pens.displaced, visible) {
             let lo = line.glyphs.start + u32::try_from(number * BLOCK_GLYPHS).unwrap();
             let hi = lo
                 .saturating_add(u32::try_from(BLOCK_GLYPHS).unwrap())
@@ -446,8 +444,8 @@ impl Fragments {
 }
 
 impl Paragraph {
-    /// keep overlapping blocks. build a sparse list of displaced ink
-    /// only if the global offset bound crosses a whole intervening block.
+    /// allow neighboring blocks only for a paragraph already in view.
+    /// otherwise even one extra block per paragraph can span the field.
     fn fit(
         &mut self,
         shaped: &Arc<Shaped>,
@@ -464,31 +462,39 @@ impl Paragraph {
         {
             self.vertical.clear();
         }
-        let range = if all.len() <= regular.len() + 2 {
+        let range = if !regular.is_empty() && all.len() <= regular.len() + 2 {
             all
         } else {
             if self.vertical.is_empty() {
                 for (number, block) in rows.chunks(BLOCK_LINES).enumerate() {
-                    let (mut min, mut max) = (f32::INFINITY, f32::NEG_INFINITY);
+                    let mut ink = Vec::new();
                     for line in block {
                         let range = line.glyphs.start as usize..line.glyphs.end as usize;
                         for g in &shaped.glyphs()[range] {
                             if g.y_offset != 0.0 {
                                 let y = line.baseline + g.y_offset;
-                                min = min.min(y);
-                                max = max.max(y);
+                                if ink.last() != Some(&y) {
+                                    ink.push(y);
+                                }
                             }
                         }
                     }
-                    if min <= max {
-                        self.vertical.push(Displaced { number, min, max });
+                    if !ink.is_empty() {
+                        // the gap between two marks may span the whole
+                        // viewport. cache their actual baselines once.
+                        ink.sort_unstable_by(f32::total_cmp);
+                        ink.dedup();
+                        self.vertical.push(Displaced { number, ink });
                     }
                 }
             }
             regular
         };
         let mut kept = 0;
-        for number in groups(range, &self.vertical, clip) {
+        for number in groups(range, &self.vertical, |ink| {
+            let first = ink.partition_point(|&y| y < clip.start);
+            ink.get(first).is_some_and(|&y| y <= clip.end)
+        }) {
             while self.blocks.get(kept).is_some_and(|b| b.0 < number) {
                 self.blocks.remove(kept);
             }

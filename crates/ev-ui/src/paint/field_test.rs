@@ -24,12 +24,22 @@ struct Field {
     state: TextFieldState,
     style: TextFieldStyle,
     full: bool,
+    parent_scroll: Option<f32>,
     pixels: Vec<u8>,
 }
 
 impl App for Field {
     fn build(&mut self, ui: &mut Ui) {
-        ui.text_field(Id::new("field"), &mut self.state, "", &self.style);
+        let mut field = |ui: &mut Ui| {
+            ui.text_field(Id::new("field"), &mut self.state, "", &self.style);
+        };
+        if let Some(offset) = self.parent_scroll {
+            let root = Id::new("root");
+            ui.set_scroll_offset(root, offset);
+            ui.scroll(root, &crate::Style::column().grow(), field);
+        } else {
+            field(ui);
+        }
         if !self.full && !self.state.selected_text().is_empty() {
             // one descriptor per long paragraph, independent of line
             // count. these fixtures have just one paragraph.
@@ -99,6 +109,7 @@ fn render(full: bool, single: bool, line_height: f32, pad: Option<f32>) -> Vec<V
         state: TextFieldState::new(),
         style,
         full,
+        parent_scroll: None,
         pixels: Vec::new(),
     };
     let driver = Driver::new(
@@ -186,6 +197,7 @@ enum Shifted {
     Vertical,
     FarHorizontal,
     FarVertical,
+    VerticalPair(f32, f32),
     AcrossParagraphs,
     Tall,
     ExtraTall,
@@ -210,6 +222,9 @@ impl Shaper for Shifted {
                 (Self::FarHorizontal, 8192) => glyph.x_offset = -49_152.0,
                 (Self::FarVertical, 100) => glyph.y_offset = 8090.0,
                 (Self::FarVertical, 8192) => glyph.y_offset = -8190.0,
+                (Self::VerticalPair(y, _), 100) | (Self::VerticalPair(_, y), 101) => {
+                    glyph.y_offset = *y;
+                }
                 (Self::AcrossParagraphs, 390) => glyph.y_offset = -590.0,
                 // spaces still hang in layout. rasterize them to make
                 // both clipping mistakes and excess work visible.
@@ -363,6 +378,7 @@ fn painted_field(
         state,
         style,
         full,
+        parent_scroll: None,
         pixels: Vec::new(),
     };
     let driver = Driver::new(
@@ -559,6 +575,54 @@ fn a_glyph_can_reach_the_clip_from_an_offscreen_paragraph() {
     let expected = paint(true);
     assert_eq!(expected.len(), 101);
     assert_eq!(paint(false), expected);
+}
+
+#[test]
+fn a_tall_field_skips_gaps_between_displaced_glyphs() {
+    let text = vec!["a".repeat(384); 64].join("\n");
+    for (shaper, bound) in [
+        (Shifted::FarVertical, 5),
+        (Shifted::VerticalPair(-8190.0, 0.0), 5),
+        (Shifted::VerticalPair(8090.0, -8190.0), 5),
+        (Shifted::VerticalPair(8090.0, 14.0), 5),
+        // one displaced glyph per paragraph can reach the window
+        // from another four blocks fifty paragraphs away.
+        (Shifted::VerticalPair(5600.0, -5600.0), 9),
+    ] {
+        let paint = |full| {
+            let (mut script, _) = painted_field(
+                full,
+                Arc::new(shaper),
+                &text,
+                |style| {
+                    style.text.size = 10.0;
+                    style.text.line_height = 14.0;
+                    style.padding = Edges::all(4.0);
+                    style.max_lines = 2048;
+                },
+                300.0,
+                1.0,
+                0.0,
+            );
+            let window = script.windows()[0];
+            [0.0, 1e6, 3377.0, 0.0].map(|offset| {
+                script.handler_mut().app_mut().parent_scroll = Some(offset);
+                script.send(window, events::resized(300.0, 400.0, 1.0));
+                while script.frame(window) {}
+                if !full {
+                    let sent = script.handler().stats().render.instances;
+                    assert!(
+                        sent <= bound * 384 + 1,
+                        "{shaper:?} at {offset} sent {sent}"
+                    );
+                }
+                visible_glyphs(&script)
+            })
+        };
+        let expected = paint(true);
+        assert!(expected.iter().all(|frame| frame.len() >= 1384));
+        assert_eq!(paint(false), expected);
+    }
 }
 
 fn check_distinct_groups(single: bool) {
