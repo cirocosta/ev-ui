@@ -159,3 +159,41 @@ fn scrolling_a_warm_long_paragraph_reuses_blocks_and_allocates_only_for_input() 
         }
     }
 }
+
+#[test]
+fn fractional_horizontal_scroll_reuses_the_fragment_buffers() {
+    let mut f = Field::with(single_style(), 1.5, false);
+    f.set(&"a".repeat(65_536), 0, 0);
+    f.send(common::events::scroll(30.0, 12.0, -34_500.0, 0.0));
+    for round in 0..32 {
+        let dx = if round % 2 == 0 { -1.0 } else { 1.0 };
+        f.rig.send(common::events::scroll(30.0, 12.0, dx, 0.0));
+        let (count, drawn) = allocations(|| f.rig.frame());
+        assert!(drawn);
+        if round >= 16 {
+            assert_eq!(count, 0, "round {round}");
+            assert!(f.rig.stats().render.instances < 1024);
+        }
+    }
+}
+
+#[test]
+fn a_warm_tall_selection_with_marks_allocates_nothing() {
+    let mut style = style();
+    style.max_lines = 2048;
+    let selection = style.selection;
+    let mut f = Field::with(style, 1.0, false);
+    let text = "a".repeat(65_536);
+    f.state
+        .borrow_mut()
+        .set_marks(&[(0..text.len(), selection)], 3.0);
+    f.set(&text, 0, text.len());
+    for round in 0..32 {
+        f.rig.send(Event::Visibility(true));
+        let (count, drawn) = allocations(|| f.rig.frame());
+        assert!(drawn);
+        if round >= 16 {
+            assert_eq!(count, 0, "round {round}");
+        }
+    }
+}
