@@ -109,8 +109,8 @@ make native
 make perf
 ```
 
-`make check` runs formatting, strict Clippy, rustdoc and tests including
-steady-frame allocation checks. `make native` needs an unlocked macOS
+`make check` checks crate boundaries, formatting, Clippy and rustdoc. It
+also runs the tests, including steady-frame allocation checks. `make native` needs an unlocked macOS
 display. `make perf` measures headless CPU work and offscreen Metal work
 on macOS. Use a quiet machine and compare the same workload and build.
 For input-to-presentation latency, run the gallery with `-- --latency`

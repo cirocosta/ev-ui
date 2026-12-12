@@ -1,6 +1,7 @@
 .PHONY: check test native perf
 
 check:
+	sh scripts/check-crates.sh
 	cargo fmt --all --check
 	cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
 	RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --all-features --no-deps
