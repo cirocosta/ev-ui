@@ -415,19 +415,21 @@ impl Layout {
         (Self::shape_para(shaper, &shown, comp, style), map, shown)
     }
 
-    /// old paragraphs to replace and the corresponding bytes of the new text
+    /// old paragraphs to replace and the corresponding bytes of the new
+    /// text. an empty slice makes one blank line. None removes whole lines.
     fn changed(
         &self,
         buf: &mut Buffer,
         style: &TextStyle,
         mask: Mask,
-    ) -> (Range<usize>, Range<usize>) {
+    ) -> (Range<usize>, Option<Range<usize>>) {
         let edit = buf.unchanged.take();
+        let all = (0..self.len(), Some(0..buf.len()));
         let Some(built) = &self.built else {
-            return (0..0, 0..buf.len());
+            return all;
         };
         if built.style != *style || built.mask != mask {
-            return (0..self.paras.len(), 0..buf.len());
+            return all;
         }
         let last = self.para(self.len() - 1);
         let old_len = last.start + last.len;
@@ -438,7 +440,7 @@ impl Layout {
                 prefix: old_len,
                 suffix: old_len,
             },
-            None => return (0..self.paras.len(), 0..buf.len()),
+            None => return all,
         };
         // a batch can move the old marked text and start a new mark
         // at the same offsets. exclude each mark in its own revision.
@@ -450,10 +452,30 @@ impl Layout {
         }
         let first = self.para_of(ends.prefix);
         let last = self.para_of(old_len - ends.suffix);
-        let start = self.para(first).start;
-        let para = self.para(last);
-        let end = para.start + para.len;
-        (first..last + 1, start..buf.len() - (old_len - end))
+        let mut old = first..last + 1;
+        let left = self.para(first);
+        let right = self.para(last);
+        let mut start = left.start;
+        // keep a whole neighbor only if its hard break survives in the
+        // new text. deleting just the separator joins both paragraphs.
+        let bytes = buf.text.as_bytes();
+        if left.start + left.len == ends.prefix
+            && (ends.prefix == buf.len() || bytes[ends.prefix] == b'\n')
+        {
+            old.start += 1;
+            start = ends.prefix + 1;
+        }
+        let suffix = buf.len() - ends.suffix;
+        if !old.is_empty()
+            && right.start == old_len - ends.suffix
+            && start <= suffix
+            && (suffix == 0 || bytes[suffix - 1] == b'\n')
+        {
+            old.end -= 1;
+            return (old, (start < suffix).then(|| start..suffix - 1));
+        }
+        let end = buf.len() - (old_len - (right.start + right.len));
+        (old, (start <= end).then_some(start..end))
     }
 
     /// brings the paragraphs up to date with the buffer
@@ -479,13 +501,13 @@ impl Layout {
             .as_ref()
             .is_none_or(|b| b.rev != rev || b.style != *style || b.mask != mask);
         let (old, bytes) = if reshape {
+            self.forget_anchor();
             self.changed(buf, style, mask)
         } else {
-            (0..0, 0..0)
+            (0..0, None)
         };
-        let mut start = bytes.start;
-        if reshape {
-            self.forget_anchor();
+        if let Some(bytes) = bytes {
+            let mut start = bytes.start;
             for body in buf.text[bytes].split('\n') {
                 let len = body.len();
                 let rel = buf.comp.as_ref().and_then(|c| {
@@ -1035,6 +1057,38 @@ mod tests {
     }
 
     #[test]
+    fn edits_at_hard_breaks_keep_a_large_neighbor_and_its_lines() {
+        let len = 1 << 20;
+        let mut text = buf(&format!("a\n{}", "x".repeat(len)));
+        let mut layout = Layout::default();
+        let mut rev = 1;
+        resize(&mut layout, &mut text, rev, Some(480.0));
+        let edits = [
+            (1, 0..2, "", 0),
+            (0, 0..0, "a\n", 1),
+            (1, len + 2..len + 2, "\n", 1),
+            (1, len + 2..len + 3, "", 1),
+        ];
+        let work = edits.map(|(before, range, insert, after)| {
+            let shaped = Arc::clone(&layout.para(before).shaped);
+            let lines = Arc::clone(layout.para(before).lines.shared());
+            text.splice(range, insert);
+            rev += 1;
+            let work = resize(&mut layout, &mut text, rev, Some(480.0));
+            let para = layout.para(after);
+            assert_eq!(para.len, len);
+            assert_eq!(layout.len(), text.text.split('\n').count());
+            let reused =
+                Arc::ptr_eq(&shaped, &para.shaped) && Arc::ptr_eq(&lines, para.lines.shared());
+            (work.shaped, work.wrapped, reused)
+        });
+        assert_eq!(
+            work,
+            [(0, 0, true), (1, 1, true), (1, 1, true), (0, 0, true)]
+        );
+    }
+
+    #[test]
     fn a_split_keeps_distant_paragraph_storage_in_place() {
         let mut text = buf(&"word\n".repeat(2048));
         let mut layout = Layout::default();
@@ -1126,6 +1180,33 @@ mod tests {
             assert_eq!(caret, fresh.caret(at, side));
             let point = Point::new(caret.x, caret.y + caret.h / 2.0);
             assert_eq!(layout.index_at(point), fresh.index_at(point));
+        }
+    }
+
+    #[test]
+    fn joins_and_empty_neighbors_match_a_rebuild() {
+        use crate::text_field::edit::Kind;
+        use ev_host::Time;
+
+        for mask in [Mask::Plain, Mask::Bullets, Mask::Revealed] {
+            for (original, range, replacement) in [
+                ("a\nb", 1..2, ""),
+                ("a\nb", 1..2, "x"),
+                ("a\nb", 1..2, "\n\n"),
+                ("a\nb", 0..2, "x"),
+                ("a\n\nb", 1..3, "\n"),
+                ("\nb", 0..1, ""),
+                ("\n\n", 0..2, ""),
+                ("", 0..0, "\n"),
+            ] {
+                let mut field = crate::TextFieldState::new();
+                field.set_text(original);
+                check_against_fresh(&mut field, mask);
+                field.replace(range, replacement, Kind::Other, Time::default());
+                check_against_fresh(&mut field, mask);
+                field.undo(Time::default());
+                check_against_fresh(&mut field, mask);
+            }
         }
     }
 

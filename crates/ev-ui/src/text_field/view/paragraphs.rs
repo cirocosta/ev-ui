@@ -139,7 +139,11 @@ impl Paragraphs {
                 paras: std::mem::take(fresh),
             });
         } else {
-            let last = self.block(old.end - 1);
+            let last = if old.is_empty() {
+                first
+            } else {
+                self.block(old.end - 1)
+            };
             let lo = old.start - self.blocks[first].base.index;
             let hi = old.end - self.blocks[last].base.index;
             if first == last {
