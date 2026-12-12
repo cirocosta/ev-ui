@@ -198,6 +198,8 @@ pub struct Surface<L: RowList, P: Prepare<Row = L::Row>> {
     pub(super) builder: ChunkBuilder,
     pub(super) clock: Clock,
     pub(super) outstanding: FxHashMap<JobKey, Out>,
+    /// failed keys and the last scheduling pass that still wanted each one
+    pub(super) failed: FxHashMap<JobKey, u32>,
     pub(super) view: View,
     /// The rows the last layout presented, top to bottom, and the
     /// viewport they were laid out in.
@@ -210,6 +212,10 @@ pub struct Surface<L: RowList, P: Prepare<Row = L::Row>> {
     #[cfg(feature = "perf")]
     pub(super) schedule_time: Duration,
     pub(super) last: SurfaceLayout,
+    /// current jobs whose completion would change visible rows
+    pub(super) waiting: Vec<JobKey>,
+    /// a nonzero budget could make an inline pass useful again
+    pub(super) reconsider_inline: bool,
     pub(super) dirty: bool,
     /// The jobs around the view are out of date: `warm` plans them again.
     pub(super) warm_dirty: bool,
@@ -263,6 +269,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             builder: ChunkBuilder::new(),
             clock: Arc::new(move || origin.elapsed()),
             outstanding: FxHashMap::default(),
+            failed: FxHashMap::default(),
             view: View::default(),
             shown: Vec::new(),
             shown_view: Rect::default(),
@@ -271,12 +278,15 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             schedule_time: Duration::ZERO,
             last: SurfaceLayout {
                 needs_frame: false,
+                awaiting_worker: false,
                 content_height: 0.0,
                 scroll: 0.0,
                 rows_in_view: 0..0,
                 visible_rows: 0,
                 placeholders: 0,
             },
+            waiting: Vec::new(),
+            reconsider_inline: false,
             dirty: true,
             warm_dirty: true,
             stats: SurfaceStats::default(),

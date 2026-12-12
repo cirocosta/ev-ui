@@ -19,7 +19,7 @@
 //!   drag, a click, a scroll offset) or is queued for the application
 //!   (a primary press or release on nothing is queued without asking, so
 //!   an idle window stays idle; the next frame lists it);
-//! - `App::wake` returned true, or `App::command` ran;
+//! - a visible row completed, `App::wake` returned true, or `App::command` ran.
 //! - the last frame called `Ui::request_frame` or `PaintCx::request_frame`;
 //! - a time asked for with `request_frame_at` arrived: the driver keeps
 //!   the earliest and arms one host timer ([`Driver::frame_timer`]), so tooltips,
@@ -59,6 +59,7 @@ use ev_host::{
 };
 
 use crate::core::Core;
+use crate::frame_wake::FrameWakes;
 use crate::geometry::Geometry;
 use crate::id::Id;
 use crate::input::UiEvent;
@@ -152,7 +153,8 @@ pub trait App {
     fn event(&mut self, _cx: &mut EventCx, _target: Option<Id>, _event: &Event) {}
 
     /// Another thread woke the UI: check published state and return true
-    /// if a frame is needed.
+    /// if application state needs a frame. visible surface results request
+    /// their own frame even when this returns false.
     fn wake(&mut self) -> bool {
         false
     }
@@ -466,6 +468,7 @@ pub struct Driver<A: App, P: Presenter> {
     laid: layout::Laid,
     frame: Frame,
     last: Option<Box<LastSubmission>>,
+    frame_wakes: FrameWakes,
     size: Size,
     scale: Scale,
     stats: FrameStats,
@@ -535,6 +538,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             laid: layout::Laid::default(),
             frame: Frame::new(),
             last,
+            frame_wakes: FrameWakes::default(),
             size: Size::default(),
             scale: Scale::default(),
             stats: FrameStats::default(),
@@ -628,6 +632,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
     /// before it builds the application.
     pub fn adopt_window(&mut self, window: WindowId) {
         self.force_present();
+        self.frame_wakes.set_visible(true);
         self.window = Some(window);
     }
 
@@ -1204,6 +1209,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         let Some(window) = self.window else {
             return;
         };
+        let frame_wake = self.frame_wakes.begin(host.waker());
         #[cfg(feature = "perf")]
         crate::selection_measure::frame_start(window);
         let now = time.now;
@@ -1225,6 +1231,12 @@ impl<A: App, P: Presenter> Driver<A, P> {
             self.app.build(&mut ui);
         }
         self.with_cx(host, (window, "after build"), false, A::after_build);
+        // a driver can adopt a hidden window, or after_build can hide it
+        // before the host delivers the visibility event. retire this
+        // frame's ticket before paint can lend it to a worker.
+        if !host.window(window).is_some_and(scene_visible) {
+            self.frame_wakes.set_visible(false);
+        }
         self.core.finish_build();
         self.core.inter.end_frame();
         phases.build = nanos(t);
@@ -1311,6 +1323,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             guard.begin_paint();
         }
         self.app.paint(&mut PaintCx {
+            frame_wake: &frame_wake,
             table: &core.table,
             frame: &mut self.frame,
             scale: self.scale,
@@ -1333,6 +1346,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             let root = core.table.floats[k].node as usize;
             self.app.paint_float(
                 &mut PaintCx {
+                    frame_wake: &frame_wake,
                     table: &core.table,
                     frame: &mut self.frame,
                     scale: self.scale,
@@ -1803,11 +1817,15 @@ impl<A: App, P: Presenter> Handler for Driver<A, P> {
                 self.queue(&event, None, false);
                 self.want(host, Cause::of("focus"));
             }
-            Event::Visibility(true) => {
-                self.pending = None;
-                self.want(host, Cause::of("visible"));
+            Event::Visibility(visible) => {
+                self.frame_wakes.set_visible(*visible);
+                if *visible {
+                    self.pending = None;
+                    self.want(host, Cause::of("visible"));
+                } else {
+                    self.force_present();
+                }
             }
-            Event::Visibility(false) => self.force_present(),
             Event::Focus(true) => {}
             Event::Browser(_) => {
                 self.with_cx(host, (window, "native browser"), false, |app, cx| {
@@ -1835,6 +1853,7 @@ impl<A: App, P: Presenter> Handler for Driver<A, P> {
             Event::CloseRequested => {
                 self.flush_pending_input(host);
                 if !self.deliver(host, None, &event) {
+                    self.frame_wakes.set_visible(false);
                     host.close_window(window);
                     host.quit();
                 }
@@ -1847,8 +1866,10 @@ impl<A: App, P: Presenter> Handler for Driver<A, P> {
         if self.app.drain_input_before_wake() {
             self.flush_pending_input(host);
         }
+        let completed = self.frame_wakes.take();
+        // host_wake can hide the window before its visibility event arrives.
         if self.app.host_wake(host)
-            || (self.presenter.images_need_retry()
+            || ((completed || self.presenter.images_need_retry())
                 && self
                     .window
                     .and_then(|id| host.window(id))
