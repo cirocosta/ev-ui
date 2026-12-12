@@ -92,8 +92,9 @@ impl Shaped {
     /// after whitespace (not no-break spaces) and after `'-'` and U+200B,
     /// between CJK characters, and inside a word only when the word alone
     /// is wider than `width`, never inside a cluster. Spaces at a
-    /// line's end hang: they do not count against the width. A line always
-    /// has at least one glyph, however narrow `width` is.
+    /// line's end hang: they do not count against the width. Each line in
+    /// a nonempty paragraph holds at least one whole unit, even when the
+    /// unit alone exceeds `width`.
     pub fn wrap(&self, width: Option<f32>, into: &mut Lines) {
         into.lines.clear();
         let limit = width.unwrap_or(f32::INFINITY);
@@ -132,6 +133,7 @@ impl Shaped {
             return;
         }
         let mut start = first;
+        let mut unit = first;
         let mut pen = 0.0f32;
         // the glyph that would start the next line if this one broke now
         let mut opening: Option<usize> = None;
@@ -139,12 +141,15 @@ impl Shaped {
         while i < end {
             let advance = self.glyphs[i].advance;
             let flags = self.flags[i];
+            if flags & JOINED == 0 {
+                unit = i;
+            }
             if flags & SPACE == 0 && i > start && pen + advance > limit + EPSILON {
                 let next = match opening {
                     Some(b) if b > start => Some(b),
                     // no opportunity: the word alone is too wide, so break
                     // inside it, but not inside a unit
-                    _ => self.unit_start(start, i),
+                    _ => (unit > start).then_some(unit),
                 };
                 if let Some(next) = next {
                     self.push_line(p, start..next, top, out);
@@ -162,16 +167,6 @@ impl Shaped {
             i += 1;
         }
         self.push_line(p, start..end, top, out);
-    }
-
-    /// The start of the unit that holds glyph `i`, if a line starting at
-    /// `start` may break there.
-    fn unit_start(&self, start: usize, i: usize) -> Option<usize> {
-        let mut j = i;
-        while j > start && self.flags[j] & JOINED != 0 {
-            j -= 1;
-        }
-        (j > start).then_some(j)
     }
 
     /// A line for a paragraph without glyphs: as tall as the run at its
