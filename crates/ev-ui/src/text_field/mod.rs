@@ -58,6 +58,11 @@
 //! `TextInput` and the host takes it by value; that is the one allocation
 //! of such a frame.
 //!
+//! named replacements use the last description accepted for this field.
+//! earlier disjoint edits in the batch move the range with its text. if
+//! the owner or text changed under it, or a boundary is invalid, the
+//! field rejects the replacement and asks the host to end its mark.
+//!
 //! # Masked mode
 //!
 //! [`TextFieldState::set_secret`] makes a field for a secret. Where the
@@ -93,7 +98,7 @@ use ev_host::{
 
 use crate::core::Spec;
 use crate::id::Id;
-use crate::input::{KeyPress, Response};
+use crate::input::{ImeBinding, KeyPress, Response};
 use crate::node::{Label, NONE, UnitKind, flag};
 use crate::style::{Direction, Edges, Role, Sizing, Style};
 use crate::theme::{Theme, slot};
@@ -101,6 +106,7 @@ use crate::ui::Ui;
 
 use buffer::Buffer;
 use edit::History;
+pub(crate) use ime::{ImeBatch, ime_binding, opens_mark};
 pub(crate) use view::{FieldOverlay, FieldRects};
 use view::{Layout, Mask};
 
@@ -295,8 +301,8 @@ struct Published {
     anchor: usize,
     head: usize,
     revision: u64,
-    /// The frame it was published in.
-    frame: u64,
+    /// unique even when the application swaps states under the same id.
+    generation: u64,
 }
 
 /// The retained state of one field: text, selection, composition, undo
@@ -399,6 +405,8 @@ impl TextFieldState {
         if !self.fits(self.buf.len(), text.len()) {
             return;
         }
+        self.published = None;
+        self.buf.replacements.clear();
         self.buf.splice(0..self.buf.len(), text);
         self.buf.comp = None;
         self.composition = None;
@@ -483,8 +491,9 @@ impl TextFieldState {
     /// - the host is asked for secure event input while the field has the
     ///   keyboard.
     ///
-    /// Switching the mode shapes the field again. The text and the undo
-    /// history are kept: [`TextFieldState::text`], `selected_text` and
+    /// Switching the mode accepts any marked text as typed and shapes
+    /// the field again. The text and the undo history are kept.
+    /// [`TextFieldState::text`], `selected_text` and
     /// the undo steps stay reachable by the owner, which must not log
     /// them. A slicing bug in this field must never panic with the text
     /// in the message (Rust's char-boundary panic prints up to 256 bytes
@@ -492,13 +501,14 @@ impl TextFieldState {
     /// arithmetic goes through the snapping helpers of `buffer` only.
     pub fn set_secret(&mut self, secret: bool) {
         if self.secret != secret {
+            // native offsets change between UTF-16 units and bullets.
+            // close the mark before invalidating its publication.
+            self.end_composition(self.clock);
             self.secret = secret;
             // a field that is no secret has nothing to reveal
             self.revealed &= secret;
-            // the layout shapes again by itself (it remembers the mode it
-            // was built for) and the host is told again; the content, and
-            // so `revision`, is the same
             self.published = None;
+            self.buf.replacements.clear();
             self.reveal = true;
         }
     }
@@ -644,8 +654,15 @@ pub struct ClipboardRequest(u64);
 
 /// Commands of the application inside a field, in the order of the events.
 pub trait TextFieldHook {
-    /// A key press or text commit at `at` in [`Ui::events`], before the
-    /// field sees it. True takes it from the field.
+    /// A key press or [`TextEvent::Commit`] at `at` in [`Ui::events`], before the
+    /// field sees it. True takes it from the field. Replacing the state,
+    /// resetting its text or changing its mask invalidates pending edits
+    /// tied to the old input description, even when returning false.
+    /// Taking a mark's commit leaves the marked text as typed.
+    ///
+    /// The field handles [`TextEvent::CommitReplacing`] directly, including
+    /// a native commit that names the published mark's range. Composition
+    /// updates and cancellations also bypass this hook.
     fn event(&mut self, at: usize, event: &Event, state: &mut TextFieldState) -> bool;
 
     /// Whether the field takes the next Tab press, asked after the frame's
@@ -837,8 +854,9 @@ impl Ui<'_> {
         self.text_field_inner(id, state, placeholder, style, &mut hook)
     }
 
-    /// A field whose key presses and commits pass through `hook` first, in
-    /// order, each against the text the earlier events left behind.
+    /// A field whose key presses and [`TextEvent::Commit`] callbacks pass
+    /// through [`TextFieldHook::event`] first, in order, each against the
+    /// text the earlier events left behind.
     pub fn text_field_with_hook(
         &mut self,
         id: Id,
@@ -918,30 +936,92 @@ impl Ui<'_> {
         // can make an unchanged line limit look like a shorter viewport.
         let page = previous_view.map_or(lh, |i| self.core.prev.xsize[i][1]);
         let mut out = Out::default();
-        let mut ended_composition = false;
         let mut earlier_copy: Option<String> = None;
-        let events = std::mem::take(&mut self.core.events);
+        let mut events = std::mem::take(&mut self.core.events);
+        let snapshot = self
+            .core
+            .text_snapshot
+            .filter(|(owner, _)| *owner == full)
+            .map(|(_, snapshot)| snapshot);
+        let generation = snapshot.map(|s| s.generation);
+        let owns_snapshot = state.bind_replacements(&events, full, focused, generation);
+        // a programmatic edit or mask change may have finished a mark
+        // the host still holds, even when this frame received no input.
+        let mut ended_composition = !owns_snapshot && snapshot.is_some_and(|s| s.mark.is_some());
+        // a newly focused field can start at its selection before its
+        // first publication. named ranges still need a bound snapshot.
+        let mut accepts_ime = owns_snapshot || generation.is_none();
+        // a state swapped out while focused never saw its blur. keep
+        // its text as typed, but never publish its mark over a different
+        // native composition, even on a frame without input.
+        if state.composition.is_some() && (!owns_snapshot || self.core.ime.retire_evicted) {
+            state.end_composition(now);
+            ended_composition = true;
+        }
         let input_width = state.layout.input_width(previous);
         let rules = keys::Rules {
             submit: style.submit,
             single_line: single,
             wants_tabs: style.wants_tabs,
         };
-        for (at, e) in events.iter().filter(|e| e.is_public()).enumerate() {
+        for (at, e) in events.iter_mut().filter(|e| e.is_public()).enumerate() {
+            if e.claimed_mark.is_some() {
+                state.end_composition(now);
+            }
             let mine = e.target == Some(full);
             let keyboard = mine && (focused || e.forwarded);
+            if let Some(binding) = e.ime {
+                if !mine {
+                    continue;
+                }
+                if e.consumed() {
+                    // the application may have taken a named opener over
+                    // an older mark. its continuation cannot use that mark.
+                    state.end_composition(now);
+                    ended_composition |= keyboard;
+                    continue;
+                }
+                // a rewritten state or rejected opener cannot supply a
+                // mark. a subsequent selection starts a new transaction.
+                let missing = binding == ImeBinding::Continuation && state.buf.comp.is_none();
+                if !keyboard || !accepts_ime || missing {
+                    ended_composition |= keyboard;
+                    e.consume();
+                    continue;
+                }
+            }
             if keyboard
                 && !e.consumed()
                 && !self.core.input_suppressed
                 && (matches!(&e.event, Event::Key(k) if k.state == KeyState::Down)
                     || matches!(&e.event, Event::Text(TextEvent::Commit(_), _)))
-                && hook.event(at, &e.event, state)
             {
-                e.consume();
-                if let Event::Key(k) = &e.event {
-                    unpress(&mut self.core.input.keys, k);
+                let had_mark = state.composition.is_some();
+                let before_hook = state.published.as_ref().map(|p| p.generation);
+                let handled = hook.event(at, &e.event, state);
+                // a hook can replace the state even when it passes this
+                // event through. an ordinary splice keeps the generation
+                // and has already adjusted any pending named ranges.
+                if state.published.as_ref().map(|p| p.generation) != before_hook {
+                    accepts_ime = false;
+                    if state.composition.is_some() {
+                        state.end_composition(now);
+                        ended_composition = true;
+                    }
                 }
-                continue;
+                let lost_mark = had_mark && state.composition.is_none();
+                ended_composition |= lost_mark;
+                if handled && e.ime == Some(ImeBinding::Continuation) {
+                    state.end_composition(now);
+                    ended_composition = true;
+                }
+                if handled || (lost_mark && e.ime == Some(ImeBinding::Continuation)) {
+                    e.consume();
+                    if let Event::Key(k) = &e.event {
+                        unpress(&mut self.core.input.keys, k);
+                    }
+                    continue;
+                }
             }
             let cx = Cx {
                 shaper: self.shaper,
@@ -960,9 +1040,9 @@ impl Ui<'_> {
                     if (fresh || k.key == ev_host::Key::Escape)
                         && let Some(cmd) = keys::resolve(k, rules)
                     {
-                        ended_composition |= matches!(cmd, keys::Cmd::Undo | keys::Cmd::Redo)
-                            && state.composition.is_some();
+                        let had_mark = state.composition.is_some();
                         state.run(cmd, &cx, &mut out);
+                        ended_composition |= had_mark && state.composition.is_none();
                         // replay may supply text from a local copy or cut
                         // even when the host had an image on arrival.
                         if cmd == keys::Cmd::Paste && cx.clipboard.is_none() {
@@ -995,7 +1075,9 @@ impl Ui<'_> {
                     }
                 }
                 Event::Text(t, _) if keyboard && !e.consumed() => {
-                    ended_composition |= state.text_event(t, &cx);
+                    ended_composition |= state.text_event(t, e.order, &cx);
+                    // a later overlay can only take unresolved callbacks.
+                    e.ime = None;
                     e.consume();
                 }
                 Event::Pointer(p) => {
@@ -1016,10 +1098,19 @@ impl Ui<'_> {
             }
         }
         self.core.events = events;
-        if !focused
-            && (replay_before_blur || self.core.inter.pending_focus.map(|(id, _)| id) != Some(full))
-            && state.composition.is_some()
-        {
+        if self.core.claimed_mark.is_some() {
+            state.end_composition(now);
+        }
+        // the request for a forwarded mark may arrive in after_build.
+        // the transaction identifies its field before focus is resolved.
+        let owns_mark = self.core.ime.active == Some(full);
+        if (focused || owns_mark) && !state.mark_fits_window() {
+            // keep the user's text as one undo step. the host cannot
+            // continue a mark it cannot describe in the next window.
+            state.end_composition(now);
+            ended_composition = true;
+        }
+        if !focused && (replay_before_blur || !owns_mark) && state.composition.is_some() {
             // a forwarded composition can be followed by a focus change
             // before the new field has ever held focus.
             state.end_composition(now);
@@ -1118,16 +1209,11 @@ impl Ui<'_> {
         if ended_composition && state.composition.is_none() {
             self.core.text_input_end = Some(full);
         }
-        // response suppression does not hand the actual input-method owner away.
-        if focused {
-            self.core.secret_focus |= state.secret;
-            if wants_tabs {
-                self.core.inter.tabs_in = Some(full);
-            }
+        if focused || state.composition.is_some() {
             // placement can move the field even when the local caret
             // stays put. project through the same slot as the painter.
             let caret = state.caret_rect();
-            self.core.table.text_claim = Some(crate::logical_flow::TextClaim {
+            let claim = crate::logical_flow::TextClaim {
                 owner: full,
                 viewport,
                 caret,
@@ -1136,10 +1222,27 @@ impl Ui<'_> {
                 epoch: state.epoch,
                 wants_tabs,
                 presentation_visible: self.core.presentation_visible,
-            });
-            match state.publish(caret, self.core.stats.frames) {
+            };
+            // response suppression does not hand the actual input-method owner away.
+            if focused {
+                self.core.table.text_claim = Some(claim);
+                self.core.secret_focus |= state.secret;
+                if wants_tabs {
+                    self.core.inter.tabs_in = Some(full);
+                }
+            }
+            match state.publish(caret, generation.filter(|_| focused)) {
                 ime::Publish::Keep => self.core.text_input_keep = Some(full),
-                ime::Publish::New(input) => self.core.text_input = Some((full, input)),
+                ime::Publish::New(input, snapshot) if !focused => {
+                    self.core.pending_input = Some(crate::core::PendingInput {
+                        claim,
+                        input,
+                        snapshot,
+                    });
+                }
+                ime::Publish::New(input, snapshot) => {
+                    self.core.text_input = Some((full, input, Some(snapshot)));
+                }
             }
         } else {
             state.published = None;

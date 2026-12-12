@@ -399,3 +399,61 @@ fn a_closed_window_gives_the_switch_back() {
     ev_host::Host::close_window(p.rig.script.host_mut(), window);
     assert_eq!(p.counts(), (1, 1, false));
 }
+
+#[test]
+fn queued_bullet_ranges_rebase_by_the_bytes_of_whole_clusters() {
+    let prefix = "a".repeat(5000);
+    let mut f = masked(&format!("{prefix}{MIXED}"));
+    let input = f.text_input().unwrap();
+    assert!(input.text.chars().all(|c| c == BULLET));
+    let start = input.selection.1 - 5;
+    f.rig.send(commit_replacing("ab", (start, start + 1)));
+    f.rig
+        .send(compose("k", (1, 1), Some((start + 1, start + 2))));
+    f.rig.settle();
+    assert_eq!(f.text(), format!("{prefix}abk{}", &MIXED[CUTS[2]..]));
+    assert!(f.text_input().unwrap().text.chars().all(|c| c == BULLET));
+    f.type_text("界");
+    f.shortcut('z', META);
+    assert_eq!(f.text(), format!("{prefix}ab{}", &MIXED[CUTS[1]..]));
+}
+
+#[test]
+fn changing_mask_mode_invalidates_the_old_units() {
+    // both offsets are valid in either mode, but name different letters.
+    let mut f = masked("😀abc");
+    f.rig.send(commit_replacing("X", (2, 3)));
+    f.state.borrow_mut().set_secret(false);
+    f.rig.settle();
+    assert_eq!(f.text(), "😀abc");
+    assert_eq!(f.text_input().unwrap().text, "😀abc");
+}
+
+#[test]
+fn overlapping_replacements_in_a_full_batch_only_apply_once() {
+    let mut f = masked(&"a".repeat(4096));
+    for _ in 0..4096 {
+        f.rig.send(commit_replacing("!", (4095, 4096)));
+    }
+    f.rig.settle();
+    assert_eq!(f.state.borrow().undo_steps(), 1);
+    assert_eq!(f.text(), format!("{}!", "a".repeat(4095)));
+}
+
+#[test]
+fn a_mark_can_change_while_the_bullets_and_selection_stay_equal() {
+    let mut f = masked("abc");
+    let old = f.text_input().unwrap();
+    f.send(compose("e\u{301}", (2, 2), Some((2, 3))));
+    assert_eq!(f.text_input().unwrap(), old);
+    let window = f.rig.script.window(f.rig.window).unwrap();
+    assert_eq!(window.marked_range(), Some((2, 3)));
+    let range = window.marked_range();
+    f.send(compose("X", (1, 1), range));
+    f.type_text("X");
+    assert_eq!(f.text(), "abX");
+    assert_eq!(
+        f.rig.script.window(f.rig.window).unwrap().marked_range(),
+        None
+    );
+}

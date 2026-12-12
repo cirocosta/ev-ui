@@ -27,6 +27,9 @@ pub(crate) struct Buffer {
     pub head: usize,
     /// The marked text of an input method, inside `text`.
     pub comp: Option<Range<usize>>,
+    /// named replacements still to come, in reverse event order. only
+    /// offsets survive decoding, including for a masked field.
+    pub(super) replacements: Vec<(usize, Range<usize>)>,
     /// bytes at each end untouched since the last layout
     pub(super) unchanged: Option<Unchanged>,
 }
@@ -167,6 +170,17 @@ impl Buffer {
     /// Replaces `range` with `with` and moves nothing else: the caller
     /// sets the selection.
     pub fn splice(&mut self, range: Range<usize>, with: &str) {
+        // keep insertions at either edge outside the named bytes. an edit
+        // inside them makes the original range ambiguous, so drop it.
+        self.replacements.retain_mut(|(_, named)| {
+            if range.end <= named.start {
+                named.start = named.start - range.len() + with.len();
+                named.end = named.end - range.len() + with.len();
+                true
+            } else {
+                range.start >= named.end
+            }
+        });
         let len = self.len();
         self.unchanged
             .get_or_insert(Unchanged {

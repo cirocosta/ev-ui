@@ -181,10 +181,13 @@ impl TextFieldState {
             return;
         }
         let before = (self.buf.anchor, self.buf.head);
+        // the mark already changed the bytes underneath older undo steps.
+        // record it before this splice, keeping the selection the edit saw.
+        if self.composition.is_some() {
+            self.end_composition(now);
+        }
         let removed = self.buf.text[range.clone()].to_owned();
         self.buf.splice(range.clone(), with);
-        self.buf.comp = None;
-        self.composition = None;
         let caret = range.start + with.len();
         self.buf.anchor = caret;
         self.buf.head = caret;
