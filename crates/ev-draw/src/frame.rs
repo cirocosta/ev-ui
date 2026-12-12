@@ -23,7 +23,7 @@
 //! steady frame allocates nothing. Layers share flat vectors with
 //! per-layer start indexes, not a vector each.
 
-use crate::arena::Range;
+use crate::arena::{FrameReclaims, Range};
 use crate::chunk::Chunk;
 use crate::color::Rgba;
 use crate::geom::{Point, Rect, Scale, Size};
@@ -147,6 +147,7 @@ const SEED: u64 = 0x243F_6A88_85A3_08D3;
 
 /// What one window draws.
 pub struct Frame {
+    pub(crate) reclaims: FrameReclaims,
     size: Size,
     scale: Scale,
     clear: Rgba,
@@ -190,6 +191,7 @@ impl Frame {
     // Caller must reserve their lifetime before it hands this away.
     #[cfg(all(target_os = "linux", feature = "linux-preview"))]
     pub(crate) fn copy_submission_from(&mut self, src: &Self) {
+        self.reclaims = FrameReclaims::default();
         self.size = src.size;
         self.scale = src.scale;
         self.clear = src.clear;
@@ -207,6 +209,7 @@ impl Frame {
 
     pub fn new() -> Self {
         Self {
+            reclaims: FrameReclaims::default(),
             size: Size::default(),
             scale: Scale::default(),
             clear: Rgba::TRANSPARENT,
@@ -226,10 +229,18 @@ impl Frame {
 
     /// Starts a frame for a window of `size` logical pixels, keeping the
     /// buffers' capacity. The frame has one layer, layer 0.
+    /// render attempts, capture and discard share one arena reclamation
+    /// budget until the next call to `begin`.
     pub fn begin(&mut self, size: Size, scale: Scale, clear: Rgba) {
+        self.reclaims = FrameReclaims::default();
         self.size = size;
         self.scale = scale;
         self.clear = clear;
+        self.clear_draws();
+    }
+
+    /// discard invalidates CPU references without starting a fresh budget.
+    pub(crate) fn clear_draws(&mut self) {
         self.slots.clear();
         self.back.clear();
         self.fore.clear();

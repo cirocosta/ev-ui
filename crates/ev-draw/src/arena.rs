@@ -9,8 +9,8 @@
 //!
 //! Attestation. A range is reused only after a renderer says every frame
 //! that could read it has completed, and only a renderer can say it:
-//! `Arena::begin_frame` and `Arena::collect` are private to this crate,
-//! and `collect` takes a [`Completed`], a value with no public constructor.
+//! `Arena::begin_frame` and `Arena::collect_frame` are private to this crate,
+//! and collection takes a [`Completed`], a value with no public constructor.
 //! The Metal renderer makes one from the serial its command buffers'
 //! completion handlers record, and the headless renderer from its own frame
 //! order, so safe code outside the crate cannot free a range a frame in
@@ -33,27 +33,29 @@
 //! Serials: `Arena::begin_frame` counts frames submitted (the first call
 //! returns 1). A release (a dropped lease) after `n` frames were begun is tagged `n + 1`: the
 //! frame being assembled may already name the range, and it becomes frame
-//! `n + 1`. So `collect(done)` frees every range tagged `done.serial()` or
-//! less, and a range is never freed while the frame that may read it is in
-//! flight.
+//! `n + 1`. `collect(done)` makes the prefix through `done.serial()`
+//! eligible. A discarded CPU frame may also retire its own prefix when
+//! no submitted reader remains. Later releases can carry the same tag
+//! and must wait for their own proof.
 //!
 //! Allocation: free ranges sit in size classes (two levels, 16 classes per
 //! power of two, as in TLSF) and carry boundary tags beside each block, so
 //! ordinary uploads, releases and collects cost O(1) per range however
 //! many holes the arena has. An upload probes the request's own class or
-//! takes from the next nonempty larger one. Before growing, it checks the
-//! more of the request's own class for a fit. A freed range merges with
-//! free neighbors through the tags. The tags are
-//! 4 bytes of ordinary memory per instance (a 32-byte instance), allocated
-//! zeroed with the block.
+//! takes from the next nonempty larger one. before growing, it checks
+//! more of the request's own class. [`Arena::with_worker_uploads`] lets
+//! preparation workers reclaim one proven batch and retry that search.
+//! a freed range merges with free neighbors through the tags, which cost
+//! 4 bytes of ordinary memory per 32-byte instance, zeroed with the block.
 //!
 //! Locking: one mutex guards the allocator state (free ranges, pending
 //! list, counters). It is held for one allocation, one release, or at
-//! most [`COLLECT_BATCH`] frees of a `collect`, which lets go of it between
-//! batches. The growth recheck also has a fixed probe budget under this
-//! lock. Copying data into a block happens after the state lock is
-//! released, under the block's own synchronization, and blocks are read
-//! through a table that takes no lock. Opening a block calls the provider
+//! most [`COLLECT_BATCH`] frees. one frame spends at most one batch across
+//! submission, capture and discard. a parked worker drains any remainder,
+//! releasing the lock between batches. the growth recheck also has a fixed
+//! probe budget under this lock. copying into a block happens after the
+//! state lock is released, under the block's own synchronization. blocks
+//! are read through a lock-free table. opening a block calls the provider
 //! (a GPU allocation) holding only a growth mutex that no other operation
 //! takes, so uploads into existing blocks, `release`, `begin_frame` and
 //! `collect` never wait for it. Blocks are never returned: a block that
@@ -65,10 +67,15 @@
 //! capacity stays within [`MAX_INSTANCES`], so a renderer may address
 //! instances across blocks with 31 bits. Opening a block past that panics.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::thread;
+#[cfg(feature = "perf")]
+use std::time::{Duration, Instant};
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Mutex, MutexGuard, RwLock};
 
 use crate::instance::Instance;
 
@@ -316,15 +323,66 @@ pub struct ArenaStats {
     pub live: u64,
     /// Reusable now.
     pub free: u64,
-    /// Released but possibly still read by a frame in flight.
+    /// released instances, including any eligible but not yet reclaimed.
     pub pending: u64,
     /// Separate runs the free instances are split in.
     pub free_ranges: u64,
 }
 
-/// Pending releases that one lock hold of `Arena::collect` frees.
+/// maximum ranges reclaimed in one frame or one background lock hold.
 pub const COLLECT_BATCH: usize = 256;
 
+/// arena retirement counters. each range represents one nonempty lease.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReclaimStats {
+    /// pending ranges already proven safe by the renderer.
+    pub eligible: usize,
+    /// largest eligible backlog left by a foreground collection.
+    pub peak_eligible: usize,
+    /// total foreground reclaims on the last CPU frame, including retries.
+    pub frame_reclaims: usize,
+    /// ranges reclaimed by the parked worker since creation.
+    pub worker_reclaims: u64,
+    /// ranges reclaimed on worker uploads before requesting new blocks.
+    pub growth_reclaims: u64,
+    /// blocks opened since creation, including the initial allocation.
+    pub blocks_opened: u32,
+    /// whether a background worker is available to drain during idle time.
+    pub worker_available: bool,
+    /// cumulative foreground time acquiring the allocator lock in collect.
+    #[cfg(feature = "perf")]
+    pub lock_wait: Duration,
+    /// cumulative foreground collection time under the lock, excluding wait.
+    #[cfg(feature = "perf")]
+    pub collect_time: Duration,
+}
+
+/// one CPU frame can be encoded twice (on screen and for capture) and
+/// discarded. `Frame::begin` resets its allowance. the atomic keeps shared
+/// frames Sync without taking a second lock.
+#[derive(Default)]
+pub(crate) struct FrameReclaims(AtomicUsize);
+
+impl FrameReclaims {
+    fn claim(&self, eligible: usize) -> (usize, usize) {
+        let used = self.0.load(Ordering::Relaxed);
+        let count = eligible.min(COLLECT_BATCH - used);
+        if count == 0 {
+            return (0, used);
+        }
+        // the arena lock serializes readers of the same arena. if another
+        // arena is rendering this frame concurrently, defer instead of spinning.
+        match self
+            .0
+            .compare_exchange(used, used + count, Ordering::Relaxed, Ordering::Relaxed)
+        {
+            Ok(_) => (count, used + count),
+            Err(current) => (0, current),
+        }
+    }
+}
+
+#[derive(Default)]
 struct State {
     free: FreeList,
     /// In release order, so serials never decrease.
@@ -333,9 +391,40 @@ struct State {
     live: u64,
     pending_len: u64,
     blocks: u32,
+    reclaims: ReclaimStats,
+    shutdown: bool,
 }
 
 impl State {
+    fn attest(&mut self, done: Completed, discarded: bool) {
+        // store a prefix length, never a reusable serial for a discard.
+        // the next CPU frame can drop more leases with exactly that tag.
+        if discarded && done.0 == self.serial
+            || self.pending.back().is_some_and(|&(tag, _)| tag <= done.0)
+        {
+            self.reclaims.eligible = self.pending.len();
+        } else if self
+            .pending
+            .get(self.reclaims.eligible)
+            .is_some_and(|&(tag, _)| tag <= done.0)
+        {
+            // at most 2^31 nonempty leases can be out. use binary search
+            // for mixed tags so even a large serial advance needs no scan.
+            self.reclaims.eligible = self.pending.partition_point(|&(tag, _)| tag <= done.0);
+        }
+    }
+
+    fn reclaim(&mut self, limit: usize, capacity: u32) -> usize {
+        let count = limit.min(self.reclaims.eligible);
+        for _ in 0..count {
+            let (_, range) = self.pending.pop_front().expect("eligible prefix");
+            self.pending_len -= u64::from(range.len);
+            self.free.insert_merged(range, capacity);
+        }
+        self.reclaims.eligible -= count;
+        count
+    }
+
     fn record_take(&mut self, range: Range) -> Range {
         self.live += u64::from(range.len);
         self.room_for_releases();
@@ -398,11 +487,55 @@ struct Inner {
     /// Block `id` is set here before the state counts it, so every range
     /// the allocator hands out finds its block without a lock.
     table: Table,
-    state: Mutex<State>,
+    shared: Arc<Shared>,
+    worker: Option<thread::Thread>,
     /// Held while a block is created; never held together with `state`
     /// across the provider call. One thread grows at a time, and only a
     /// thread that needs another block waits for it.
     growth: Mutex<()>,
+}
+
+#[derive(Default)]
+struct Shared {
+    state: Mutex<State>,
+    #[cfg(test)]
+    gate: Mutex<()>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        // the worker holds no provider, blocks or arena handles. it can
+        // release its allocator state independently of window teardown.
+        if let Some(worker) = &self.worker {
+            self.shared.state.lock().shutdown = true;
+            worker.unpark();
+        }
+    }
+}
+
+fn drain(shared: &Shared, capacity: u32) {
+    loop {
+        thread::park();
+        loop {
+            #[cfg(test)]
+            let _permit = shared.gate.lock();
+            let mut st = shared.state.lock();
+            if st.shutdown {
+                return;
+            }
+            st.reclaims.worker_reclaims += st.reclaim(COLLECT_BATCH, capacity) as u64;
+            if st.reclaims.eligible == 0 {
+                break;
+            }
+            // hand off to a waiting frame or uploader before taking more.
+            MutexGuard::unlock_fair(st);
+        }
+    }
+}
+
+thread_local! {
+    // identity only, never dereferenced. the scope borrows the arena.
+    static WORKER_ARENA: Cell<*const Inner> = const { Cell::new(std::ptr::null()) };
 }
 
 /// A shared allocator of instance memory. Cloning shares it.
@@ -413,23 +546,36 @@ pub struct Arena {
 
 impl Arena {
     /// An arena whose blocks hold `block_capacity` instances each.
+    /// starts one parked reclaimer. if the OS refuses the thread, frames
+    /// and worker uploads still perform their bounded share. idle draining
+    /// is then unavailable, as reported by [`Self::reclaim_stats`].
     pub fn new(blocks: Arc<dyn Blocks>, block_capacity: u32) -> Self {
+        Self::open(blocks, block_capacity, |shared| {
+            thread::Builder::new()
+                .name("ev-arena".into())
+                .spawn(move || drain(&shared, block_capacity))
+        })
+    }
+
+    fn open(
+        blocks: Arc<dyn Blocks>,
+        block_capacity: u32,
+        spawn: impl FnOnce(Arc<Shared>) -> std::io::Result<thread::JoinHandle<()>>,
+    ) -> Self {
         assert!(block_capacity > 0, "an arena block must hold instances");
         let by_space = MAX_INSTANCES / u64::from(block_capacity);
         let max_blocks = usize::try_from(by_space.clamp(1, 65536)).unwrap_or(65536);
+        let shared = Arc::new(Shared::default());
+        let worker = spawn(Arc::clone(&shared))
+            .ok()
+            .map(|worker| worker.thread().clone());
         Self {
             inner: Arc::new(Inner {
                 provider: blocks,
                 capacity: block_capacity,
                 table: Table::new(max_blocks),
-                state: Mutex::new(State {
-                    free: FreeList::default(),
-                    pending: VecDeque::new(),
-                    serial: 0,
-                    live: 0,
-                    pending_len: 0,
-                    blocks: 0,
-                }),
+                shared,
+                worker,
                 growth: Mutex::new(()),
             }),
         }
@@ -438,6 +584,21 @@ impl Arena {
     /// Instances per block.
     pub fn block_capacity(&self) -> u32 {
         self.inner.capacity
+    }
+
+    /// on a preparation worker, allow uploads to this arena to reclaim
+    /// up to [`COLLECT_BATCH`] proven ranges and retry before growing.
+    /// only the calling thread participates, for the duration of `work`.
+    /// keep this scope off the frame thread, including inline preparation.
+    pub fn with_worker_uploads<T>(&self, work: impl FnOnce() -> T) -> T {
+        struct Restore(*const Inner);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                WORKER_ARENA.set(self.0);
+            }
+        }
+        let _restore = Restore(WORKER_ARENA.replace(Arc::as_ptr(&self.inner)));
+        work()
     }
 
     /// Allocates a free range, writes `data`, and returns the lease that
@@ -484,7 +645,7 @@ impl Arena {
         if range.is_empty() {
             return;
         }
-        let mut st = self.inner.state.lock();
+        let mut st = self.inner.shared.state.lock();
         // the next frame to begin may read it: it can already hold the chunk
         let serial = st.serial + 1;
         st.pending.push_back((serial, range));
@@ -495,47 +656,88 @@ impl Arena {
     /// Counts a frame as submitted and returns the count. Renderers only:
     /// the count is what `collect` frees against.
     pub(crate) fn begin_frame(&self) -> u64 {
-        let mut st = self.inner.state.lock();
+        let mut st = self.inner.shared.state.lock();
         st.serial += 1;
         st.serial
     }
 
-    /// Frees ranges released when `done.serial()` frames or fewer had been
-    /// submitted, and merges neighbors. Each range costs O(1), and the lock
-    /// is held for at most [`COLLECT_BATCH`] ranges at a time, so a burst of
-    /// releases (a screenful of chunks dropped) never stalls an upload,
-    /// `release` or `begin_frame` for long. Renderers only: the
-    /// [`Completed`] must come from frames that really finished.
+    /// one standalone completion, outside a reusable CPU frame.
+    #[cfg(any(
+        test,
+        feature = "perf",
+        all(target_os = "linux", feature = "linux-preview")
+    ))]
     pub(crate) fn collect(&self, done: Completed) {
-        self.collect_released(done, false);
+        self.collect_frame(done, &FrameReclaims::default());
+    }
+
+    pub(crate) fn collect_frame(&self, done: Completed, frame: &FrameReclaims) {
+        self.collect_released(done, frame, false);
     }
 
     /// The CPU frame can no longer read its ranges. Collect releases tagged
     /// for that unsubmitted frame once all submitted readers have finished.
     #[cfg(any(target_os = "macos", test))]
-    pub(crate) fn collect_after_discard(&self, done: Completed) {
-        self.collect_released(done, true);
+    pub(crate) fn collect_after_discard(&self, done: Completed, frame: &FrameReclaims) {
+        self.collect_released(done, frame, true);
     }
 
-    fn collect_released(&self, done: Completed, discarded: bool) {
-        loop {
-            let mut st = self.inner.state.lock();
-            let through = done.0 + u64::from(discarded && done.0 == st.serial);
-            for _ in 0..COLLECT_BATCH {
-                match st.pending.front() {
-                    Some(&(serial, range)) if serial <= through => {
-                        st.pending.pop_front();
-                        st.pending_len -= u64::from(range.len);
-                        st.free.insert_merged(range, self.inner.capacity);
-                    }
-                    _ => return,
-                }
-            }
+    fn collect_released(&self, done: Completed, frame: &FrameReclaims, discarded: bool) {
+        #[cfg(feature = "perf")]
+        let start = Instant::now();
+        let mut st = self.inner.shared.state.lock();
+        #[cfg(feature = "perf")]
+        let acquired = Instant::now();
+        let idle = st.reclaims.eligible == 0;
+        st.attest(done, discarded);
+        let (count, spent) = frame.claim(st.reclaims.eligible);
+        st.reclaim(count, self.inner.capacity);
+        st.reclaims.frame_reclaims = spent;
+        st.reclaims.peak_eligible = st.reclaims.peak_eligible.max(st.reclaims.eligible);
+        let wake = idle && st.reclaims.eligible != 0;
+        #[cfg(feature = "perf")]
+        {
+            st.reclaims.lock_wait += acquired - start;
+            st.reclaims.collect_time += acquired.elapsed();
+        }
+        drop(st);
+        if wake && let Some(worker) = &self.inner.worker {
+            worker.unpark();
+        }
+    }
+
+    /// snapshot of proven work and its cost. [`Self::stats`] reports
+    /// instance totals, including releases still waiting for proof.
+    pub fn reclaim_stats(&self) -> ReclaimStats {
+        let st = self.inner.shared.state.lock();
+        ReclaimStats {
+            blocks_opened: st.blocks,
+            worker_available: self.inner.worker.is_some(),
+            ..st.reclaims
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_reclaimer(&self) -> MutexGuard<'_, ()> {
+        self.inner.shared.gate.lock()
+    }
+
+    /// tests and benchmark setup only. do not advance the renderer watermark.
+    #[cfg(any(test, feature = "perf"))]
+    pub(crate) fn wait_for_reclaims(&self) {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        while self.reclaim_stats().eligible != 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "idle drain stalled"
+            );
+            thread::sleep(Duration::from_micros(100));
         }
     }
 
     pub fn stats(&self) -> ArenaStats {
-        let st = self.inner.state.lock();
+        let st = self.inner.shared.state.lock();
         let total = u64::from(st.blocks) * u64::from(self.inner.capacity);
         ArenaStats {
             blocks: st.blocks,
@@ -554,32 +756,31 @@ fn fits_address_space(blocks: u32, capacity: u32) -> bool {
 
 impl Inner {
     fn allocate(&self, len: u32) -> Range {
-        loop {
-            if let Some(range) = self.take(len) {
-                return range;
-            }
-            if let Some(range) = self.grow(len) {
-                return range;
-            }
+        let mut st = self.shared.state.lock();
+        if let Some(range) = st.free.take(len) {
+            return st.record_take(range);
         }
-    }
-
-    fn take(&self, len: u32) -> Option<Range> {
-        let mut st = self.state.lock();
-        let range = st.free.take(len)?;
-        Some(st.record_take(range))
+        drop(st);
+        self.grow(len)
     }
 
     /// Opens a block unless another thread already made room, and takes
     /// `len` from the result. The provider runs under `growth` only.
-    fn grow(&self, len: u32) -> Option<Range> {
+    fn grow(&self, len: u32) -> Range {
         let _growing = self.growth.lock();
         let opened = {
-            let mut st = self.state.lock();
+            let mut st = self.shared.state.lock();
             // a collect or another grower may have made room while we waited.
             let range = st.free.take(len).or_else(|| st.free.take_hidden_fit(len));
             if let Some(range) = range {
-                return Some(st.record_take(range));
+                return st.record_take(range);
+            }
+            if st.reclaims.eligible > 0 && std::ptr::eq(WORKER_ARENA.get(), self) {
+                st.reclaims.growth_reclaims += st.reclaim(COLLECT_BATCH, self.capacity) as u64;
+                let range = st.free.take(len).or_else(|| st.free.take_hidden_fit(len));
+                if let Some(range) = range {
+                    return st.record_take(range);
+                }
             }
             // only a holder of growth changes the count, so it is stable
             // after we drop the state lock to ask the provider.
@@ -598,12 +799,12 @@ impl Inner {
         debug_assert!(block.capacity() >= self.capacity);
         self.table.set(id, block);
         let tags = vec![0u32; self.capacity as usize].into_boxed_slice();
-        let mut st = self.state.lock();
+        let mut st = self.shared.state.lock();
         st.blocks += 1;
         st.free.open_block(id, tags, self.capacity);
         // the fresh block is one run that holds any upload
-        let range = st.free.take(len)?;
-        Some(st.record_take(range))
+        let range = st.free.take(len).expect("the new block fits");
+        st.record_take(range)
     }
 }
 
@@ -929,6 +1130,63 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_worker_start_keeps_foreground_work_bounded_and_drops_cleanly() {
+        let heap = Arc::new(HeapBlocks::new());
+        let arena = Arena::open(heap.clone(), 1024, |_| {
+            Err(std::io::ErrorKind::WouldBlock.into())
+        });
+        let shared = Arc::downgrade(&arena.inner.shared);
+        assert!(!arena.reclaim_stats().worker_available);
+        for _ in 0..1024 {
+            drop(arena.upload(&[Instance::default()]));
+        }
+        let serial = arena.begin_frame();
+        let frame = FrameReclaims::default();
+        arena.collect_frame(Completed::new(serial - 1), &frame);
+        assert_eq!(arena.stats().free, 0);
+        arena.collect_frame(Completed::new(serial), &frame);
+        arena.collect_after_discard(Completed::new(serial), &frame);
+        assert_eq!(arena.reclaim_stats().eligible, 768);
+        arena.collect(Completed::new(serial));
+        assert_eq!(arena.reclaim_stats().eligible, 512);
+        assert_eq!(arena.reclaim_stats().worker_reclaims, 0);
+        drop(arena);
+        assert!(shared.upgrade().is_none());
+        assert_eq!(Arc::strong_count(&heap), 1);
+    }
+
+    #[test]
+    fn final_drop_releases_blocks_even_when_the_reclaimer_is_held() {
+        use std::time::{Duration, Instant};
+
+        let (arena, heap) = arena(512);
+        let shared = Arc::clone(&arena.inner.shared);
+        let worker = Arc::downgrade(&shared);
+        let held = shared.gate.lock();
+        for _ in 0..512 {
+            drop(arena.upload(&[Instance::default()]));
+        }
+        arena.collect(Completed::new(arena.begin_frame()));
+        assert_eq!(arena.reclaim_stats().eligible, 256);
+        drop(arena);
+        assert_eq!(
+            Arc::strong_count(&heap),
+            1,
+            "provider retained during shutdown"
+        );
+        drop(held);
+        drop(shared);
+        let start = Instant::now();
+        while worker.strong_count() > 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "worker did not exit"
+            );
+            thread::sleep(Duration::from_micros(100));
+        }
+    }
+
+    #[test]
     fn discarded_frames_release_ranges_after_earlier_gpu_readers_finish() {
         let (arena, _) = arena(16);
         let lease = arena.upload(&marked(16, 1.0));
@@ -936,11 +1194,11 @@ mod tests {
         let submitted = arena.begin_frame();
         drop(lease);
 
-        arena.collect_after_discard(Completed::new(submitted - 1));
+        arena.collect_after_discard(Completed::new(submitted - 1), &FrameReclaims::default());
         assert_eq!(arena.stats().pending, 16);
         arena.collect(Completed::new(submitted));
         assert_eq!(arena.stats().pending, 16);
-        arena.collect_after_discard(Completed::new(submitted));
+        arena.collect_after_discard(Completed::new(submitted), &FrameReclaims::default());
         assert_eq!(arena.stats().pending, 0);
         assert_eq!(arena.upload(&marked(16, 2.0)).range(), range);
         assert_eq!(arena.begin_frame(), submitted + 1);

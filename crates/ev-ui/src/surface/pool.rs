@@ -451,7 +451,7 @@ impl Pool {
         let threads = (0..threads)
             .map(|_| {
                 let shared = Arc::clone(&shared);
-                std::thread::spawn(move || shared.work())
+                std::thread::spawn(move || shared.arena.with_worker_uploads(|| shared.work()))
             })
             .collect();
         let life = Arc::new(Lifeline {

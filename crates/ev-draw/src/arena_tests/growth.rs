@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 
-use crate::arena::{Arena, Block, Blocks, Completed, HeapBlocks, Lease};
+use crate::arena::{Arena, Block, Blocks, COLLECT_BATCH, Completed, HeapBlocks, Lease};
 use crate::instance::Instance;
 
 /// How long a test waits for something that must happen before it calls
@@ -67,6 +67,59 @@ impl Blocks for Slow {
 
 fn instances(n: usize) -> Vec<Instance> {
     vec![Instance::default(); n]
+}
+
+#[test]
+fn worker_retries_an_eligible_fit_before_opening_a_block() {
+    let arena = Arena::new(Arc::new(HeapBlocks::new()), 512);
+    let _held = arena.hold_reclaimer();
+    let all: Vec<_> = (0..512)
+        .map(|_| arena.upload(&[Instance::default()]))
+        .collect();
+    drop(all);
+    arena.collect(Completed::new(arena.begin_frame()));
+    assert_eq!(arena.reclaim_stats().eligible, COLLECT_BATCH);
+    let full = std::thread::scope(|scope| {
+        scope
+            .spawn(|| arena.with_worker_uploads(|| arena.upload(&instances(512))))
+            .join()
+            .unwrap()
+    });
+    let counts = arena.reclaim_stats();
+    assert_eq!(full.range().block, 0);
+    assert_eq!(counts.blocks_opened, 1);
+    assert_eq!(counts.worker_reclaims, 0);
+    assert_eq!(counts.growth_reclaims, 256);
+    assert_eq!(counts.eligible, 0);
+}
+
+#[test]
+fn growth_assistance_is_bounded_and_scoped_to_the_worker_and_arena() {
+    let arena = Arena::new(Arc::new(HeapBlocks::new()), 1024);
+    let other = Arena::new(Arc::new(HeapBlocks::new()), 1024);
+    let held = arena.hold_reclaimer();
+    let pending: Vec<_> = (0..768)
+        .map(|_| arena.upload(&[Instance::default()]))
+        .collect();
+    let _in_flight = arena.upload(&instances(256));
+    drop(pending);
+    arena.collect(Completed::new(arena.begin_frame()));
+    let full = instances(1024);
+    let _unrelated = other.with_worker_uploads(|| arena.upload(&full));
+    assert_eq!(arena.reclaim_stats().eligible, 512);
+    let _worker = arena.with_worker_uploads(|| arena.upload(&full));
+    assert_eq!(
+        arena.reclaim_stats().eligible,
+        256,
+        "at most one extra batch"
+    );
+    let _inline = arena.upload(&full);
+    assert_eq!(arena.reclaim_stats().eligible, 256);
+    drop(held);
+    arena.wait_for_reclaims();
+    let counts = arena.reclaim_stats();
+    assert_eq!(counts.growth_reclaims, 256);
+    assert_eq!(counts.worker_reclaims, 256);
 }
 
 #[test]
