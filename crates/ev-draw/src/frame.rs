@@ -155,6 +155,9 @@ pub struct Frame {
     /// Every layer's spans and transients, one after another.
     back: Vec<Span>,
     fore: Vec<Span>,
+    // one immutable owner per pair of back and fore spans. the low bits
+    // mark which sides exist. index lists only depend on span addresses.
+    owners: Vec<u64>,
     mid: Vec<(Instance, SlotId)>,
     over: Vec<(Instance, SlotId)>,
     images: Vec<(ImageDraw, SlotId)>,
@@ -198,6 +201,7 @@ impl Frame {
         self.slots.clone_from(&src.slots);
         self.back.clone_from(&src.back);
         self.fore.clone_from(&src.fore);
+        self.owners.clone_from(&src.owners);
         self.mid.clone_from(&src.mid);
         self.over.clone_from(&src.over);
         self.images.clone_from(&src.images);
@@ -216,6 +220,7 @@ impl Frame {
             slots: Vec::new(),
             back: Vec::new(),
             fore: Vec::new(),
+            owners: Vec::new(),
             mid: Vec::new(),
             over: Vec::new(),
             images: Vec::new(),
@@ -244,6 +249,7 @@ impl Frame {
         self.slots.clear();
         self.back.clear();
         self.fore.clear();
+        self.owners.clear();
         self.mid.clear();
         self.over.clear();
         self.images.clear();
@@ -310,21 +316,33 @@ impl Frame {
 
     /// Appends the chunk's back and fore ranges to the current layer,
     /// skipping empty ones.
+    #[inline]
     pub fn draw(&mut self, chunk: &Chunk, slot: SlotId) {
         self.draw_spans(chunk, slot);
         self.images(chunk.images(), slot);
     }
 
     /// appends all instance ranges in paint order, leaving images to the caller.
+    #[inline]
     pub fn draw_spans(&mut self, chunk: &Chunk, slot: SlotId) {
         self.slot_limit = self.slot_limit.max(chunk.atlas_slot_limit());
         #[cfg(all(target_os = "linux", feature = "linux-preview"))]
         self.note_slot_min(chunk.atlas_slot_min());
-        for back in chunk.back_ranges() {
+        let backs = chunk.back_ranges();
+        let fores = chunk.fore_ranges();
+        if chunk.instance_id != 0 {
+            self.owners.push(chunk.instance_id);
+            // a split sublayer can continue after its partner ends.
+            for i in 1..backs.len().max(fores.len()) {
+                let sides = u64::from(i < backs.len()) | (u64::from(i < fores.len()) << 1);
+                self.owners.push((chunk.instance_id & !3) | sides);
+            }
+        }
+        for back in backs {
             self.back.push(Span { range: back, slot });
             self.signature = fold(self.signature, 1, back, slot);
         }
-        for fore in chunk.fore_ranges() {
+        for fore in fores {
             self.fore.push(Span { range: fore, slot });
             self.signature = fold(self.signature, 2, fore, slot);
         }
@@ -393,6 +411,35 @@ impl Frame {
     /// also compare the spans and the layers' span counts themselves.
     pub fn spans_signature(&self) -> u64 {
         self.signature
+    }
+
+    /// compares the commands, layer boundaries and chunk identities
+    /// without reading arena memory. the caller must separately check
+    /// atlas, image and palette changes.
+    pub fn same_draws(&self, other: &Self) -> bool {
+        fn bits(slot: &Slot) -> [u32; 8] {
+            let Slot {
+                offset: [dx, dy],
+                clip: [left, top, width, height],
+                opacity,
+                _pad: pad,
+            } = *slot;
+            [dx, dy, left, top, width, height, opacity, pad].map(f32::to_bits)
+        }
+        self.signature == other.signature
+            && self.size == other.size
+            && self.scale == other.scale
+            && self.clear == other.clear
+            && self.slot_limit == other.slot_limit
+            && self.starts == other.starts
+            && self.slots.len() == other.slots.len()
+            && self.slots.iter().map(bits).eq(other.slots.iter().map(bits))
+            && self.back == other.back
+            && self.fore == other.fore
+            && self.owners == other.owners
+            && self.mid == other.mid
+            && self.over == other.over
+            && self.images == other.images
     }
 
     pub fn slots(&self) -> &[Slot] {
@@ -540,6 +587,119 @@ mod tests {
         frame.draw(&b, slot);
         frame.draw(&a, slot);
         assert_ne!(frame.spans_signature(), sig);
+    }
+
+    #[test]
+    fn owner_bits_align_each_span_with_its_chunk() {
+        let arena = Arena::new(Arc::new(HeapBlocks::new()), 16);
+        let back = chunk(&arena, 1, 0);
+        let fore = chunk(&arena, 0, 1);
+        let both = chunk(&arena, 1, 1);
+        let mut frame = Frame::new();
+        let slot = frame.slot(Slot::default());
+        frame.draw(&back, slot);
+        frame.draw(&chunk(&arena, 0, 0), slot);
+        frame.draw(&fore, slot);
+        frame.layer();
+        frame.draw_spans(&both, slot);
+        assert_eq!(
+            frame.owners,
+            [back.instance_id, fore.instance_id, both.instance_id]
+        );
+        let ids = |bit| frame.owners.iter().copied().filter(move |id| id & bit != 0);
+        assert!(ids(1).eq([back.instance_id, both.instance_id]));
+        assert!(ids(2).eq([fore.instance_id, both.instance_id]));
+        frame.begin(Size::default(), Scale(1.0), Rgba::TRANSPARENT);
+        assert_eq!(frame.owners, [] as [u64; 0]);
+    }
+
+    #[test]
+    fn split_owners_align_even_when_only_one_sublayer_continues() {
+        let arena = Arena::new(Arc::new(HeapBlocks::new()), 2);
+        let a = chunk(&arena, 5, 3);
+        let b = chunk(&arena, 1, 6);
+        let mut frame = Frame::new();
+        let slot = frame.slot(Slot::default());
+        frame.draw(&a, slot);
+        frame.layer();
+        frame.draw_spans(&b, slot);
+        let (a, b) = (a.instance_id & !3, b.instance_id & !3);
+        assert_eq!(frame.owners, [a | 3, a | 3, a | 1, b | 3, b | 2, b | 2]);
+        assert_eq!((frame.back().len(), frame.fore().len()), (4, 5));
+    }
+
+    #[test]
+    fn recycled_ranges_keep_index_layout_but_change_draws() {
+        use crate::arena::Completed;
+        let make = |chunk: &Chunk| {
+            let mut frame = Frame::new();
+            let slot = frame.slot(Slot::default());
+            frame.draw(chunk, slot);
+            frame.layer();
+            frame.draw_spans(chunk, slot);
+            frame
+        };
+        for (back, fore) in [(1, 0), (0, 1), (1, 1), (17, 0), (0, 17)] {
+            let arena = Arena::new(Arc::new(HeapBlocks::new()), 16);
+            let old = chunk(&arena, back, fore);
+            // leave the split run's final block with room only for its
+            // one-instance tail so the full block gets the same address.
+            let _guard = (back + fore > 16).then(|| arena.upload(&[Instance::default(); 15]));
+            let prior = make(&old);
+            assert!(prior.same_draws(&make(&old)));
+            drop(old);
+            arena.collect_after_discard(Completed::new(0), &prior.reclaims);
+            let replacement = chunk(&arena, back, fore);
+            let next = make(&replacement);
+            assert_eq!(prior.back(), next.back());
+            assert_eq!(prior.fore(), next.fore());
+            assert_eq!(prior.spans_signature(), next.spans_signature());
+            assert!(!prior.same_draws(&next));
+            drop(replacement);
+            arena.collect_after_discard(Completed::new(0), &next.reclaims);
+        }
+    }
+
+    #[test]
+    fn matching_signatures_still_compare_every_draw_and_layer_boundary() {
+        use crate::image::ImageKey;
+        let arena = Arena::new(Arc::new(HeapBlocks::new()), 16);
+        let retained = chunk(&arena, 1, 1);
+        let make = || {
+            let mut frame = Frame::new();
+            frame.begin(Size::new(20.0, 20.0), Scale(2.0), Rgba::TRANSPARENT);
+            let slot = frame.slot(Slot::new(Point::default(), Rect::default(), 1.0));
+            frame.draw(&retained, slot);
+            frame.image(
+                ImageDraw::new(Rect::new(1.0, 1.0, 4.0, 4.0), ImageKey(1)),
+                slot,
+            );
+            frame.mid(Instance::default(), slot);
+            frame.over(Instance::default(), slot);
+            frame.layer();
+            frame
+        };
+        let original = make();
+        assert!(original.same_draws(&make()));
+        // changing the stored lists without recomputing the hash simulates
+        // a collision, including the case where only a layer split moves.
+        let changed = |edit: fn(&mut Frame)| {
+            let mut next = make();
+            edit(&mut next);
+            assert_eq!(original.spans_signature(), next.spans_signature());
+            assert!(!original.same_draws(&next));
+        };
+        changed(|f| f.size.w += 1.0);
+        changed(|f| f.scale.0 = 1.0);
+        changed(|f| f.clear.a = 255);
+        changed(|f| f.slots[0].offset[0] = -0.0);
+        changed(|f| f.back[0].range.start += 1);
+        changed(|f| f.fore[0].slot.0 += 1);
+        changed(|f| f.mid[0].0.fill += 1);
+        changed(|f| f.over[0].0.rect[0] += 1.0);
+        changed(|f| f.images[0].0.key = ImageKey(2));
+        changed(|f| f.starts[1].mid = 0);
+        changed(|f| f.starts[1].image = 0);
     }
 
     #[test]

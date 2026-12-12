@@ -127,6 +127,8 @@ pub fn record<A: App, P: Presenter>(
         return None;
     };
     let before = driver.stats().frames;
+    // include a real presentation attempt even for a repeated chart.
+    driver.force_present();
     let ((), cost) = ev_gauge::measure(|| driver.event(host, window, event));
     let stats = driver.stats();
     let p = stats.phases;
@@ -138,7 +140,7 @@ pub fn record<A: App, P: Presenter>(
         ns,
         allocs: cost.allocs,
         bytes: cost.alloc_bytes,
-        presentation: Some(driver.presenter().disposition(&stats.render)).into(),
+        presentation: driver.last_presentation().into(),
         viewport: [0.; 3],
         interval_ns: time.interval,
         instructions: cost.instructions,
