@@ -1,8 +1,9 @@
 //! SDL owns the X11 window and lends its GL context to the graphics worker.
-//! ABI definitions are from SDL2's `SDL_video.h`, `SDL_mouse.h` and `SDL_error.h`.
+//! ABI definitions follow SDL2's video, mouse, event and error headers
+//! and X11's `XKBlib.h`.
 
-use core::ffi::{c_char, c_void};
-use std::cell::Cell;
+use core::ffi::{c_char, c_ulong, c_void};
+use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, CString};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -67,6 +68,39 @@ unsafe extern "C" {
 #[link(name = "libX11.so.6", kind = "dylib", modifiers = "+verbatim")]
 unsafe extern "C" {
     fn XInitThreads() -> i32;
+    fn XkbKeycodeToKeysym(display: Handle, key: u8, group: i32, level: i32) -> c_ulong;
+}
+
+// X11 encodes Latin-1 directly and Unicode with bit 24 set. do not
+// mistake legacy keysyms or dead keys for Unicode characters.
+fn keysym_char(symbol: c_ulong) -> Option<char> {
+    let code = match u32::try_from(symbol).ok()? {
+        c @ (0x20..=0x7e | 0xa0..=0xff) => c,
+        c @ 0x0100_0100..=0x0110_ffff => c & 0x00ff_ffff,
+        _ => return None,
+    };
+    char::from_u32(code)
+}
+
+// SDL reports the base symbol, without the X keycode or group. cache
+// possible Shift pairs on the same key in the same group at startup
+// and on keyboard layout changes. no X requests on the key path.
+unsafe fn shift_pairs(display: Handle) -> Vec<(char, char)> {
+    let mut pairs = Vec::new();
+    // core X11 keycodes start at 8. XKB allows up to four groups.
+    for key in 8..=u8::MAX {
+        for group in 0..4 {
+            // SAFETY: SDL owns this display. XKB returns NoSymbol for
+            // absent keycodes, groups and levels.
+            let at = |level| unsafe { keysym_char(XkbKeycodeToKeysym(display, key, group, level)) };
+            if let Some(base) = at(0)
+                && let Some(shifted) = at(1)
+            {
+                pairs.push((base, shifted));
+            }
+        }
+    }
+    pairs
 }
 
 // An exclusive GL checkout. Not an owner of either handle. It cannot be
@@ -284,7 +318,9 @@ impl Sdl {
         if id == 0 {
             return Err(error());
         }
-        let (wait, signal) = unsafe { super::x11_wait::Wait::new(self.window)? };
+        // SAFETY: the SDL window owner retains the display through the loop.
+        let display = unsafe { super::x11_wait::display(self.window)? };
+        let (wait, signal) = unsafe { super::x11_wait::Wait::new(display)? };
         let wake = SdlWake(signal);
         // Keep committed text separate from physical key events. SDL
         // collects XKB/dead-key text on the video owner, not the GL thread.
@@ -296,6 +332,8 @@ impl Sdl {
         }
         self.events = Some(Events {
             id,
+            display,
+            shifted: RefCell::new(unsafe { shift_pairs(display) }),
             wait,
             wake: wake.clone(),
         });
@@ -390,6 +428,11 @@ impl Sdl {
             if kind == 0x100 {
                 return Ok(Some(SdlStamped::plain(SdlEvent::Close)));
             }
+            if kind == 0x304 {
+                // SDL_KEYMAPCHANGED is global and carries no window id.
+                events.shifted.replace(shift_pairs(events.display));
+                return Ok(Some(SdlStamped::plain(SdlEvent::Other)));
+            }
             if raw.u32(8) != events.id {
                 return Ok(Some(SdlStamped::plain(SdlEvent::Other)));
             }
@@ -414,7 +457,12 @@ impl Sdl {
                     modifiers: input.modifiers,
                     repeat: raw.bytes[13] != 0,
                 },
-                0x303 => parse_text(&raw.bytes[12..44]).map_or(SdlEvent::Other, SdlEvent::Text),
+                0x303 => parse_text(
+                    &raw.bytes[12..44],
+                    input.modifiers,
+                    &events.shifted.borrow(),
+                )
+                .map_or(SdlEvent::Other, SdlEvent::Text),
                 0x400 => SdlEvent::Motion(raw.i32(20), raw.i32(24)),
                 0x401 | 0x402 => SdlEvent::Button {
                     down: kind == 0x401,
@@ -584,6 +632,7 @@ pub enum SdlEvent {
 pub struct SdlText {
     bytes: [u8; 32],
     len: u8,
+    symbol: Option<char>,
 }
 
 impl SdlText {
@@ -592,18 +641,44 @@ impl SdlText {
         std::str::from_utf8(&self.bytes[..usize::from(self.len)])
             .expect("text validated during SDL decoding")
     }
+
+    /// A matching SDL key symbol when Shift changes the character and
+    /// the installed X11 layouts agree on the key.
+    pub fn shift_symbol(&self) -> Option<char> {
+        self.symbol
+    }
 }
 
-fn parse_text(input: &[u8]) -> Option<SdlText> {
+fn shift_symbol(text: &str, modifiers: u16, pairs: &[(char, char)]) -> Option<char> {
+    let mut chars = text.chars();
+    let (Some(c), None) = (chars.next(), chars.next()) else {
+        return None;
+    };
+    let shift = modifiers & 0x0003 != 0;
+    let mut symbols = pairs.iter().filter_map(|&(base, shifted)| {
+        if shift {
+            (shifted == c).then_some(base)
+        } else {
+            // SDL normalizes AZERTY number keys to their shifted digit.
+            (base == c && shifted.is_ascii_digit()).then_some(shifted)
+        }
+    });
+    let symbol = symbols.next()?;
+    symbols.all(|other| other == symbol).then_some(symbol)
+}
+
+fn parse_text(input: &[u8], modifiers: u16, pairs: &[(char, char)]) -> Option<SdlText> {
     let len = input.iter().position(|&b| b == 0)?;
-    if len == 0 || len >= 32 || std::str::from_utf8(&input[..len]).is_err() {
+    if len == 0 || len >= 32 {
         return None;
     }
+    let text = std::str::from_utf8(&input[..len]).ok()?;
     let mut bytes = [0; 32];
     bytes[..len].copy_from_slice(&input[..len]);
     Some(SdlText {
         bytes,
         len: u8::try_from(len).ok()?,
+        symbol: shift_symbol(text, modifiers, pairs),
     })
 }
 
@@ -707,7 +782,19 @@ fn decode_wheel(
 
 #[cfg(test)]
 mod tests {
-    use super::{QueuedInput, RawEvent, SdlEvent, WheelFields, decode_wheel, parse_text};
+    use super::{
+        QueuedInput, RawEvent, SdlEvent, WheelFields, decode_wheel, keysym_char, parse_text,
+    };
+
+    #[test]
+    fn shift_pairs_use_printable_keysyms_only() {
+        assert_eq!(keysym_char(0x21), Some('!'));
+        assert_eq!(keysym_char(0xa3), Some('£'));
+        assert_eq!(keysym_char(0x0100_20ac), Some('€'));
+        for symbol in [0, 0xfe51, 0xffbe, 0x0100_d800] {
+            assert_eq!(keysym_char(symbol), None);
+        }
+    }
 
     fn wheel(version: [u8; 3], queued_position: Option<(i32, i32)>) {
         let mut raw = RawEvent::default();
@@ -804,13 +891,28 @@ mod tests {
 
     #[test]
     fn text_events_preserve_multibyte_utf8_and_reject_invalid_input() {
+        let parse = |input| parse_text(input, 0, &[]);
         assert_eq!(
-            parse_text("naïve 🦊\0unused".as_bytes()).unwrap().as_str(),
+            parse("naïve 🦊\0unused".as_bytes()).unwrap().as_str(),
             "naïve 🦊"
         );
-        assert!(parse_text(&[b'a'; 32]).is_none());
-        assert!(parse_text(&[0]).is_none());
-        assert!(parse_text(&[0xf0, 0x9f, 0]).is_none());
+        assert!(parse(&[b'a'; 32]).is_none());
+        assert!(parse(&[0]).is_none());
+        assert!(parse(&[0xf0, 0x9f, 0]).is_none());
+    }
+
+    #[test]
+    fn shift_symbols_need_one_character_and_an_unambiguous_layout() {
+        let pairs = [('1', '!'), ('3', '£'), ('&', '1'), ('/', '?')];
+        let key = |text, mask| parse_text(text, mask, &pairs).unwrap().shift_symbol();
+        assert_eq!(key(b"!\0", 0x101), Some('1'));
+        assert_eq!(key("£\0".as_bytes(), 2), Some('3'));
+        assert_eq!(key(b"&\0", 0), Some('1'));
+        assert_eq!(key(b"?\0", 1), Some('/'));
+        assert_eq!(key(b"!?\0", 1), None);
+        assert_eq!(super::shift_symbol("!", 1, &[]), None);
+        let conflict = [('1', '!'), ('2', '!')];
+        assert_eq!(super::shift_symbol("!", 1, &conflict), None);
     }
 }
 
@@ -822,6 +924,8 @@ pub struct SdlSize {
 
 struct Events {
     id: u32,
+    display: Handle,
+    shifted: RefCell<Vec<(char, char)>>,
     wait: super::x11_wait::Wait,
     wake: SdlWake,
 }
