@@ -932,11 +932,7 @@ impl Ui<'_> {
             &fallback
         };
         let lh = style.text.line_height;
-        let previous = if single {
-            None
-        } else {
-            rect.map(|r| r.w.max(0.0))
-        };
+        let previous = rect.map(|r| r.w.max(0.0));
 
         // focus in and out
         if focused && !state.focused {
@@ -988,7 +984,11 @@ impl Ui<'_> {
             state.end_composition(now);
             ended_composition = true;
         }
-        let input_width = state.layout.input_width(previous);
+        let input_width = if single {
+            None
+        } else {
+            state.layout.input_width(previous)
+        };
         let rules = keys::Rules {
             submit: style.submit,
             single_line: single,
@@ -1162,9 +1162,6 @@ impl Ui<'_> {
             page,
             clipboard: None,
         };
-        if single {
-            state.flatten();
-        }
 
         // a drag past the edge scrolls, and keeps asking for frames
         let pointer = self.core.input.pointer;
@@ -1597,6 +1594,11 @@ impl TextFieldState {
     // input needs the existing page. a new declaration can grow until
     // it runs out of paragraphs or reaches the current line limit.
     fn ensure_view(&mut self, cx: &Cx, height: f32) {
+        // queued input can be the first request for geometry after a
+        // switch to one line. its entire extent must be in paragraph zero.
+        if cx.style.single_line {
+            self.flatten();
+        }
         let mask = self.mask();
         self.work += self.layout.ensure(
             &mut self.buf,

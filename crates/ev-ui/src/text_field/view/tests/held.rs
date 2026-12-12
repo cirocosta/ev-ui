@@ -327,6 +327,38 @@ fn a_blocked_worker_does_not_delay_input_or_revive_a_stale_wrap() {
     settle(&mut script);
 }
 
+fn wheel_step() -> Event {
+    Event::Scroll(Scroll {
+        delta: (0.0, -14.0),
+        unit: ScrollUnit::Pixels,
+        phase: ScrollPhase::None,
+        position: (20.0, 20.0),
+        modifiers: Modifiers::NONE,
+        inverted: false,
+        time: Time::default(),
+    })
+}
+
+#[test]
+fn switching_a_pending_draft_to_one_line_prepares_the_wheel_target() {
+    let (mut script, resume) = hold(None);
+    let id = script.windows()[0];
+    assert!(script.frame_now(id)); // focus
+    let app = script.handler_mut().app_mut();
+    assert!(app.state.layout.paras.get(0).is_none());
+    app.style = app.style.single_line();
+    script.send(id, wheel_step());
+    assert!(script.frame_now(id));
+    resume.send(()).unwrap();
+    assert_eq!(script.handler().stats().texts_shaped, 1);
+    assert_eq!(script.handler().stats().texts_wrapped, 1);
+    let app = script.handler().app();
+    assert_eq!(app.state.layout.len(), 1);
+    assert_eq!(app.state.layout.para(0).wrapped_to, None);
+    assert_eq!(app.state.text(), LINE.replace('\n', " ").repeat(2048));
+    assert_eq!(app.state.selection(), (MIDDLE + 25, MIDDLE + 25));
+}
+
 #[test]
 fn two_restored_drafts_discard_pending_wraps_and_settle_on_worker_wakes() {
     let mut other = TextFieldState::new();
@@ -371,18 +403,7 @@ fn two_restored_drafts_discard_pending_wraps_and_settle_on_worker_wakes() {
             Time::default(),
         ),
     );
-    script.send(
-        id,
-        Event::Scroll(Scroll {
-            delta: (0.0, -14.0),
-            unit: ScrollUnit::Pixels,
-            phase: ScrollPhase::None,
-            position: (20.0, 20.0),
-            modifiers: Modifiers::NONE,
-            inverted: false,
-            time: Time::default(),
-        }),
-    );
+    script.send(id, wheel_step());
     assert!(script.frame_now(id));
     let app = script.handler().app();
     let other = app.other.as_ref().unwrap();
