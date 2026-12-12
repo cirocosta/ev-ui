@@ -26,6 +26,7 @@ pub(super) struct Pipelines {
 pub(super) struct Blended {
     pub quad: Pipeline,
     pub image: Pipeline,
+    pub clear: Option<Pipeline>,
 }
 
 pub(super) struct Depth {
@@ -61,6 +62,13 @@ pub(super) fn build(device: &Device) -> Result<Pipelines, MetalError> {
     };
     let blended = |depth| -> Result<Blended, MetalError> {
         Ok(Blended {
+            clear: make(
+                ns_string!("clear_vertex"),
+                ns_string!("opaque_fragment"),
+                depth,
+                false,
+            )
+            .ok(),
             quad: make(
                 ns_string!("quad_vertex"),
                 ns_string!("quad_fragment"),

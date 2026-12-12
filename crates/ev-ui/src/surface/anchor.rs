@@ -69,6 +69,14 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         self.touch();
     }
 
+    // changing the interpretation of Tail can move a staged viewport
+    // from the origin to the end even when navigation finds no target.
+    fn resume_navigation(&mut self) {
+        if self.external_anchor {
+            self.scroll_to(self.anchor);
+        }
+    }
+
     /// Scrolls by a wheel or trackpad delta in logical pixels. Moving up
     /// leaves `Tail`; reaching the end returns to it.
     pub fn scroll_by(&mut self, dy: f32) {
@@ -102,7 +110,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     /// Scrolls the minimum needed to show a row below the reveal inset,
     /// unfolding its ancestors.
     pub fn reveal(&mut self, id: u64) {
-        self.external_anchor = false;
+        self.resume_navigation();
         let Some(mut at) = self.index.find(id) else {
             return;
         };
@@ -130,9 +138,10 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
 
     /// Moves the anchor to the top of the first row.
     pub fn scroll_to_top(&mut self) {
-        self.external_anchor = false;
         if let Some(id) = self.index.get(0).map(|r| r.id) {
             self.scroll_to(Anchor::Row { id, offset: 0.0 });
+        } else {
+            self.resume_navigation();
         }
     }
 
@@ -228,15 +237,13 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     }
 
     fn set_scroll(&mut self, y: f64) {
-        self.external_anchor = false;
         let max = self.max_scroll();
         let y = y.clamp(0.0, max);
-        self.anchor = if y >= max - EPSILON {
+        self.scroll_to(if y >= max - EPSILON {
             Anchor::Tail
         } else {
             self.anchor_at(y)
-        };
-        self.touch();
+        });
     }
 
     /// Repairs the anchor after a snapshot: when its row is gone the

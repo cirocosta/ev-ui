@@ -305,6 +305,91 @@ fn the_last_presented_chunk_retires_after_its_index_entry_is_gone() {
     assert_eq!(released.recv_timeout(TIMEOUT), Ok(0));
 }
 
+#[test]
+fn a_chunk_first_shown_on_a_new_grid_retires_on_the_worker() {
+    use ev_draw::geom::{Rect, Size};
+    use ev_ui::{Style, SurfaceView};
+    use std::cell::RefCell;
+
+    struct Tiny(Image);
+    impl Prepare for Tiny {
+        type Row = R;
+        fn estimate(&self, _: &R, _: f32) -> f32 {
+            0.125
+        }
+        fn prepare(&self, row: &R, cx: &mut PrepareCx<'_>) -> Prepared {
+            let height = self.estimate(row, cx.width);
+            let chunk = if row.id == 3 {
+                self.0.prepare(row, cx).chunk
+            } else {
+                cx.builder.finish(Size::new(cx.width, height), cx.arena)
+            };
+            Prepared { height, chunk }
+        }
+    }
+
+    let (pool, closing, gate) = held_window();
+    let pool = Arc::new(pool);
+    drop(closing);
+    let (tx, released) = mpsc::channel();
+    let mut surface = Surface::new(Arc::new(Tiny(Image(Arc::downgrade(&pool), tx))), &pool);
+    let list = rows(768);
+    surface.set_rows(list.clone(), &everything(&list));
+    let rect = Rect::new(0.0, 0.0, 800.0, 96.0);
+    let size = Size::new(rect.w, rect.h);
+    let layout = surface.layout(rect, Scale(1.0), Duration::ZERO);
+    assert_eq!(layout.visible_rows, layout.placeholders);
+    for _ in 0..8 {
+        pool.run_pending(usize::MAX);
+        surface.warm(size, Scale(1.0));
+    }
+    assert_eq!(surface.stats().chunks_retained, 768);
+
+    // the 2x pixel grid exposes row 3 before another layout.
+    let view = Rc::new(RefCell::new(SurfaceView::new(Id::new("held"), surface)));
+    let declared = view.clone();
+    let mut rig = Rig::new(rect.w, rect.h, 2.0, move |ui| {
+        ui.container(Id::new("root"), &Style::column().grow(), |ui| {
+            declared.borrow_mut().declare(ui);
+        });
+    });
+    let painted = view.clone();
+    rig.app().paint = Some(Box::new(move |cx| {
+        painted
+            .borrow_mut()
+            .paint_with_layout_width(cx, None, true, |_, _, _, _, _| {});
+    }));
+    rig.send(ev_host::Event::Visibility(true));
+    assert!(rig.frame());
+    drop(rig);
+    {
+        let mut view = view.borrow_mut();
+        let surface = view.surface_mut();
+        assert!(
+            surface
+                .shown_rows()
+                .any(|row| row.id == 3 && row.chunk.is_some())
+        );
+        surface.set_rows(
+            rows(0),
+            &[ev_ui::surface::Change {
+                old: 0..768,
+                new: 0..0,
+            }],
+        );
+        surface.warm(size, Scale(1.0));
+        assert_eq!(surface.stats().chunks_retained, 0);
+        assert_eq!(surface.spent_waiting(), 0);
+        assert_eq!(pool.run_pending(0), 0);
+    }
+    assert_eq!(released.try_recv(), Err(TryRecvError::Empty));
+    drop(view);
+    let on_close = released.try_recv();
+    gate.release();
+    assert_eq!(on_close, Err(TryRecvError::Empty));
+    assert_eq!(released.recv_timeout(TIMEOUT), Ok(0));
+}
+
 // keep the only worker behind a gate while the caller installs an image
 // in another surface's index and then closes that surface.
 fn retire_image(pool: &Arc<Pool>, gate: &Gate) -> Receiver<usize> {
