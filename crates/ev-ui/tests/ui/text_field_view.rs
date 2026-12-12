@@ -418,6 +418,93 @@ fn typing_in_a_long_draft_shapes_one_paragraph_and_builds_few_nodes() {
 }
 
 #[test]
+fn editing_a_long_paragraph_paints_only_near_the_viewport() {
+    // 48 glyphs per line, four lines in view plus bounded overscan.
+    for bytes in [4096, 65536] {
+        let mut f = field(&"a".repeat(bytes), bytes / 2, bytes / 2);
+        f.rig.send(text_commit("x"));
+        assert!(f.rig.frame());
+        let s = f.rig.stats();
+        assert!(s.instances_emitted < 48 * 24, "{bytes} bytes, {s:?}");
+        assert!(s.render.instances < 48 * 24, "{bytes} bytes, {s:?}");
+        assert_eq!(f.selection(), (bytes / 2 + 1, bytes / 2 + 1));
+    }
+}
+
+#[test]
+fn scrolling_a_long_paragraph_reuses_the_blocks_still_in_view() {
+    let mut f = field(&"a".repeat(4096), 0, 0);
+    f.send(scroll(50.0, 20.0, 0.0, -LINE));
+    assert_eq!(f.rig.stats().layers_rebuilt, 0);
+    f.send(scroll(50.0, 20.0, 0.0, -4.0 * LINE));
+    let s = f.rig.stats();
+    assert_eq!(s.layers_rebuilt, 1, "{s:?}");
+    assert!(s.instances_emitted < s.render.instances, "{s:?}");
+    // replace a character in the new block without reflowing its neighbor.
+    f.state.borrow_mut().select(48 * 8, 48 * 8 + 1);
+    f.send(text_commit("b"));
+    let s = f.rig.stats();
+    assert_eq!(s.layers_rebuilt, 1, "{s:?}");
+    assert!(s.instances_emitted < s.render.instances, "{s:?}");
+}
+
+#[test]
+fn selecting_a_long_paragraph_keeps_the_full_range_and_paints_nearby_rectangles() {
+    let text = "a".repeat(4096);
+    let mut f = field(&text, 0, 0);
+    f.shortcut('a', META);
+    assert_eq!(f.state.borrow().selected_text(), text);
+    let count = f.drawn.borrow().selection.len();
+    assert!((4..=8).contains(&count), "{count} selection rectangles");
+}
+
+#[test]
+fn replacing_a_long_paragraph_with_a_new_field_state_forgets_old_glyphs() {
+    let mut f = Field::new();
+    let mut first = None;
+    for c in ["a", "b"] {
+        *f.state.borrow_mut() = TextFieldState::new();
+        f.set(&c.repeat(4096), 0, 0);
+        let slot = f
+            .rig
+            .driver()
+            .presenter()
+            .0
+            .resolved()
+            .find_map(|(instance, _)| instance.glyph_slot())
+            .expect("visible glyph");
+        assert_ne!(first, Some(slot));
+        first = Some(slot);
+    }
+}
+
+#[test]
+fn visible_field_blocks_follow_the_atlas_epoch_and_scale() {
+    let atlas = ev_draw::atlas::Atlas::with_page_limit(64, 1);
+    let mut state = TextFieldState::new();
+    state.set_text(&"a".repeat(4096));
+    state.select(8 * 48, 8 * 48);
+    let mut rig = Rig::with_atlas(300.0, 400.0, 1.0, atlas.clone(), move |ui| {
+        ui.text_field(FIELD, &mut state, "", &style());
+    });
+    let redraw = |rig: &mut Rig| {
+        rig.send(Event::Visibility(true));
+        rig.settle();
+        rig.stats().layers_rebuilt
+    };
+    assert_eq!(redraw(&mut rig), 0);
+    let instances = rig.stats().render.instances;
+    crate::surface_support::bump_epoch(&atlas);
+    assert!(redraw(&mut rig) > 0);
+    assert_eq!(rig.stats().render.instances, instances);
+    assert_eq!(redraw(&mut rig), 0);
+    rig.send(resized(300.0, 400.0, 2.0));
+    assert!(rig.frame());
+    assert!(rig.stats().instances_emitted >= 48 * 4);
+    assert_eq!(redraw(&mut rig), 0);
+}
+
+#[test]
 fn a_draft_survives_the_field_being_hidden() {
     let state = Rc::new(RefCell::new(TextFieldState::new()));
     let show = Rc::new(RefCell::new(true));

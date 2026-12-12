@@ -390,9 +390,9 @@ impl TextCache {
 
     /// The entry of a text whose glyphs and lines the owner made, such as
     /// a paragraph of a text field: nothing is shaped or wrapped here. The
-    /// entry takes the new parts, and a new revision, only when
-    /// `generation` differs from the one it holds. The text never wraps
-    /// again in layout.
+    /// entry takes a new revision when the parts change. generations are
+    /// local to an owner, so a new field state under the same id must
+    /// also match the retained allocations. layout never wraps this text.
     pub fn external(
         &mut self,
         id: Id,
@@ -413,7 +413,11 @@ impl TextCache {
                 None => self.insert(id),
             },
         };
-        let rev = if self.entries[slot as usize].external == Some(generation) {
+        let held = &self.entries[slot as usize];
+        let rev = if held.external == Some(generation)
+            && Arc::ptr_eq(&held.shaped, shaped)
+            && Arc::ptr_eq(&held.lines, lines)
+        {
             None
         } else {
             Some(self.stamp())

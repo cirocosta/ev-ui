@@ -54,6 +54,24 @@ pub struct Line {
 }
 
 impl Line {
+    /// the part of [`Lines::selection`] on this line, in text coordinates.
+    /// the line must come from the supplied shaping.
+    pub fn selection(&self, shaped: &Shaped, range: Range<u32>) -> Option<Rect> {
+        let end = range.end.min(shaped.len());
+        if range.start >= end || self.bytes.start >= end {
+            return None;
+        }
+        let lo = range.start.max(self.bytes.start);
+        let hi = end.min(self.bytes.end);
+        let empty_line_inside = self.bytes.is_empty() && range.start <= self.bytes.start;
+        if lo >= hi && !empty_line_inside {
+            return None;
+        }
+        let x0 = x_at(shaped, self, lo);
+        let x1 = x_at(shaped, self, hi);
+        Some(Rect::new(self.left + x0, self.top, x1 - x0, self.height))
+    }
+
     /// The grapheme under `x`, clamped to this visual line. Word and line
     /// selection need the character hit, even in the last half of its glyph.
     #[allow(clippy::cast_precision_loss)] // a ligature covers a handful of graphemes
@@ -357,13 +375,8 @@ impl Lines {
             if line.bytes.start >= range.end {
                 break;
             }
-            let lo = range.start.max(line.bytes.start);
-            let hi = range.end.min(line.bytes.end);
-            let empty_line_inside = line.bytes.is_empty() && range.start <= line.bytes.start;
-            if lo < hi || empty_line_inside {
-                let x0 = x_at(shaped, line, lo);
-                let x1 = x_at(shaped, line, hi);
-                out.push(Rect::new(line.left + x0, line.top, x1 - x0, line.height));
+            if let Some(rect) = line.selection(shaped, range.clone()) {
+                out.push(rect);
             }
         }
     }

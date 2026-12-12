@@ -12,8 +12,9 @@
 //! one clipping, scrolling viewport inside it. The viewport holds the
 //! paragraphs that are in view, each a label whose glyphs and lines the
 //! field made itself (see `view`), between two spacers that stand for the
-//! paragraphs out of view. So the toolkit paints the glyphs in the
-//! viewport's retained chunk, and scrolling moves that chunk's slot.
+//! paragraphs out of view. short paragraphs share one retained chunk.
+//! for long paragraphs only the line blocks near the clip are painted.
+//! all the chunks share the viewport's slot and move with it.
 //!
 //! The selection is `mid` rectangles under the text and the caret is an
 //! `over` rectangle, both in the viewport's coordinates: moving the caret
@@ -76,7 +77,7 @@ use std::time::Duration;
 
 use ev_draw::color::Paint;
 use ev_draw::geom::{Point, Rect};
-use ev_draw::text::{Affinity, Shaper, TextStyle};
+use ev_draw::text::{Affinity, Line, Shaper, TextStyle};
 use ev_host::{
     Button, Cursor, Event, KeyEvent, KeyState, PointerKind, ScrollUnit, TextEvent, Time,
 };
@@ -84,7 +85,7 @@ use ev_host::{
 use crate::core::Spec;
 use crate::id::Id;
 use crate::input::{KeyPress, Response};
-use crate::node::{Label, NONE, flag};
+use crate::node::{Label, NONE, UnitKind, flag};
 use crate::style::{Direction, Edges, Role, Sizing, Style};
 use crate::theme::{Theme, slot};
 use crate::ui::Ui;
@@ -93,6 +94,17 @@ use buffer::Buffer;
 use edit::History;
 pub(crate) use view::FieldOverlay;
 use view::{Layout, Mask};
+
+/// the lines retained together when a field needs more than one chunk.
+pub(crate) const BLOCK_LINES: usize = 8;
+
+/// include both partial lines and a neighbor on either side for glyphs
+/// that overhang the line box and for device pixel rounding.
+pub(crate) fn nearby_lines(lines: &[Line], view: Range<f32>) -> Range<usize> {
+    let first = lines.partition_point(|line| line.top + line.height <= view.start);
+    let end = lines.partition_point(|line| line.top < view.end);
+    first.saturating_sub(1)..(end + 1).min(lines.len())
+}
 
 /// How long the caret is on, and off.
 pub(crate) const BLINK: Duration = Duration::from_millis(500);
@@ -290,7 +302,6 @@ pub struct TextFieldState {
     clean_at: u64,
     work: view::Work,
     scratch: Vec<Rect>,
-    line_rects: Vec<Rect>,
     /// The field holds a secret: see [`TextFieldState::set_secret`].
     secret: bool,
     /// A secret's real glyphs are drawn: see [`TextFieldState::set_revealed`].
@@ -1219,6 +1230,9 @@ impl Ui<'_> {
         let t = &mut c.table;
         t.decl[at].label = u32::try_from(t.labels.len()).unwrap_or(NONE);
         t.hot[at].flags |= flag::TEXT;
+        if p.lines.lines.len() > BLOCK_LINES {
+            t.units[t.decl[at].unit as usize].kind = UnitKind::Field;
+        }
         t.labels.push(Label {
             node: u32::try_from(at).unwrap_or(NONE),
             slot: sizes.slot,
@@ -1247,6 +1261,8 @@ impl Ui<'_> {
         } else {
             state.layout.visible(state.scroll, height)
         };
+        let top = if single { 0.0 } else { state.scroll };
+        let viewport_y = top..top + height;
         // a pill reaches a little past its glyphs on each side, less than
         // the space between words
         let bleed = (style.text.size * 0.15).min(3.0);
@@ -1270,9 +1286,9 @@ impl Ui<'_> {
             state.layout.selection(
                 start..end,
                 visible.clone(),
+                viewport_y.clone(),
                 0.0,
                 &mut state.scratch,
-                &mut state.line_rects,
             );
             if state.scratch.is_empty() {
                 continue;
@@ -1305,9 +1321,9 @@ impl Ui<'_> {
             state.layout.selection(
                 range,
                 visible,
+                viewport_y,
                 style.text.size * 0.3,
                 &mut state.scratch,
-                &mut state.line_rects,
             );
             rects.extend_from_slice(&state.scratch);
         }

@@ -1,6 +1,8 @@
 //! Retained painting: units, chunks, hashes, transients.
 //!
-//! A **unit** is a subtree painted into one retained `ev_draw::Chunk`: the
+//! a **unit** shares one origin and clip. a field with long paragraphs
+//! retains chunks by visible line block (see `field`). for other units
+//! the subtree paints into one retained `ev_draw::Chunk`. units are the
 //! root, every `floating` layer, every `Style::layer` container, and every
 //! clipping container (including scroll containers). After layout each
 //! unit gets a 64-bit hash of everything that determines its instances;
@@ -37,6 +39,10 @@
 //! Limits: within a layer, draw order across units is the order of
 //! `Frame::draw` calls, and a child unit's background lies under its
 //! parent unit's text.
+
+mod field;
+#[cfg(all(test, target_os = "macos"))]
+mod field_test;
 
 use ev_draw::arena::Arena;
 use ev_draw::atlas::Atlas;
@@ -96,6 +102,7 @@ pub(crate) struct PaintEnv<'a> {
 /// The retained chunks, by unit id.
 pub(crate) struct Painter {
     chunks: FxHashMap<Id, ChunkEntry>,
+    paragraphs: FxHashMap<Id, field::Paragraph>,
     builder: ChunkBuilder,
     hashes: Vec<u64>,
     spare: Vec<u64>,
@@ -153,12 +160,12 @@ fn visit(table: &Table, u: usize, mut f: impl FnMut(usize, bool)) {
         let unit = table.decl[i].unit as usize;
         if unit == u {
             // a clipping root's own decoration is its parent's
-            if !(i == root && units[u].kind == UnitKind::Clip) {
+            if !(i == root && units[u].kind.clips()) {
                 f(i, false);
             }
             i += 1;
         } else {
-            if units[unit].kind == UnitKind::Clip {
+            if units[unit].kind.clips() {
                 f(i, true);
             }
             i = table.end(i);
@@ -207,6 +214,7 @@ impl Painter {
     pub fn new() -> Self {
         Self {
             chunks: FxHashMap::default(),
+            paragraphs: FxHashMap::default(),
             builder: ChunkBuilder::new(),
             hashes: Vec::new(),
             spare: Vec::new(),
@@ -239,6 +247,10 @@ impl Painter {
     /// Rebuilds the chunk of every unit whose hash changed or is new.
     pub fn build(&mut self, env: &PaintEnv) {
         for (u, unit) in env.table.units.iter().enumerate() {
+            if unit.kind == UnitKind::Field {
+                self.build_field(env, unit);
+                continue;
+            }
             let hash = self.hashes[u];
             if let Some(entry) = self.chunks.get_mut(&unit.id) {
                 entry.seen = self.epoch;
@@ -314,6 +326,7 @@ impl Painter {
     pub fn sweep(&mut self) {
         let epoch = self.epoch;
         self.chunks.retain(|_, e| e.seen == epoch);
+        self.paragraphs.retain(|_, p| p.seen == epoch);
     }
 
     /// Says which float each unit belongs to: the innermost one whose
@@ -352,7 +365,9 @@ impl Painter {
             }
             let slot = frame.slot(Slot::new(unit.origin, unit.clip, 1.0));
             self.slots[u] = slot;
-            if let Some(entry) = self.chunks.get(&unit.id) {
+            if unit.kind == UnitKind::Field {
+                self.draw_field(env.table, unit, frame, slot);
+            } else if let Some(entry) = self.chunks.get(&unit.id) {
                 frame.draw(&entry.chunk, slot);
             }
         }
