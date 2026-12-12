@@ -379,7 +379,8 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         if self.viewport.is_empty() {
             return;
         }
-        let bottom = (scroll + f64::from(self.viewport.h)).min(self.index.total());
+        let total = self.index.total();
+        let bottom = (scroll + f64::from(self.viewport.h)).min(total);
         if bottom <= scroll {
             self.view.measure = 0..self.index.len();
             return;
@@ -411,7 +412,11 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
                 0
             };
         }
-        if let Some(last) = self.view.rows.last() {
+        if bottom >= total {
+            // row and chunk sums can round differently. at the content
+            // end even a positive row can round away before a zero run.
+            span.end = self.index.len();
+        } else if let Some(last) = self.view.rows.last() {
             let mut after = last.cursor;
             if last.top + f64::from(self.index.row(&after).height) <= bottom {
                 span.end = if self.index.next_positive(&mut after) {

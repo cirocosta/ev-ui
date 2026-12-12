@@ -758,7 +758,11 @@ fn a_full_batch_of_worker_only_blanks_parks_before_a_stale_chunk() {
     assert!(!surface.layout(view, Scale(1.0), BUDGET).needs_frame);
 }
 
-fn drain(pool: &ev_ui::surface::Pool, surface: &mut List, viewport: Rect) {
+fn drain<L: RowList, P: Prepare<Row = L::Row>>(
+    pool: &ev_ui::surface::Pool,
+    surface: &mut Surface<L, P>,
+    viewport: Rect,
+) {
     for _ in 0..512 {
         let layout = surface.layout(viewport, Scale(1.0), BUDGET);
         assert!(pool.queued() <= 512);
@@ -1052,12 +1056,44 @@ impl Prepare for Heights {
     }
 
     fn prepare(&self, row: &R, cx: &mut PrepareCx<'_>) -> Prepared {
-        let height = self.estimate(row, cx.width);
+        let height = if row.rev > 0 {
+            32.0
+        } else {
+            self.estimate(row, cx.width)
+        };
         cx.builder
             .hit(Rect::new(0.0, 0.0, cx.width, height), row.id);
         let chunk = cx.builder.finish(Size::new(cx.width, height), cx.arena);
         Prepared { height, chunk }
     }
+}
+
+fn check_trailing_estimate(heights: Vec<f32>) {
+    let pool = Rig::new().inline_pool();
+    let count = heights.len();
+    let (rows, _) = grow(&crate::surface_support::rows(count), count - 1, 1);
+    let mut surface = Surface::new(Arc::new(Heights(heights)), &pool);
+    surface.set_rows(rows.clone(), &crate::surface_support::everything(&rows));
+    surface.scroll_to_top();
+
+    drain(&pool, &mut surface, VIEW);
+    let hit = surface.hit(Point::new(4.0, 48.0));
+    assert_eq!(hit.as_ref().and_then(|hit| hit.hit), Some(count as u64));
+    assert!(surface.hit_is_current(&hit.unwrap()));
+    assert_eq!(surface.stats().prepares_pool, count as u64);
+}
+
+#[test]
+fn a_trailing_estimate_survives_a_positive_row_lost_in_the_total() {
+    check_trailing_estimate(vec![32.0, 2.0_f32.powi(-50), 0.0]);
+}
+
+#[test]
+fn trailing_estimates_survive_different_chunk_and_row_sums() {
+    let mut heights = vec![32.0];
+    heights.resize(128, 1.0e-8);
+    heights.resize(192, 0.0);
+    check_trailing_estimate(heights);
 }
 
 fn measured_heights(heights: Vec<f32>, view: Rect, scale: Scale) -> Surface<TestList, Heights> {
