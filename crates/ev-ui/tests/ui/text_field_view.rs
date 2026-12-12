@@ -579,3 +579,23 @@ fn resizing_back_restores_the_same_partial_line_inside_a_paragraph() {
     f.send(resized(302.0, 400.0, 1.0));
     assert_eq!(f.state.borrow().scroll_offset(), 24.0 * LINE + 3.0);
 }
+
+#[test]
+fn paging_into_unseen_paragraphs_uses_the_new_wraps() {
+    let paragraph = "abcdefghijklmnopqrstuvwxyz0123456789\n";
+    let at = paragraph.len() * 3000;
+    let mut f = field(&paragraph.repeat(4096), at, at);
+    f.rig.send(resized(150.0, 400.0, 1.0));
+    assert!(f.rig.frame());
+    assert!(f.rig.frame());
+
+    // the caret is on the bottom row. four rows down is now two
+    // paragraphs away, including lines outside the current viewport.
+    f.rig.send(common::events::key_down(Key::PageDown));
+    assert!(f.rig.frame());
+    let target = at + 2 * paragraph.len();
+    assert_eq!(f.selection(), (target, target));
+    f.rig.send(common::events::key_down(Key::PageUp));
+    assert!(f.rig.frame());
+    assert_eq!(f.selection(), (at, at));
+}

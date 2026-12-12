@@ -1392,13 +1392,12 @@ impl TextFieldState {
         self.work.shaped += w.shaped;
         self.work.wrapped += w.wrapped;
         if self.layout.pending() {
-            let rows = cx.style.max_lines.max(cx.style.min_lines) as usize;
             self.work.wrapped += self.layout.prepare(
                 &self.buf,
                 self.affinity,
                 &mut self.scroll,
                 cx.page,
-                rows.max(edit::page_lines(cx)),
+                self.reveal,
             );
         }
     }

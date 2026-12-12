@@ -459,49 +459,97 @@ impl Layout {
     }
 
     /// keep a visible caret fixed, otherwise anchor the first visible
-    /// line. one page of paragraphs on either side covers even a page
-    /// motion across paragraphs each reduced to a single line.
+    /// line. only visit neighbors until the viewport is covered.
     pub fn prepare(
         &mut self,
         buf: &Buffer,
         side: Affinity,
         scroll: &mut f32,
         page: f32,
-        rows: usize,
+        reveal: bool,
     ) -> u32 {
         if !self.pending() {
             return 0;
         }
         let anchor = self.anchor.unwrap_or_else(|| {
             let caret = self.caret(buf.head, side);
-            let (at, side) = if caret.y + caret.h > *scroll && caret.y < *scroll + page {
+            let (at, side) = if reveal || (caret.y + caret.h > *scroll && caret.y < *scroll + page)
+            {
                 (buf.head, side)
             } else {
                 self.index_at(Point::new(0.0, *scroll))
             };
-            ResizeAnchor {
-                at,
-                side,
-                screen_y: self.caret(at, side).y - *scroll,
+            let mut screen_y = self.caret(at, side).y - *scroll;
+            if reveal {
+                screen_y = screen_y.clamp(0.0, (page - caret.h).max(0.0));
             }
+            ResizeAnchor { at, side, screen_y }
         });
         self.anchor = Some(anchor);
-        let head = self.para_of(buf.head);
-        let first = self.para_of(anchor.at);
-        let mut wrapped = 0;
-        let around = |k: usize| k.saturating_sub(rows)..k.saturating_add(rows).saturating_add(1);
-        for k in [head, first] {
-            let range = around(k);
-            wrapped += self.rewrap(range.start..range.end.min(self.len()));
-            if first == head {
+        let mut first = self.para_of(anchor.at);
+        let mut end = first + 1;
+        let mut wrapped = self.rewrap(first..end);
+        for at in [buf.head, buf.anchor] {
+            let k = self.para_of(at);
+            if k != first {
+                wrapped += self.rewrap(k..k + 1);
+            }
+        }
+
+        // a single hard line may already cover the whole viewport.
+        // at either end, cover the rows exposed by clamping the scroll.
+        let p = self.para(first);
+        let mut top = anchor.screen_y - (self.caret(anchor.at, anchor.side).y - p.top);
+        let mut bottom = top + p.height;
+        loop {
+            let short = bottom - top < page;
+            if first > 0 && (top > 0.0 || (end == self.len() && short)) {
+                first -= 1;
+                wrapped += self.rewrap(first..first + 1);
+                top -= self.para(first).height;
+            } else if end < self.len() && (bottom < page || (first == 0 && short)) {
+                wrapped += self.rewrap(end..end + 1);
+                bottom += self.para(end).height;
+                end += 1;
+            } else {
                 break;
             }
         }
-        if buf.anchor != buf.head {
-            let k = self.para_of(buf.anchor);
-            wrapped += self.rewrap(k..k + 1);
-        }
         *scroll = (self.caret(anchor.at, anchor.side).y - anchor.screen_y).max(0.0);
+        wrapped
+    }
+
+    /// a line or page motion can cross the edge of the prepared viewport.
+    /// use the new line count only for the paragraphs that motion reaches.
+    pub fn prepare_motion(
+        &mut self,
+        at: usize,
+        side: Affinity,
+        down: bool,
+        rows: usize,
+        scroll: &mut f32,
+    ) -> u32 {
+        if !self.pending() {
+            return 0;
+        }
+        let (mut k, line) = self.locate(at, side).expect("caret in layout");
+        let inside = if down {
+            self.para(k).lines.lines.len() - line - 1
+        } else {
+            line
+        };
+        let mut left = rows.saturating_sub(inside);
+        let mut wrapped = 0;
+        while left > 0 && if down { k + 1 < self.len() } else { k > 0 } {
+            k = if down { k + 1 } else { k - 1 };
+            wrapped += self.rewrap(k..k + 1);
+            left = left.saturating_sub(self.para(k).lines.lines.len());
+        }
+        if wrapped > 0
+            && let Some(anchor) = self.anchor
+        {
+            *scroll = (self.caret(anchor.at, anchor.side).y - anchor.screen_y).max(0.0);
+        }
         wrapped
     }
 
@@ -978,7 +1026,7 @@ mod tests {
                     mask,
                 );
                 assert!(layout.pending());
-                layout.prepare(&field.buf, side, &mut scroll, 56.0, 4);
+                layout.prepare(&field.buf, side, &mut scroll, 56.0, false);
                 let offset = layout.caret(field.buf.head, side).y - scroll;
                 assert!(layout.refine(&mut scroll) <= 256);
                 assert_eq!(layout.caret(field.buf.head, side).y - scroll, offset);
@@ -1020,7 +1068,10 @@ mod tests {
     #[test]
     fn long_paragraphs_bound_the_offscreen_work_by_glyphs_too() {
         let mut text = buf(&format!("{}\n", "abc ".repeat(2048)).repeat(12));
+        text.head = 6 * 8193 + 4096;
+        text.anchor = text.head;
         let mut layout = Layout::default();
+        let side = Affinity::Downstream;
         for width in [480.0, 560.0] {
             layout.ensure(
                 &mut text,
@@ -1031,8 +1082,11 @@ mod tests {
                 Mask::Plain,
             );
         }
-        let mut scroll = 0.0;
-        assert_eq!(layout.refine(&mut scroll), 2);
+        let mut scroll = layout.caret(text.head, side).y - 28.0;
+        let visible = layout.prepare(&text, side, &mut scroll, 112.0, false);
+        let background = layout.refine(&mut scroll);
+        assert_eq!(layout.visible(scroll, 112.0), 6..7);
+        assert_eq!((visible, background), (1, 2));
         assert!(layout.pending());
     }
 
