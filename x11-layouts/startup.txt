@@ -1,0 +1,10 @@
+no-driver exit=1 Error: "explicit SDL_VIDEODRIVER=x11 required for GL handoff"
+dummy-driver exit=1 Error: "explicit SDL_VIDEODRIVER=x11 required for GL handoff"
+wayland-driver exit=1 Error: "explicit SDL_VIDEODRIVER=x11 required for GL handoff"
+no-display exit=1 Error: "x11 not available"
+gl-version-below-requirement exit=1 Error: "Could not create GL context: GLXBadFBConfig"
+
+case=preexisting-filter result=Err("the SDL preview requires its own event filter") restored syswm=0, existing filter preserved=true, video off
+case=disabled-gl-failure result=Err("Could not create GL context: GLXBadFBConfig") restored syswm=0, existing filter preserved=false, video off
+case=enabled-gl-failure result=Err("Could not create GL context: GLXBadFBConfig") restored syswm=1, existing filter preserved=false, video off
+case=success result=Ok(()) restored syswm=0, existing filter preserved=false, video off

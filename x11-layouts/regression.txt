@@ -1,0 +1,20 @@
+Before 9042ed29db09ac4469a8331f46ba73a5aaf5b4d5
+State:	T (stopped)
+grid -> command 1 Key(Key { name: "q", text: "", modifiers: 2 })
+grid -> command 2 Text("@")
+grid -> command 3 Key(Key { name: "q", text: "", modifiers: 2 })
+us-to-de-group-back bytes expected=401b71 actual=1b71401b71 rc=101
+State:	T (stopped)
+grid -> command 1 Text("q")
+grid -> command 2 Text("@")
+us-to-de-group bytes expected=1b7140 actual=7140 rc=0
+
+After fff903410e94bdd531cf2931acc41ba195a64377
+State:	T (stopped)
+grid -> command 1 Text("@")
+grid -> command 2 Key(Key { name: "q", text: "", modifiers: 2 })
+us-to-de-group-back bytes expected=401b71 actual=401b71 rc=0
+State:	T (stopped)
+grid -> command 1 Key(Key { name: "q", text: "", modifiers: 2 })
+grid -> command 2 Text("@")
+us-to-de-group bytes expected=1b7140 actual=1b7140 rc=0

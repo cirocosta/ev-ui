@@ -1,0 +1,181 @@
+temporary virtual layout us
+rules:      evdev
+model:      pc105
+layout:     us
+frame 1 list
+frame 2 list
+key Down F(1) mods= text=None age_us=Some(10)
+frame 3 list
+key Up F(1) mods= text=None age_us=Some(1)
+key Down Shift mods=shift text=None age_us=Some(3)
+key Down Char { base: 'n', typed: 'N' } mods=shift text=Some("N") age_us=Some(4)
+frame 4 list
+key Up Shift mods= text=None age_us=Some(1)
+key Up Char { base: 'n', typed: 'n' } mods= text=None age_us=Some(5)
+frame 5 list
+key Down Control mods=ctrl text=None age_us=Some(5)
+frame 6 list
+key Down Char { base: 'c', typed: 'c' } mods=ctrl text=None age_us=Some(3)
+key Up Control mods= text=None age_us=Some(2)
+key Up Char { base: 'c', typed: 'c' } mods= text=None age_us=Some(2)
+frame 7 list
+key Down Meta mods=cmd text=None age_us=Some(3)
+key Down Char { base: 'c', typed: 'c' } mods=cmd text=None age_us=Some(5)
+key Up Meta mods= text=None age_us=Some(2)
+frame 8 list
+key Up Char { base: 'c', typed: 'c' } mods= text=None age_us=Some(1)
+key Down Shift mods=shift text=None age_us=Some(4)
+key Down Char { base: '1', typed: '!' } mods=shift text=Some("!") age_us=Some(5)
+frame 9 list
+key Up Shift mods= text=None age_us=Some(2)
+key Up Char { base: '1', typed: '1' } mods= text=None age_us=Some(3)
+key Down Alt mods=alt text=None age_us=Some(6)
+key Down Shift mods=alt+shift text=None age_us=Some(4)
+frame 10 list
+key Down Char { base: '1', typed: '!' } mods=alt+shift text=None age_us=Some(2)
+key Up Shift mods=alt text=None age_us=Some(1)
+key Up Alt mods= text=None age_us=Some(69)
+frame 11 list
+key Up Char { base: '1', typed: '1' } mods= text=None age_us=Some(2)
+frame 12 list
+frame 13 list
+key Down Shift mods=shift text=None age_us=Some(5)
+frame 14 list
+key Down Char { base: '3', typed: '£' } mods=shift text=Some("£") age_us=Some(3)
+key Up Shift mods= text=None age_us=Some(2)
+key Up Char { base: '3', typed: '3' } mods= text=None age_us=Some(2)
+frame 15 list
+key Down Alt mods=alt text=None age_us=Some(3)
+key Down Shift mods=alt+shift text=None age_us=Some(4)
+key Down Char { base: '3', typed: '£' } mods=alt+shift text=None age_us=Some(3)
+frame 16 list
+key Up Shift mods=alt text=None age_us=Some(1)
+key Up Alt mods= text=None age_us=Some(0)
+key Up Char { base: '3', typed: '3' } mods= text=None age_us=Some(2)
+frame 17 list
+frame 18 list
+key Down Shift mods=shift text=None age_us=Some(6)
+frame 19 list
+key Down Char { base: '3', typed: '#' } mods=shift text=Some("#") age_us=Some(3)
+key Up Shift mods= text=None age_us=Some(2)
+key Up Char { base: '3', typed: '3' } mods= text=None age_us=Some(4)
+frame 20 list
+key Down Alt mods=alt text=None age_us=Some(5)
+key Down Shift mods=alt+shift text=None age_us=Some(5)
+key Down Char { base: '3', typed: '#' } mods=alt+shift text=None age_us=Some(14)
+frame 21 list
+key Up Shift mods=alt text=None age_us=Some(1)
+key Up Alt mods= text=None age_us=Some(7)
+key Up Char { base: '3', typed: '3' } mods= text=None age_us=Some(2)
+frame 22 list
+frame 23 list
+key Down F(11) mods= text=None age_us=Some(3)
+key Up F(11) mods= text=None age_us=Some(55254)
+key Down Char { base: '/', typed: '/' } mods= text=Some("/") age_us=Some(55281)
+key Up Char { base: '/', typed: '/' } mods= text=None age_us=Some(55284)
+key Down Char { base: 'a', typed: 'a' } mods= text=Some("a") age_us=Some(55285)
+key Up Char { base: 'a', typed: 'a' } mods= text=None age_us=Some(55286)
+key Down Space mods= text=Some(" ") age_us=Some(55287)
+key Up Space mods= text=None age_us=Some(55288)
+key Down Char { base: 'b', typed: 'b' } mods= text=Some("b") age_us=Some(55289)
+key Up Char { base: 'b', typed: 'b' } mods= text=None age_us=Some(55290)
+frame 24 find "a b"
+frame 25 find "a b"
+key Down Alt mods=alt text=None age_us=Some(5)
+frame 26 find "a b"
+key Down Shift mods=alt+shift text=None age_us=Some(3)
+key Down Char { base: '1', typed: '!' } mods=alt+shift text=None age_us=Some(1)
+key Up Shift mods=alt text=None age_us=Some(1)
+key Up Alt mods= text=None age_us=Some(70)
+frame 27 find "a b"
+key Up Char { base: '1', typed: '1' } mods= text=None age_us=Some(2)
+key Down Meta mods=cmd text=None age_us=Some(2)
+frame 28 find "a b"
+key Down Char { base: 'c', typed: 'c' } mods=cmd text=None age_us=Some(2)
+key Up Meta mods= text=None age_us=Some(0)
+key Up Char { base: 'c', typed: 'c' } mods= text=None age_us=Some(0)
+frame 29 find "a b"
+frame 30 find "a b"
+key Down F(12) mods= text=None age_us=Some(5)
+temporary virtual layout gb
+rules:      evdev
+model:      pc105
+layout:     gb
+frame 1 list
+frame 2 list
+key Down F(1) mods= text=None age_us=Some(4)
+frame 3 list
+key Up F(1) mods= text=None age_us=Some(0)
+key Down Shift mods=shift text=None age_us=Some(2)
+frame 4 list
+key Down Char { base: 'n', typed: 'N' } mods=shift text=Some("N") age_us=Some(1)
+key Up Shift mods= text=None age_us=Some(0)
+key Up Char { base: 'n', typed: 'n' } mods= text=None age_us=Some(0)
+frame 5 list
+key Down Control mods=ctrl text=None age_us=Some(2)
+key Down Char { base: 'c', typed: 'c' } mods=ctrl text=None age_us=Some(1)
+key Up Control mods= text=None age_us=Some(1)
+frame 6 list
+key Up Char { base: 'c', typed: 'c' } mods= text=None age_us=Some(0)
+key Down Meta mods=cmd text=None age_us=Some(2)
+key Down Char { base: 'c', typed: 'c' } mods=cmd text=None age_us=Some(2)
+frame 7 list
+key Up Meta mods= text=None age_us=Some(1)
+key Up Char { base: 'c', typed: 'c' } mods= text=None age_us=Some(1)
+key Down Shift mods=shift text=None age_us=Some(2)
+frame 8 list
+key Down Char { base: '3', typed: '£' } mods=shift text=Some("£") age_us=Some(1)
+key Up Shift mods= text=None age_us=Some(0)
+key Up Char { base: '3', typed: '3' } mods= text=None age_us=Some(1)
+key Down Alt mods=alt text=None age_us=Some(4)
+frame 9 list
+key Down Shift mods=alt+shift text=None age_us=Some(2)
+key Down Char { base: '3', typed: '£' } mods=alt+shift text=None age_us=Some(2)
+key Up Shift mods=alt text=None age_us=Some(0)
+key Up Alt mods= text=None age_us=Some(50)
+frame 10 list
+key Up Char { base: '3', typed: '3' } mods= text=None age_us=Some(1)
+frame 11 list
+frame 12 list
+key Down F(12) mods= text=None age_us=Some(5)
+temporary virtual layout fr
+rules:      evdev
+model:      pc105
+layout:     fr
+frame 1 list
+frame 2 list
+key Down F(1) mods= text=None age_us=Some(5)
+frame 3 list
+key Up F(1) mods= text=None age_us=Some(1)
+key Down Shift mods=shift text=None age_us=Some(3)
+key Down Char { base: 'n', typed: 'N' } mods=shift text=Some("N") age_us=Some(2)
+frame 4 list
+key Up Shift mods= text=None age_us=Some(1)
+key Up Char { base: 'n', typed: 'n' } mods= text=None age_us=Some(1)
+key Down Control mods=ctrl text=None age_us=Some(2)
+frame 5 list
+key Down Char { base: 'c', typed: 'c' } mods=ctrl text=None age_us=Some(2)
+key Up Control mods= text=None age_us=Some(0)
+key Up Char { base: 'c', typed: 'c' } mods= text=None age_us=Some(0)
+key Down Meta mods=cmd text=None age_us=Some(2)
+frame 6 list
+key Down Char { base: 'c', typed: 'c' } mods=cmd text=None age_us=Some(1)
+key Up Meta mods= text=None age_us=Some(0)
+key Up Char { base: 'c', typed: 'c' } mods= text=None age_us=Some(1)
+frame 7 list
+key Down Char { base: '1', typed: '&' } mods= text=Some("&") age_us=Some(2)
+key Up Char { base: '1', typed: '1' } mods= text=None age_us=Some(1)
+key Down Alt mods=alt text=None age_us=Some(1)
+frame 8 list
+key Down Char { base: '1', typed: '&' } mods=alt text=None age_us=Some(1)
+key Up Alt mods= text=None age_us=Some(1)
+key Up Char { base: '1', typed: '1' } mods= text=None age_us=Some(1)
+frame 9 list
+key Down Shift mods=shift text=None age_us=Some(1)
+key Down Char { base: '1', typed: '1' } mods=shift text=Some("1") age_us=Some(2)
+key Up Shift mods= text=None age_us=Some(0)
+frame 10 list
+key Up Char { base: '1', typed: '1' } mods= text=None age_us=Some(0)
+frame 11 list
+frame 12 list
+key Down F(12) mods= text=None age_us=Some(5)

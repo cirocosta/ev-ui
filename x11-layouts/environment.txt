@@ -1,0 +1,14 @@
+fff903410e94bdd531cf2931acc41ba195a64377 406 source files byte-identical to archive SHA256 544c990cecf018f7df5a171d32b361c4484d8579cf1236bbd007617ae699bb83
+
+Linux 6.12.118+deb13-cloud-arm64 aarch64
+rustc 1.99.1 (58cf8f9c3 2026-10-13)
+libsdl2-2.0-0:arm64	2.32.4+dfsg-1
+libx11-6:arm64	2:1.8.12-1
+openbox	3.6.1-12+b2
+xdotool	1:3.20160805.1-5.1
+xvfb	2:21.1.16-1.3+deb13u4
+4ab291c6cfb1b4b8e8deb029a04b834e95a80720acdb6f4bd94e31b96c4d211f  target/release/examples/toggle
+5f3fe79952379b38a655985ca25691d90e7c3fc80465595b7df94b0a1fa5d30e  target/release/examples/x11_encoder
+d819cc359762b21a3e0ab618e3f9c7d08ea34482586a109ad8ed14ebc7fc9f2d  target/release/examples/x11_timing
+42c37522fab928b3681a42eb312b7136f8f2656f7b5d379e547652cf6da5c9da  target/release/examples/x11_probe
+18185962f21a071095e94344fca0a1c867513f980448c56761b9f2a380ec29da  target/release/examples/x11_lifecycle

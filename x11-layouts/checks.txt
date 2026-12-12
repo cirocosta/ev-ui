@@ -1,0 +1,68 @@
+macOS make check 1957 passed, 4 ignored
+Linux workspace 1764 passed, 18 ignored
+Linux isolated X11 sizing 1 passed
+Linux other X11 14 passed
+Linux x86_64 cross-target Clippy passed with warnings denied
+
+test arena_tests::scale::audit_arena_lifecycle ... ignored, release-mode arena lifecycle timing probe
+test arena_tests::scale::audit_retire_burst ... ignored, release-mode retirement timing probe
+test linux_egl::draw::tests::clipped_round_segments_match_point_distance_oracle ... ignored, requires a private X11 display with SDL/OpenGL 4.3
+test linux_egl::draw::tests::first_text_only_frame_releases_previous_oversize_attachment ... ignored, requires a private X11 display with SDL/OpenGL 4.3
+test linux_egl::draw::tests::image_upload_is_bounded_preserves_layer_order_and_reuses_texture ... ignored, requires a private X11 display with SDL/OpenGL 4.3
+test linux_egl::draw::tests::mixed_atlas_pages_grow_without_reuploading_or_losing_old_pixels ... ignored, requires a private X11 display with SDL/OpenGL 4.3
+test linux_egl::draw::tests::only_current_needed_thumbnail_is_protected ... ignored, requires a private X11 display with SDL/OpenGL 4.3
+test linux_egl::draw::tests::retired_draw_has_complete_pixels ... ignored, requires a private X11 display with SDL/OpenGL 4.3
+test linux_egl::draw::tests::saturated_draw_submits_only_after_a_slot_retires ... ignored, requires a private X11 display with SDL/OpenGL 4.3
+test linux_egl::draw::tests::sliced_upload_preserves_thumbnail_across_layers ... ignored, requires a private X11 display with SDL/OpenGL 4.3
+test linux_egl::draw::tests::sliced_upload_waits_for_an_evictable_slot_without_retrying ... ignored, requires a private X11 display with SDL/OpenGL 4.3
+test linux_egl::draw::tests::unused_thumbnail_remains_evictable_in_the_store ... ignored, requires a private X11 display with SDL/OpenGL 4.3
+test linux_egl::sdl::key_group::tests::queued_right_alt_keeps_the_group_of_each_native_press ... ok
+test linux_egl::sdl::key_group::tests::unmatched_native_presses_never_leak_into_right_alt ... ok
+test linux_egl::sdl::tests::native_wheel_uses_enqueued_coordinates_even_at_zero ... ok
+test linux_egl::sdl::tests::older_sdl_uses_queued_position ... ok
+test linux_egl::sdl::tests::queued_input_keeps_its_age_across_tick_wrap_and_dispatch_delays ... ok
+test linux_egl::sdl::tests::queued_shift_wheel_keeps_a_position_and_clears_after_key_up_or_blur ... ok
+test linux_egl::sdl::tests::right_alt_rechecks_each_press_when_sdl_combines_the_releases ... ok
+test linux_egl::sdl::tests::right_alt_uses_the_mapping_at_the_start_of_each_hold ... ok
+test linux_egl::sdl::tests::shift_pairs_use_printable_keysyms_only ... ok
+test linux_egl::sdl::tests::shift_symbols_need_one_character_and_an_unambiguous_layout ... ok
+test linux_egl::sdl::tests::text_events_preserve_multibyte_utf8_and_reject_invalid_input ... ok
+test linux_egl::worker::tests::held_worker_does_not_block_admission_or_lose_the_last_frame ... ignored, requires a private X11 display with SDL/OpenGL 4.3
+test linux_egl::worker::tests::queued_surface_serials_do_not_revive_after_resize_a_b_a ... ignored, requires a private X11 display with SDL/OpenGL 4.3
+test linux_egl::worker::tests::reset_discards_queued_and_mixed_atlas_slots_but_fresh_frame_draws ... ignored, requires a private X11 display with SDL/OpenGL 4.3
+test linux_egl::worker::tests::startup_keeps_a_requested_size_below_the_legacy_preview_minimum ... ignored, requires a private X11 display with SDL/OpenGL 4.3
+test linux_egl::worker::tests::the_producer_keeps_the_timeline_after_the_gl_thread_exits ... ignored, requires a private X11 display with SDL/OpenGL 4.3
+test linux::input::keyboard_tests::alt_gr_leaves_text_to_the_input_method_when_forwarding ... ok
+test linux::input::keyboard_tests::an_unpaired_shortcut_dispatches_as_soon_as_the_queue_is_empty ... ok
+test linux::input::keyboard_tests::focused_grid_receives_each_printable_press_or_shortcut_once ... ok
+test linux::input::keyboard_tests::list_sees_the_shifted_character_without_a_second_text_event ... ok
+test linux::input::keyboard_tests::repeats_and_modifier_keys_pair_only_delivered_presses ... ok
+test linux::input::keyboard_tests::shifted_shortcuts_only_take_their_own_layout_symbol ... ok
+test linux::input::keyboard_tests::slash_opens_find_and_forwards_only_the_following_text_before_the_next_frame ... ok
+test linux::input::keyboard_tests::super_echo_never_consumes_an_independent_commit_across_batches ... ok
+test linux::input::keyboard_tests::text_keys_leave_no_orphan_releases_when_focus_or_modifiers_change ... ok
+test linux::input::tests::focus_loss_ends_the_held_pointer_and_keeps_monotonic_input_timestamps ... ok
+test linux::input::tests::function_key_scans_name_the_press_and_release ... ok
+test linux::input::tests::physical_codes_and_modifier_releases_survive_the_sdl_mapping ... ok
+test linux::input::tests::return_keypad_enter_shift_tab_space_and_close_map_to_the_driver ... ok
+test linux::tests::only_a_current_success_restores_the_stale_atlas_retry ... ok
+test linux::tests::stale_atlas_replies_cannot_spin_or_reopen_a_superseded_scene ... ok
+test linux::tests::startup_off_the_initial_thread_is_rejected_before_any_native_calls ... ok
+test linux::tests::wait_is_idle_without_timers_or_frames_and_rounds_short_waits_up ... ok
+test surface_bounds::paced_surface_layout ... ignored, paced native CPU measurement
+
+test linux_egl::worker::tests::startup_keeps_a_requested_size_below_the_legacy_preview_minimum ... ok
+test linux_egl::draw::tests::clipped_round_segments_match_point_distance_oracle ... ok
+test linux_egl::draw::tests::first_text_only_frame_releases_previous_oversize_attachment ... ok
+test linux_egl::draw::tests::image_upload_is_bounded_preserves_layer_order_and_reuses_texture ... ok
+test linux_egl::draw::tests::mixed_atlas_pages_grow_without_reuploading_or_losing_old_pixels ... ok
+test linux_egl::draw::tests::only_current_needed_thumbnail_is_protected ... ok
+test linux_egl::draw::tests::retired_draw_has_complete_pixels ... ok
+test linux_egl::draw::tests::saturated_draw_submits_only_after_a_slot_retires ... ok
+test linux_egl::draw::tests::sliced_upload_preserves_thumbnail_across_layers ... ok
+test linux_egl::draw::tests::sliced_upload_waits_for_an_evictable_slot_without_retrying ... ok
+test linux_egl::draw::tests::unused_thumbnail_remains_evictable_in_the_store ... ok
+test linux_egl::worker::tests::held_worker_does_not_block_admission_or_lose_the_last_frame ... ok
+test linux_egl::worker::tests::queued_surface_serials_do_not_revive_after_resize_a_b_a ... ok
+test linux_egl::worker::tests::reset_discards_queued_and_mixed_atlas_slots_but_fresh_frame_draws ... ok
+test linux_egl::worker::tests::the_producer_keeps_the_timeline_after_the_gl_thread_exits ... ok

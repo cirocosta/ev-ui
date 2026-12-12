@@ -1,0 +1,150 @@
+rules:      evdev
+model:      pc105
+layout:     us,de
+    key <RALT> {
+        type[group2]= "ONE_LEVEL",
+        symbols[Group1]= [           Alt_R,          Meta_R ],
+        symbols[Group2]= [ ISO_Level3_Shift ]
+State:	T (stopped)
+grid -> command 1 Text("@")
+grid -> command 2 Key(Key { name: "q", text: "", modifiers: 2 })
+us-to-de-group-back bytes expected=401b71 actual=401b71 rc=0
+rules:      evdev
+model:      pc105
+layout:     us,de
+    key <RALT> {
+        type[group2]= "ONE_LEVEL",
+        symbols[Group1]= [           Alt_R,          Meta_R ],
+        symbols[Group2]= [ ISO_Level3_Shift ]
+State:	T (stopped)
+grid -> command 1 Key(Key { name: "q", text: "", modifiers: 2 })
+grid -> command 2 Text("@")
+us-to-de-group bytes expected=1b7140 actual=1b7140 rc=0
+rules:      evdev
+model:      pc105
+layout:     us
+    key <RALT> {         [           Alt_R,          Meta_R ] };
+    key <LNFD> {         [        Linefeed ] };
+    key <HOME> {         [            Home ] };
+    key   <UP> {         [              Up ] };
+grid -> command 1 Key(Key { name: "b", text: "", modifiers: 2 })
+grid -> command 2 Key(Key { name: "e", text: "", modifiers: 6 })
+us bytes expected=1b621b05 actual=1b621b05 rc=0
+rules:      evdev
+model:      pc105
+layout:     de
+    key <RALT> {
+        type= "ONE_LEVEL",
+        symbols[Group1]= [ ISO_Level3_Shift ]
+    };
+grid -> command 1 Text("@")
+grid -> command 2 Text("€")
+de bytes expected=40e282ac actual=40e282ac rc=0
+rules:      evdev
+model:      pc105
+layout:     us
+    key <RALT> {         [           Alt_R,          Meta_R ] };
+    key <LNFD> {         [        Linefeed ] };
+    key <HOME> {         [            Home ] };
+    key   <UP> {         [              Up ] };
+grid -> command 1 Key(Key { name: "1", text: "", modifiers: 3 })
+grid -> command 2 Key(Key { name: "1", text: "", modifiers: 3 })
+us-shift bytes expected=1b311b31 actual=1b311b31 rc=0
+rules:      evdev
+model:      pc105
+layout:     de
+    key <RALT> {
+        type= "ONE_LEVEL",
+        symbols[Group1]= [ ISO_Level3_Shift ]
+    };
+grid -> command 1 Text("Ω")
+grid -> command 2 Text("@")
+de-shift bytes expected=cea940 actual=cea940 rc=0
+rules:      evdev
+model:      pc105
+layout:     us
+    key <RALT> {         [           Alt_R,          Meta_R ] };
+    key <LNFD> {         [        Linefeed ] };
+    key <HOME> {         [            Home ] };
+    key   <UP> {         [              Up ] };
+grid -> command 1 Key(Key { name: "b", text: "", modifiers: 2 })
+grid -> command 2 Key(Key { name: "e", text: "", modifiers: 6 })
+us-batched bytes expected=1b621b05 actual=1b621b05 rc=0
+rules:      evdev
+model:      pc105
+layout:     de
+    key <RALT> {
+        type= "ONE_LEVEL",
+        symbols[Group1]= [ ISO_Level3_Shift ]
+    };
+grid -> command 1 Text("@")
+grid -> command 2 Text("€")
+de-batched bytes expected=40e282ac actual=40e282ac rc=0
+rules:      evdev
+model:      pc105
+layout:     de
+    key <RALT> {
+        type= "ONE_LEVEL",
+        symbols[Group1]= [ ISO_Level3_Shift ]
+    };
+grid -> command 1 Text("@")
+grid -> command 2 Text("€")
+us-to-de bytes expected=40e282ac actual=40e282ac rc=0
+rules:      evdev
+model:      pc105
+layout:     us
+    key <RALT> {         [           Alt_R,          Meta_R ] };
+    key <LNFD> {         [        Linefeed ] };
+    key <HOME> {         [            Home ] };
+    key   <UP> {         [              Up ] };
+grid -> command 1 Key(Key { name: "b", text: "", modifiers: 2 })
+grid -> command 2 Key(Key { name: "e", text: "", modifiers: 6 })
+de-to-us bytes expected=1b621b05 actual=1b621b05 rc=0
+rules:      evdev
+model:      pc105
+layout:     us
+options:    lv3:ralt_switch
+    key <RALT> {
+        type= "ONE_LEVEL",
+        symbols[Group1]= [ ISO_Level3_Shift ]
+    };
+grid -> command 1 Text("b")
+grid -> command 2 Text("q")
+us-to-lv3 bytes expected=6271 actual=6271 rc=0
+rules:      evdev
+model:      pc105
+layout:     de
+options:    lv3:ralt_alt
+    key <RALT> {
+        type= "TWO_LEVEL",
+        symbols[Group1]= [           Alt_R,          Meta_R ]
+    };
+grid -> command 1 Key(Key { name: "b", text: "", modifiers: 2 })
+grid -> command 2 Key(Key { name: "e", text: "", modifiers: 6 })
+de-to-alt bytes expected=1b621b05 actual=1b621b05 rc=0
+rules:      evdev
+model:      pc105
+layout:     us,de
+    key <RALT> {
+        type[group2]= "ONE_LEVEL",
+        symbols[Group1]= [           Alt_R,          Meta_R ],
+        symbols[Group2]= [ ISO_Level3_Shift ]
+grid -> command 1 Key(Key { name: "q", text: "", modifiers: 2 })
+grid -> command 2 Text("@")
+us-to-de-group bytes expected=1b7140 actual=1b7140 rc=0
+rules:      evdev
+model:      pc105
+layout:     us,de
+    key <RALT> {
+        type[group2]= "ONE_LEVEL",
+        symbols[Group1]= [           Alt_R,          Meta_R ],
+        symbols[Group2]= [ ISO_Level3_Shift ]
+grid -> command 1 Text("@")
+grid -> command 2 Key(Key { name: "q", text: "", modifiers: 2 })
+us-to-de-group-back bytes expected=401b71 actual=401b71 rc=0
+grid -> command 1 Text("a")
+grid -> command 2 Key(Key { name: "c", text: "", modifiers: 4 })
+normal bytes 61 03
+grid -> command 1 Text("a")
+grid -> command 2 Key(Key { name: "c", text: "", modifiers: 4 })
+batched bytes 61 03

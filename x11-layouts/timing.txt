@@ -1,0 +1,6 @@
+release input=Time(729142204) now=Time(787980111) age_us=58837
+text input=Time(729142204) now=Time(788004486) age_us=58862
+motion input=Time(729142204) now=Time(788006778) age_us=58864
+click input=Time(729142204) now=Time(788007486) age_us=58865
+wheel input=Time(729142204) now=Time(788008820) age_us=58866
+queued key, text, motion, click and wheel [true, true, true, true, true]

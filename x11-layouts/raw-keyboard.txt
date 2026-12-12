@@ -1,0 +1,103 @@
+rules:      evdev
+model:      pc105
+layout:     us,de
+    key <RALT> {
+        type[group2]= "ONE_LEVEL",
+        symbols[Group1]= [           Alt_R,          Meta_R ],
+        symbols[Group2]= [ ISO_Level3_Shift ]
+State:	T (stopped)
+grid -> command 1 Text("@")
+grid -> command 2 Key(Key { name: "q", text: "", modifiers: 2 })
+us-to-de-group-back bytes expected=401b71 actual=401b71 rc=0
+rules:      evdev
+model:      pc105
+layout:     us,de
+    key <RALT> {
+        type[group2]= "ONE_LEVEL",
+        symbols[Group1]= [           Alt_R,          Meta_R ],
+        symbols[Group2]= [ ISO_Level3_Shift ]
+State:	T (stopped)
+grid -> command 1 Key(Key { name: "q", text: "", modifiers: 2 })
+grid -> command 2 Text("@")
+us-to-de-group bytes expected=1b7140 actual=1b7140 rc=0
+INFO: SDL EVENT: SDL_WINDOWEVENT (timestamp=25 windowid=1 event=SDL_WINDOWEVENT_SHOWN data1=0 data2=0)
+frame 1 list
+INFO: SDL EVENT: SDL_WINDOWEVENT (timestamp=34 windowid=1 event=SDL_WINDOWEVENT_EXPOSED data1=0 data2=0)
+INFO: SDL EVENT: SDL_WINDOWEVENT (timestamp=34 windowid=1 event=SDL_WINDOWEVENT_ENTER data1=0 data2=0)
+INFO: SDL EVENT: SDL_MOUSEMOTION (timestamp=34 windowid=1 which=0 state=0 x=400 y=300 xrel=0 yrel=0)
+INFO: SDL EVENT: SDL_WINDOWEVENT (timestamp=37 windowid=1 event=SDL_WINDOWEVENT_FOCUS_GAINED data1=0 data2=0)
+frame 2 list
+rules:      evdev
+model:      pc105
+layout:     us,de
+    key <RALT> {
+        type[group2]= "ONE_LEVEL",
+        symbols[Group1]= [           Alt_R,          Meta_R ],
+        symbols[Group2]= [ ISO_Level3_Shift ]
+State:	T (stopped)
+key Down Alt mods=alt text=None age_us=Some(4)
+commit "@" age_us=Some(12)
+key Up Alt mods= text=None age_us=Some(13)
+key Down Alt mods=alt text=None age_us=Some(14)
+key Down Char { base: 'q', typed: 'q' } mods=alt text=None age_us=Some(15)
+key Up Alt mods= text=None age_us=Some(16)
+key Up Char { base: 'q', typed: 'q' } mods= text=None age_us=Some(17)
+frame 3 list
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=1290 windowid=1 state=pressed repeat=false scancode=230 keycode=1073742054 mod=512)
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=1290 windowid=1 state=pressed repeat=false scancode=20 keycode=113 mod=512)
+INFO: SDL EVENT: SDL_TEXTINPUT (timestamp=1290 windowid=1 text='@')
+INFO: SDL EVENT: SDL_KEYUP (timestamp=1290 windowid=1 state=released repeat=false scancode=230 keycode=1073742054 mod=0)
+INFO: SDL EVENT: SDL_KEYUP (timestamp=1290 windowid=1 state=released repeat=false scancode=20 keycode=113 mod=0)
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=1290 windowid=1 state=pressed repeat=false scancode=230 keycode=1073742054 mod=512)
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=1290 windowid=1 state=pressed repeat=false scancode=20 keycode=113 mod=512)
+INFO: SDL EVENT: SDL_TEXTINPUT (timestamp=1290 windowid=1 text='q')
+INFO: SDL EVENT: SDL_KEYUP (timestamp=1290 windowid=1 state=released repeat=false scancode=230 keycode=1073742054 mod=0)
+INFO: SDL EVENT: SDL_KEYUP (timestamp=1290 windowid=1 state=released repeat=false scancode=20 keycode=113 mod=0)
+frame 4 list
+key Down F(12) mods= text=None age_us=Some(5)
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=1544 windowid=1 state=pressed repeat=false scancode=69 keycode=1073741893 mod=0)
+INFO: SDL EVENT: SDL_WINDOWEVENT (timestamp=1546 windowid=1 event=SDL_WINDOWEVENT_HIDDEN data1=0 data2=0)
+INFO: SDL EVENT: SDL_KEYUP (timestamp=1546 windowid=1 state=released repeat=false scancode=69 keycode=1073741893 mod=0)
+INFO: SDL EVENT: SDL_WINDOWEVENT (timestamp=1546 windowid=1 event=SDL_WINDOWEVENT_FOCUS_LOST data1=0 data2=0)
+INFO: SDL EVENT: SDL_WINDOWEVENT (timestamp=1546 windowid=1 event=SDL_WINDOWEVENT_LEAVE data1=0 data2=0)
+INFO: SDL EVENT: SDL_WINDOWEVENT (timestamp=20 windowid=1 event=SDL_WINDOWEVENT_SHOWN data1=0 data2=0)
+frame 1 list
+INFO: SDL EVENT: SDL_WINDOWEVENT (timestamp=30 windowid=1 event=SDL_WINDOWEVENT_EXPOSED data1=0 data2=0)
+INFO: SDL EVENT: SDL_WINDOWEVENT (timestamp=30 windowid=1 event=SDL_WINDOWEVENT_ENTER data1=0 data2=0)
+INFO: SDL EVENT: SDL_MOUSEMOTION (timestamp=30 windowid=1 which=0 state=0 x=400 y=300 xrel=0 yrel=0)
+INFO: SDL EVENT: SDL_WINDOWEVENT (timestamp=30 windowid=1 event=SDL_WINDOWEVENT_FOCUS_GAINED data1=0 data2=0)
+frame 2 list
+rules:      evdev
+model:      pc105
+layout:     us,de
+    key <RALT> {
+        type[group2]= "ONE_LEVEL",
+        symbols[Group1]= [           Alt_R,          Meta_R ],
+        symbols[Group2]= [ ISO_Level3_Shift ]
+State:	T (stopped)
+INFO: SDL EVENT: SDL_KEYMAPCHANGED
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=1331 windowid=1 state=pressed repeat=false scancode=230 keycode=1073742054 mod=512)
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=1331 windowid=1 state=pressed repeat=false scancode=20 keycode=113 mod=512)
+INFO: SDL EVENT: SDL_TEXTINPUT (timestamp=1331 windowid=1 text='q')
+key Down Alt mods=alt text=None age_us=Some(9)
+key Down Char { base: 'q', typed: 'q' } mods=alt text=None age_us=Some(15)
+key Up Alt mods= text=None age_us=Some(17)
+key Up Char { base: 'q', typed: 'q' } mods= text=None age_us=Some(17)
+key Down Alt mods=alt text=None age_us=Some(18)
+commit "@" age_us=Some(19)
+key Up Alt mods= text=None age_us=Some(20)
+frame 3 list
+INFO: SDL EVENT: SDL_KEYUP (timestamp=1331 windowid=1 state=released repeat=false scancode=230 keycode=1073742054 mod=0)
+INFO: SDL EVENT: SDL_KEYUP (timestamp=1331 windowid=1 state=released repeat=false scancode=20 keycode=113 mod=0)
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=1331 windowid=1 state=pressed repeat=false scancode=230 keycode=1073742054 mod=512)
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=1331 windowid=1 state=pressed repeat=false scancode=20 keycode=113 mod=512)
+INFO: SDL EVENT: SDL_TEXTINPUT (timestamp=1331 windowid=1 text='@')
+INFO: SDL EVENT: SDL_KEYUP (timestamp=1331 windowid=1 state=released repeat=false scancode=230 keycode=1073742054 mod=0)
+INFO: SDL EVENT: SDL_KEYUP (timestamp=1331 windowid=1 state=released repeat=false scancode=20 keycode=113 mod=0)
+frame 4 list
+key Down F(12) mods= text=None age_us=Some(5)
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=1593 windowid=1 state=pressed repeat=false scancode=69 keycode=1073741893 mod=0)
+INFO: SDL EVENT: SDL_WINDOWEVENT (timestamp=1595 windowid=1 event=SDL_WINDOWEVENT_HIDDEN data1=0 data2=0)
+INFO: SDL EVENT: SDL_KEYUP (timestamp=1595 windowid=1 state=released repeat=false scancode=69 keycode=1073741893 mod=0)
+INFO: SDL EVENT: SDL_WINDOWEVENT (timestamp=1595 windowid=1 event=SDL_WINDOWEVENT_FOCUS_LOST data1=0 data2=0)
+INFO: SDL EVENT: SDL_WINDOWEVENT (timestamp=1595 windowid=1 event=SDL_WINDOWEVENT_LEAVE data1=0 data2=0)

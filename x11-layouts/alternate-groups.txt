@@ -1,0 +1,8 @@
+us 48 Right Alt presses and releases, median age 1.0 us, max 5 us
+Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q Alt+q
+
+de 48 Right Alt presses and releases, median age 2.0 us, max 5 us
+@ @ @ @ @ @ @ @ @ @ @ @ @ @ @ @ @ @ @ @ @ @ @ @ @ @ @ @ @ @ @ @ @ @ @ @ @ @ @ @ @ @ @ @ @ @ @ @
+
+us,de 48 Right Alt presses and releases, median age 3.0 us, max 14 us
+Alt+q @ Alt+q @ Alt+q @ Alt+q @ Alt+q @ Alt+q @ Alt+q @ Alt+q @ Alt+q @ Alt+q @ Alt+q @ Alt+q @ Alt+q @ Alt+q @ Alt+q @ Alt+q @ Alt+q @ Alt+q @ Alt+q @ Alt+q @ Alt+q @ Alt+q @ Alt+q @ Alt+q @
