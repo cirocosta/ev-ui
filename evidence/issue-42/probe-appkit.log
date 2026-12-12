@@ -1,0 +1,53 @@
+revision=e5e58f5e4a645246199f360dfe36b2781d7bec08 appkit=true 3000 rows CoreText/Metal. inputs sent only to our own Driver. readbacks use Ui::capture on the same retained frame.
+step=00 size=2560x1600 first_split_row=2117 origin=32 spans=[65536, 28244] reference=[93780] changed_pixels=0 instances=98093 rebuilt=0 reused=true activated=None
+screen_serial=3 presented_at=None
+step=01 size=2560x1600 first_split_row=2117 origin=-92324 spans=[65536, 28244] reference=[93780] changed_pixels=0 instances=98094 rebuilt=0 reused=true activated=None
+screen_serial=5 presented_at=Some(Time(825886366899167))
+step=02 size=2560x1600 first_split_row=2117 origin=-92368 spans=[65536, 28244] reference=[93780] changed_pixels=0 instances=98094 rebuilt=0 reused=true activated=None
+screen_serial=7 presented_at=Some(Time(825886450238917))
+step=03 size=2560x1600 first_split_row=2117 origin=-92412 spans=[65536, 28244] reference=[93780] changed_pixels=0 instances=98094 rebuilt=0 reused=true activated=None
+screen_serial=9 presented_at=Some(Time(825886533578584))
+step=04 size=2560x1600 first_split_row=2117 origin=-92456 spans=[65536, 28244] reference=[93780] changed_pixels=0 instances=98094 rebuilt=0 reused=true activated=None
+screen_serial=11 presented_at=Some(Time(825886633586292))
+step=05 size=2560x1600 first_split_row=2117 origin=-92500 spans=[65536, 28244] reference=[93780] changed_pixels=0 instances=98094 rebuilt=0 reused=true activated=None
+screen_serial=13 presented_at=Some(Time(825886716925875))
+step=06 size=2560x1600 first_split_row=2117 origin=-92544 spans=[65536, 28244] reference=[93780] changed_pixels=0 instances=98094 rebuilt=0 reused=true activated=None
+screen_serial=15 presented_at=Some(Time(825886800265542))
+step=07 size=2560x1600 first_split_row=2117 origin=-92588 spans=[65536, 28244] reference=[93780] changed_pixels=0 instances=98094 rebuilt=0 reused=true activated=None
+screen_serial=17 presented_at=Some(Time(825886883605250))
+step=08 size=2560x1600 first_split_row=2117 origin=-92632 spans=[65536, 28244] reference=[93780] changed_pixels=0 instances=98094 rebuilt=0 reused=true activated=None
+screen_serial=19 presented_at=Some(Time(825886983612875))
+step=09 size=2560x1600 first_split_row=2117 origin=-92676 spans=[65536, 28244] reference=[93780] changed_pixels=0 instances=98094 rebuilt=0 reused=true activated=None
+screen_serial=21 presented_at=Some(Time(825887066952583))
+step=10 size=2560x1600 first_split_row=2117 origin=-92720 spans=[65536, 28244] reference=[93780] changed_pixels=0 instances=98094 rebuilt=0 reused=true activated=None
+screen_serial=23 presented_at=Some(Time(825887150292209))
+step=11 size=2560x1600 first_split_row=2117 origin=-92764 spans=[65536, 28244] reference=[93780] changed_pixels=0 instances=98094 rebuilt=0 reused=true activated=None
+screen_serial=25 presented_at=Some(Time(825887250299792))
+step=12 size=2560x1600 first_split_row=2117 origin=-92808 spans=[65536, 28244] reference=[93780] changed_pixels=0 instances=98094 rebuilt=0 reused=true activated=None
+screen_serial=27 presented_at=Some(Time(825887333639417))
+step=13 size=2560x1600 first_split_row=2117 origin=-92852 spans=[65536, 28244] reference=[93780] changed_pixels=0 instances=98094 rebuilt=0 reused=true activated=None
+screen_serial=29 presented_at=Some(Time(825887416979292))
+step=14 size=2560x1600 first_split_row=2117 origin=-92896 spans=[65536, 28244] reference=[93780] changed_pixels=0 instances=98094 rebuilt=0 reused=true activated=None
+screen_serial=31 presented_at=Some(Time(825887516986750))
+step=15 size=2560x1600 first_split_row=2117 origin=-92940 spans=[65536, 28244] reference=[93780] changed_pixels=0 instances=98094 rebuilt=0 reused=true activated=None
+screen_serial=33 presented_at=Some(Time(825887600326542))
+step=16 size=2560x1600 first_split_row=2117 origin=-92984 spans=[65536, 28244] reference=[93780] changed_pixels=0 instances=98094 rebuilt=0 reused=true activated=None
+screen_serial=35 presented_at=Some(Time(825887683666125))
+step=17 size=2560x1600 first_split_row=2117 origin=-93028 spans=[65536, 28244] reference=[93780] changed_pixels=0 instances=98094 rebuilt=0 reused=true activated=None
+screen_serial=37 presented_at=Some(Time(825887783673709))
+step=18 size=2560x1600 first_split_row=2117 origin=-93072 spans=[65536, 28244] reference=[93780] changed_pixels=0 instances=98094 rebuilt=0 reused=true activated=None
+screen_serial=39 presented_at=Some(Time(825887867013375))
+step=19 size=2560x1600 first_split_row=2117 origin=-93116 spans=[65536, 28244] reference=[93780] changed_pixels=0 instances=98094 rebuilt=0 reused=true activated=None
+screen_serial=41 presented_at=Some(Time(825887950353000))
+step=20 size=2560x1600 first_split_row=2117 origin=-93160 spans=[65536, 28244] reference=[93780] changed_pixels=0 instances=98094 rebuilt=0 reused=true activated=None
+screen_serial=43 presented_at=Some(Time(825888033692667))
+step=21 size=2560x1600 first_split_row=2117 origin=-93204 spans=[65536, 28244] reference=[93780] changed_pixels=0 instances=98094 rebuilt=0 reused=true activated=None
+screen_serial=45 presented_at=Some(Time(825888133700334))
+step=22 size=2560x1600 first_split_row=2117 origin=-93248 spans=[65536, 28244] reference=[93780] changed_pixels=0 instances=98094 rebuilt=0 reused=true activated=None
+screen_serial=47 presented_at=Some(Time(825888217039958))
+step=23 size=2560x1600 first_split_row=2117 origin=-131220 spans=[65536, 28244] reference=[93780] changed_pixels=0 instances=98094 rebuilt=0 reused=true activated=None
+screen_serial=49 presented_at=Some(Time(825888300379750))
+step=24 size=2560x1600 first_split_row=2117 origin=-131220 spans=[65536, 28244] reference=[93780] changed_pixels=0 instances=98095 rebuilt=0 reused=true activated=Some("Refactor module 2999")
+screen_serial=51 presented_at=Some(Time(825888400387375))
+AppKit readbacks=25 screen_submitted=25 confirmed_presented=24
+probe failed: incomplete presentation evidence
