@@ -180,6 +180,14 @@ pub trait Window {
     /// the old owner's composition does not carry into the new one; the
     /// host only drops it by itself when the input method goes off.
     fn end_composition(&mut self);
+    /// Returns true once if the host discarded a stale commit but the
+    /// input method ended the published mark. Accept that mark as typed
+    /// before the next key, text callback or frame. The host requests a
+    /// frame when this happens. Hosts without deferred callbacks can
+    /// keep the default.
+    fn take_composition_end(&mut self) -> bool {
+        false
+    }
     /// Asks for the system's secure event input while `on`: no other
     /// process can read the keys typed into the application (a secret is
     /// being typed). It is process-global and counted by the system, so

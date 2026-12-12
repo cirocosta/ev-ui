@@ -47,7 +47,7 @@ pub(super) struct Marked {
     text: String,
     /// both ranges count UTF-16 units in the current input window.
     /// for masked fields the displayed length can differ from `text`.
-    range: (usize, usize),
+    pub(super) range: (usize, usize),
     selection: (usize, usize),
     /// the field has not published this mark in its surrounding text yet.
     provisional: bool,
@@ -65,10 +65,13 @@ impl Marked {
 /// callbacks can reach the view while the handler is still building a
 /// frame. restore the last delivered mark and tell the input method if
 /// the provisional one must go.
-fn retire_pending(shared: &WindowShared) -> bool {
+fn retire_pending(shared: &WindowShared, keep_mark: bool) -> bool {
+    if !keep_mark {
+        shared.composition_ended.set(false);
+    }
     let mut marked = shared.marked.borrow_mut();
     let provisional = marked.is_some();
-    app::retire_text(shared.id, &mut marked);
+    app::retire_text(shared.id, &mut marked, keep_mark);
     provisional && marked.is_none()
 }
 
@@ -79,7 +82,7 @@ pub(super) fn update_field(
     input: TextInput,
     mark: Option<(usize, usize)>,
 ) {
-    let mut discard = retire_pending(shared);
+    let mut discard = retire_pending(shared, mark.is_some());
     if let Some(range) = mark {
         if let Some(marked) = shared.marked.borrow_mut().as_mut() {
             marked.sync(&input, range);
@@ -92,7 +95,7 @@ pub(super) fn update_field(
 
 /// Turns the input method on or off and keeps it in step with the caret.
 pub(super) fn update(view: &EvView, shared: &WindowShared, input: Option<TextInput>) {
-    let mut discard = retire_pending(shared);
+    let mut discard = retire_pending(shared, input.is_some());
     if input.is_none() {
         discard |= shared.marked.borrow_mut().take().is_some();
     }
@@ -119,7 +122,7 @@ fn publish(view: &EvView, shared: &WindowShared, input: Option<TextInput>, disca
 /// Drops the marked text and the input method's copy of it, with no
 /// event, whether or not the input method stays on.
 pub(super) fn end_composition(view: &EvView, shared: &WindowShared) {
-    let pending = retire_pending(shared);
+    let pending = retire_pending(shared, false);
     let marked = shared.marked.borrow_mut().take().is_some();
     if (pending || marked)
         && let Some(context) = view.inputContext()
@@ -792,7 +795,7 @@ mod tests {
     }
 
     #[test]
-    fn stale_mark_updates_and_commit_restore_the_last_delivered_mark() {
+    fn a_stale_terminal_ends_the_last_delivered_mark_before_typing() {
         use super::super::inbox::Inbox;
         use crate::WindowId;
 
@@ -806,7 +809,10 @@ mod tests {
             provisional: true,
         };
         assert!(inbox.offer(Queued::Start, true).is_some());
-        let mut current = Some(mark("a"));
+        let mut current = Some(Marked {
+            provisional: false,
+            ..mark("a")
+        });
         for (text, replacement) in [("k", Some((2, 3))), ("ka", None)] {
             let event = TextEvent::Compose {
                 text: text.to_owned(),
@@ -820,6 +826,7 @@ mod tests {
                     .is_none()
             );
         }
+        assert!(inbox.offer(Queued::Wake, false).is_none());
         let commit = TextEvent::Commit("か".into());
         assert!(
             inbox
@@ -828,11 +835,81 @@ mod tests {
         );
         let plain = Event::Text(TextEvent::Commit("!".into()), time);
         assert!(inbox.offer(Queued::Event(window, plain), false).is_none());
-        inbox.retire_text(window, &mut current);
-        assert_eq!(current.unwrap().text, "a");
+        inbox.retire_text(window, &mut current, true);
+        assert!(current.is_none(), "the input method ended the mark");
+        assert!(matches!(inbox.finished(true), Some(Queued::Wake)));
+        assert!(matches!(
+            inbox.finished(false),
+            Some(Queued::EndMark { window: id, cancel: None }) if id == window
+        ));
         assert!(
-            matches!(inbox.finished(true), Some(Queued::Event(_, Event::Text(TextEvent::Commit(text), _))) if text == "!")
+            matches!(inbox.finished(false), Some(Queued::Event(_, Event::Text(TextEvent::Commit(text), _))) if text == "!")
         );
         assert!(inbox.finished(false).is_none());
+    }
+
+    #[test]
+    fn stale_cancellation_applies_only_to_the_mark_it_updated() {
+        use super::super::inbox::Inbox;
+        use crate::WindowId;
+
+        let (a, b) = (WindowId(1), WindowId(2));
+        let time = Time::default();
+        for replacement in [None, Some((2, 3)), Some((4, 5))] {
+            let mut inbox = Inbox::new();
+            assert!(inbox.offer(Queued::Start, true).is_some());
+            let mark = Marked {
+                text: "a".into(),
+                range: (2, 3),
+                selection: (3, 3),
+                provisional: false,
+            };
+            let (update, current) = text_event(
+                "k".into(),
+                Some(NSRange::new(1, 0)),
+                replacement.map_or_else(not_found, |(start, _)| NSRange::new(start, 1)),
+                Some(&mark),
+                None,
+            )
+            .unwrap();
+            let cancel = TextEvent::CancelCompose;
+            assert!(
+                inbox
+                    .offer(Queued::Mark(a, update, time, Some(mark)), false)
+                    .is_none()
+            );
+            assert!(
+                inbox
+                    .offer(Queued::Mark(a, cancel, time, current), false)
+                    .is_none()
+            );
+            inbox.retire_text(a, &mut None, true);
+            inbox.retire_text(b, &mut None, false);
+            let Some(Queued::EndMark { window, cancel }) = inbox.finished(true) else {
+                panic!("expected one terminal");
+            };
+            assert_eq!(window, a);
+            assert_eq!(cancel, (replacement != Some((4, 5))).then_some(time));
+            assert!(inbox.finished(false).is_none());
+        }
+    }
+
+    #[test]
+    fn a_new_owner_does_not_inherit_an_undelivered_end() {
+        use super::super::inbox::Inbox;
+        use crate::WindowId;
+
+        let mut inbox = Inbox::new();
+        let window = WindowId(1);
+        assert!(inbox.offer(Queued::Start, true).is_some());
+        for cancel in [Some(Time::default()), None] {
+            assert!(
+                inbox
+                    .offer(Queued::EndMark { window, cancel }, false)
+                    .is_none()
+            );
+        }
+        inbox.retire_text(window, &mut None, false);
+        assert!(inbox.finished(true).is_none());
     }
 }

@@ -53,6 +53,7 @@ pub struct ScriptWindow {
     semantics_sets: u32,
     announcements: Vec<String>,
     composition_ends: u32,
+    composition_ended: bool,
     focused: bool,
     visible: bool,
     frame_requested: bool,
@@ -244,6 +245,9 @@ impl Window for ScriptWindow {
 
     fn set_text_input(&mut self, input: Option<TextInput>) {
         self.text_input_sets += 1;
+        if input.is_none() {
+            self.composition_ended = false;
+        }
         self.text_input = input;
         self.marked_range = None;
     }
@@ -251,6 +255,9 @@ impl Window for ScriptWindow {
     fn set_text_input_with_mark(&mut self, input: TextInput, mark: Option<(usize, usize)>) {
         self.set_text_input(Some(input));
         self.marked_range = mark;
+        if mark.is_none() {
+            self.composition_ended = false;
+        }
     }
 
     fn set_semantics(&mut self, semantics: Option<Arc<crate::Semantics>>) {
@@ -264,6 +271,11 @@ impl Window for ScriptWindow {
     fn end_composition(&mut self) {
         self.composition_ends += 1;
         self.marked_range = None;
+        self.composition_ended = false;
+    }
+
+    fn take_composition_end(&mut self) -> bool {
+        std::mem::take(&mut self.composition_ended)
     }
 
     fn set_secure_input(&mut self, on: bool) {
@@ -499,6 +511,7 @@ impl Host for ScriptHost {
             semantics_sets: 0,
             announcements: Vec::new(),
             composition_ends: 0,
+            composition_ended: false,
             focused: true,
             secure_wanted: false,
             secure_on: false,
@@ -756,6 +769,18 @@ impl<H: Handler> Script<H> {
         }
         self.handler.event(&mut self.host, window, event);
         self.drain();
+    }
+
+    /// Simulates a discarded native commit ending the published mark.
+    /// The next key, text callback or frame can take the notification
+    /// through [`Window::take_composition_end`].
+    pub fn retire_composition(&mut self, window: WindowId) {
+        if let Some(w) = self.host.windows.get_mut(&window)
+            && w.marked_range.take().is_some()
+        {
+            w.composition_ended = true;
+            w.request_frame();
+        }
     }
 
     /// Delivers a command, as a menu or the system would.

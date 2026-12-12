@@ -221,8 +221,8 @@ pub(crate) struct Core {
     /// when the queue lost field input, whether the evicted prefix left
     /// a mark awaiting its terminal callback.
     pub evicted_mark: Option<bool>,
-    /// the native mark left by text taken in `pre_input` since the last
-    /// queued edit. consumed by the next edit, or at the end of the batch.
+    /// the mark left by a callback taken by the host or `pre_input` since
+    /// the last queued edit. consumed by the next edit or at batch end.
     pub claimed_mark: Option<bool>,
     // the previous declaration that must observe a pending text edit
     // even when its cache key has no visible input to track.

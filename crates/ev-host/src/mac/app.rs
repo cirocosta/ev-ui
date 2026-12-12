@@ -51,6 +51,11 @@ pub(super) enum Queued {
         crate::Time,
         Option<input::Marked>,
     ),
+    /// keep a retired terminal in order, without its stale text or range.
+    EndMark {
+        window: WindowId,
+        cancel: Option<crate::Time>,
+    },
     BrowserHidden(WindowId),
     FallbackFrame(WindowId, crate::FrameTime, Fallback),
     Command(Command),
@@ -120,27 +125,56 @@ pub(super) fn post(item: Queued) {
 
 /// every callback still queued for this window predates the new
 /// description. ordinary typing and callbacks to other windows survive.
-pub(super) fn retire_text(window: WindowId, marked: &mut Option<input::Marked>) {
+pub(super) fn retire_text(window: WindowId, marked: &mut Option<input::Marked>, keep_mark: bool) {
     CORE.with(|core| {
         if let Some(core) = core.borrow().as_ref() {
-            core.inbox.borrow_mut().retire_text(window, marked);
+            core.inbox
+                .borrow_mut()
+                .retire_text(window, marked, keep_mark);
         }
     });
 }
 
 impl Inbox<Queued> {
-    pub(super) fn retire_text(&mut self, window: WindowId, marked: &mut Option<input::Marked>) {
+    pub(super) fn retire_text(
+        &mut self,
+        window: WindowId,
+        marked: &mut Option<input::Marked>,
+        keep_mark: bool,
+    ) {
+        use crate::TextEvent;
+
         let mut restored = false;
+        let mut same_mark = true;
         self.retain_mut(|item| match item {
-            Queued::Event(id, Event::Text(crate::TextEvent::CommitReplacing { .. }, _)) => {
-                *id != window
-            }
-            Queued::Mark(id, _, _, previous) if *id == window => {
+            Queued::Event(id, Event::Text(TextEvent::CommitReplacing { .. }, _)) => *id != window,
+            Queued::EndMark { window: id, .. } if *id == window => keep_mark,
+            Queued::Mark(id, text, time, previous) if *id == window => {
+                // cancelling a new composition elsewhere must not delete
+                // the earlier mark that we kept as typed.
+                if let TextEvent::Compose {
+                    replacement: Some(range),
+                    ..
+                } = text
+                {
+                    same_mark &= previous.as_ref().is_some_and(|m| m.range == *range);
+                }
                 if !restored {
                     *marked = previous.take();
                     restored = true;
                 }
-                false
+                // only the first terminal can close a mark the handler
+                // saw. later marks in this queue were never delivered.
+                if matches!(text, TextEvent::Compose { .. })
+                    || !keep_mark
+                    || marked.take().is_none()
+                {
+                    return false;
+                }
+                let cancel =
+                    (same_mark && matches!(text, TextEvent::CancelCompose)).then_some(*time);
+                *item = Queued::EndMark { window, cancel };
+                true
             }
             _ => true,
         });
@@ -201,6 +235,19 @@ impl Core {
                     Queued::Mark(window, text, time, _) => {
                         if host.windows.contains_key(&window) {
                             handler.event(host, window, Event::Text(text, time));
+                        }
+                    }
+                    Queued::EndMark { window, cancel } => {
+                        if let Some(w) = host.windows.get(&window) {
+                            if let Some(time) = cancel {
+                                handler.event(
+                                    host,
+                                    window,
+                                    Event::Text(crate::TextEvent::CancelCompose, time),
+                                );
+                            } else {
+                                w.shared().retire_composition();
+                            }
                         }
                     }
                     Queued::Event(window, event) => {
@@ -608,7 +655,7 @@ mod tests {
             );
         }
         // a publishes a new description before the running callback returns.
-        inbox.retire_text(a, &mut None);
+        inbox.retire_text(a, &mut None, false);
         assert!(
             matches!(inbox.finished(false), Some(Queued::Event(id, Event::Text(TextEvent::CommitReplacing { .. }, _))) if id == b)
         );

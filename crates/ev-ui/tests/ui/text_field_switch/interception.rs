@@ -149,6 +149,73 @@ fn the_field_hook_claims_the_terminal_only() {
 }
 
 #[test]
+fn a_retired_native_commit_ends_the_mark_before_typing_or_a_frame() {
+    for drain in ["typing", "frame", "flush"] {
+        let Fields { mut rig, a, .. } = fields(Claim::Build, "other");
+        rig.send(compose("k", (1, 1), Some((1, 2))));
+        rig.settle();
+        rig.script.retire_composition(rig.window);
+        assert!(rig.wants_frame());
+        if drain == "frame" {
+            assert!(rig.frame());
+        } else if drain == "flush" {
+            let (driver, host) = rig.script.split_mut();
+            driver.flush_pending_input(host);
+        }
+        if drain != "typing" {
+            assert_eq!(a.borrow().composition(), None, "{drain}");
+        }
+        rig.send(text_commit("!"));
+        rig.settle();
+        assert_eq!(Two::text(&a), "ak!c", "{drain}");
+        assert_eq!(a.borrow().undo_steps(), 2);
+        for expected in ["akc", "abc"] {
+            rig.send(key_char('z', Modifiers::META));
+            rig.settle();
+            assert_eq!(Two::text(&a), expected);
+        }
+    }
+}
+
+#[test]
+fn a_retired_native_commit_ends_only_the_mark_at_its_queue_position() {
+    struct Observe;
+    impl TextFieldHook for Observe {
+        fn event(&mut self, at: usize, e: &Event, state: &mut TextFieldState) -> bool {
+            if !matches!(e, Event::Key(_)) {
+                return false;
+            }
+            assert_eq!(state.composition(), (at == 0).then_some((1, 2)));
+            true
+        }
+    }
+
+    let Fields { mut rig, a, .. } = fields(Claim::Build, "other");
+    rig.send(compose("k", (1, 1), Some((1, 2))));
+    rig.settle();
+    let first = a.clone();
+    rig.app().build = Box::new(move |ui| {
+        ui.text_field_with_hook(
+            A,
+            &mut first.borrow_mut(),
+            "",
+            &single_style(),
+            &mut Observe,
+        );
+    });
+    rig.send(key_down(Key::Right));
+    rig.script.retire_composition(rig.window);
+    rig.send(key_down(Key::Left));
+    rig.send(compose("n", (1, 1), None));
+    rig.settle();
+    assert_eq!(Two::text(&a), "aknc");
+    assert_eq!(a.borrow().composition(), Some((2, 3)));
+    rig.send(text_commit("な"));
+    rig.settle();
+    assert_eq!(Two::text(&a), "akなc");
+}
+
+#[test]
 fn a_key_before_a_handled_commit_still_sees_the_live_mark() {
     let Fields { mut rig, a, .. } = fields(Claim::PreInput, "か");
     rig.send(compose("k", (1, 1), Some((1, 2))));

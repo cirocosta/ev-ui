@@ -149,7 +149,7 @@ impl ImeBatch {
         let mut target = owner;
         for i in 0..events.len() {
             if let Some(open) = events[i].claimed_mark {
-                // pre_input took the preceding callback. retire the
+                // the host or pre_input took the last callback. retire the
                 // field mark here and reject implicit updates of the
                 // application's mark until its terminal callback.
                 batch.needs_resync |= pending || open;

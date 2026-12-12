@@ -551,7 +551,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
     /// Applies text and widget input before the window's owner checks for
     /// unsaved edits. Widgets consume their queued events during a frame.
     pub fn flush_pending_input(&mut self, host: &mut dyn Host) {
-        if !self.core.events.is_empty() {
+        if !self.core.events.is_empty() || self.take_composition_end(host) {
             let now = host.now();
             self.run_frame(host, &FrameTime::new(now, now, 0));
         }
@@ -1101,7 +1101,10 @@ impl<A: App, P: Presenter> Driver<A, P> {
         hit: Option<usize>,
     ) -> bool {
         let target = match event {
-            Event::Key(_) | Event::Text(..) => self.core.inter.focus,
+            Event::Key(_) | Event::Text(..) => {
+                self.take_composition_end(host);
+                self.core.inter.focus
+            }
             _ => hit.and_then(|i| Interaction::target_for_hit(&self.core.prev, i)),
         };
         let mut requested = false;
@@ -1221,6 +1224,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         let Some(window) = self.window else {
             return;
         };
+        self.take_composition_end(host);
         let frame_wake = self.frame_wakes.begin(host.waker());
         #[cfg(feature = "perf")]
         crate::selection_measure::frame_start(window);
@@ -1583,6 +1587,21 @@ impl<A: App, P: Presenter> Driver<A, P> {
             || owner.is_some() && self.core.ime.active == owner,
             |(_, snapshot)| snapshot.mark.is_some(),
         )
+    }
+
+    // a stale native commit has no public event. order its effect like
+    // a commit taken in pre_input, after any keys already in the batch.
+    fn take_composition_end(&mut self, host: &mut dyn Host) -> bool {
+        if self.marked(self.text_owner)
+            && self
+                .window
+                .and_then(|id| host.window(id))
+                .is_some_and(ev_host::Window::take_composition_end)
+        {
+            self.core.claimed_mark = Some(false);
+            return true;
+        }
+        false
     }
 
     fn should_end_composition(&self, owner: Option<Id>, ended: Option<Id>) -> bool {
