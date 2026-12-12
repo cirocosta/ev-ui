@@ -333,8 +333,8 @@ fn desktop_loop<A: App>(
     Ok(())
 }
 
-// A discarded stale scene is not upload progress. Retry one redraw for
-// the current request, then wait for actual new input or a resource wake.
+// retry one stale scene per request. a successful redraw ends that
+// sequence even if no input or resource wake arrives between frames.
 #[derive(Default)]
 struct AtlasRetry {
     spent: bool,
@@ -351,10 +351,16 @@ impl AtlasRetry {
         if newest != returned {
             return false;
         }
-        if discard == Some(DiscardCause::Atlas) {
-            return !std::mem::replace(&mut self.spent, true);
+        match discard {
+            Some(DiscardCause::Atlas) => {
+                upload_pending || !std::mem::replace(&mut self.spent, true)
+            }
+            Some(DiscardCause::Surface) => false,
+            None => {
+                self.reset();
+                upload_pending
+            }
         }
-        upload_pending
     }
 
     fn reset(&mut self) {
@@ -474,7 +480,25 @@ mod tests {
             policy.allows(4, 4, None, true),
             "actual partial uploads must continue"
         );
-        policy.reset();
         assert!(policy.allows(5, 5, Some(DiscardCause::Atlas), false));
+        assert!(!policy.allows(6, 6, Some(DiscardCause::Atlas), false));
+        policy.reset();
+        assert!(policy.allows(7, 7, Some(DiscardCause::Atlas), false));
+    }
+
+    #[test]
+    fn only_a_current_success_restores_the_stale_atlas_retry() {
+        let mut policy = AtlasRetry::default();
+        assert!(policy.allows(1, 1, Some(DiscardCause::Atlas), false));
+        assert!(!policy.allows(3, 2, None, true));
+        assert!(!policy.allows(3, 3, Some(DiscardCause::Atlas), false));
+        assert!(!policy.allows(4, 4, Some(DiscardCause::Surface), false));
+        assert!(policy.allows(5, 5, Some(DiscardCause::Atlas), true));
+        assert!(policy.allows(6, 6, Some(DiscardCause::Atlas), true));
+        assert!(!policy.allows(7, 7, Some(DiscardCause::Atlas), false));
+
+        assert!(!policy.allows(8, 8, None, false));
+        assert!(policy.allows(9, 9, Some(DiscardCause::Atlas), false));
+        assert!(!policy.allows(10, 10, Some(DiscardCause::Atlas), false));
     }
 }
