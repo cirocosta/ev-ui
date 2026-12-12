@@ -8,7 +8,7 @@ use std::sync::Arc;
 use ev_draw::atlas::GlyphMiss;
 use ev_draw::chunk::{Chunk, ChunkBuilder};
 use ev_draw::frame::{Frame, SlotId};
-use ev_draw::geom::{Point, Scale, Size};
+use ev_draw::geom::{Point, Rect, Scale, Size};
 use ev_draw::text::{Line, Lines, Shaped};
 
 use super::{PaintEnv, Painter};
@@ -19,6 +19,25 @@ use crate::text_field::{BLOCK_LINES, nearby_lines};
 fn labels<'a>(table: &'a Table, unit: &Unit) -> impl Iterator<Item = usize> + 'a {
     let root = unit.root as usize;
     (root + 1..table.end(root)).filter(|&i| table.decl[i].label != NONE)
+}
+
+/// one font size per field, including marked runs. allow for the pen
+/// snapping down in x and to the nearest pixel in y in `text_lines`.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // same clamped key as text_lines
+fn ink_bounds(env: &PaintEnv, shaped: &Shaped) -> Rect {
+    let Some(glyph) = shaped.glyphs().first() else {
+        return Rect::default();
+    };
+    let scale = env.scale;
+    let size = shaped.style(glyph.run).size;
+    let size_q = (size * scale * 4.0).round().clamp(0.0, 65535.0) as u16;
+    let rect = env.shaper.glyph_bounds(size_q);
+    Rect::new(
+        (rect.x - 1.0) / scale,
+        (rect.y - 0.5) / scale,
+        (rect.w + 1.0) / scale,
+        (rect.h + 1.0) / scale,
+    )
 }
 
 impl Painter {
@@ -37,27 +56,28 @@ impl Painter {
             };
             let origin = Point::new(local(x, unit.origin.x), local(y, unit.origin.y));
             let top = unit.clip.y - y;
-            // the field uses one font size. when line boxes are shorter
-            // than an em, glyphs can overhang by more than a whole line.
-            let bleed = shaped.glyphs().first().map_or(0.0, |g| {
-                let style = shaped.style(g.run);
-                (style.size - style.line_height).max(0.0)
-            });
+            let bottom = top + unit.clip.h;
+            let ink = ink_bounds(env, shaped);
+            // line boxes cover decorations. a shifted or tall glyph can
+            // reach the viewport from several lines outside those boxes.
             let (up, down) = shaped.y_offsets();
-            let visible = nearby_lines(
-                &lines.lines,
-                top - bleed - down..top + unit.clip.h + bleed - up,
-            );
-            let range = visible.start / BLOCK_LINES..visible.end.div_ceil(BLOCK_LINES);
+            let rows = &lines.lines;
+            let visible = nearby_lines(rows, top..bottom);
+            let first = rows.partition_point(|line| line.baseline < top - ink.max().y - down);
+            let end = rows.partition_point(|line| line.baseline <= bottom - ink.y - up);
+            let range =
+                first.min(visible.start) / BLOCK_LINES..end.max(visible.end).div_ceil(BLOCK_LINES);
             let retained = self.paragraphs.entry(t.decl[i].id).or_default();
             retained.seen = self.epoch;
             retained.fit(range.clone());
-            let left = unit.clip.x - x;
+            let left = unit.clip.x - unit.origin.x;
             let layout = Layout {
-                fragment: match lines.lines.as_slice() {
-                    [line] => line.visible_glyphs(shaped, left..left + unit.clip.w),
-                    _ => None,
-                },
+                fragment: retained.fragment(
+                    shaped,
+                    lines,
+                    origin.x,
+                    left - ink.max().x..left + unit.clip.w - ink.x,
+                ),
                 origin,
                 scale: env.scale,
                 shaped: Arc::clone(shaped),
@@ -113,9 +133,80 @@ pub(super) struct Paragraph {
     layout: Option<Layout>,
     first: usize,
     blocks: VecDeque<Option<Chunk>>,
+    pens: Vec<Pen>,
+}
+
+struct Pen {
+    x: f32,
+    left: f32,
+    right: f32,
 }
 
 impl Paragraph {
+    /// paint and hit testing have different starting pens. preserve the
+    /// exact sum from the chunk's origin so resuming the glyph loop does
+    /// not change its rounding or subpixel phase far along a line.
+    fn fragment(
+        &mut self,
+        shaped: &Arc<Shaped>,
+        lines: &Arc<Lines>,
+        x: f32,
+        clip: Range<f32>,
+    ) -> Option<Line> {
+        const STEP: usize = 128;
+        let [line] = lines.lines.as_slice() else {
+            self.pens = Vec::new();
+            return None;
+        };
+        if line.glyphs.len() <= STEP {
+            return None;
+        }
+        let start = x + line.left;
+        if !self.layout.as_ref().is_some_and(|old| {
+            Arc::ptr_eq(shaped, &old.shaped)
+                && Arc::ptr_eq(lines, &old.lines)
+                && old.origin.x.to_bits() == x.to_bits()
+        }) {
+            self.pens.clear();
+            self.pens.reserve(shaped.glyphs().len().div_ceil(STEP));
+            let mut pen = start;
+            let mut right = pen;
+            for group in shaped.glyphs().chunks(STEP) {
+                let x = pen;
+                let mut left = pen;
+                for glyph in group {
+                    let ink = pen + glyph.x_offset;
+                    pen += glyph.advance;
+                    left = left.min(ink).min(pen);
+                    right = right.max(ink).max(pen);
+                }
+                self.pens.push(Pen { x, left, right });
+            }
+            // prefix maxima and suffix minima keep both searches monotone
+            // with negative advances and marks far from their pens.
+            for i in (1..self.pens.len()).rev() {
+                self.pens[i - 1].left = self.pens[i - 1].left.min(self.pens[i].left);
+            }
+        }
+        // paint a contiguous span to avoid decoration seams inside the clip.
+        let first = self
+            .pens
+            .partition_point(|p| p.right < clip.start)
+            .saturating_sub(1);
+        let end = self.pens.partition_point(|p| p.left <= clip.end) + 1;
+        let left = self.pens[first].x;
+        let lo = u32::try_from(first * STEP).unwrap();
+        let hi = u32::try_from(end * STEP)
+            .unwrap_or(u32::MAX)
+            .min(line.glyphs.end);
+        Some(Line {
+            glyphs: lo..hi,
+            left,
+            width: (start + line.width - left).max(0.0),
+            ..line.clone()
+        })
+    }
+
     /// keep just the overlap. empty slots need a new chunk.
     fn fit(&mut self, range: Range<usize>) {
         if self.first < range.start {
@@ -192,8 +283,13 @@ impl Layout {
         size: Size,
         remaining: &mut usize,
     ) -> Result<Chunk, GlyphMiss> {
+        // a horizontal fragment already includes origin.x in its pen.
+        let mut origin = self.origin;
+        if self.fragment.is_some() {
+            origin.x = 0.0;
+        }
         builder.try_text_lines(
-            self.origin,
+            origin,
             &self.shaped,
             self.block(number),
             env.shaper,
