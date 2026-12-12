@@ -1,0 +1,12 @@
+Revision 33b83273da36012d66b7ff81f5c759350698ac03
+Source archive SHA-256 db203513824dbf3dbe198d4a1aab53bb346fb09e14d7d4071f86cc393978e529
+Release todo_list SHA-256 719e8dab337a20d4ba56757455aed76a60d9be6829635eb9a2d98961f7af2b9e
+SDL sent a and c under Super, then ordinary a and c. The selection screenshots match exactly.
+Checked-state pixels returned after two Space presses. Scrolling down then up restored the original pixels.
+Pack Enter Walk Enter Next arrived at SDL ticks 1952 through 1952. Final Enter at 2263.
+The stopped app received all twelve text inputs and two unmodified non-repeat Enter presses before the last Enter.
+macOS make check 1959 passed, 0 failed, 4 ignored
+test todo_list::each_enter_submits_only_the_text_before_it_even_in_one_frame ... ok
+test todo_list::enter_adds_a_task_and_the_row_toggles_completion ... ok
+Decoded 126 video frames at captured timestamps, one video track, no audio, 8.72 s.
+Decoded 126 GIF images, 8.720000000000004 s. Maximum sampled RGB mean absolute error against app readbacks: GIF 0.7222063492063492, MP4 0.20115873015873015 of 255.

@@ -1,0 +1,11 @@
+# To-do on Linux X11
+
+Signed merge `33b83273da36012d66b7ff81f5c759350698ac03` ran as the stock `todo_list` release example in a private aarch64 Xvfb display with Mesa llvmpipe. All text and input were synthetic.
+
+[Watch the selection check](selection-33b83273.mp4) or [open the GIF](selection-33b83273.gif). Both files contain 126 full-window captures over 8.72 seconds. The captions below the window identify the injected keys. The MP4 scales the 420x300 window to twice its size. The GIF preserves the original window dimensions.
+
+1. Super+A selected “Review notes”. The selection was pixel-identical after Super+C. SDL also emitted text for both shortcuts. The ordinary a and c presses then replaced the selection with “ac”. Enter submitted “action items” and a click completed it. This checks selection preservation. The Linux preview lacks system clipboard integration.
+2. The app was suspended while X11 queued Pack, Enter, Walk, Enter, Next. Physical key transitions used the harness's 6 ms delay while the app remained stopped. [Two tasks and a draft](https://github.com/cirocosta/ev-ui/blob/17fb9983ff2361c733cf7e9d4aab0673389d4da3/x11-todo/queued6/01-queued.png) became [three tasks](https://github.com/cirocosta/ev-ui/blob/17fb9983ff2361c733cf7e9d4aab0673389d4da3/x11-todo/queued6/02-third-submission.png) after a separate Enter. The log confirms unmodified, non-repeated Enter events.
+3. [Click](https://github.com/cirocosta/ev-ui/blob/17fb9983ff2361c733cf7e9d4aab0673389d4da3/x11-todo/run/05-click.png), [Space](https://github.com/cirocosta/ev-ui/blob/17fb9983ff2361c733cf7e9d4aab0673389d4da3/x11-todo/run/06-space.png), [scroll](https://github.com/cirocosta/ev-ui/blob/17fb9983ff2361c733cf7e9d4aab0673389d4da3/x11-todo/run/09-scroll-down.png), [resize](https://github.com/cirocosta/ev-ui/blob/17fb9983ff2361c733cf7e9d4aab0673389d4da3/x11-todo/run/11-resize.png), a second row and clean close also passed. The macOS check ran without the visible AppKit test.
+
+All 26 native PNGs were byte-identical to the [previous capture](https://github.com/cirocosta/ev-ui/blob/17fb9983ff2361c733cf7e9d4aab0673389d4da3/x11-todo/README.md). The image links above reuse those files. The movie, GIF and [selection](selection.txt) and [queue](queued.txt) log excerpts are fresh.

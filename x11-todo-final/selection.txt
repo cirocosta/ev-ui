@@ -1,0 +1,113 @@
+00-initial.png 420x300 colors=59 hash=8fd59335ef90f6beff7af3aeacff8838f3dd5b43713cf213ca77f7509d3b20dd
+xdotool mousemove --window <window> 72 72 click 1
+xdotool mousemove 30 30
+xdotool type --delay 125 Review\ notes
+01-draft.png 420x300 colors=62 hash=d922e427eb6a16777af1b01b9a43178579f703e06e0e84845addd76ae40802fe
+xdotool keydown Super_L
+xdotool key a
+xdotool keyup Super_L
+02-selected.png 420x300 colors=64 hash=59af0d8d21f70be4a3d3a03d8776226755cdf208e3386a00f535b9a896ec4a97
+xdotool keydown Super_L
+xdotool key c
+xdotool keyup Super_L
+03-still-selected.png 420x300 colors=64 hash=59af0d8d21f70be4a3d3a03d8776226755cdf208e3386a00f535b9a896ec4a97
+xdotool key a
+04-real-a.png 420x300 colors=53 hash=9411ff9de48b5cb3d44b8bc85f0440122e420548ff1971fddff889a4bb26f814
+xdotool key c
+05-real-c.png 420x300 colors=59 hash=132944400bfae328bebaf81f5c86997d52be11f8ec885d0c570df4143f1a10ed
+xdotool type --delay 135 tion\ items
+06-replacement.png 420x300 colors=63 hash=7497d97446c0fc5ab6d4c333bf5fb70ffe4415077af51ce9e90a843143fc52d5
+xdotool key Return
+07-submitted.png 420x300 colors=96 hash=ed7d50abd733bb236c39c9bf9cb1614c2460e23db45a3773465ee53e46b73e15
+xdotool mousemove --window <window> 40 116 click 1
+xdotool mousemove 30 30
+08-checked.png 420x300 colors=106 hash=cffded64cf6f27eea276cf24600addb5df16d9ba5cd2b3dc364f6c3214e990c5
+Alt+F4 closed the app with exit code 0
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=2151 windowid=1 state=pressed repeat=false scancode=225 keycode=1073742049 mod=1)
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=2151 windowid=1 state=pressed repeat=false scancode=21 keycode=114 mod=1)
+INFO: SDL EVENT: SDL_TEXTINPUT (timestamp=2151 windowid=1 text='R')
+INFO: SDL EVENT: SDL_KEYUP (timestamp=2177 windowid=1 state=released repeat=false scancode=225 keycode=1073742049 mod=0)
+INFO: SDL EVENT: SDL_KEYUP (timestamp=2178 windowid=1 state=released repeat=false scancode=21 keycode=114 mod=0)
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=2209 windowid=1 state=pressed repeat=false scancode=8 keycode=101 mod=0)
+INFO: SDL EVENT: SDL_TEXTINPUT (timestamp=2209 windowid=1 text='e')
+INFO: SDL EVENT: SDL_KEYUP (timestamp=2241 windowid=1 state=released repeat=false scancode=8 keycode=101 mod=0)
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=2276 windowid=1 state=pressed repeat=false scancode=25 keycode=118 mod=0)
+INFO: SDL EVENT: SDL_TEXTINPUT (timestamp=2276 windowid=1 text='v')
+INFO: SDL EVENT: SDL_KEYUP (timestamp=2308 windowid=1 state=released repeat=false scancode=25 keycode=118 mod=0)
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=2349 windowid=1 state=pressed repeat=false scancode=12 keycode=105 mod=0)
+INFO: SDL EVENT: SDL_TEXTINPUT (timestamp=2349 windowid=1 text='i')
+INFO: SDL EVENT: SDL_KEYUP (timestamp=2382 windowid=1 state=released repeat=false scancode=12 keycode=105 mod=0)
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=2413 windowid=1 state=pressed repeat=false scancode=8 keycode=101 mod=0)
+INFO: SDL EVENT: SDL_TEXTINPUT (timestamp=2413 windowid=1 text='e')
+INFO: SDL EVENT: SDL_KEYUP (timestamp=2445 windowid=1 state=released repeat=false scancode=8 keycode=101 mod=0)
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=2480 windowid=1 state=pressed repeat=false scancode=26 keycode=119 mod=0)
+INFO: SDL EVENT: SDL_TEXTINPUT (timestamp=2480 windowid=1 text='w')
+INFO: SDL EVENT: SDL_KEYUP (timestamp=2511 windowid=1 state=released repeat=false scancode=26 keycode=119 mod=0)
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=2544 windowid=1 state=pressed repeat=false scancode=44 keycode=32 mod=0)
+INFO: SDL EVENT: SDL_TEXTINPUT (timestamp=2544 windowid=1 text=' ')
+INFO: SDL EVENT: SDL_KEYUP (timestamp=2575 windowid=1 state=released repeat=false scancode=44 keycode=32 mod=0)
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=2608 windowid=1 state=pressed repeat=false scancode=17 keycode=110 mod=0)
+INFO: SDL EVENT: SDL_TEXTINPUT (timestamp=2608 windowid=1 text='n')
+INFO: SDL EVENT: SDL_KEYUP (timestamp=2639 windowid=1 state=released repeat=false scancode=17 keycode=110 mod=0)
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=2675 windowid=1 state=pressed repeat=false scancode=18 keycode=111 mod=0)
+INFO: SDL EVENT: SDL_TEXTINPUT (timestamp=2675 windowid=1 text='o')
+INFO: SDL EVENT: SDL_KEYUP (timestamp=2707 windowid=1 state=released repeat=false scancode=18 keycode=111 mod=0)
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=2747 windowid=1 state=pressed repeat=false scancode=23 keycode=116 mod=0)
+INFO: SDL EVENT: SDL_TEXTINPUT (timestamp=2747 windowid=1 text='t')
+INFO: SDL EVENT: SDL_KEYUP (timestamp=2780 windowid=1 state=released repeat=false scancode=23 keycode=116 mod=0)
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=2813 windowid=1 state=pressed repeat=false scancode=8 keycode=101 mod=0)
+INFO: SDL EVENT: SDL_TEXTINPUT (timestamp=2813 windowid=1 text='e')
+INFO: SDL EVENT: SDL_KEYUP (timestamp=2845 windowid=1 state=released repeat=false scancode=8 keycode=101 mod=0)
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=2880 windowid=1 state=pressed repeat=false scancode=22 keycode=115 mod=0)
+INFO: SDL EVENT: SDL_TEXTINPUT (timestamp=2880 windowid=1 text='s')
+INFO: SDL EVENT: SDL_KEYUP (timestamp=2912 windowid=1 state=released repeat=false scancode=22 keycode=115 mod=0)
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=3393 windowid=1 state=pressed repeat=false scancode=227 keycode=1073742051 mod=1024)
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=3542 windowid=1 state=pressed repeat=false scancode=4 keycode=97 mod=1024)
+INFO: SDL EVENT: SDL_TEXTINPUT (timestamp=3542 windowid=1 text='a')
+INFO: SDL EVENT: SDL_KEYUP (timestamp=3548 windowid=1 state=released repeat=false scancode=4 keycode=97 mod=1024)
+INFO: SDL EVENT: SDL_KEYUP (timestamp=3689 windowid=1 state=released repeat=false scancode=227 keycode=1073742051 mod=0)
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=4592 windowid=1 state=pressed repeat=false scancode=227 keycode=1073742051 mod=1024)
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=4742 windowid=1 state=pressed repeat=false scancode=6 keycode=99 mod=1024)
+INFO: SDL EVENT: SDL_TEXTINPUT (timestamp=4742 windowid=1 text='c')
+INFO: SDL EVENT: SDL_KEYUP (timestamp=4749 windowid=1 state=released repeat=false scancode=6 keycode=99 mod=1024)
+INFO: SDL EVENT: SDL_KEYUP (timestamp=4892 windowid=1 state=released repeat=false scancode=227 keycode=1073742051 mod=0)
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=5942 windowid=1 state=pressed repeat=false scancode=4 keycode=97 mod=0)
+INFO: SDL EVENT: SDL_TEXTINPUT (timestamp=5942 windowid=1 text='a')
+INFO: SDL EVENT: SDL_KEYUP (timestamp=5949 windowid=1 state=released repeat=false scancode=4 keycode=97 mod=0)
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=6390 windowid=1 state=pressed repeat=false scancode=6 keycode=99 mod=0)
+INFO: SDL EVENT: SDL_TEXTINPUT (timestamp=6390 windowid=1 text='c')
+INFO: SDL EVENT: SDL_KEYUP (timestamp=6396 windowid=1 state=released repeat=false scancode=6 keycode=99 mod=0)
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=6844 windowid=1 state=pressed repeat=false scancode=23 keycode=116 mod=0)
+INFO: SDL EVENT: SDL_TEXTINPUT (timestamp=6844 windowid=1 text='t')
+INFO: SDL EVENT: SDL_KEYUP (timestamp=6879 windowid=1 state=released repeat=false scancode=23 keycode=116 mod=0)
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=6915 windowid=1 state=pressed repeat=false scancode=12 keycode=105 mod=0)
+INFO: SDL EVENT: SDL_TEXTINPUT (timestamp=6915 windowid=1 text='i')
+INFO: SDL EVENT: SDL_KEYUP (timestamp=6950 windowid=1 state=released repeat=false scancode=12 keycode=105 mod=0)
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=6986 windowid=1 state=pressed repeat=false scancode=18 keycode=111 mod=0)
+INFO: SDL EVENT: SDL_TEXTINPUT (timestamp=6986 windowid=1 text='o')
+INFO: SDL EVENT: SDL_KEYUP (timestamp=7021 windowid=1 state=released repeat=false scancode=18 keycode=111 mod=0)
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=7056 windowid=1 state=pressed repeat=false scancode=17 keycode=110 mod=0)
+INFO: SDL EVENT: SDL_TEXTINPUT (timestamp=7056 windowid=1 text='n')
+INFO: SDL EVENT: SDL_KEYUP (timestamp=7094 windowid=1 state=released repeat=false scancode=17 keycode=110 mod=0)
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=7135 windowid=1 state=pressed repeat=false scancode=44 keycode=32 mod=0)
+INFO: SDL EVENT: SDL_TEXTINPUT (timestamp=7135 windowid=1 text=' ')
+INFO: SDL EVENT: SDL_KEYUP (timestamp=7169 windowid=1 state=released repeat=false scancode=44 keycode=32 mod=0)
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=7204 windowid=1 state=pressed repeat=false scancode=12 keycode=105 mod=0)
+INFO: SDL EVENT: SDL_TEXTINPUT (timestamp=7204 windowid=1 text='i')
+INFO: SDL EVENT: SDL_KEYUP (timestamp=7237 windowid=1 state=released repeat=false scancode=12 keycode=105 mod=0)
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=7271 windowid=1 state=pressed repeat=false scancode=23 keycode=116 mod=0)
+INFO: SDL EVENT: SDL_TEXTINPUT (timestamp=7271 windowid=1 text='t')
+INFO: SDL EVENT: SDL_KEYUP (timestamp=7307 windowid=1 state=released repeat=false scancode=23 keycode=116 mod=0)
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=7342 windowid=1 state=pressed repeat=false scancode=8 keycode=101 mod=0)
+INFO: SDL EVENT: SDL_TEXTINPUT (timestamp=7342 windowid=1 text='e')
+INFO: SDL EVENT: SDL_KEYUP (timestamp=7381 windowid=1 state=released repeat=false scancode=8 keycode=101 mod=0)
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=7415 windowid=1 state=pressed repeat=false scancode=16 keycode=109 mod=0)
+INFO: SDL EVENT: SDL_TEXTINPUT (timestamp=7415 windowid=1 text='m')
+INFO: SDL EVENT: SDL_KEYUP (timestamp=7452 windowid=1 state=released repeat=false scancode=16 keycode=109 mod=0)
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=7487 windowid=1 state=pressed repeat=false scancode=22 keycode=115 mod=0)
+INFO: SDL EVENT: SDL_TEXTINPUT (timestamp=7487 windowid=1 text='s')
+INFO: SDL EVENT: SDL_KEYUP (timestamp=7521 windowid=1 state=released repeat=false scancode=22 keycode=115 mod=0)
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=7985 windowid=1 state=pressed repeat=false scancode=40 keycode=13 mod=0)
+INFO: SDL EVENT: SDL_KEYUP (timestamp=7991 windowid=1 state=released repeat=false scancode=40 keycode=13 mod=0)
+INFO: SDL EVENT: SDL_KEYDOWN (timestamp=10528 windowid=1 state=pressed repeat=false scancode=226 keycode=1073742050 mod=256)
+INFO: SDL EVENT: SDL_KEYUP (timestamp=10540 windowid=1 state=released repeat=false scancode=226 keycode=1073742050 mod=0)
