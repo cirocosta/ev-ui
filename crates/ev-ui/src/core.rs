@@ -919,7 +919,23 @@ impl Core {
     }
 
     /// only the owner selected by the completed layout can publish a mark.
-    fn resolve_pending_input(&mut self, mut pending: PendingInput) {
+    fn resolve_pending_input(&mut self) {
+        if let Some(owner) = self.ime.active.filter(|id| Some(*id) != self.inter.focus) {
+            // the target lost focus or was never declared. a field that
+            // staged a mark needs one build to observe the rejected owner.
+            self.request |= self.pending_input.take().is_some();
+            self.ime.needs_resync = true;
+            self.ime.active = None;
+            for event in &self.events {
+                if event.forwarded && event.ime.is_some() && event.target == Some(owner) {
+                    event.consume();
+                }
+            }
+            return;
+        }
+        let Some(mut pending) = self.pending_input.take() else {
+            return;
+        };
         let claim = pending.claim;
         let Some(viewport) = self
             .table
@@ -946,9 +962,7 @@ impl Core {
     /// applied scroll offsets, drops what nothing used, and swaps the
     /// tables, so the frame just built is the one input resolves against.
     pub fn commit(&mut self) {
-        if let Some(pending) = self.pending_input.take() {
-            self.resolve_pending_input(pending);
-        }
+        self.resolve_pending_input();
         for s in &self.table.scrolls {
             let id = self.table.decl[s.node as usize].id;
             self.states.get::<ScrollState>(&[], id).offset = s.offset;

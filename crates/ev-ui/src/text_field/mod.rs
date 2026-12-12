@@ -985,14 +985,16 @@ impl Ui<'_> {
             }
         }
         self.core.events = events;
-        let awaiting_focus = self.core.inter.pending_focus.map(|(id, _)| id) == Some(full);
-        if (focused || awaiting_focus) && !state.mark_fits_window() {
+        // the request for a forwarded mark may arrive in after_build.
+        // the transaction identifies its field before focus is resolved.
+        let owns_mark = self.core.ime.active == Some(full);
+        if (focused || owns_mark) && !state.mark_fits_window() {
             // keep the user's text as one undo step. the host cannot
             // continue a mark it cannot describe in the next window.
             state.end_composition(now);
             ended_composition = true;
         }
-        if !focused && (replay_before_blur || !awaiting_focus) && state.composition.is_some() {
+        if !focused && (replay_before_blur || !owns_mark) && state.composition.is_some() {
             // a forwarded composition can be followed by a focus change
             // before the new field has ever held focus.
             state.end_composition(now);
@@ -1071,8 +1073,7 @@ impl Ui<'_> {
         }
         // response suppression does not hand the actual input-method owner away.
         let local = self.core.in_flow();
-        let pending = state.composition.is_some()
-            && (awaiting_focus && !focused || focused && !local && rect.is_none());
+        let pending = state.composition.is_some() && (!focused || !local && rect.is_none());
         if focused && !pending {
             self.core.secret_focus |= state.secret;
             if wants_tabs {

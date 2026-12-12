@@ -228,18 +228,41 @@ struct Forwarded {
     b: Rc<RefCell<TextFieldState>>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Opening {
     Normal,
     Secret,
     Overridden,
+    Unrequested,
+    Omitted,
+    Rejected,
 }
 
-fn forwarded(reverse: bool, opening: Opening) -> Forwarded {
+#[derive(Clone, Copy, Debug)]
+enum Request {
+    BeforeField,
+    AfterField,
+    AfterBuild,
+}
+
+const REQUESTS: [Request; 3] = [
+    Request::BeforeField,
+    Request::AfterField,
+    Request::AfterBuild,
+];
+
+fn forwarded(reverse: bool, opening: Opening, timing: Request) -> Forwarded {
     use std::cell::Cell;
     let a = Rc::new(RefCell::new(TextFieldState::new()));
-    let b = Rc::new(RefCell::new(TextFieldState::new()));
-    if !matches!(opening, Opening::Normal) {
+    let b = Rc::new(RefCell::new(if matches!(opening, Opening::Rejected) {
+        TextFieldState::bounded(0)
+    } else {
+        TextFieldState::new()
+    }));
+    if matches!(
+        opening,
+        Opening::Secret | Opening::Overridden | Opening::Unrequested | Opening::Omitted
+    ) {
         b.borrow_mut().set_text("秘密");
         b.borrow_mut().set_secret(true);
     }
@@ -249,14 +272,14 @@ fn forwarded(reverse: bool, opening: Opening) -> Forwarded {
     let mut requested = false;
     let mut rig = common::pre_input::Rig::new(
         move |ui| {
+            let request = shown.get() && !requested && !matches!(opening, Opening::Unrequested);
             if !shown.get() {
                 ui.focus(A);
-            } else if !requested {
+            } else if request && matches!(timing, Request::BeforeField) {
                 ui.focus(B);
-                requested = true;
             }
             let declare_b = |ui: &mut Ui| {
-                if shown.get() {
+                if shown.get() && !matches!(opening, Opening::Omitted) {
                     ui.text_field(B, &mut second.borrow_mut(), "", &single_style());
                 }
             };
@@ -267,9 +290,10 @@ fn forwarded(reverse: bool, opening: Opening) -> Forwarded {
             if !reverse {
                 declare_b(ui);
             }
-            if matches!(opening, Opening::Overridden) {
-                ui.focus(A);
+            if request && matches!(timing, Request::AfterField) {
+                ui.focus(B);
             }
+            requested |= request;
         },
         Box::new(move |cx, _, e| {
             if matches!(e, Event::Text(..)) && !show.replace(true) {
@@ -287,9 +311,20 @@ fn forwarded(reverse: bool, opening: Opening) -> Forwarded {
             .text_input()
             .is_some()
     );
+    rig.app().next_after_build = Some(Box::new(move |cx| {
+        if matches!(timing, Request::AfterBuild) && !matches!(opening, Opening::Unrequested) {
+            cx.focus(B);
+        }
+        if matches!(opening, Opening::Overridden) {
+            cx.focus(A);
+        }
+    }));
     rig.send(compose("n", (1, 1), None));
     assert!(rig.frame());
-    let expected = if matches!(opening, Opening::Overridden) {
+    let expected = if matches!(
+        opening,
+        Opening::Overridden | Opening::Unrequested | Opening::Omitted
+    ) {
         A
     } else {
         B
@@ -300,25 +335,31 @@ fn forwarded(reverse: bool, opening: Opening) -> Forwarded {
 
 #[test]
 fn a_tab_before_the_next_frame_cannot_take_the_forwarded_commit() {
-    for reverse in [false, true] {
-        let Forwarded { mut rig, a, b } = forwarded(reverse, Opening::Normal);
-        let window = rig.script.window(rig.window).unwrap();
-        let publication = (window.marked_range(), window.composition_ends());
-        rig.send(key_down(Key::Tab));
-        rig.send(text_commit("な"));
-        rig.send(text_commit("!"));
-        rig.settle();
-        assert_eq!(Two::text(&a), "!", "first frame {publication:?}");
-        assert_eq!(Two::text(&b), "n");
-        assert_eq!(b.borrow().composition(), None);
-        assert_eq!(publication, (Some((0, 1)), 0));
+    for timing in REQUESTS {
+        for reverse in [false, true] {
+            let Forwarded { mut rig, a, b } = forwarded(reverse, Opening::Normal, timing);
+            let window = rig.script.window(rig.window).unwrap();
+            let publication = (window.marked_range(), window.composition_ends());
+            rig.send(key_down(Key::Tab));
+            rig.send(text_commit("な"));
+            rig.send(text_commit("!"));
+            rig.settle();
+            assert_eq!(
+                Two::text(&a),
+                "!",
+                "{timing:?} reverse={reverse} first frame {publication:?}"
+            );
+            assert_eq!(Two::text(&b), "n");
+            assert_eq!(b.borrow().composition(), None);
+            assert_eq!(publication, (Some((0, 1)), 0));
+        }
     }
 }
 
 #[test]
 fn a_menu_command_or_close_can_drain_input_before_the_next_frame() {
     for close in [false, true] {
-        let Forwarded { mut rig, a, b } = forwarded(false, Opening::Normal);
+        let Forwarded { mut rig, a, b } = forwarded(false, Opening::Normal, Request::BeforeField);
         rig.send(key_down(Key::Tab));
         rig.send(text_commit("な"));
         rig.send(text_commit("!"));
@@ -336,7 +377,7 @@ fn a_menu_command_or_close_can_drain_input_before_the_next_frame() {
 #[test]
 fn the_first_forwarded_publication_owns_its_ranges_immediately() {
     for stale in [false, true] {
-        let Forwarded { mut rig, a, b } = forwarded(false, Opening::Normal);
+        let Forwarded { mut rig, a, b } = forwarded(false, Opening::Normal, Request::BeforeField);
         rig.send(commit_replacing("な", (0, 1)));
         if stale {
             b.borrow_mut().set_text("new");
@@ -351,24 +392,81 @@ fn the_first_forwarded_publication_owns_its_ranges_immediately() {
 
 #[test]
 fn only_the_final_owner_publishes_a_forwarded_secret() {
-    for opening in [Opening::Secret, Opening::Overridden] {
-        let Forwarded { mut rig, .. } = forwarded(false, opening);
-        let accepted = matches!(opening, Opening::Secret);
-        let window = rig.script.window(rig.window).unwrap();
-        let input = window.text_input().unwrap().clone();
-        assert_eq!(input.text, if accepted { "•••" } else { "" });
-        assert_eq!(window.marked_range(), accepted.then_some((2, 3)));
-        assert_eq!(rig.script.host().secure_input().active(), accepted);
-        rig.settle();
-        let settled = rig.script.window(rig.window).unwrap().text_input().unwrap();
-        assert_eq!(settled, &input);
+    for timing in REQUESTS {
+        for reverse in [false, true] {
+            for opening in [
+                Opening::Secret,
+                Opening::Overridden,
+                Opening::Unrequested,
+                Opening::Omitted,
+            ] {
+                let Forwarded { mut rig, a, b } = forwarded(reverse, opening, timing);
+                let accepted = matches!(opening, Opening::Secret);
+                let window = rig.script.window(rig.window).unwrap();
+                let input = window.text_input().unwrap().clone();
+                assert_eq!(input.text, if accepted { "•••" } else { "" });
+                assert_eq!(window.marked_range(), accepted.then_some((2, 3)));
+                assert_eq!(
+                    window.composition_ends(),
+                    u32::from(!accepted),
+                    "{timing:?} {opening:?}"
+                );
+                assert_eq!(rig.script.host().secure_input().active(), accepted);
+                rig.settle();
+                let settled = rig.script.window(rig.window).unwrap();
+                assert_eq!(settled.composition_ends(), u32::from(!accepted));
+                assert_eq!(settled.marked_range(), accepted.then_some((2, 3)));
+                let current = settled.text_input().unwrap();
+                if accepted {
+                    assert_eq!(current, &input);
+                } else {
+                    // adding B above A moves A's caret in the new layout.
+                    assert_eq!(current.text, input.text);
+                    assert_eq!(current.selection, input.selection);
+                }
+                assert_eq!(rig.script.host().secure_input().active(), accepted);
+                assert!(!rig.wants_frame());
+                assert_eq!(
+                    b.borrow().composition().is_some(),
+                    accepted,
+                    "{timing:?} {opening:?}"
+                );
+                assert!(
+                    !rig.app()
+                        .events
+                        .iter()
+                        .any(|e| matches!(e, Event::Text(..)))
+                );
+                if !accepted {
+                    rig.send(text_commit("!"));
+                    rig.settle();
+                    assert_eq!(Two::text(&a), "!");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_rejected_forwarded_opener_leaves_no_native_mark() {
+    for timing in REQUESTS {
+        for reverse in [false, true] {
+            let Forwarded { mut rig, b, .. } = forwarded(reverse, Opening::Rejected, timing);
+            assert!(b.borrow_mut().take_limit_hit());
+            let window = rig.script.window(rig.window).unwrap();
+            assert_eq!(window.marked_range(), None);
+            assert_eq!(window.composition_ends(), 1);
+            rig.settle();
+            assert_eq!(Two::text(&b), "");
+            assert_eq!(b.borrow().composition(), None);
+        }
     }
 }
 
 // group callbacks by the input method's terminal operations. a transaction
 // can edit a field only if every callback belongs to the final focus. on
 // rejection only the text already accepted in the previous frame survives.
-fn check_batch(marked: Option<usize>, steps: &str) {
+fn check_batch(marked: Option<usize>, steps: &str, timing: Request, reverse: bool) {
     let mut callbacks = Vec::new();
     if let Some(id) = marked {
         callbacks.push((id, 'n'));
@@ -422,7 +520,7 @@ fn check_batch(marked: Option<usize>, steps: &str) {
     }
     let (a, b, delivered) = if marked == Some(1) {
         // B received its mark through pre_input exactly one frame ago.
-        let Forwarded { mut rig, a, b } = forwarded(false, Opening::Normal);
+        let Forwarded { mut rig, a, b } = forwarded(reverse, Opening::Normal, timing);
         for e in events {
             rig.send(e);
         }
@@ -458,7 +556,7 @@ fn check_batch(marked: Option<usize>, steps: &str) {
     assert_eq!(
         (actual, live, delivered),
         (text, marks, unclaimed),
-        "marked={marked:?} steps={steps}"
+        "marked={marked:?} steps={steps} timing={timing:?} reverse={reverse}"
     );
 }
 
@@ -467,8 +565,13 @@ fn short_ime_batches_agree_with_the_transaction_model() {
     fn visit(steps: &mut String) {
         for step in ['>', 'm', '!', '-', 'b'] {
             steps.push(step);
-            for marked in [None, Some(0), Some(1)] {
-                check_batch(marked, steps);
+            for marked in [None, Some(0)] {
+                check_batch(marked, steps, Request::BeforeField, false);
+            }
+            for timing in REQUESTS {
+                for reverse in [false, true] {
+                    check_batch(Some(1), steps, timing, reverse);
+                }
             }
             if step != 'b' && steps.len() < 5 {
                 visit(steps);
