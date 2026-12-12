@@ -144,8 +144,8 @@ pub(crate) struct Core {
     /// when the queue lost field input, whether the evicted prefix left
     /// a mark awaiting its terminal callback.
     pub evicted_mark: Option<bool>,
-    /// A screen reader snapshot the application published this frame, to
-    /// replace the host's (`Some(None)` clears it); `None` leaves it.
+    /// latest screen reader update awaiting submission. `Some(None)`
+    /// clears the host's snapshot. a retry can leave this untouched.
     #[allow(
         clippy::option_option,
         reason = "unset, cleared and replaced are three different requests"

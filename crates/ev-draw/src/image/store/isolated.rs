@@ -165,7 +165,6 @@ impl ImageStore {
             return false;
         }
         let incarnation = table.incarnation();
-        table.rearm();
         let entry = table.map.get_mut(&key).unwrap();
         let next = Entry::new(
             Kind::Loading,
@@ -175,8 +174,7 @@ impl ImageStore {
             Class::Isolated,
         );
         let retired = std::mem::replace(entry, next);
-        table.texture_bytes -= retired.image.as_ref().map_or(0, super::Image::bytes);
-        table.decoded_bytes -= retired.decoded.as_ref().map_or(0, |pixels| pixels.bytes());
+        table.uncharge(key, &retired);
         queue.isolated.push_back(Job {
             key,
             class: Class::Isolated,

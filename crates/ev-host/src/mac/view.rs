@@ -96,7 +96,7 @@ define_class!(
         // (see `semantics`): built when it arrived, not here
         #[unsafe(method_id(accessibilityChildren))]
         fn accessibility_children(&self) -> Option<Retained<NSArray<AnyObject>>> {
-            guard(|| self.ivars().elements.borrow().clone())
+            guard(|| self.ivars().elements.borrow().as_ref().map(|e| e.top.clone()))
         }
 
         // top-left origin, so view coordinates are the handler's.

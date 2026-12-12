@@ -26,6 +26,9 @@
 //!   caret blink and delays do not spin frames;
 //! - the window was resized, changed scale, or became visible, or the
 //!   appearance changed;
+//! - a visible scene missed its drawable. Retry once on the next host
+//!   frame, then wait for fresh demand. Visibility and size changes
+//!   renew the retry allowance;
 //! - a layout change moved a different node under a stationary pointer
 //!   (that frame already shows the new hover; a focus or press change
 //!   asks for one more).
@@ -38,6 +41,7 @@
 //! Limits: one window; the first `Resized` event of the window starts the
 //! first frame.
 
+use std::num::NonZeroU64;
 use std::panic::Location;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -62,7 +66,7 @@ use crate::latency::Latency;
 use crate::layout::{self, Env};
 use crate::node::flag;
 use crate::paint::{PaintCx, PaintEnv, Painter, Scope};
-use crate::present::{Capture, Presenter};
+use crate::present::{Capture, Presentation, Presenter};
 use crate::scene_guard::SelectionHit;
 use crate::theme::Theme;
 use crate::ui::Ui;
@@ -350,7 +354,7 @@ pub struct Cause {
     /// What asked: `input`, `wake`, `build` (`Ui::request_frame`), `paint`
     /// (`PaintCx::request_frame`), `hover` (the layout moved a node under
     /// the pointer), `timer`, `event`, `command`, `resize`, `focus`,
-    /// `visible`, `start`, `pre_input`, or `host` for a frame nobody asked for.
+    /// `visible`, `retry`, `start`, `pre_input`, or `host` for a frame nobody asked for.
     pub kind: &'static str,
     /// The call that asked, for `build`, `paint` and `timer`.
     pub at: Option<&'static Location<'static>>,
@@ -406,9 +410,9 @@ pub struct FrameStats {
     pub render: RenderStats,
     /// Time per phase.
     pub phases: PhaseTimes,
-    /// The host's timestamp of the oldest input event processed for this
-    /// frame, for input-to-screen latency; `None` when no event came or
-    /// the host does not stamp events yet (see `event_time`).
+    /// The host's timestamp of the oldest input this scene carries,
+    /// including input from a covered or unavailable attempt. `None` when
+    /// no input is pending or the host does not stamp events.
     pub oldest_input: Option<ev_host::Time>,
     /// The GPU time of the newest completed frame, when the presenter
     /// knows it. It lags the frame being drawn.
@@ -418,6 +422,14 @@ pub struct FrameStats {
     /// refresh or two, more with a deeper drawable queue. Only a presenter
     /// that tracks presentation fills them.
     pub presented: [Option<Time>; 8],
+}
+
+/// Rebuild from current state on the next opportunity. A raw frame can
+/// name discarded arena ranges and glyphs from an expired atlas epoch.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingSubmission {
+    Retry,
+    Parked,
 }
 
 /// Joins a host window, a presenter and an application.
@@ -453,11 +465,24 @@ pub struct Driver<A: App, P: Presenter> {
     cause: Option<Cause>,
     input_nanos: u64,
     oldest_input: Option<ev_host::Time>,
+    pending: Option<PendingSubmission>,
+    /// One entry per frame attempt. Captures can advance the serial too.
+    submissions: [Option<NonZeroU64>; 8],
     scene_guard: Option<Box<crate::scene_guard::SceneGuard>>,
 }
 
 fn nanos(since: Instant) -> u64 {
     u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// a hide during this frame can precede its visibility event. use the
+/// same startup exception as Metal until `AppKit` confirms occlusion.
+fn scene_visible(window: &mut dyn Window) -> bool {
+    #[cfg(target_os = "macos")]
+    if window.as_any().is::<ev_host::mac::MacWindow>() {
+        return !ev_host::mac::is_confirmed_occluded(window);
+    }
+    window.is_visible()
 }
 
 impl<A: App, P: Presenter> Driver<A, P> {
@@ -498,6 +523,8 @@ impl<A: App, P: Presenter> Driver<A, P> {
             cause: None,
             input_nanos: 0,
             oldest_input: None,
+            pending: None,
+            submissions: [None; 8],
             scene_guard,
         }
     }
@@ -547,6 +574,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
     /// Forgets the latency samples, to measure a new span.
     pub fn reset_latency(&mut self) {
         self.core.latency.reset();
+        self.oldest_input = None;
     }
 
     /// Uses a window that the host already opened, instead of opening one
@@ -1309,7 +1337,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         phases.paint = nanos(t);
 
         let t = Instant::now();
-        let oldest = self.present(
+        self.present(
             host,
             window,
             time,
@@ -1329,7 +1357,6 @@ impl<A: App, P: Presenter> Driver<A, P> {
         let placement = placement.map(nanos);
         self.stats.frames += 1;
         self.stats.phases = phases;
-        self.stats.oldest_input = oldest;
         let again = if self.core.request {
             Some(Cause {
                 kind: "build",
@@ -1340,8 +1367,10 @@ impl<A: App, P: Presenter> Driver<A, P> {
                 kind: "paint",
                 at: paint_request,
             })
+        } else if moved {
+            Some(Cause::of("hover"))
         } else {
-            moved.then_some(Cause::of("hover"))
+            (self.pending == Some(PendingSubmission::Retry)).then_some(Cause::of("retry"))
         };
         self.capture_requested();
         self.presenter.finish_frame(&mut self.frame);
@@ -1352,15 +1381,14 @@ impl<A: App, P: Presenter> Driver<A, P> {
         }
     }
 
-    /// Hands the frame to the presenter and does the latency accounting;
-    /// returns the oldest input the frame processed.
+    /// Hands the frame to the presenter and accounts for the submission.
     fn present(
         &mut self,
         host: &mut dyn Host,
         window: WindowId,
         time: &FrameTime,
         #[cfg(feature = "perf")] phases: PhaseTimes,
-    ) -> Option<Time> {
+    ) {
         #[cfg(feature = "perf")]
         let measure_begin = crate::selection_measure::observing(window, None).then(|| {
             crate::selection_measure::poll(window, &self.presenter);
@@ -1370,22 +1398,25 @@ impl<A: App, P: Presenter> Driver<A, P> {
         let previous = self.presenter.serial();
         #[cfg(feature = "perf")]
         let mut render_timing = None;
-        self.stats.render = match host.window(window) {
+        let stats = host.window(window).map(|w| {
             #[cfg(feature = "perf")]
-            Some(w) if measure_begin.is_some() => {
+            if measure_begin.is_some() {
                 let (stats, timing) =
                     self.presenter
                         .present_measured(&self.frame, palette, w, time);
                 render_timing = timing;
-                stats
+                return stats;
             }
-            Some(w) => self.presenter.present(&self.frame, palette, w, time),
-            None => RenderStats::default(),
-        };
+            self.presenter.present(&self.frame, palette, w, time)
+        });
+        let disposition = stats.as_ref().map_or(Presentation::Failed, |stats| {
+            self.presenter.disposition(stats)
+        });
+        self.stats.render = stats.unwrap_or_default();
         let serial = self.presenter.serial();
+        let submitted =
+            (disposition == Presentation::Submitted && serial > previous).then_some(serial);
         if let Some(guard) = &mut self.scene_guard {
-            let submitted =
-                (serial != 0 && serial != previous && !self.stats.render.skipped).then_some(serial);
             guard.commit(submitted, &self.core.prev);
         }
         #[cfg(feature = "perf")]
@@ -1397,7 +1428,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
                     phases,
                     begin,
                     end: host.now(),
-                    serial: (serial != previous && serial != 0).then_some(serial),
+                    serial: submitted,
                     skipped: self.stats.render.skipped,
                     render_timing,
                     highlight: None,
@@ -1407,16 +1438,44 @@ impl<A: App, P: Presenter> Driver<A, P> {
                 },
             );
         }
-        let oldest = self.oldest_input.take();
+        self.stats.oldest_input = self.oldest_input;
+        self.pending = match disposition {
+            Presentation::Submitted | Presentation::Failed => {
+                self.oldest_input = None;
+                None
+            }
+            Presentation::Unavailable if self.pending.is_none() => Some(PendingSubmission::Retry),
+            Presentation::Covered | Presentation::Unavailable => Some(PendingSubmission::Parked),
+        };
         let (presenter, latency) = (&self.presenter, &mut self.core.latency);
-        if serial != previous {
-            latency.submit(serial, oldest);
+        if let Some(serial) = submitted {
+            latency.submit(serial, self.stats.oldest_input);
         }
         latency.poll(|s| presenter.presented_at(s));
         self.stats.gpu_time = presenter.gpu_time();
-        self.stats.presented =
-            [1, 2, 3, 4, 5, 6, 7, 8].map(|back| presenter.presented_at(serial.checked_sub(back)?));
-        oldest
+        self.stats.presented = self.submissions.map(|s| presenter.presented_at(s?.get()));
+        self.submissions.rotate_right(1);
+        self.submissions[0] = submitted.and_then(NonZeroU64::new);
+        let Some(update) = &mut self.core.semantics else {
+            return;
+        };
+        if disposition == Presentation::Failed {
+            // a later draw may still show this change. only the one-shot
+            // announcement belongs exclusively to the failed attempt.
+            if let Some(snapshot) = update
+                && !snapshot.announcement.is_empty()
+            {
+                Arc::make_mut(snapshot).announcement.clear();
+            }
+        } else if disposition == Presentation::Submitted
+            && (submitted.is_some() || (previous == 0 && serial == 0))
+            && let Some(w) = host.window(window)
+            && scene_visible(w)
+        {
+            let snapshot = update.take();
+            self.core.semantics = None;
+            w.set_semantics(snapshot);
+        }
     }
 
     /// Reads the frame back for a capture the application asked for.
@@ -1441,11 +1500,6 @@ impl<A: App, P: Presenter> Driver<A, P> {
         }
         if let Some(menus) = core.menus.take() {
             host.set_menus(&menus);
-        }
-        if let Some(semantics) = core.semantics.take()
-            && let Some(w) = self.window.and_then(|id| host.window(id))
-        {
-            w.set_semantics(semantics);
         }
     }
 
@@ -1642,6 +1696,7 @@ impl<A: App, P: Presenter> Handler for Driver<A, P> {
                 let scale = Scale(if *scale > 0.0 { *scale } else { 1.0 });
                 self.size = size;
                 self.scale = scale;
+                self.pending = None;
                 self.want(host, Cause::of("resize"));
             }
             Event::Pointer(_) | Event::Scroll(_) | Event::Magnify(_) | Event::Key(_) => {
@@ -1661,7 +1716,10 @@ impl<A: App, P: Presenter> Handler for Driver<A, P> {
                 self.queue(&event, None, false);
                 self.want(host, Cause::of("focus"));
             }
-            Event::Visibility(true) => self.want(host, Cause::of("visible")),
+            Event::Visibility(true) => {
+                self.pending = None;
+                self.want(host, Cause::of("visible"));
+            }
             Event::Focus(true) | Event::Visibility(false) => {}
             Event::Browser(_) => {
                 self.with_cx(host, (window, "native browser"), false, |app, cx| {
@@ -1701,7 +1759,13 @@ impl<A: App, P: Presenter> Handler for Driver<A, P> {
         if self.app.drain_input_before_wake() {
             self.flush_pending_input(host);
         }
-        if self.app.host_wake(host) {
+        if self.app.host_wake(host)
+            || (self.presenter.images_need_retry()
+                && self
+                    .window
+                    .and_then(|id| host.window(id))
+                    .is_some_and(scene_visible))
+        {
             self.want(host, Cause::of("wake"));
         }
     }

@@ -107,6 +107,19 @@ fn a_scrolling_frame_allocates_nothing() {
 }
 
 #[test]
+fn repeated_demand_for_a_resident_image_allocates_nothing() {
+    let store = ImageStore::new();
+    let key = ImageKey(1);
+    store.insert_rgba(key, 1, 1, vec![255; 4]).unwrap();
+    let (count, ()) = allocations(|| {
+        for _ in 0..1_000 {
+            store.demand(key);
+        }
+    });
+    assert_eq!(count, 0);
+}
+
+#[test]
 fn a_steady_frame_that_draws_images_allocates_nothing() {
     let heap = Arc::new(HeapBlocks::new());
     let arena = Arena::new(heap.clone(), 1 << 12);

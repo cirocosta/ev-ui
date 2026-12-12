@@ -188,12 +188,11 @@ pub trait Window {
     /// stops being key, closes, or the host goes away. Asking twice for
     /// the same state does nothing.
     fn set_secure_input(&mut self, on: bool);
-    /// Replaces what a screen reader sees of the window's content with
-    /// `semantics`, or with the content alone for `None`. Call it when the
-    /// snapshot's meaning or focus changed, not every frame: the host
-    /// builds its platform elements here, and says the snapshot's
-    /// announcement once. Readers' actions come back as
-    /// [`Event::Semantic`].
+    /// immediately replaces the screen reader's snapshot of the current
+    /// content. `None` clears it. each call speaks a nonempty announcement
+    /// once, even when the nodes are unchanged. this requests no frame.
+    /// readers' actions come back as [`Event::Semantic`] while the target
+    /// is live, enabled and still offers the operation.
     fn set_semantics(&mut self, _semantics: Option<std::sync::Arc<Semantics>>) {}
     /// Whether the window is the key window.
     fn is_focused(&self) -> bool;
