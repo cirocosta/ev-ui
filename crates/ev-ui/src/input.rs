@@ -51,17 +51,12 @@ pub struct UiEvent {
     pub(crate) stationary: bool,
     // apply cancellation between pointer events, not before their older history.
     pub(crate) pointer_epoch: u64,
-    pub(crate) selection_scene: Option<std::num::NonZeroU64>,
     // an earlier key or text commit for a field that can have lost focus by frame time
     pub(crate) forwarded: bool,
     consumed: Cell<bool>,
 }
 
 impl UiEvent {
-    pub(crate) fn is_public(&self) -> bool {
-        self.selection_scene.is_none()
-    }
-
     /// The primary press owner when this pointer event was routed, including
     /// the owner just released by an Up event. Other events have no owner.
     pub fn press_owner(&self) -> Option<Id> {
@@ -83,7 +78,6 @@ impl UiEvent {
             pointer_dragging: false,
             stationary: false,
             pointer_epoch: 0,
-            selection_scene: None,
             forwarded: false,
             consumed: Cell::new(consumed),
         }
@@ -175,8 +169,7 @@ pub struct Drag {
 pub struct Response {
     /// The node's id, scope included.
     pub id: Id,
-    /// The node's rectangle in the frame on screen; `None` for a node
-    /// that frame did not have.
+    /// the node's rectangle in the last committed frame, or `None` if absent.
     pub rect: Option<Rect>,
     /// The pointer is over the node and no other node holds the pointer.
     pub hovered: bool,
@@ -208,7 +201,7 @@ impl Response {
         self.id
     }
 
-    /// The node's rectangle in the frame on screen.
+    /// the node's rectangle in the last committed frame.
     pub fn rect(&self) -> Option<Rect> {
         self.rect
     }

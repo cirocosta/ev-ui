@@ -62,7 +62,6 @@ mod folds;
 pub mod index;
 mod layout;
 mod pool;
-pub(crate) mod scene;
 mod schedule;
 pub(crate) mod selection;
 mod state;

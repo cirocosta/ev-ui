@@ -680,26 +680,18 @@ fn inherited_clip_surface_slots_preserve_full_rows_and_reject_hidden_hits() {
     assert!(chunk.back_ranges().eq(retained));
 }
 
-#[test]
-#[allow(clippy::too_many_lines)] // full driver fixture and presented-input assertions
-fn a_logical_span_keeps_single_scroll_owner_and_masks_selection_and_hits() {
+mod selectable {
+    use super::*;
     use std::ops::Range;
 
     use ev_draw::{
         geom::Point,
-        render::NullRenderer,
         text::{FontId, Lines as TextLines, ShapeCache, StyleRun, TextStyle},
     };
-    use ev_host::{Modifiers, Script, WindowOptions};
-    use ev_ui::{App, Driver, LogicalFlow, LogicalLayoutCx, NullPresenter, PaintCx, Theme};
 
-    const PAGE: Id = Id::new("review-page");
-    const INTRO: Id = Id::new("review-intro");
-    const INTRO_HEIGHT: f32 = 24.0;
-    const MASK: f32 = 16.0;
     const TEXT: &str = "alpha beta";
 
-    struct Text(ShapeCache);
+    pub(super) struct Text(ShapeCache);
     impl Prepare for Text {
         type Row = R;
 
@@ -750,9 +742,98 @@ fn a_logical_span_keeps_single_scroll_owner_and_masks_selection_and_hits() {
         true
     }
 
+    fn rows(n: usize) -> List {
+        List(Arc::new((1..=n as u64).map(|id| R(id, 0)).collect()))
+    }
+
+    pub(super) fn view(pool: &Pool, n: usize) -> SurfaceView<List, Text> {
+        let mut surface = Surface::new(Arc::new(Text(ShapeCache::default())), pool);
+        surface.set_rows(
+            rows(n),
+            &[Change {
+                old: 0..0,
+                new: 0..n,
+            }],
+        );
+        let mut view = SurfaceView::new(VIEW, surface);
+        view.enable_selection(Paint::indexed(4), copy);
+        view
+    }
+
+    #[test]
+    fn a_drag_across_frames_copies_text_with_or_without_an_offscreen_append() {
+        use ev_host::{Modifiers, PointerKind};
+
+        for append_after in [None, Some(PointerKind::Down), Some(PointerKind::Up)] {
+            let heap = Arc::new(HeapBlocks::new());
+            let arena = Arena::new(heap.clone(), 1 << 14);
+            let atlas = Atlas::default();
+            let pool = Pool::inline(Arc::new(FixedShaper), atlas.clone(), arena.clone());
+            let mut reader = view(&pool, 2);
+            reader.surface_mut().scroll_to_top();
+            reader.set_budget(Duration::ZERO, Duration::ZERO);
+            let view = Rc::new(RefCell::new(reader));
+            let build = view.clone();
+            let mut rig = Rig::with_parts(240.0, 80.0, 1.0, (atlas, arena, heap), move |ui| {
+                let response = build.borrow_mut().declare(ui);
+                assert!(response.click.is_none());
+                if let Some((_, text)) = response.selection_copy {
+                    ui.clipboard_set(&text);
+                }
+            });
+            let paint = view.clone();
+            rig.app().paint = Some(Box::new(move |cx| paint.borrow_mut().paint(cx)));
+            rig.send(Event::Visibility(true));
+            assert!(rig.frame());
+            pool.run_pending(2);
+            rig.send(Event::Visibility(true));
+            assert!(rig.frame());
+            let append = || {
+                view.borrow_mut().surface_mut().set_rows(
+                    rows(3),
+                    &[Change {
+                        old: 2..2,
+                        new: 2..3,
+                    }],
+                );
+            };
+            rig.send(pointer_down(8.0, 14.0));
+            if append_after == Some(PointerKind::Down) {
+                append();
+            }
+            assert!(rig.frame());
+            assert_eq!(view.borrow().layout().unwrap().rows_in_view, 0..2);
+            rig.send(pointer_move(38.0, 14.0));
+            rig.send(pointer_up(38.0, 14.0));
+            if append_after == Some(PointerKind::Up) {
+                append();
+            }
+            rig.send(common::events::key_down_with(
+                Key::char('c'),
+                Modifiers::META,
+            ));
+            assert!(rig.frame());
+            assert_eq!(rig.script.host().clipboard.as_deref(), Some("alpha"));
+            assert_eq!(rig.script.host().clipboard_writes(), 1);
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // full driver fixture and presented-input assertions
+fn a_logical_span_keeps_single_scroll_owner_and_masks_selection_and_hits() {
+    use ev_draw::render::NullRenderer;
+    use ev_host::{Modifiers, Script, WindowOptions};
+    use ev_ui::{App, Driver, LogicalFlow, LogicalLayoutCx, NullPresenter, PaintCx, Theme};
+
+    const PAGE: Id = Id::new("review-page");
+    const INTRO: Id = Id::new("review-intro");
+    const INTRO_HEIGHT: f32 = 24.0;
+    const MASK: f32 = 16.0;
+
     struct Embed {
         flow: LogicalFlow,
-        view: SurfaceView<List, Text>,
+        view: SurfaceView<List, selectable::Text>,
         clicked: bool,
         skip_placement: bool,
     }
@@ -800,19 +881,9 @@ fn a_logical_span_keeps_single_scroll_owner_and_masks_selection_and_hits() {
     let renderer = NullRenderer::new(arena.clone(), heap, atlas.clone());
     let shaper = Arc::new(FixedShaper);
     let pool = Pool::inline(shaper.clone(), atlas.clone(), arena.clone());
-    let mut surface = Surface::new(Arc::new(Text(ShapeCache::default())), &pool);
-    surface.set_rows(
-        List(Arc::new((1..=20).map(|id| R(id, 0)).collect())),
-        &[Change {
-            old: 0..0,
-            new: 0..20,
-        }],
-    );
-    let mut view = SurfaceView::new(VIEW, surface);
-    view.enable_selection(Paint::indexed(4), copy);
     let app = Embed {
         flow: LogicalFlow::new(&[INTRO, VIEW]),
-        view,
+        view: selectable::view(&pool, 20),
         clicked: false,
         skip_placement: false,
     };

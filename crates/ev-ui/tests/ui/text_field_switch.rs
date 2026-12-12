@@ -160,6 +160,83 @@ fn escape_during_a_composition_still_cancels_it() {
 }
 
 #[test]
+fn field_routing_keeps_command_indices_after_a_pointer_click() {
+    use common::events::key_down_with;
+    use ev_host::Modifiers;
+
+    for bounded in [true, false] {
+        let state = Rc::new(RefCell::new(TextFieldState::new()));
+        let field = state.clone();
+        let mut rig = Rig::new(300.0, 200.0, 1.0, move |ui| {
+            ui.button(BUTTON, "go");
+            let key_at = |wanted| {
+                ui.events()
+                    .position(|e| matches!(&e.event, Event::Key(key) if key.key == wanted))
+            };
+            let Some(trigger) = key_at(Key::char('f')) else {
+                return;
+            };
+            let command = key_at(Key::char('k')).unwrap();
+            assert_eq!((trigger, command), (2, 4));
+            ui.events().nth(trigger).unwrap().consume();
+            assert_eq!(ui.focused(), Some(BUTTON));
+            ui.route_field_input(A, trigger, bounded.then_some(command));
+            assert_eq!(ui.focused(), Some(if bounded { BUTTON } else { A }));
+            ui.text_field_with_key(
+                A,
+                &mut field.borrow_mut(),
+                "",
+                &single_style(),
+                command,
+                |s| {
+                    assert_eq!(s.text(), "a", "the preceding commit was forwarded");
+                    s.set_text("A");
+                    true
+                },
+            );
+        });
+        for event in [
+            pointer_down(5.0, 5.0),
+            pointer_up(5.0, 5.0),
+            key_down_with(Key::char('f'), Modifiers::META),
+            text_commit("a"),
+            key_down(Key::char('k')),
+            text_commit("b"),
+        ] {
+            rig.send(event);
+        }
+        assert!(rig.frame());
+        assert_eq!(state.borrow().text(), if bounded { "A" } else { "Ab" });
+    }
+}
+
+#[test]
+fn replayed_edits_reach_only_the_field_during_input_suppression() {
+    let state = Rc::new(RefCell::new(TextFieldState::new()));
+    let field = state.clone();
+    let mut rig = Rig::new(300.0, 200.0, 1.0, move |ui| {
+        let declare = |ui: &mut Ui| {
+            ui.text_field(A, &mut field.borrow_mut(), "", &single_style());
+        };
+        if ui.events().any(|e| matches!(e.event, Event::Text(..))) {
+            ui.without_input_replaying_edits(|ui| {
+                assert!(ui.events().next().is_none());
+                declare(ui);
+            });
+            assert!(ui.events().next().is_none());
+        } else {
+            declare(ui);
+            ui.focus(A);
+        }
+    });
+    rig.send(text_commit("ab"));
+    rig.send(key_down(Key::Backspace));
+    assert!(rig.frame());
+    assert_eq!(state.borrow().text(), "a");
+    assert!(rig.app().events.is_empty());
+}
+
+#[test]
 fn identical_text_input_in_two_nodes_still_updates_the_owner() {
     let same = TextInput {
         rect: ev_host::Rect {

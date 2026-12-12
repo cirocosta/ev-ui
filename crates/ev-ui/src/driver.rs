@@ -2,7 +2,7 @@
 //! implements `ev_host::Handler`.
 //!
 //! A frame, in order: **input** (pointer, wheel and Tab are resolved the
-//! moment they arrive against the geometry table of the frame on screen;
+//! moment they arrive against the last committed geometry.
 //! [`Ui::events`] describes the frame's ordered queue), **build**
 //! (`App::build` declares nodes; widgets consume the events they use),
 //! **layout**, **hover** (re-resolved against the new layout, so the
@@ -70,7 +70,6 @@ use crate::layout::{self, Env};
 use crate::node::flag;
 use crate::paint::{PaintCx, PaintEnv, Painter, Scope};
 use crate::present::{Capture, Presentation, Presenter};
-use crate::scene_guard::SelectionHit;
 use crate::theme::Theme;
 use crate::ui::Ui;
 
@@ -103,8 +102,9 @@ pub trait App {
 
     /// observes pointer, scroll, magnify, key and text input before routing,
     /// clipboard reads or queuing; also notifies of `Focus(false)`.
-    /// `target` names the presented node at the event's position, or the
-    /// focused node for keys/text. Call `EventCx::handled` to own input:
+    /// `target` names the node at the event's position in the last committed
+    /// layout, or the focused node for keys and text. the displayed frame
+    /// at the event's timestamp may differ. call `EventCx::handled` to own input.
     /// it is not routed or delivered again and cancels existing toolkit
     /// presses and field drags, preserving actual and requested focus.
     /// [`EventCx::handled_preserving_press`] owns only scroll without ending
@@ -116,11 +116,6 @@ pub trait App {
     /// focus loss is notification only: press cancellation and ordinary
     /// `App::event` delivery still run even if this callback handles it.
     fn pre_input(&mut self, _cx: &mut EventCx, _target: Option<Id>, _event: &Event) {}
-
-    /// A previously admitted primary gesture ended without an actionable
-    /// release in the app. Clear app-owned captures; do not activate a
-    /// target. The toolkit may still complete a private text selection.
-    fn pointer_gesture_canceled(&mut self, _cx: &mut EventCx) {}
 
     /// Resolves one opt-in logical page after measurement and before paint.
     /// Runs once per page in declaration order. The context names its root.
@@ -221,7 +216,7 @@ enum FocusRequest {
 }
 
 impl EventCx<'_> {
-    /// The last presented tree, including actual layout ancestry.
+    /// the last committed tree, including actual layout ancestry.
     pub fn geometry(&self) -> Geometry<'_> {
         self.geometry
     }
@@ -496,7 +491,6 @@ pub struct Driver<A: App, P: Presenter> {
     last_presentation: Option<Presentation>,
     /// One entry per frame attempt. Captures can advance the serial too.
     submissions: [Option<NonZeroU64>; 8],
-    scene_guard: Option<Box<crate::scene_guard::SceneGuard>>,
 }
 
 fn nanos(since: Instant) -> u64 {
@@ -525,10 +519,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         options: WindowOptions,
         theme: Theme,
     ) -> Self {
-        let scene_guard = presenter.has_pointer_scene().then(Box::default);
-        // identical pixels cannot prove that app-owned hit targets are
-        // still the ones associated with an event-time scene serial.
-        let last = (scene_guard.is_none() && presenter.retains_output()).then(Box::default);
+        let last = presenter.retains_output().then(Box::default);
         Self {
             app,
             presenter,
@@ -560,7 +551,6 @@ impl<A: App, P: Presenter> Driver<A, P> {
             pending: None,
             last_presentation: None,
             submissions: [None; 8],
-            scene_guard,
         }
     }
 
@@ -617,9 +607,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
     /// if a replacement reuses submission serials, call [`Self::reset_latency`]
     /// before the next frame or [`Self::poll_latency`].
     ///
-    /// keep the same arena, atlas and output retention contract. when
-    /// [`Presenter::has_pointer_scene`] is enabled, scene serials must stay
-    /// unique across the handoff. resetting latency preserves pointer history.
+    /// keep the same arena, atlas and output retention contract.
     pub fn presenter_mut(&mut self) -> &mut P {
         self.force_present();
         &mut self.presenter
@@ -677,7 +665,8 @@ impl<A: App, P: Presenter> Driver<A, P> {
         self.core.inter.focus
     }
 
-    /// The nodes of the frame on screen.
+    /// the nodes of the last committed frame, even if the presenter reused
+    /// an earlier frame or could not submit this one.
     pub fn geometry(&self) -> Geometry<'_> {
         Geometry::new(&self.core.prev)
     }
@@ -689,7 +678,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         Some(self.core.prev.position_calls.get(at).copied().unwrap_or(0))
     }
 
-    /// The frame on screen as JSON, for measuring layout from outside
+    /// the last committed frame as JSON, for measuring layout from outside
     /// the process: every node's rectangle, padding, gap and, for text,
     /// its baseline. The format is described in the `dump` module. It
     /// walks the whole table, so call it for a screenshot or a test,
@@ -926,9 +915,8 @@ impl<A: App, P: Presenter> Driver<A, P> {
         }
     }
 
-    /// The cursor for the node under the pointer, from the frame on
-    /// screen: its own, else its nearest ancestor's, else the pointing
-    /// hand for clickable nodes.
+    /// choose the cursor from the last committed layout. check the node,
+    /// then its ancestors, then use the pointing hand for clickable nodes.
     fn cursor_for(&self, hover: Option<Id>) -> Cursor {
         if let Some(cursor) = self.capture_cursor() {
             return cursor;
@@ -993,22 +981,11 @@ impl<A: App, P: Presenter> Driver<A, P> {
         clippy::too_many_lines,
         reason = "keep routing and frame requests together for each input kind"
     )]
-    fn input(
-        &mut self,
-        host: &mut dyn Host,
-        window: WindowId,
-        event: &Event,
-        selection_scene: Option<SelectionHit>,
-    ) {
-        let hit = if let Some(selection) = selection_scene {
-            Some(selection.node)
-        } else {
-            let hit = self.input_hit(event);
-            if self.pre_input(host, window, event, hit) {
-                return;
-            }
-            hit
-        };
+    fn input(&mut self, host: &mut dyn Host, window: WindowId, event: &Event) {
+        let hit = self.input_hit(event);
+        if self.pre_input(host, window, event, hit) {
+            return;
+        }
         let core = &mut self.core;
         let order = next_event_order(&core.events);
         // whether this event asks for a frame: only then is its time the
@@ -1048,7 +1025,6 @@ impl<A: App, P: Presenter> Driver<A, P> {
                 // a modal float swallows what lands outside it
                 let blocked = at.is_some() && hit.is_none() && core.prev.modal_root().is_some();
                 let used = edge && (blocked || primary && press_owner.is_some());
-                let used = used || selection_scene.is_some();
                 // a primary press or release on nothing is queued for the
                 // next frame without asking for one (an idle window stays
                 // idle); the other buttons have no response to wait for
@@ -1063,9 +1039,6 @@ impl<A: App, P: Presenter> Driver<A, P> {
                     queued.pointer_press = press_owner;
                     queued.pointer_dragging = dragging;
                     queued.pointer_epoch = epoch;
-                    {
-                        queued.selection_scene = selection_scene.map(|selection| selection.token);
-                    }
                     wanted |= urgent;
                 }
                 if hover_changed {
@@ -1140,7 +1113,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         }
     }
 
-    // interception and routing see the same presented geometry. reuse the
+    // interception and routing see the same committed geometry. reuse the
     // hit, including a miss, for this event only. wheel capture is separate.
     fn input_hit(&self, event: &Event) -> Option<usize> {
         let position = match event {
@@ -1242,26 +1215,6 @@ impl<A: App, P: Presenter> Driver<A, P> {
             }
         }
         handled
-    }
-
-    fn cancel_async_pointer(&mut self, host: &mut dyn Host, window: WindowId, had_press: bool) {
-        if self.core.cancel_press() {
-            self.want(host, Cause::of("input-scene-canceled"));
-        }
-        if had_press {
-            self.end_app_pointer_capture(host, window);
-        }
-    }
-
-    fn end_app_pointer_capture(&mut self, host: &mut dyn Host, window: WindowId) {
-        self.with_cx(
-            host,
-            (window, "input-scene-app-release"),
-            false,
-            |app, cx| {
-                app.pointer_gesture_canceled(cx);
-            },
-        );
     }
 
     /// Where a position falls, for events that carry one.
@@ -1385,9 +1338,6 @@ impl<A: App, P: Presenter> Driver<A, P> {
         let mut paint_request = None;
         let mut paint_at = None;
         core.trace.surfaces.clear();
-        if let Some(guard) = &mut self.scene_guard {
-            guard.begin_paint();
-        }
         self.app.paint(&mut PaintCx {
             frame_wake: &frame_wake,
             table: &core.table,
@@ -1397,7 +1347,6 @@ impl<A: App, P: Presenter> Driver<A, P> {
             request_at: &mut paint_at,
             capture: &mut core.capture,
             trace: core.trace.on.then_some(&mut core.trace),
-            scene: self.scene_guard.as_deref_mut(),
             window,
             now,
             target: time.target,
@@ -1420,8 +1369,6 @@ impl<A: App, P: Presenter> Driver<A, P> {
                     request_at: &mut paint_at,
                     capture: &mut core.capture,
                     trace: None,
-                    // Proof is limited to main-tree SurfaceViews.
-                    scene: None,
                     window,
                     now,
                     target: time.target,
@@ -1590,9 +1537,6 @@ impl<A: App, P: Presenter> Driver<A, P> {
             if last.revision.is_some() {
                 last.palette.clone_from(palette);
             }
-        }
-        if let Some(guard) = &mut self.scene_guard {
-            guard.commit(submitted, &self.core.prev);
         }
         #[cfg(feature = "perf")]
         if let Some(begin) = measure_begin {
@@ -1827,10 +1771,6 @@ impl<A: App, P: Presenter> Handler for Driver<A, P> {
         self.ensure_started(host);
     }
 
-    #[allow(
-        clippy::too_many_lines,
-        reason = "keep window event ordering and asynchronous routing in one place"
-    )]
     fn event(&mut self, host: &mut dyn Host, window: WindowId, event: Event) {
         if self.window != Some(window) {
             return;
@@ -1841,33 +1781,6 @@ impl<A: App, P: Presenter> Handler for Driver<A, P> {
         }
         // an adopted window never passed through `start`
         self.ensure_started(host);
-        let mut selection_scene = None;
-        if let Some(guard) = &mut self.scene_guard {
-            let had_press = guard.has_press();
-            if matches!(
-                event,
-                Event::Focus(false) | Event::Visibility(false) | Event::Resized { .. }
-            ) {
-                guard.invalidate();
-                self.cancel_async_pointer(host, window, had_press);
-            } else if let Event::Pointer(p) = &event {
-                use crate::scene_guard::Route;
-                match guard.route(
-                    &self.presenter,
-                    &self.core.prev,
-                    p,
-                    &self.core.inter,
-                    self.core.theme.drag_threshold,
-                ) {
-                    Route::Ordinary => {}
-                    Route::Selection(hit) => selection_scene = Some(hit),
-                    Route::Reject => {
-                        self.cancel_async_pointer(host, window, had_press);
-                        return;
-                    }
-                }
-            }
-        }
         match &event {
             Event::Frame(time) => self.run_frame(host, time),
             Event::Resized { size, scale } => {
@@ -1881,13 +1794,8 @@ impl<A: App, P: Presenter> Handler for Driver<A, P> {
             }
             Event::Pointer(_) | Event::Scroll(_) | Event::Magnify(_) | Event::Key(_) => {
                 let started = Instant::now();
-                self.input(host, window, &event, selection_scene);
+                self.input(host, window, &event);
                 self.input_nanos += nanos(started);
-                if selection_scene.is_some()
-                    && matches!(&event, Event::Pointer(p) if p.kind == ev_host::PointerKind::Up)
-                {
-                    self.end_app_pointer_capture(host, window);
-                }
             }
             Event::Focus(false) => {
                 self.pre_input(host, window, &event, None);

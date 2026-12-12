@@ -1,4 +1,4 @@
-//! Input resolved against the geometry table of the frame on screen.
+//! input resolves against the last committed geometry.
 //!
 //! Each event is applied the moment it arrives, in order, so a down and
 //! an up that both come between two frames still produce one click, and
@@ -318,12 +318,6 @@ impl Interaction {
                     .map(|i| table.id(i))
             });
         }
-    }
-
-    pub fn selection_drag_only(&self, at: Point, threshold: f32, kind: PointerKind) -> bool {
-        self.drag.is_some_and(|drag| {
-            drag.payload.is_none() && (kind == PointerKind::Moved || drag.started_at(at, threshold))
-        })
     }
 
     pub fn primary_click(&self, target: Option<Id>, at: Point, threshold: f32) -> Option<Id> {

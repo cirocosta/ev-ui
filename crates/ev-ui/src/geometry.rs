@@ -1,6 +1,5 @@
-//! The geometry table: what was on screen, node by node, for input,
-//! drag and drop, the text input client and accessibility. It is a view of
-//! the last committed frame's node array; nothing is copied.
+//! geometry for input, drag and drop, the text input client and accessibility.
+//! driver input reads the last committed layout. painting reads the current one.
 //!
 //! Every node of the frame is in it, whatever its role: id, role, label,
 //! rectangle (window coordinates, logical pixels), declaring parent,
@@ -78,7 +77,7 @@ impl<'a> GeoNode<'a> {
     }
 }
 
-/// The nodes of the frame on screen, in declaration order.
+/// the nodes of a layout in declaration order.
 #[derive(Copy, Clone)]
 pub struct Geometry<'a> {
     table: &'a Table,
@@ -158,7 +157,7 @@ impl<'a> Geometry<'a> {
         (0..self.len()).filter_map(|i| self.node(i))
     }
 
-    /// The presented wheel owner: a scroll, reserved surface or blocking float.
+    /// the scroll container, reserved surface or blocking float that owns the wheel.
     pub fn wheel_target(&self, p: ev_draw::geom::Point) -> Option<GeoNode<'a>> {
         self.node(self.table.wheel_target(p)?)
     }

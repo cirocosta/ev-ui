@@ -73,7 +73,7 @@ impl Ui<'_> {
         !self.core.focus_requests_suppressed
     }
 
-    /// The last presented tree, including actual layout ancestry.
+    /// the last committed tree, including actual layout ancestry.
     pub fn geometry(&self) -> crate::geometry::Geometry<'_> {
         crate::geometry::Geometry::new(&self.core.prev)
     }
@@ -751,7 +751,7 @@ impl Ui<'_> {
     }
 
     /// read this frame's input before declaring a node, using its last
-    /// presented rectangle. Creates no node and respects [`Ui::without_input`].
+    /// committed rectangle. creates no node and respects [`Ui::without_input`].
     /// Repeated reads return the same response; apply a drag only once per
     /// frame. Declare the node afterward to keep it interactive.
     pub fn response(&self, id: Id) -> Response {
@@ -764,7 +764,7 @@ impl Ui<'_> {
         self.core.response_for(full, self.core.prev.rect_of(full))
     }
 
-    /// The rectangle of a node in the frame on screen (the last frame).
+    /// the rectangle of a node in the last committed frame.
     pub fn rect(&self, id: Id) -> Option<Rect> {
         self.core.prev.rect_of(self.core.scoped(id))
     }
@@ -815,11 +815,7 @@ impl Ui<'_> {
             return;
         }
         let to = self.core.scoped(id);
-        let mut events = self
-            .core
-            .events
-            .iter_mut()
-            .filter(|event| event.is_public());
+        let mut events = self.core.events.iter_mut();
         let Some(from) = events
             .nth(trigger)
             .filter(|event| event.consumed() && matches!(event.event, Event::Key(_)))
@@ -851,7 +847,7 @@ impl Ui<'_> {
     }
 
     /// Moves keyboard focus back to `node`, an id that [`Ui::focused`]
-    /// returned (already scoped), when the frame on screen has that node.
+    /// returned (already scoped), when the last committed frame has that node.
     /// Returns whether it has: a node that is gone cannot take focus.
     pub fn focus_node(&mut self, node: Id) -> bool {
         if self.core.prev.rect_of(node).is_none() {
@@ -959,10 +955,8 @@ impl Ui<'_> {
         self.core.trace.on = on;
     }
 
-    /// The frame on screen as JSON (see `Driver::layout_json`); this is
-    /// the one before the frame being declared, which is the one a
-    /// settled screen repeats. Walks the whole table: for a screenshot,
-    /// never for a steady frame.
+    /// the last committed frame as JSON (see `Driver::layout_json`).
+    /// this walks the whole table. use it for screenshots and tests.
     pub fn layout_json(&self) -> String {
         let mut out = String::new();
         crate::dump::write(
@@ -1048,7 +1042,7 @@ impl Ui<'_> {
         self.core
             .events
             .iter()
-            .filter(|event| event.is_public() && !(self.core.input_suppressed && event.forwarded))
+            .filter(|event| !(self.core.input_suppressed && event.forwarded))
     }
 
     /// When the frame started, in the host's timebase.
@@ -1124,7 +1118,7 @@ impl Ui<'_> {
 
     /// Whether something happened to the node `id` or inside its subtree,
     /// or inside the first range of `Ui::cached` under `id` (hover, press,
-    /// focus, a click) according to the frame on screen. It is also true
+    /// focus, a click) according to the last committed frame. It is also true
     /// for an `id` that frame did not have, since nothing is known then.
     /// A cached subtree is not rebuilt, so its widgets' responses are not
     /// seen: fold this into the cache key to rebuild it when the user

@@ -97,8 +97,10 @@ placement and `cx.visible_rect(id)` for clipping. Skip drawing when the
 visible rectangle is absent. An empty draw slot clip means no clipping.
 
 Build controls from one snapshot. Keep IDs stable across insertions and
-moves. Input uses the geometry of the previously committed frame. A
-producer can publish a new snapshot and call `Context::waker.wake()`.
+moves. the driver routes input against the last committed layout, even
+when the presenter reuses the previous pixels or misses a drawable.
+the frame visible at the event's timestamp may differ. a producer can
+publish a new snapshot and call `Context::waker.wake()`.
 Use `Ui::request_frame_at` for a deadline and `Ui::request_frame` while
 animating. Keep blocking work off the UI thread.
 

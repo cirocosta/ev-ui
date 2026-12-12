@@ -14,7 +14,7 @@
 //! Work that did not change is not done again: a frame whose declaration
 //! equals the previous one reuses its layout and paint hashes, text
 //! shapes only when its string or font changes, and [`Ui::cached`] copies
-//! a whole subtree from the frame on screen while its key holds.
+//! a whole subtree from the last committed frame while its key holds.
 //!
 //! Input reaches the application in order: [`Ui::events`] lists the
 //! frame's events with a consumed flag, widgets consume what they use, and
@@ -58,7 +58,6 @@ mod perf_text_field;
 pub mod perf_window;
 pub mod polyline;
 mod present;
-mod scene_guard;
 #[cfg(feature = "perf")]
 pub mod selection_measure;
 mod state;

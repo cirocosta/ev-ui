@@ -28,11 +28,9 @@
 //! - Hits: a hit id from a row's chunk with the [`LINK`] bit set marks a
 //!   link or button; the cursor is the pointing hand over it.
 //!
-//! - Input resolves against what was on screen: hover, the cursor and a
-//!   click use the rows the last `paint` presented, whatever a snapshot
-//!   did since, so a click in the frame of a snapshot lands on the row
-//!   the reader saw. `SurfaceHit::present` is false when the snapshot
-//!   removed that row: the application ignores such a hit.
+//! - hover, the cursor and clicks use the rows from the last `paint`.
+//!   if a snapshot removed the row, ignore the hit (`SurfaceHit::present`
+//!   is false). use [`Surface::hit_is_current`] for revision-sensitive actions.
 //!
 //! - Programmatic scrolling: [`Surface`] never requests a frame, whatever
 //!   moves its anchor. The view's own `scroll_to`, `scroll_by`, `reveal`,
@@ -145,7 +143,6 @@ pub struct SurfaceView<L: RowList, P: Prepare<Row = L::Row>> {
     presented_clip: Rect,
     flow_edge: Option<Point>,
     flow_placed: bool,
-    selection_scene: Option<Box<crate::surface::scene::SelectionScene>>,
 }
 
 /// The inline budget for a frame: at most `max`, and at most what is left
@@ -175,7 +172,6 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
             presented_clip: Rect::default(),
             flow_edge: None,
             flow_placed: false,
-            selection_scene: None,
         }
     }
 
@@ -301,10 +297,6 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
         )
     }
 
-    #[allow(
-        clippy::too_many_lines,
-        reason = "keep selection and scroll handling in event order"
-    )]
     fn read_input(&mut self, ui: &mut Ui, response: Response, scroll_here: bool) -> ViewResponse {
         let view_height = response.rect().map_or(0.0, |r| r.h);
         let mut click_at = None;
@@ -313,38 +305,10 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
         #[cfg(feature = "perf")]
         let measure = crate::selection_measure::observing(ui.window(), Some(self.full))
             .then_some(ui.window());
-        // Input here can change the scroll anchor and selection, but cannot
-        // replace the presented rows or mutate the model inside this declaration.
-        let mut checked_scene = None;
-        // Unlike the public event stream, this includes proved asynchronous
-        // selection continuations. Only their owning surface may read them.
-        for e in &ui.core.events {
+        for e in ui.events() {
             if let Some(selection) = &mut self.selection {
                 match &e.event {
                     Event::Pointer(p) => {
-                        if let Some(token) = e.selection_scene {
-                            if e.press_owner() != Some(self.full) {
-                                continue;
-                            }
-                            let anchor = selection.anchor_row();
-                            let current = match checked_scene {
-                                Some((checked, current)) if checked == (token, anchor) => current,
-                                _ => {
-                                    let current =
-                                        self.selection_scene.as_mut().is_some_and(|stamp| {
-                                            stamp.model_matches(token, anchor, &self.surface)
-                                        });
-                                    checked_scene = Some(((token, anchor), current));
-                                    current
-                                }
-                            };
-                            if !current {
-                                // Even a range that existed before this move is
-                                // unsafe if folding changed its middle rows.
-                                selection.clear(&mut self.surface);
-                                continue;
-                            }
-                        }
                         let suppress = selection.pointer(
                             &mut self.surface,
                             e,
@@ -569,7 +533,6 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
     #[track_caller]
     pub fn paint(&mut self, cx: &mut PaintCx) {
         self.paint_with(cx, |_, _, chunk, frame, slot| frame.draw(chunk, slot));
-        self.note_selection_scene(cx);
     }
 
     /// Customizes retained chunk append after placement and row clipping.
@@ -697,40 +660,6 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
             self.draw_rows(cx, clip, edge, false, |surface, frame| {
                 surface.paint_clipped(frame, clip);
             });
-        }
-    }
-
-    /// Notes the presented selection for scene proofs, after a custom
-    /// [`Self::paint_with_layout_width`] as [`Self::paint`] does.
-    pub fn note_selection_scene(&mut self, cx: &mut PaintCx) {
-        use crate::surface::scene::SelectionScene;
-
-        if cx.scene.is_none() {
-            return;
-        }
-        let Some(selection) = &self.selection else {
-            return;
-        };
-        // An absent or clipped view cannot prove a hit. Retire its old token
-        // without spending one of the visible views' proof slots.
-        if !SelectionScene::eligible(&self.surface, self.presented_clip)
-            || cx.rect(self.full).is_none()
-        {
-            if let Some(scene) = &mut self.selection_scene {
-                scene.invalidate();
-            }
-            return;
-        }
-        let scale = cx.scale();
-        let Some(guard) = cx.scene.as_mut() else {
-            return;
-        };
-        if !guard.reserve_selection() {
-            return;
-        }
-        let scene = self.selection_scene.get_or_insert_with(Box::default);
-        if let Some(token) = scene.update(&self.surface, self.presented_clip, scale) {
-            guard.note_selection(self.full, token, self.presented_clip, selection.tracking);
         }
     }
 

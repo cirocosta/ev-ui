@@ -46,7 +46,6 @@ pub enum Presentation {
 pub trait Presenter {
     /// Opt in at driver creation if the target retains its last submitted
     /// pixels. Leave submitted frame metadata intact in `finish_frame`.
-    /// Event-time pointer routing always needs a fresh scene serial.
     fn retains_output(&self) -> bool {
         false
     }
@@ -117,17 +116,6 @@ pub trait Presenter {
     /// the driver checks this only when [`Self::presented_at`] returns none.
     fn was_dropped(&self, _serial: u64) -> bool {
         false
-    }
-
-    /// Opt in only if pointer events and display feedback use one clock
-    /// and the event-time scene can be identified. No default path change.
-    fn has_pointer_scene(&self) -> bool {
-        false
-    }
-
-    /// The serial actually displayed at this event time, or unknown.
-    fn pointer_scene_at(&self, _time: Time) -> Option<u64> {
-        None
     }
 
     /// The GPU time of the newest completed frame, if known.

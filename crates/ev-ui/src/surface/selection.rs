@@ -1,4 +1,4 @@
-//! Selection uses displayed geometry for hit testing and the current row
+//! selection uses the last painted rows for hit testing and the current row
 //! model for copying, including rows outside the retained paint window.
 
 use std::ops::Range;
@@ -146,10 +146,6 @@ impl<L: RowList> TextSelection<L> {
 
     pub(crate) fn has_range(&self) -> bool {
         self.anchor.zip(self.focus).is_some_and(|(a, b)| a != b)
-    }
-
-    pub(crate) fn anchor_row(&self) -> Option<u64> {
-        self.anchor.map(|point| point.row)
     }
 
     #[cfg(feature = "perf")]

@@ -670,7 +670,6 @@ pub struct PaintCx<'f> {
     pub(crate) capture: &'f mut Option<u64>,
     /// Where surfaces report their rows; `None` unless tracing is on.
     pub(crate) trace: Option<&'f mut crate::trace::Trace>,
-    pub(crate) scene: Option<&'f mut crate::scene_guard::SceneGuard>,
     pub(crate) window: ev_host::WindowId,
     pub(crate) now: ev_host::Time,
     pub(crate) target: ev_host::Time,

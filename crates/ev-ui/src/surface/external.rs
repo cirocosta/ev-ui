@@ -42,9 +42,6 @@ impl External {
         self.work = self.work.checked_add(1).expect("surface work exhausted");
         self.placed = None;
     }
-    pub fn index_revision(&self) -> u64 {
-        self.index
-    }
     pub fn index_changed(&mut self) {
         self.index = self.index.checked_add(1).expect("surface index exhausted");
     }

@@ -33,7 +33,7 @@
 //!
 //! # Layout
 //!
-//! The wrap width is the viewport's width on the frame on screen. The
+//! the wrap width is the viewport's width in the last committed frame. The
 //! first frame, and a frame after the width changed, wrap for the old
 //! width, and the painter asks for one more frame to wrap for the new
 //! one (`Interaction::refresh`). The height is declared from the lines,
@@ -880,7 +880,7 @@ impl Ui<'_> {
             single_line: single,
             wants_tabs: style.wants_tabs,
         };
-        for (at, e) in events.iter().filter(|e| e.is_public()).enumerate() {
+        for (at, e) in events.iter().enumerate() {
             let mine = e.target == Some(full);
             let keyboard = mine && (focused || e.forwarded);
             if keyboard

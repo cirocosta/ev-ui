@@ -62,6 +62,51 @@ fn motion_builds_every_frame_but_only_changed_hover_submits() {
 }
 
 #[test]
+fn an_elided_frame_routes_clicks_to_the_new_button_id() {
+    use common::events::{pointer_down, pointer_up};
+    use std::rc::Rc;
+
+    let mut script = script_with(true, Atlas::default());
+    let window = script.windows()[0];
+    let clicked = Rc::new(Cell::new(None));
+    let seen = clicked.clone();
+    let first = Id::new("first");
+    let second = Id::new("second");
+    let mut id = first;
+    script.handler_mut().app_mut().build = Box::new(move |ui| {
+        let style = Style::row().size(Sizing::Fixed(100.0), Sizing::Fixed(40.0));
+        if ui
+            .clickable(id, Role::Button, "go", &style, |_, _| {})
+            .clicked()
+        {
+            seen.set(Some(id));
+        }
+        if id == first {
+            id = second;
+            ui.request_frame();
+        }
+    });
+    // keep the draw identical even when the hit target changes.
+    script.handler_mut().app_mut().paint = Some(Box::new(move |cx| {
+        let rect = cx.rect(first).or_else(|| cx.rect(second)).unwrap();
+        let frame = cx.frame();
+        let slot = frame.slot(Slot::new(Point::default(), rect, 1.0));
+        frame.over(Instance::quad(rect, Paint::indexed(1)), slot);
+    }));
+    assert!(script.frame(window));
+    let rect = script.handler().geometry().rect(first).unwrap();
+    assert!(script.frame(window));
+    assert_eq!(script.handler().geometry().rect(second), Some(rect));
+    assert_eq!(script.handler().elided_frames(), 1);
+    assert_eq!(script.handler().presenter().serial(), 1);
+
+    script.send(window, pointer_down(rect.x + 1.0, rect.y + 1.0));
+    script.send(window, pointer_up(rect.x + 1.0, rect.y + 1.0));
+    assert!(script.frame(window));
+    assert_eq!(clicked.get(), Some(second));
+}
+
+#[test]
 fn a_late_glyph_needs_a_draw_even_with_identical_transients() {
     let atlas = Atlas::with_page_limit(4, 1);
     let mut script = script_with(true, atlas.clone());
