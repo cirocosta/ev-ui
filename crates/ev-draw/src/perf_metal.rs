@@ -176,22 +176,25 @@ fn fill(frame: &mut Frame, chunks: &[Chunk], scene: &Scene, first: usize, tick: 
     frame.over(marker, ids[1]);
 }
 
-/// Waits for the newest frame, so the next sample starts on an idle GPU.
-fn wait(world: &World) {
-    wait_renderer(&world.renderer.borrow());
-}
-
-fn wait_renderer(renderer: &MetalRenderer) {
+/// a skipped or unfinished frame would report the previous GPU interval.
+fn wait_renderer(renderer: &MetalRenderer, before: u64) {
+    let serial = renderer.submitted_serial();
+    // the upload case can advance the shared arena between render cases.
+    assert!(serial > before, "Metal sample did not submit a frame");
     let start = Instant::now();
-    loop {
-        if renderer.completed_serial() >= renderer.submitted_serial() {
-            return;
-        }
-        if start.elapsed() > Duration::from_secs(10) {
-            return;
-        }
+    while renderer.completed_serial() < serial {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the GPU did not finish frame {serial}"
+        );
         std::hint::spin_loop();
     }
+}
+
+fn sample_gpu_time(time: Option<Duration>) -> Duration {
+    // a completion serial can advance even when Metal reports no interval.
+    time.filter(|duration| !duration.is_zero())
+        .expect("Metal sample has no positive GPU time")
 }
 
 /// The same 64 cold CJK glyphs at 2x, changing only how many accumulate
@@ -254,6 +257,7 @@ pub fn atlas_staging<const COHORT: usize>(run: &mut Run) {
         frame.begin(size, scale, Rgba::hex(0x1010_10ff));
         let slot = frame.slot(Slot::new(Point::default(), Rect::default(), 1.0));
         frame.draw(&chunk, slot);
+        let before = renderer.submitted_serial();
         run.sample(|| {
             renderer.render_to(
                 &frame,
@@ -267,8 +271,9 @@ pub fn atlas_staging<const COHORT: usize>(run: &mut Run) {
         uploaded += cost.uploaded_bytes;
         regions += cost.uploaded_regions;
         waits.push(cost.lock_wait.as_secs_f64() * 1e6);
-        wait_renderer(&renderer);
+        wait_renderer(&renderer, before);
 
+        let before = renderer.submitted_serial();
         renderer.render_to(
             &frame,
             &palette,
@@ -284,7 +289,7 @@ pub fn atlas_staging<const COHORT: usize>(run: &mut Run) {
             ),
             (0, 0, 0)
         );
-        wait_renderer(&renderer);
+        wait_renderer(&renderer, before);
     }
     assert_eq!(atlas.stats().misses, 64);
     assert!(uploaded > 0);
@@ -310,21 +315,83 @@ fn render_one(
         &world.chunks
     };
     fill(frame, chunks, scene, first, tick);
+    submit(world, run, |renderer, target| {
+        renderer.render_to(frame, palette, target, Present::Now)
+    })
+}
+
+fn submit<T>(
+    world: &World,
+    run: Option<&mut Run>,
+    draw: impl FnOnce(&mut MetalRenderer, Target<'_>) -> T,
+) -> T {
     let mut renderer = world.renderer.borrow_mut();
     let mut offscreen = world.target.borrow_mut();
-    let mut draw = || {
-        let target = Target::Offscreen(&mut offscreen);
-        renderer.render_to(frame, palette, target, Present::Now)
-    };
+    let before = renderer.submitted_serial();
+    let draw = || draw(&mut renderer, Target::Offscreen(&mut offscreen));
     let stats = if let Some(run) = run {
-        run.sample(&mut draw)
+        run.sample(draw)
     } else {
         draw()
     };
-    drop(offscreen);
-    drop(renderer);
-    wait(world);
+    wait_renderer(&renderer, before);
     stats
+}
+
+/// Four moving full-window back fills. Both the translucent and rounded
+/// controls must blend every layer.
+pub fn stacked<const ALPHA: u8, const ROUNDED: bool>(run: &mut Run) {
+    let Some(world) = WORLD.with(Clone::clone) else {
+        println!("draw.metal: skipped, no Metal device");
+        run.record(Sample::default());
+        return;
+    };
+    let size = Size::new(1512.0, 982.0);
+    let mut builder = ChunkBuilder::new();
+    for index in 1..=4 {
+        let fill = Paint::Indexed {
+            index: PaletteIndex(index),
+            alpha: ALPHA,
+        };
+        let quad = Instance::quad(Rect::new(0.0, 0.0, size.w, size.h), fill);
+        builder.back(if ROUNDED { quad.radius(8.0) } else { quad });
+    }
+    let chunk = builder.finish(size, &world.arena);
+    let palette = palette();
+    let mut frame = Frame::new();
+    frame.begin(size, Scale(2.0), Rgba::TRANSPARENT);
+    let slot = frame.slot(Slot::new(Point::default(), Rect::default(), 1.0));
+    frame.draw(&chunk, slot);
+    for _ in 0..8 {
+        submit(&world, None, |renderer, target| {
+            renderer.render_to(&frame, &palette, target, Present::Now)
+        });
+    }
+    let mut gpu = [Duration::ZERO; SAMPLES];
+    let mut encode = [Duration::ZERO; SAMPLES];
+    let mut stats = RenderStats::default();
+    for tick in 0..SAMPLES {
+        frame.slot_mut(slot).offset[0] = ((tick + 1) % 8) as f32;
+        let timing;
+        (stats, timing) = submit(&world, Some(run), |renderer, target| {
+            renderer.render_measured(&frame, &palette, target, Present::Now)
+        });
+        let renderer = world.renderer.borrow();
+        assert_eq!(stats.instances, 4);
+        let interval = timing.encode.expect("encoded frame");
+        encode[tick] = interval.end.saturating_sub(interval.begin);
+        gpu[tick] = sample_gpu_time(renderer.last_gpu_time());
+    }
+    let p95 = |samples: &mut [Duration; SAMPLES]| {
+        samples.sort_unstable();
+        samples[(SAMPLES * 95).div_ceil(100) - 1].as_secs_f64() * 1e6
+    };
+    let total: Duration = gpu.iter().sum();
+    run.note("gpu_us", total.as_secs_f64() * 1e6 / SAMPLES as f64);
+    run.note("gpu_p95_us", p95(&mut gpu));
+    run.note("encode_p95_us", p95(&mut encode));
+    run.note("draw_calls", f64::from(stats.draw_calls));
+    run.note("instances", f64::from(stats.instances));
 }
 
 /// Runs `SAMPLES` frames of `scene`, timing each `render_to`.
@@ -348,11 +415,7 @@ fn render_case(run: &mut Run, scene: &Scene) {
         let stats = render_one(&world, (&mut frame, &palette), scene, at, Some(run));
         draws = f64::from(stats.draw_calls);
         bytes += f64::from(stats.slot_bytes + stats.index_bytes + stats.atlas_bytes);
-        gpu += world
-            .renderer
-            .borrow()
-            .last_gpu_time()
-            .map_or(0.0, |t| t.as_secs_f64() * 1e6);
+        gpu += sample_gpu_time(world.renderer.borrow().last_gpu_time()).as_secs_f64() * 1e6;
     }
     run.note("gpu_us", gpu / SAMPLES as f64);
     run.note("draw_calls", draws);
@@ -365,6 +428,86 @@ fn frame_instances(scene: &Scene) -> f64 {
         return (scene.in_view * 2 + 2) as f64;
     }
     (scene.in_view * 80 + 2) as f64
+}
+
+/// Eight rounded cards over a full window, one quad per card.
+pub fn cards(run: &mut Run) {
+    let Some(world) = WORLD.with(Clone::clone) else {
+        println!("draw.metal: skipped, no Metal device");
+        run.record(Sample::default());
+        return;
+    };
+    let size = Size::new(1512.0, 982.0);
+    let scale = Scale(2.0);
+    let mut builder = ChunkBuilder::new();
+    builder.back(Instance::quad(
+        Rect::new(0.0, 0.0, size.w, size.h),
+        Paint::indexed(1),
+    ));
+    for row in 0..8u8 {
+        let rect = Rect::new(156.0, 16.0 + f32::from(row) * 120.0, 1200.0, 110.0);
+        builder.back(Instance::quad(rect, Paint::indexed(2)).radius(6.0));
+    }
+    let chunk = builder.finish(size, &world.arena);
+    let mut frame = Frame::new();
+    frame.begin(size, scale, Rgba::TRANSPARENT);
+    let slot = frame.slot(Slot::new(Point::default(), Rect::default(), 1.0));
+    frame.draw(&chunk, slot);
+    render_static(run, &world, &frame, 9);
+}
+
+/// 60,000 retained instances with a chart's 20 mid and 706 over entries.
+pub fn transients(run: &mut Run) {
+    let Some(world) = WORLD.with(Clone::clone) else {
+        println!("draw.metal: skipped, no Metal device");
+        run.record(Sample::default());
+        return;
+    };
+    let mut frame = Frame::new();
+    frame.begin(Size::new(1512.0, 982.0), Scale(2.0), Rgba::TRANSPARENT);
+    let slots: [SlotId; 25] = std::array::from_fn(|row| {
+        let offset = Point::new(0.0, row as f32 * 38.0);
+        frame.slot(Slot::new(offset, Rect::default(), 1.0))
+    });
+    for (i, chunk) in world.chunks[..FULL_IN_VIEW].iter().enumerate() {
+        frame.draw(chunk, slots[i % slots.len()]);
+    }
+    for &slot in &slots[..20] {
+        let marker = Rect::new(400.0, 0.0, 1100.0, 18.0);
+        frame.mid(Instance::quad(marker, Paint::indexed(2)), slot);
+    }
+    for i in 0..706 {
+        let x = 410.0 + (i / slots.len()) as f32 * 38.0;
+        let label = Rect::new(x, 4.0, 6.0, 10.0);
+        let glyph = world.glyphs[i % world.glyphs.len()];
+        frame.over(
+            Instance::glyph(label, glyph, Paint::indexed(4)),
+            slots[i % slots.len()],
+        );
+    }
+    render_static(run, &world, &frame, FULL_IN_VIEW as u32 * 80 + 726);
+}
+
+fn render_static(run: &mut Run, world: &World, frame: &Frame, instances: u32) {
+    let palette = palette();
+    for _ in 0..8 {
+        submit(world, None, |renderer, target| {
+            renderer.render_to(frame, &palette, target, Present::Now)
+        });
+    }
+    let mut gpu = [0.0; SAMPLES];
+    let mut stats = RenderStats::default();
+    for time in &mut gpu {
+        stats = submit(world, Some(run), |renderer, target| {
+            renderer.render_to(frame, &palette, target, Present::Now)
+        });
+        assert_eq!(stats.instances, instances);
+        *time = sample_gpu_time(world.renderer.borrow().last_gpu_time()).as_secs_f64() * 1e6;
+    }
+    run.note("gpu_us", gpu.iter().sum::<f64>() / SAMPLES as f64);
+    run.note("gpu_p50_us", spread(&mut gpu).0);
+    run.note("draw_calls", f64::from(stats.draw_calls));
+    run.note("instances", f64::from(stats.instances));
 }
 
 /// 200 chunks in view, unchanged spans, slot offsets that change.
@@ -565,15 +708,12 @@ pub fn atlas_contention(run: &mut Run) {
 /// One timed `render_to` of the already filled `frame`, in microseconds,
 /// then a wait.
 fn render_timed(world: &World, frame: &Frame, palette: &Palette, times: &mut Vec<f64>) {
-    let mut renderer = world.renderer.borrow_mut();
-    let mut offscreen = world.target.borrow_mut();
-    let target = Target::Offscreen(&mut offscreen);
-    let begun = Instant::now();
-    renderer.render_to(frame, palette, target, Present::Now);
-    times.push(begun.elapsed().as_secs_f64() * 1e6);
-    drop(offscreen);
-    drop(renderer);
-    wait(world);
+    let elapsed = submit(world, None, |renderer, target| {
+        let begun = Instant::now();
+        renderer.render_to(frame, palette, target, Present::Now);
+        begun.elapsed()
+    });
+    times.push(elapsed.as_secs_f64() * 1e6);
 }
 
 /// The median, 99th percentile and maximum of `values`.
@@ -584,4 +724,21 @@ fn spread(values: &mut [f64]) -> (f64, f64, f64) {
     values.sort_by(f64::total_cmp);
     let last = values.len() - 1;
     (values[last / 2], values[last * 99 / 100], values[last])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "positive GPU time")]
+    fn a_completed_frame_without_a_gpu_interval_is_rejected() {
+        sample_gpu_time(Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn the_shortest_positive_gpu_interval_is_preserved() {
+        let time = Duration::from_nanos(1);
+        assert_eq!(sample_gpu_time(Some(time)), time);
+    }
 }

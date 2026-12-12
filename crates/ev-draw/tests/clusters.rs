@@ -77,11 +77,15 @@ impl Shaper for LigatureShaper {
 }
 
 fn shaped(text: &str) -> ev_draw::text::Shaped {
+    shaped_at(text, 10.0)
+}
+
+fn shaped_at(text: &str, size: f32) -> ev_draw::text::Shaped {
     let runs = [StyleRun {
         len: u32::try_from(text.len()).unwrap(),
         style: TextStyle {
             font: FontId(0),
-            size: 10.0,
+            size,
             line_height: 12.0,
             paint: Paint::Literal(Rgba::hex(0x0000_00ff)),
             underline: false,
@@ -117,6 +121,105 @@ fn bytes(lines: &Lines) -> Vec<(u32, u32)> {
         .iter()
         .map(|l| (l.bytes.start, l.bytes.end))
         .collect()
+}
+
+#[test]
+fn indexed_line_positions_match_sequential_units() {
+    // place a two-glyph unit across a checkpoint, then mix ligatures,
+    // shared and separate clusters, trailing spaces and reversed runs.
+    for text in [
+        format!(
+            "{}{}   ",
+            "x".repeat(127),
+            "ß ffi e\u{301}o\u{30a}".repeat(48)
+        ),
+        "abc\u{5d0}fi ".repeat(64),
+    ] {
+        let plain = shaped_at(&text, 13.7);
+        let indexed = shaped_at(&text, 13.7);
+        let lines = wrap(&plain, None);
+        let line = &lines.lines[0];
+        assert!(indexed.index_positions());
+        for offset in 0..=plain.len() {
+            let expected = lines.caret(&plain, offset, Affinity::Downstream);
+            assert_eq!(
+                lines.caret(&indexed, offset, Affinity::Downstream),
+                expected
+            );
+            assert_eq!(
+                line.selection(&indexed, offset..plain.len()),
+                line.selection(&plain, offset..plain.len())
+            );
+            for x in [
+                expected.x.next_down(),
+                expected.x,
+                expected.x.next_up(),
+                expected.x + 4.1,
+            ] {
+                assert_eq!(
+                    lines.index_at(&indexed, at(x)),
+                    lines.index_at(&plain, at(x))
+                );
+                assert_eq!(line.grapheme_at(&indexed, x), line.grapheme_at(&plain, x));
+            }
+        }
+    }
+}
+
+#[test]
+fn wrapped_checkpoints_match_sequential_caret_units() {
+    use ev_draw::text::{IndexedLines, IndexedWrapCursor, Shaped};
+    use std::sync::Arc;
+
+    fn check(s: &Shaped, plain: &Lines, indexed: &IndexedLines) {
+        assert_eq!(indexed.lines, plain.lines);
+        for (i, line) in plain.lines.iter().enumerate() {
+            // a click past a soft wrap must still find the first hanging
+            // space, even if several checkpoints lie inside that run.
+            let past = Point::new(f32::MAX, line.top);
+            assert_eq!(indexed.index_at(s, past), plain.index_at(s, past));
+            for byte in line.bytes.clone().step_by(31).chain([line.bytes.end]) {
+                for side in [Affinity::Upstream, Affinity::Downstream] {
+                    let caret = plain.caret(s, byte, side);
+                    assert_eq!(indexed.caret(s, byte, side), caret);
+                    for x in [caret.x.next_down(), caret.x, caret.x.next_up()] {
+                        let point = Point::new(x, caret.y);
+                        assert_eq!(indexed.index_at(s, point), plain.index_at(s, point));
+                    }
+                }
+                let range = byte..line.bytes.end;
+                assert_eq!(
+                    indexed.line_selection(s, i, range.clone()),
+                    line.selection(s, range)
+                );
+            }
+        }
+    }
+
+    // a shared cluster straddles the first checkpoint of the second
+    // line. mix ligatures and marks, then hang spaces across many more.
+    let text = format!(
+        "{} {}ß{}{}end\n{}",
+        "a".repeat(460),
+        "b".repeat(127),
+        "ffie\u{301}o\u{30a}".repeat(63),
+        " ".repeat(1027),
+        "abc\u{5d0}fi ".repeat(128),
+    );
+    let s = Arc::new(shaped_at(&text, 13.7));
+    let mut indexed = IndexedLines::default();
+    for width in [Some(4500.0), None, Some(80.0)] {
+        let plain = wrap(&s, width);
+        indexed.wrap(&s, width);
+        check(&s, &plain, &indexed);
+        for budget in [1, 127, 128, 129, usize::MAX] {
+            let mut cursor = IndexedWrapCursor::new(Arc::clone(&s), width);
+            let stepped = (0..text.len() * 5)
+                .find_map(|_| cursor.advance(budget))
+                .expect("progress");
+            check(&s, &plain, &stepped);
+        }
+    }
 }
 
 #[test]
@@ -397,6 +500,29 @@ fn right_to_left_order_does_not_panic() {
         }
         for x in [-5.0, 0.0, 7.0, 25.0, 1000.0] {
             let _ = lines.index_at(&s, at(x)).0;
+        }
+    }
+}
+
+#[test]
+fn stepped_wrap_preserves_joined_units_and_ligatures() {
+    use ev_draw::text::WrapCursor;
+    use std::sync::Arc;
+
+    let text = format!(
+        "x y{} ffi ß \u{1f469}\u{200d}\u{1f469}\u{200d}\u{1f467}z",
+        "\u{301}".repeat(8192)
+    );
+    let s = Arc::new(shaped(&text));
+    for width in [None, Some(1.0), Some(24.0), Some(42.0)] {
+        let expected = wrap(&s, width);
+        for visits in [1, 2, 7, 8191, 8192, 8193] {
+            let mut cursor = WrapCursor::new(s.clone(), width);
+            let lines = (0..text.len() * 5)
+                .find_map(|_| cursor.advance(visits))
+                .expect("joined unit eventually completes");
+            assert_eq!(lines.lines, expected.lines);
+            assert_eq!(lines.size, expected.size);
         }
     }
 }

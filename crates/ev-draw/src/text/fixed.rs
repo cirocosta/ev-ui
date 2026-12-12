@@ -7,6 +7,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use super::chars::{char_width, cluster_width, is_emoji};
 use super::{FontError, FontId, FontMetrics, ShapedGlyph, Shaper, StyleRun};
 use crate::atlas::{Bitmap, GlyphKey};
+use crate::geom::Rect;
 
 const ASCENT: f32 = 0.8;
 const DESCENT: f32 = 0.2;
@@ -88,6 +89,12 @@ impl Shaper for FixedShaper {
         }
     }
 
+    fn glyph_bounds(&self, size_q: u16) -> Rect {
+        let size = f32::from(size_q) / 4.0;
+        let top = (ASCENT * size - 1e-3).ceil();
+        Rect::new(0.0, -top, pixels(WIDE * size), pixels(size))
+    }
+
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -103,16 +110,21 @@ impl Shaper for FixedShaper {
         }
         let size = f32::from(key.size_q) / 4.0;
         let advance = if width >= 2 { WIDE } else { NARROW } * size;
-        // the small subtraction keeps 0.6 * 20 = 12.0000005 from rounding up
-        out.width = (advance - 1e-3).ceil().max(1.0) as u16;
-        out.height = (size - 1e-3).ceil().max(1.0) as u16;
+        out.width = pixels(advance) as u16;
+        let bounds = self.glyph_bounds(key.size_q);
+        out.height = bounds.h as u16;
         out.left = 0;
-        out.top = (ASCENT * size - 1e-3).ceil() as i16;
+        out.top = -bounds.y as i16;
         out.color = is_emoji(c);
         let pixels = usize::from(out.width) * usize::from(out.height);
         out.data
             .resize(pixels * if out.color { 4 } else { 1 }, 0xFF);
     }
+}
+
+fn pixels(extent: f32) -> f32 {
+    // the small subtraction keeps 0.6 * 20 = 12.0000005 from rounding up.
+    (extent - 1e-3).ceil().max(1.0)
 }
 
 #[cfg(test)]
@@ -167,6 +179,34 @@ mod tests {
         FixedShaper.rasterize(key(0x1F600), &mut emoji);
         assert!(emoji.color);
         assert_eq!(emoji.data.len(), usize::from(emoji.width) * 10 * 4);
+    }
+
+    #[test]
+    fn bitmap_bounds_cover_wide_glyphs_and_match_their_vertical_extent() {
+        for size_q in [0, 1, 40, 45, 80, 129] {
+            let mut bitmap = Bitmap::default();
+            let key = GlyphKey {
+                font: FontId(0),
+                glyph: u32::from('界'),
+                size_q,
+                subpixel: 0,
+            };
+            FixedShaper.rasterize(key, &mut bitmap);
+            let bounds = FixedShaper.glyph_bounds(size_q);
+            assert_eq!(
+                bounds,
+                Rect::new(
+                    0.0,
+                    -f32::from(bitmap.top),
+                    f32::from(bitmap.width),
+                    f32::from(bitmap.height)
+                )
+            );
+        }
+        assert_eq!(
+            FixedShaper.glyph_bounds(40),
+            Rect::new(0.0, -8.0, 12.0, 10.0)
+        );
     }
 
     #[test]

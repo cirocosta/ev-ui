@@ -312,7 +312,9 @@ fn epoch_advance_during_replay(fail_reset: bool) {
 
     let producer = scene.atlas.clone();
     scene.renderer.before_retry_take = Some(Box::new(move || {
-        producer.glyph(key(2), &mut |bitmap| {
+        // the solid mask needs a different key from the patterned
+        // glyph compared against the control after this reset.
+        producer.glyph(key(3), &mut |bitmap| {
             bitmap.width = 192;
             bitmap.height = 160;
             bitmap.data.resize(192 * 160, 255);

@@ -39,6 +39,38 @@ fn await_idle(arena: &Arena) {
 }
 
 #[test]
+#[should_panic(expected = "arena already has a renderer")]
+fn a_cloned_arena_cannot_open_a_second_headless_timeline() {
+    let blocks = Arc::new(HeapBlocks::new());
+    let arena = Arena::new(blocks.clone(), 1);
+    let _first = NullRenderer::new(arena.clone(), blocks.clone(), Atlas::default());
+    NullRenderer::new(arena, blocks, Atlas::default());
+}
+
+#[test]
+#[should_panic(expected = "renderer blocks do not belong to this arena")]
+fn a_headless_timeline_requires_the_arenas_own_provider() {
+    let arena = Arena::new(Arc::new(HeapBlocks::new()), 1);
+    NullRenderer::new(arena, Arc::new(HeapBlocks::new()), Atlas::default());
+}
+
+#[test]
+fn a_headless_timeline_can_resume_after_its_renderer_drops() {
+    let blocks = Arc::new(HeapBlocks::new());
+    let arena = Arena::new(blocks.clone(), 1);
+    let open = || NullRenderer::new(arena.clone(), blocks.clone(), Atlas::default());
+    let mut first = open();
+    let frame = Frame::new();
+    let palette = Palette::default();
+    drop(chunk(&arena, 1));
+    first.render(&frame, &palette);
+    assert_eq!(arena.stats().pending, 1);
+    drop(first);
+    open().render(&frame, &palette);
+    assert_eq!(arena.stats().pending, 0);
+}
+
+#[test]
 fn a_frame_reclaims_at_most_one_batch_and_idle_finishes_without_another_frame() {
     for count in [0, 255, 256, 257, 100_000] {
         let heap = Arc::new(HeapBlocks::new());
@@ -114,6 +146,56 @@ mod support;
 #[cfg(target_os = "macos")]
 mod metal {
     use super::*;
+
+    #[test]
+    fn captures_keep_the_original_pixels_and_a_stale_replay_never_commits() {
+        use ev_draw::metal::{Present, Target};
+        use support::{GREEN, RED, WHITE};
+
+        for drop_before_screen in [true, false] {
+            let Some(mut env) = support::env(1, 64) else {
+                return;
+            };
+            let palette = Palette::default();
+            let rect = Rect::new(0.0, 0.0, 8.0, 8.0);
+            let mut original = Some(env.quads(&[(rect, RED)]));
+            env.begin(8.0, 8.0, 1.0, WHITE);
+            let slot = env.slot(0.0, 0.0);
+            env.frame.draw(original.as_ref().unwrap(), slot);
+            let range = env.frame.back()[0].range;
+            if drop_before_screen {
+                drop(original.take());
+            }
+            assert_eq!(env.render(&palette).0.at(2, 2), RED);
+            drop(original);
+            for _ in 0..2 {
+                assert_eq!(env.render(&palette).0.at(2, 2), RED);
+            }
+            let pressure = env.quads(&[(rect, GREEN)]);
+            assert_ne!(pressure.back_ranges().next(), Some(range));
+            assert_eq!(env.render(&palette).0.at(2, 2), RED);
+
+            let stale = std::mem::take(&mut env.frame);
+            env.begin(8.0, 8.0, 1.0, WHITE);
+            let mut target = env.target(8, 8);
+            env.render_into(&mut target, &palette);
+            env.wait();
+            let replacement = env.quads(&[(rect, GREEN)]);
+            assert_eq!(replacement.back_ranges().next(), Some(range));
+            env.renderer.render_to(
+                &stale,
+                &palette,
+                Target::Offscreen(&mut target),
+                Present::Now,
+            );
+            assert!(env.renderer.take_error().is_some());
+            assert_eq!(env.renderer.submitted_serial(), env.frames);
+            assert_eq!(env.read(&mut target).at(2, 2), WHITE);
+            let slot = env.slot(0.0, 0.0);
+            env.frame.draw(&replacement, slot);
+            assert_eq!(env.render(&palette).0.at(2, 2), GREEN);
+        }
+    }
 
     #[test]
     fn a_scene_swap_capture_and_discard_share_one_batch() {

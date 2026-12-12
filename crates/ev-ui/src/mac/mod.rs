@@ -171,6 +171,19 @@ impl MetalPresenter {
 }
 
 impl Presenter for MetalPresenter {
+    fn retains_output(&self) -> bool {
+        true
+    }
+
+    fn reuse_frame(&mut self, frame: &mut Frame, window: &mut dyn Window) -> bool {
+        if self.offscreen.is_none()
+            && metal_layer(window).map(|layer| std::ptr::from_ref(&*layer).addr()) != self.layer
+        {
+            return false;
+        }
+        self.renderer.reuse_frame(frame)
+    }
+
     fn images_need_retry(&self) -> bool {
         // image resolution precedes drawable acquisition. a missed
         // drawable can leave a visible scene parked with a deferred key.
@@ -229,6 +242,10 @@ impl Presenter for MetalPresenter {
         Some(Time::from_nanos(
             u64::try_from(at.as_nanos()).unwrap_or(u64::MAX),
         ))
+    }
+
+    fn was_dropped(&self, serial: u64) -> bool {
+        self.renderer.was_dropped(serial)
     }
 
     fn gpu_time(&self) -> Option<Duration> {
@@ -518,6 +535,9 @@ pub fn run_with_fonts<A: App + 'static>(
     }
     std::process::exit(0)
 }
+
+#[cfg(test)]
+mod elision;
 
 #[cfg(test)]
 mod tests {

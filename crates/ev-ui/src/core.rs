@@ -38,7 +38,6 @@ pub(crate) struct TextSnapshot {
 /// first layout. keep its description separate from the current owner's.
 pub(crate) struct PendingInput {
     pub claim: crate::logical_flow::TextClaim,
-    pub local: bool,
     pub input: TextInput,
     pub snapshot: TextSnapshot,
 }
@@ -187,6 +186,8 @@ pub(crate) struct Core {
     pub input: Input,
     pub input_suppressed: bool,
     pub focus_requests_suppressed: bool,
+    /// host visibility persists across frames, independent of subtree hints.
+    pub window_visible: bool,
     pub presentation_visible: bool,
     pub press_epoch: u64,
     pub theme: Theme,
@@ -280,6 +281,7 @@ impl Core {
             input: Input::default(),
             input_suppressed: false,
             focus_requests_suppressed: false,
+            window_visible: true,
             presentation_visible: true,
             press_epoch: 0,
             theme,
@@ -406,6 +408,16 @@ impl Core {
         self.open.last().map_or(NONE, |o| o.index)
     }
 
+    /// width available to a full-width child of this new column.
+    pub fn column_width(&self, column: &Style) -> Option<f32> {
+        crate::layout::column_width(
+            &self.table,
+            self.open.iter().map(|o| o.index as usize),
+            column.sanitized(),
+            self.input.scale.0,
+        )
+    }
+
     pub fn in_flow(&self) -> bool {
         self.table
             .flows
@@ -529,8 +541,7 @@ impl Core {
         if flags & flag::SCROLL != 0 {
             self.table.scrolls.push(ScrollNode {
                 node: index,
-                offset: 0.0,
-                content: 0.0,
+                ..ScrollNode::default()
             });
         }
         self.open.push(Open {
@@ -602,8 +613,10 @@ impl Core {
         let Some(&rec) = self.prev.cached.find(key) else {
             return false;
         };
+        // keep the record for interaction queries, but let the field
+        // advance its wrap or process pending input in an enclosing range.
         let (ps, pe) = (rec.start.node as usize, rec.end.node as usize);
-        if self.text_edit_node.is_some_and(|at| (ps..pe).contains(&at)) {
+        if rec.pending || self.text_edit_node.is_some_and(|at| (ps..pe).contains(&at)) {
             return false;
         }
         let base = self.table.cache_position();
@@ -702,11 +715,10 @@ impl Core {
         }
         for s in &prev.scrolls[rec.start.scroll as usize..rec.end.scroll as usize] {
             let id = prev.decl[s.node as usize].id;
-            let offset = self.states.get::<ScrollState>(&[], id).offset;
             self.table.scrolls.push(ScrollNode {
                 node: shift(s.node),
-                offset,
-                content: s.content,
+                logical: self.states.get::<ScrollState>(&[], id).offset,
+                ..*s
             });
         }
         // all marks and the caret follow their viewport declaration. in
@@ -757,19 +769,21 @@ impl Core {
         self.table.cached.push(CachedRec {
             start: base,
             end: self.table.cache_position(),
+            pending: false,
             copied: true,
             from: rec.start.node,
             key: rec.key,
         });
     }
 
+    // only logical flows retain field overlays across cached builds.
     fn copy_text_claim(&mut self, range: std::ops::Range<usize>) {
         let prev = &self.prev;
         if let Some(claim) = prev.text_claim
             && Some(claim.owner) == self.inter.focus
             && prev
                 .find(claim.viewport)
-                .is_some_and(|at| range.contains(&at))
+                .is_some_and(|at| range.contains(&at) && prev.flows.containing(prev, at).is_some())
             && self.table.text_claim.is_none()
         {
             self.table.text_claim = Some(claim);
@@ -811,6 +825,7 @@ impl Core {
             key,
             start,
             end,
+            pending: false,
             copied: false,
             from: NONE,
         });
@@ -971,7 +986,7 @@ impl Core {
     }
 
     /// The retained scroll offset of a scroll container.
-    pub fn scroll_offset(&mut self, id: Id) -> f32 {
+    pub fn scroll_offset(&mut self, id: Id) -> f64 {
         self.states
             .get::<ScrollState>(&self.chain[self.chain_start..], id)
             .offset
@@ -981,7 +996,7 @@ impl Core {
     pub fn set_scroll_offset(&mut self, id: Id, offset: f32) {
         self.states
             .get::<ScrollState>(&self.chain[self.chain_start..], id)
-            .offset = offset.max(0.0);
+            .offset = f64::from(offset.max(0.0));
     }
 
     /// only the owner selected by the completed layout can publish a mark.
@@ -999,25 +1014,16 @@ impl Core {
             }
             return;
         }
-        let Some(mut pending) = self.pending_input.take() else {
+        let Some(pending) = self.pending_input.take() else {
             return;
         };
         let claim = pending.claim;
-        let Some(viewport) = self
-            .table
-            .rect_of(claim.viewport)
-            .filter(|_| self.inter.focus == Some(claim.owner))
-        else {
+        if self.inter.focus != Some(claim.owner) || self.table.find(claim.viewport).is_none() {
             self.ime.needs_resync = true;
             self.ime.active = None;
             return;
-        };
-        if pending.local {
-            self.table.text_claim = Some(claim);
-        } else {
-            pending.input.rect.x += viewport.x;
-            pending.input.rect.y += viewport.y;
         }
+        self.table.text_claim = Some(claim);
         self.text_input_keep = None;
         self.text_input = Some((claim.owner, pending.input, Some(pending.snapshot)));
         self.secret_focus = claim.secret;
@@ -1025,14 +1031,14 @@ impl Core {
     }
 
     /// Ends the frame's bookkeeping after layout and paint: writes back
-    /// applied scroll offsets, drops what nothing used, and swaps the
+    /// logical scroll offsets, drops what nothing used, and swaps the
     /// tables, so the frame just built is the one input resolves against.
     pub fn commit(&mut self) {
         self.resolve_pending_input();
         self.claimed_mark = None;
         for s in &self.table.scrolls {
             let id = self.table.decl[s.node as usize].id;
-            self.states.get::<ScrollState>(&[], id).offset = s.offset;
+            self.states.get::<ScrollState>(&[], id).offset = s.logical;
         }
         self.texts.sweep();
         self.states.sweep();

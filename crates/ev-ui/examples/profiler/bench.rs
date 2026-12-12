@@ -304,7 +304,9 @@ mod tests {
     use ev_host::{FrameTime, Window};
     use ev_ui::Presentation;
 
-    struct Failed;
+    struct Failed {
+        finished: bool,
+    }
 
     impl Presenter for Failed {
         fn present(
@@ -314,11 +316,17 @@ mod tests {
             _: &mut dyn Window,
             _: &FrameTime,
         ) -> RenderStats {
+            self.finished = false;
             RenderStats::default()
         }
 
         fn disposition(&self, _: &RenderStats) -> Presentation {
+            assert!(!self.finished, "disposition queried after finish_frame");
             Presentation::Failed
+        }
+
+        fn finish_frame(&mut self, _: &mut Frame) {
+            self.finished = true;
         }
     }
 
@@ -326,7 +334,7 @@ mod tests {
     fn a_failed_submission_cannot_be_a_fast_sample() {
         let arena = Arena::new(Arc::new(HeapBlocks::new()), 1 << 16);
         let script = start(
-            Failed,
+            Failed { finished: false },
             Arc::new(FixedShaper),
             Atlas::default(),
             arena,

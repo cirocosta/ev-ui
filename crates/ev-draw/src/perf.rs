@@ -45,7 +45,30 @@ pub const CASES: &[Case] = &[
     #[cfg(target_os = "macos")]
     Case::new("draw.metal.steady", 150, crate::perf_metal::steady).zero_alloc(),
     #[cfg(target_os = "macos")]
+    Case::new(
+        "draw.metal.stacked",
+        150,
+        crate::perf_metal::stacked::<255, false>,
+    )
+    .zero_alloc(),
+    #[cfg(target_os = "macos")]
+    Case::new(
+        "draw.metal.rounded",
+        150,
+        crate::perf_metal::stacked::<255, true>,
+    )
+    .zero_alloc(),
+    #[cfg(target_os = "macos")]
+    Case::new(
+        "draw.metal.translucent",
+        150,
+        crate::perf_metal::stacked::<128, false>,
+    )
+    .zero_alloc(),
+    #[cfg(target_os = "macos")]
     Case::new("draw.metal.layers", 150, crate::perf_metal::layers).zero_alloc(),
+    #[cfg(target_os = "macos")]
+    Case::new("draw.metal.transients", 150, crate::perf_metal::transients).zero_alloc(),
     #[cfg(target_os = "macos")]
     Case::new("draw.metal.scroll", 250, crate::perf_metal::scroll).zero_alloc(),
     #[cfg(target_os = "macos")]
@@ -81,6 +104,8 @@ pub const CASES: &[Case] = &[
     Case::new("draw.image.steady", 150, crate::perf_metal::images).zero_alloc(),
     #[cfg(target_os = "macos")]
     Case::new("draw.metal.upload", 300, crate::perf_metal::upload),
+    #[cfg(target_os = "macos")]
+    Case::new("draw.metal.cards", 150, crate::perf_metal::cards).zero_alloc(),
     #[cfg(target_os = "macos")]
     Case::new("draw.coretext.shape", 1500, coretext::shape).zero_alloc(),
     #[cfg(target_os = "macos")]

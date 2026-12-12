@@ -464,16 +464,18 @@ impl Ui<'_> {
             "",
         ));
         if let Some(s) = self.core.table.scroll_of_mut(at) {
-            s.offset = offset;
+            s.logical = offset;
         }
         children(self);
         self.core.close();
     }
 
-    /// The retained offset of the scroll container `id`.
+    /// the retained offset of the scroll container `id` in logical pixels.
+    /// layout clamps it to the content. only placement rounds to device pixels.
+    #[allow(clippy::cast_possible_truncation)] // match the public layout coordinates
     pub fn scroll_offset_of(&mut self, id: Id) -> f32 {
         let full = self.core.scoped(id);
-        self.core.scroll_offset(full)
+        self.core.scroll_offset(full) as f32
     }
 
     /// Sets the retained offset of the scroll container `id` (declared in
@@ -675,8 +677,10 @@ impl Ui<'_> {
     /// adds no node or scope.
     ///
     /// Only ranges visited this frame can be reused next frame. Copying
-    /// an outer range skips its nested calls. Logical pages must declare
-    /// their metadata each frame, so cache blocks inside the page.
+    /// an outer range skips its nested calls. A range containing a text
+    /// field with unfinished wrapping rebuilds until the field catches up.
+    /// Logical pages must declare their metadata each frame, so cache
+    /// blocks inside the page.
     ///
     /// Contract: `key` must change whenever anything `children` reads
     /// changes (data, theme, anything of the application). The responses
@@ -925,6 +929,12 @@ impl Ui<'_> {
     /// [`Driver::latency`](crate::Driver::latency).
     pub fn latency(&self) -> crate::Latency {
         self.core.latency.summary()
+    }
+
+    /// input submission counts through the last poll. see
+    /// [`Driver::latency_counts`](crate::Driver::latency_counts).
+    pub fn latency_counts(&self) -> crate::LatencyCounts {
+        self.core.latency.counts
     }
 
     /// The timing of this frame: when it began, the refresh it aims for,
