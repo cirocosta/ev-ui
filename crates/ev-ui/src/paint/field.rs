@@ -8,7 +8,7 @@ use std::sync::Arc;
 use ev_draw::chunk::{Chunk, ChunkBuilder};
 use ev_draw::frame::{Frame, SlotId};
 use ev_draw::geom::{Point, Rect, Scale, Size};
-use ev_draw::text::{Line, Lines, Shaped};
+use ev_draw::text::{Line, Lines, Shaped, ShapedGlyph};
 
 use super::{PaintEnv, Painter};
 use crate::node::{NONE, Table, Unit};
@@ -173,10 +173,61 @@ pub(super) struct Paragraph {
     pens: Vec<Pen>,
 }
 
+#[derive(Debug, PartialEq)]
 struct Pen {
     x: f32,
     left: f32,
     right: f32,
+}
+
+/// a small change in the initial pen often disappears once the advances
+/// round at a larger magnitude. replace only the prefix up to the first
+/// identical checkpoint. both the pen and the furthest right edge feed
+/// the next group, so both must converge before reusing its suffix.
+fn refresh_pens(pens: &mut Vec<Pen>, glyphs: &[ShapedGlyph], start: f32) -> usize {
+    if pens
+        .first()
+        .is_some_and(|p| p.x.to_bits() == start.to_bits())
+    {
+        return 0;
+    }
+    if pens.is_empty() {
+        pens.reserve(glyphs.len().div_ceil(BLOCK_GLYPHS));
+    }
+    let mut pen = start;
+    let mut right = pen;
+    let mut changed = 0;
+    for (i, group) in glyphs.chunks(BLOCK_GLYPHS).enumerate() {
+        let x = pen;
+        let mut left = pen;
+        for glyph in group {
+            let ink = pen + glyph.x_offset;
+            pen += glyph.advance;
+            left = left.min(ink).min(pen);
+            right = right.max(ink).max(pen);
+        }
+        changed += 1;
+        let checkpoint = Pen { x, left, right };
+        if let Some(old) = pens.get_mut(i) {
+            let same_edge = right.to_bits() == old.right.to_bits();
+            *old = checkpoint;
+            if same_edge
+                && pens
+                    .get(i + 1)
+                    .is_some_and(|next| next.x.to_bits() == pen.to_bits())
+            {
+                break;
+            }
+        } else {
+            pens.push(checkpoint);
+        }
+    }
+    // prefix maxima and suffix minima keep both searches monotone with
+    // negative advances and marks far from their pens.
+    for i in (0..changed.min(pens.len().saturating_sub(1))).rev() {
+        pens[i].left = pens[i].left.min(pens[i + 1].left);
+    }
+    changed
 }
 
 impl Paragraph {
@@ -199,34 +250,14 @@ impl Paragraph {
             return None;
         }
         let start = x + line.left;
-        if self.pens.is_empty()
-            || !self.layout.as_ref().is_some_and(|old| {
-                Arc::ptr_eq(shaped, &old.shaped)
-                    && Arc::ptr_eq(lines, &old.lines)
-                    && old.origin.x.to_bits() == x.to_bits()
-            })
+        if !self
+            .layout
+            .as_ref()
+            .is_some_and(|old| Arc::ptr_eq(shaped, &old.shaped))
         {
             self.pens.clear();
-            self.pens.reserve(shaped.glyphs().len().div_ceil(STEP));
-            let mut pen = start;
-            let mut right = pen;
-            for group in shaped.glyphs().chunks(STEP) {
-                let x = pen;
-                let mut left = pen;
-                for glyph in group {
-                    let ink = pen + glyph.x_offset;
-                    pen += glyph.advance;
-                    left = left.min(ink).min(pen);
-                    right = right.max(ink).max(pen);
-                }
-                self.pens.push(Pen { x, left, right });
-            }
-            // prefix maxima and suffix minima keep both searches monotone
-            // with negative advances and marks far from their pens.
-            for i in (1..self.pens.len()).rev() {
-                self.pens[i - 1].left = self.pens[i - 1].left.min(self.pens[i].left);
-            }
         }
+        refresh_pens(&mut self.pens, shaped.glyphs(), start);
         // paint a contiguous span to avoid decoration seams inside the clip.
         let first = self
             .pens
@@ -389,5 +420,39 @@ impl Layout {
             paint(block);
         }
         builder.finish(size, env.arena)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ev_draw::text::{FontId, ShapedGlyph};
+
+    use super::refresh_pens;
+
+    #[test]
+    fn fractional_scroll_preserves_the_exact_suffix_after_convergence() {
+        let glyph = ShapedGlyph {
+            glyph: 0,
+            font: FontId(0),
+            cluster: 0,
+            advance: 6.0,
+            x_offset: 0.0,
+            y_offset: 0.0,
+            run: 0,
+        };
+        for len in [65_536, 1_048_576] {
+            let mut glyphs = vec![glyph; len];
+            glyphs[len - 1].x_offset = -10_000_000.0;
+            let mut pens = Vec::new();
+            refresh_pens(&mut pens, &glyphs, 0.0);
+            assert_eq!(refresh_pens(&mut pens, &glyphs, 0.0), 0);
+            for start in [-1.0 / 256.0, 0.0] {
+                let changed = refresh_pens(&mut pens, &glyphs, start);
+                assert!(changed < 100, "{changed} groups for {len} glyphs");
+                let mut fresh = Vec::new();
+                refresh_pens(&mut fresh, &glyphs, start);
+                assert_eq!(pens, fresh);
+            }
+        }
     }
 }
