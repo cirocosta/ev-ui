@@ -32,6 +32,7 @@ impl Explorer {
         let interval = self.active().kind == Kind::Intervals;
         let s = &mut self.selection;
         s.focus = Some(bar);
+        s.stack_scroll = 0.;
         s.mark = None;
         s.record = Some(i);
         let full = &s.time.full;

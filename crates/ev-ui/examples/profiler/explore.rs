@@ -12,6 +12,7 @@ mod brush;
 mod chart;
 mod input;
 mod paint;
+mod rows;
 mod table;
 #[cfg(test)]
 mod tests;
@@ -31,6 +32,7 @@ use crate::profile::{
 };
 use brush::Brush;
 use ev_draw::geom::{Point, Rect};
+use rows::{Entry, Rows, Tab};
 use std::{ops::Range, sync::Arc};
 
 const BG: u32 = 0x101318;
@@ -71,9 +73,12 @@ enum Action {
     Focus,
     Back,
     Select(Bar),
-    Row(usize),
+    Tab(Tab),
+    Toggle(usize, Entry),
+    Function(SymbolId),
     Caller(StackId),
     Copy,
+    CopyStack,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -107,6 +112,10 @@ impl Layout {
     fn page(self) -> usize {
         ((self.table.h - 66.) / ROW).floor().max(1.) as usize
     }
+    fn stack_page(self) -> usize {
+        ((self.detail.h - 172.) / 22.).floor().max(1.) as usize
+    }
+
     fn menu_rows(self) -> usize {
         ((self.menu.h - 52.) / 30.).floor().max(1.) as usize
     }
@@ -122,7 +131,8 @@ struct Selection {
     mark: Option<usize>,
     focus: Option<Bar>,
     depth: f32,
-    scroll: f32,
+    rows: Rows,
+    stack_scroll: f32,
 }
 
 impl Selection {
@@ -152,7 +162,8 @@ impl Selection {
             focus,
             axis,
             depth,
-            scroll: 0.,
+            rows: Rows::default(),
+            stack_scroll: 0.,
         }
     }
 
@@ -266,7 +277,10 @@ impl Explorer {
         self.history.clear();
         self.hits.clear();
         self.timeline = Timeline::default();
+        let tab = self.selection.rows.tab;
         self.selection = Selection::new(&self.profile, self.active(), range);
+        let s = &mut self.selection;
+        s.rows.select(tab, &s.costs);
     }
 
     fn zoom_into(&mut self, bar: Bar) {

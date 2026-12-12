@@ -83,8 +83,14 @@ impl Explorer {
             }
         } else if view.table.contains(p) {
             let s = &mut self.selection;
-            s.scroll = (s.scroll - dy / ROW)
-                .clamp(0., s.costs.hot.len().saturating_sub(view.page()) as f32);
+            let last = s.rows.len(&s.costs).saturating_sub(view.page());
+            s.rows.scroll = (s.rows.scroll - dy / ROW).clamp(0., last as f32);
+        } else if view.detail.contains(p) {
+            let s = &mut self.selection;
+            if let Some(node) = s.focus.and_then(|bar| self.profile.node(bar.stack)) {
+                let last = usize::from(node.depth).saturating_sub(view.stack_page());
+                s.stack_scroll = (s.stack_scroll - dy / 22.).clamp(0., last as f32);
+            }
         }
     }
 
@@ -186,6 +192,9 @@ impl Explorer {
                     s.axis = camera.axis;
                     s.depth = camera.depth;
                     s.focus = camera.focus;
+                    s.stack_scroll = 0.;
+                    s.record = None;
+                    s.mark = None;
                 } else {
                     s.axis.show(s.axis.full.clone());
                 }
@@ -198,6 +207,7 @@ impl Explorer {
                 }
             }
             Action::Select(bar) => {
+                self.selection.stack_scroll = 0.;
                 self.selection.record = None;
                 self.selection.mark = None;
                 if zoom {
@@ -212,10 +222,18 @@ impl Explorer {
                     self.action(cx, Action::Select(bar), zoom);
                 }
             }
-            Action::Row(i) => {
-                if let Some(&sym) = self.selection.costs.hot.get(i)
-                    && let Some(bar) = self.selection.graph.heaviest(sym)
-                {
+            Action::Tab(tab) => {
+                let s = &mut self.selection;
+                s.rows.select(tab, &s.costs);
+                self.hits.clear();
+            }
+            Action::Toggle(i, entry) => {
+                let s = &mut self.selection;
+                s.rows.toggle(i, entry, &self.profile, &s.costs);
+                self.hits.clear();
+            }
+            Action::Function(sym) => {
+                if let Some(bar) = self.selection.graph.heaviest(sym) {
                     self.action(cx, Action::Select(bar), zoom);
                 }
             }
@@ -226,21 +244,41 @@ impl Explorer {
                 }
             }
             Action::Track(i) => self.choose_track(i),
-            Action::Copy => {
-                let symbol = self
-                    .selection
-                    .mark
-                    .map(|i| self.active().marks[i].symbol)
-                    .or_else(|| self.selection.focus_symbol(&self.profile));
-                if let Some(sym) = symbol {
-                    let func = self.profile.symbol(sym);
-                    let mut text = func.name.clone();
-                    if !func.detail.is_empty() {
+            Action::CopyStack | Action::Copy => self.copy(cx, action == Action::CopyStack),
+        }
+    }
+
+    fn copy(&self, cx: &mut EventCx, stack: bool) {
+        if stack {
+            if let Some(bar) = self.selection.focus {
+                let mut text = String::new();
+                for symbol in self.profile.callers(bar.stack) {
+                    let f = self.profile.symbol(symbol);
+                    if !text.is_empty() {
                         text.push('\n');
-                        text.push_str(&func.detail);
                     }
-                    cx.host().set_clipboard_text(&text);
+                    text.push_str(&f.name);
+                    if !f.detail.is_empty() {
+                        text.push_str("  ");
+                        text.push_str(&f.detail);
+                    }
                 }
+                cx.host().set_clipboard_text(&text);
+            }
+        } else {
+            let symbol = self
+                .selection
+                .mark
+                .map(|i| self.active().marks[i].symbol)
+                .or_else(|| self.selection.focus_symbol(&self.profile));
+            if let Some(sym) = symbol {
+                let func = self.profile.symbol(sym);
+                let mut text = func.name.clone();
+                if !func.detail.is_empty() {
+                    text.push('\n');
+                    text.push_str(&func.detail);
+                }
+                cx.host().set_clipboard_text(&text);
             }
         }
     }

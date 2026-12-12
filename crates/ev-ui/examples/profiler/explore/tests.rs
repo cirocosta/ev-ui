@@ -62,6 +62,84 @@ fn click(script: &mut Rig, w: WindowId, x: f32, y: f32, times: u8) {
     draw(script, w);
 }
 
+fn activate(rig: &mut Rig, w: WindowId, action: Action) {
+    let target = inspect_view(rig)
+        .hits
+        .iter()
+        .find(|(_, a)| *a == action)
+        .unwrap_or_else(|| panic!("missing {action:?}"))
+        .0;
+    click(
+        rig,
+        w,
+        target.x + target.w * 0.5,
+        target.y + target.h * 0.5,
+        1,
+    );
+}
+
+#[test]
+fn bottom_up_and_call_tree_keep_the_exact_site_and_copy_path() {
+    let mut b = Builder::new("callers");
+    let t = b.track("ui", Kind::Points, Unit::Time).unwrap();
+    let f = b.symbol("paint", "ui.rs:8").unwrap();
+    let shared = b.symbol("描画", "").unwrap();
+    let a = b.symbol("main", "").unwrap();
+    let c = b.symbol("tick", "").unwrap();
+    let heavy = b.stack(&[a, shared, f]).unwrap();
+    let parent = b.stack(&[c]).unwrap();
+    let caller = b.stack(&[c, shared]).unwrap();
+    let light = b.stack(&[c, shared, f]).unwrap();
+    b.point(t, 0, 8, heavy).unwrap();
+    b.point(t, 20, 3, light).unwrap();
+    let mut rig = bench::headless(2);
+    let w = rig.windows()[0];
+    rig.handler_mut().0.app_mut().explorer = Some(Box::new(Explorer::new(
+        b.finish().unwrap(),
+        "sites".into(),
+        0,
+        0..21,
+    )));
+    draw(&mut rig, w);
+    let focused = |rig: &Rig| inspect_view(rig).selection.focus.unwrap().stack;
+    assert_eq!(focused(&rig), heavy);
+    activate(&mut rig, w, Action::Toggle(0, Entry::Function(0, f)));
+    activate(&mut rig, w, Action::Caller(light));
+    assert_eq!(focused(&rig), light);
+    activate(&mut rig, w, Action::CopyStack);
+    assert_eq!(
+        rig.host().clipboard.as_deref(),
+        Some("paint  ui.rs:8\n描画\ntick")
+    );
+    let top = inspect_view(&rig).layout.table.y;
+    let mut hover = |row: f32| {
+        rig.send(
+            w,
+            Event::Pointer(Pointer::new(
+                PointerKind::Moved,
+                (100., top + 70. + row * ROW),
+            )),
+        );
+        draw(&mut rig, w);
+    };
+    for i in 0..6 {
+        hover((i % 3) as f32);
+    }
+    let before = ev_gauge::alloc::thread_counts();
+    for i in 0..30 {
+        hover((i % 3) as f32);
+    }
+    assert_eq!(ev_gauge::alloc::thread_counts(), before);
+    activate(&mut rig, w, Action::Tab(Tab::Tree));
+    activate(&mut rig, w, Action::Toggle(1, Entry::Node(parent, false)));
+    activate(&mut rig, w, Action::Toggle(2, Entry::Node(caller, false)));
+    activate(&mut rig, w, Action::Caller(parent));
+    assert_eq!(focused(&rig), parent);
+    activate(&mut rig, w, Action::Caller(light));
+    assert_eq!(focused(&rig), light);
+    assert_eq!(inspect_view(&rig).selection.costs.cost(light).direct, 3);
+}
+
 #[test]
 fn brush_selects_time_and_graph_zoom_preserves_the_denominator() {
     let (mut rig, w) = inspect();

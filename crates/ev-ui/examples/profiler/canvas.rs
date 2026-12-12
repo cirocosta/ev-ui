@@ -265,9 +265,22 @@ impl<'a> Canvas<'a> {
     /// Single-line external label. Stop before the edge of the cell and
     /// show when text was omitted. Never format a path into a numeric Label.
     pub fn fit(&mut self, x: f32, y: f32, width: f32, face: Face, color: u32, text: &str) {
+        self.fit_end(x, y, width, face, color, text);
+    }
+
+    /// Return the pen after the full label, or the cell edge after clipping.
+    pub fn fit_end(
+        &mut self,
+        x: f32,
+        y: f32,
+        width: f32,
+        face: Face,
+        color: u32,
+        text: &str,
+    ) -> f32 {
         let dots = self.width(face, "...");
         if width < dots {
-            return;
+            return x + width;
         }
         // Bound shaping even for an adversarial name containing thousands of
         // zero-advance marks. The inspector can always copy the original.
@@ -275,7 +288,7 @@ impl<'a> Canvas<'a> {
         let clipped = end < text.len();
         let text = &text[..end];
         let scale = self.fonts.scale;
-        let pen = if text.as_bytes().iter().all(|b| (b' '..=b'~').contains(b)) {
+        let (pen, omitted) = if text.as_bytes().iter().all(|b| (b' '..=b'~').contains(b)) {
             let letters = self.fonts.face(face);
             let (n, advance) = prefix(
                 text.bytes().map(|b| letters[index(b)].advance),
@@ -284,7 +297,7 @@ impl<'a> Canvas<'a> {
                 clipped,
             );
             self.text(x, y, face, color, &text[..n]);
-            (n < text.len() || clipped).then_some(x + advance)
+            (x + advance, n < text.len() || clipped)
         } else {
             let run = self.fonts.shaped(face, text);
             let (n, advance) = prefix(run.iter().map(|l| l.advance), width, dots, clipped);
@@ -306,10 +319,13 @@ impl<'a> Canvas<'a> {
                 }
                 pos += letter.advance;
             }
-            (n < run.len() || clipped).then_some(x + advance)
+            (x + advance, n < run.len() || clipped)
         };
-        if let Some(pen) = pen {
+        if omitted {
             self.text(pen, y, face, color, "...");
+            x + width
+        } else {
+            pen
         }
     }
 
