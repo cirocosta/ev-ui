@@ -7,7 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use common::Rig;
-use common::events::{key_char, key_up, pointer_down, pointer_move, pointer_up, scroll};
+use common::events::{key_char, key_down, key_up, pointer_down, pointer_move, pointer_up, scroll};
 use common::field::{FIELD, style};
 use ev_host::{Event, Key, Modifiers};
 use ev_ui::{Id, Sizing, Style, TextFieldState, Ui};
@@ -62,24 +62,152 @@ fn text_after_an_image_in_one_frame_keeps_both() {
 }
 
 #[test]
-fn forwarding_text_to_a_field_does_not_clear_an_earlier_image() {
+fn a_copy_or_cut_supplies_later_pastes_but_preserves_earlier_images() {
+    for (key, expected) in [('c', "abcabcabc"), ('x', "abcabc")] {
+        let seen = Seen::default();
+        let sink = seen.clone();
+        let mut state = TextFieldState::default();
+        state.set_text("abc");
+        state.select(0, 3);
+        let mut rig = Rig::new(300.0, 100.0, 1.0, move |ui| {
+            ui.focus(FIELD);
+            ui.accept_pasted_image(FIELD);
+            ui.text_field(FIELD, &mut state, "", &style());
+            sink.borrow_mut().extend(ui.drain_pasted_images_for(FIELD));
+        });
+        paste(&mut rig, 1);
+        rig.send(key_char(key, Modifiers::META));
+        rig.send(key_down(Key::Right));
+        paste(&mut rig, 2);
+        paste(&mut rig, 3);
+        assert!(rig.frame());
+        let window = rig.script.window(rig.window).unwrap();
+        assert_eq!(window.text_input().unwrap().text, expected);
+        assert_eq!(rig.script.host().clipboard_image_reads, 3);
+        assert_eq!(images(&seen), [vec![1]]);
+    }
+}
+
+#[test]
+fn the_app_and_field_hook_can_claim_individual_pastes() {
     let seen = Seen::default();
     let sink = seen.clone();
     let mut state = TextFieldState::default();
+    let mut rig = Rig::new(300.0, 100.0, 1.0, move |ui| {
+        ui.focus(FIELD);
+        ui.accept_pasted_image(FIELD);
+        if let Some(key) = ui
+            .events()
+            .next()
+            .filter(|e| matches!(e.event, Event::Key(_)))
+        {
+            key.consume();
+        }
+        ui.text_field_with_key(FIELD, &mut state, "", &style(), 2, |_| true);
+        sink.borrow_mut().extend(ui.drain_pasted_images_for(FIELD));
+    });
+    for i in 1..=4 {
+        paste(&mut rig, i);
+    }
+    assert!(rig.frame());
+    assert_eq!(images(&seen), [vec![2], vec![4]]);
+}
+
+#[test]
+fn a_registered_custom_widget_can_drain_only_after_declaration() {
+    let seen = Seen::default();
+    let sink = seen.clone();
+    let mut rig = Rig::new(300.0, 100.0, 1.0, move |ui| {
+        ui.focus(FIELD);
+        ui.accept_pasted_image(FIELD);
+        assert!(ui.take_pasted_image_for(FIELD).is_none());
+        ui.reserve(FIELD, ev_ui::Role::List, Sizing::GROW, Sizing::GROW);
+        sink.borrow_mut().extend(ui.drain_pasted_images_for(FIELD));
+    });
+    paste(&mut rig, 1);
+    assert!(rig.frame());
+    assert_eq!(images(&seen), [vec![1]]);
+}
+
+const OTHER: Id = Id::new("other");
+
+fn forward_after_first(seen: &Seen, to: Id) -> common::pre_input::Rig {
+    let sink = seen.clone();
+    let mut state = TextFieldState::default();
+    let mut other = TextFieldState::default();
     let mut first = true;
-    let mut rig = common::pre_input::Rig::new(
+    common::pre_input::Rig::new(
         move |ui| {
             ui.focus(FIELD);
             ui.text_field(FIELD, &mut state, "", &style());
+            ui.text_field(OTHER, &mut other, "", &style());
             ui.accept_pasted_image(FIELD);
+            ui.accept_pasted_image(OTHER);
+            assert!(ui.take_pasted_image_for(OTHER).is_none());
             sink.borrow_mut().extend(ui.drain_pasted_images_for(FIELD));
         },
         Box::new(move |cx, _, event| {
             if matches!(event, Event::Key(_)) && !std::mem::take(&mut first) {
+                cx.forward_field_input(to);
+            }
+        }),
+    )
+}
+
+#[test]
+fn forwarded_images_require_the_original_keyboard_owner() {
+    for (to, expected) in [(OTHER, vec![vec![1]]), (FIELD, vec![vec![1], vec![2]])] {
+        let seen = Seen::default();
+        let mut rig = forward_after_first(&seen, to);
+        rig.script.host_mut().clipboard_image = Some(vec![1]);
+        rig.send(key_char('v', Modifiers::META));
+        assert_eq!(rig.script.host().clipboard_image_reads, 1);
+        rig.script.host_mut().clipboard_image = Some(vec![2]);
+        rig.send(key_char('v', Modifiers::META));
+        assert_eq!(
+            rig.script.host().clipboard_image_reads,
+            1 + u32::from(to == FIELD)
+        );
+        assert!(rig.frame());
+        assert_eq!(images(&seen), expected);
+        rig.send(Event::Visibility(true));
+        assert!(rig.frame());
+        assert_eq!(images(&seen), expected);
+    }
+}
+
+#[test]
+fn first_registration_cannot_authorize_an_earlier_forwarded_paste() {
+    let register = Rc::new(Cell::new(false));
+    let enabled = register.clone();
+    let mut state = TextFieldState::default();
+    let mut rig = common::pre_input::Rig::new(
+        move |ui| {
+            ui.focus(FIELD);
+            ui.text_field(FIELD, &mut state, "", &style());
+            if enabled.get() {
+                ui.accept_pasted_image(FIELD);
+            }
+            assert!(ui.take_pasted_image_for(FIELD).is_none());
+        },
+        Box::new(|cx, target, event| {
+            if matches!(event, Event::Key(_)) {
+                assert_eq!(target, Some(FIELD));
                 cx.forward_field_input(FIELD);
             }
         }),
     );
+    rig.script.host_mut().clipboard_image = Some(vec![1]);
+    rig.send(key_char('v', Modifiers::META));
+    register.set(true);
+    assert!(rig.frame());
+    assert_eq!(rig.script.host().clipboard_image_reads, 0);
+}
+
+#[test]
+fn forwarding_text_to_a_field_does_not_clear_an_earlier_image() {
+    let seen = Seen::default();
+    let mut rig = forward_after_first(&seen, FIELD);
     rig.script.host_mut().clipboard_image = Some(vec![1]);
     rig.send(key_char('v', Modifiers::META));
     rig.script.host_mut().clipboard = Some("next".into());

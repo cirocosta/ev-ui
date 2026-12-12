@@ -121,12 +121,17 @@ impl Clipboard {
             .pastes
             .pop_front_if(|(sample, _)| *sample == order)
             .is_some()
-            && self
-                .images
-                .first()
-                .is_some_and(|paste| paste.order == order)
         {
-            self.images.remove(0);
+            self.discard_image(order);
+        }
+    }
+
+    pub(crate) fn discard_image(&mut self, order: usize) {
+        if let Ok(index) = self
+            .images
+            .binary_search_by_key(&order, |paste| paste.order)
+        {
+            self.images.remove(index);
         }
     }
 

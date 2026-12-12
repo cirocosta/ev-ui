@@ -670,9 +670,11 @@ impl Ui<'_> {
         self.drain_pasted_images_for(field).next()
     }
 
-    /// yields each encoded image for `field` once, in paste order. register
-    /// its scoped id with [`Ui::accept_pasted_image`] before draining. the
-    /// field must still have focus, except for its own edits replayed by
+    /// yields each encoded image for `field` once, in paste order. draining
+    /// is empty until this build declares the widget and registers its scoped
+    /// id with [`Ui::accept_pasted_image`]. call after [`Ui::text_field`] so
+    /// it can replay local copies, cuts and hooks first. the field must still
+    /// have focus, except for its own edits replayed by
     /// [`Ui::without_input_replaying_edits`] when an overlay opens.
     ///
     /// text takes precedence for each shortcut. a window holds up to 16
@@ -688,7 +690,8 @@ impl Ui<'_> {
         let replay = self.core.input_suppressed;
         let eligible = !clipboard.images.is_empty()
             && (replay || self.core.inter.focus == Some(field))
-            && clipboard.accepting.contains(&field);
+            && clipboard.accepting.contains(&field)
+            && self.core.table.find(field).is_some();
         let events = &self.core.events;
         clipboard
             .images
@@ -857,6 +860,24 @@ impl Ui<'_> {
         for (at, e) in events.iter().filter(|e| e.is_public()).enumerate() {
             let mine = e.target == Some(full);
             let keyboard = mine && (focused || e.forwarded);
+            let intercepted = keyboard
+                && !e.consumed()
+                && !self.core.input_suppressed
+                && (matches!(&e.event, Event::Key(k) if k.state == KeyState::Down)
+                    || matches!(&e.event, Event::Text(TextEvent::Commit(_), _)))
+                && hook.event(at, &e.event, state);
+            // the host was sampled before replay. another handler may
+            // own this key, or a preceding copy may now supply its text.
+            if keyboard && (intercepted || e.consumed() || earlier_copy.is_some()) {
+                self.core.clipboard.discard_image(e.order);
+            }
+            if intercepted {
+                e.consume();
+                if let Event::Key(k) = &e.event {
+                    unpress(&mut self.core.input.keys, k);
+                }
+                continue;
+            }
             let cx = Cx {
                 shaper: self.shaper,
                 style,
@@ -867,19 +888,6 @@ impl Ui<'_> {
                     .as_deref()
                     .or_else(|| self.clipboard_sample_at(e.order)),
             };
-            if keyboard
-                && !e.consumed()
-                && !self.core.input_suppressed
-                && (matches!(&e.event, Event::Key(k) if k.state == KeyState::Down)
-                    || matches!(&e.event, Event::Text(TextEvent::Commit(_), _)))
-                && hook.event(at, &e.event, state)
-            {
-                e.consume();
-                if let Event::Key(k) = &e.event {
-                    unpress(&mut self.core.input.keys, k);
-                }
-                continue;
-            }
             match &e.event {
                 Event::Key(k) if k.state == KeyState::Down && keyboard => {
                     // Escape in a modal is the toolkit's too: both see it
