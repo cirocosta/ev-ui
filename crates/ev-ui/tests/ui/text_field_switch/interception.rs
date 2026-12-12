@@ -1,7 +1,7 @@
 //! a callback taken by the application can no longer supply a mark.
 
 use super::*;
-use common::events::key_char;
+use common::events::{commit_replacing, key_char, key_down_with};
 use common::pre_input::Rig;
 use ev_host::Modifiers;
 use ev_ui::TextFieldHook;
@@ -71,6 +71,248 @@ fn fields(claim: Claim, take: &'static str) -> Fields {
     assert_eq!(rig.script.handler().focused_node_id(), Some(A));
     assert_eq!(a.borrow().selection(), (0, 0));
     Fields { rig, a, b }
+}
+
+fn selected_mark() -> Fields {
+    let mut fields = fields(Claim::Build, "other");
+    fields.rig.send(compose("鍵", (0, 1), Some((1, 2))));
+    fields.rig.settle();
+    assert_eq!(fields.a.borrow().selection(), (1, 4));
+    fields
+}
+
+fn cross_focus(rig: &mut Rig, callback: Option<Event>) {
+    rig.send(key_down(Key::Tab));
+    if let Some(event) = callback {
+        rig.send(event);
+    }
+    rig.send(key_down_with(Key::Tab, Modifiers::SHIFT));
+}
+
+#[test]
+fn a_crossed_commit_cannot_change_an_earlier_delete() {
+    for terminal in [None, Some(text_commit("か"))] {
+        let Fields { mut rig, a, b } = selected_mark();
+        rig.send(key_down(Key::Delete));
+        cross_focus(&mut rig, terminal);
+        rig.settle();
+        assert_eq!(Two::text(&a), "ac");
+        assert_eq!(Two::text(&b), "");
+        assert_eq!(rig.script.window(rig.window).unwrap().composition_ends(), 1);
+        rig.send(key_char('z', Modifiers::META));
+        rig.settle();
+        assert_eq!(Two::text(&a), "a鍵c");
+        assert_eq!(a.borrow().selection(), (1, 4));
+        rig.send(key_char('z', Modifiers::META));
+        rig.settle();
+        assert_eq!(Two::text(&a), "abc");
+    }
+}
+
+#[test]
+fn a_crossed_commit_cannot_change_an_earlier_cut() {
+    for terminal in [None, Some(text_commit("か"))] {
+        let Fields { mut rig, a, .. } = selected_mark();
+        rig.send(key_char('x', Modifiers::META));
+        cross_focus(&mut rig, terminal);
+        rig.settle();
+        assert_eq!(rig.script.host().clipboard.as_deref(), Some("鍵"));
+        assert_eq!(Two::text(&a), "ac");
+    }
+}
+
+#[test]
+fn a_crossed_callback_retires_the_mark_at_its_own_position() {
+    for callback in [
+        cancel_compose(),
+        text_commit("か"),
+        commit_replacing("か", (1, 2)),
+        compose("か", (1, 1), None),
+        compose("か", (1, 1), Some((1, 2))),
+    ] {
+        for earlier in [true, false] {
+            let Fields { mut rig, a, b } = selected_mark();
+            if earlier {
+                rig.send(key_down(Key::Delete));
+            }
+            cross_focus(&mut rig, Some(callback.clone()));
+            if !earlier {
+                rig.send(key_down(Key::Delete));
+            }
+            rig.settle();
+            assert_eq!(
+                Two::text(&a),
+                if earlier { "ac" } else { "a鍵" },
+                "{callback:?}"
+            );
+            assert_eq!(Two::text(&b), "");
+            assert_eq!(a.borrow().composition(), None);
+            assert!(
+                !rig.app()
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, Event::Text(..)))
+            );
+        }
+    }
+}
+
+#[test]
+fn a_rolled_back_update_leaves_the_selection_until_the_crossing() {
+    for replay in [false, true] {
+        let Fields { mut rig, a, b } = selected_mark();
+        if replay {
+            let build = &mut rig.app().build;
+            let mut original = std::mem::replace(build, Box::new(|_| {}));
+            *build = Box::new(move |ui| ui.without_input_replaying_edits(&mut original));
+        }
+        rig.send(compose("か", (1, 1), None));
+        rig.send(key_down(Key::Delete));
+        cross_focus(&mut rig, Some(text_commit("花")));
+        rig.send(text_commit("!"));
+        rig.settle();
+        assert_eq!(Two::text(&a), "a!c", "replay={replay}");
+        assert_eq!(Two::text(&b), "");
+    }
+}
+
+#[test]
+fn a_crossing_can_end_a_mark_started_earlier_in_the_same_batch() {
+    let Fields { mut rig, a, .. } = fields(Claim::Build, "other");
+    rig.send(compose("鍵", (0, 1), Some((1, 2))));
+    rig.send(compose("n", (1, 1), Some((0, 1))));
+    cross_focus(&mut rig, Some(text_commit("な")));
+    rig.send(text_commit("!"));
+    rig.settle();
+    assert_eq!(Two::text(&a), "a鍵!c");
+    assert_eq!(a.borrow().composition(), None);
+}
+
+#[test]
+fn only_a_pointer_after_the_crossing_moves_the_final_caret() {
+    for earlier in [true, false] {
+        let Fields { mut rig, a, .. } = selected_mark();
+        let click = |rig: &mut Rig| {
+            rig.send(pointer_down(5.0, 5.0));
+            rig.send(pointer_up(5.0, 5.0));
+        };
+        if earlier {
+            click(&mut rig);
+        }
+        cross_focus(&mut rig, Some(cancel_compose()));
+        if !earlier {
+            click(&mut rig);
+        }
+        rig.send(text_commit("!"));
+        rig.settle();
+        assert_eq!(Two::text(&a), if earlier { "a鍵!c" } else { "!a鍵c" });
+    }
+}
+
+#[test]
+fn an_evicted_terminal_still_precedes_the_first_retained_delete() {
+    let Fields { mut rig, a, .. } = selected_mark();
+    rig.send(text_commit("か"));
+    for _ in 0..4095 {
+        rig.send(Event::FilesLeft);
+    }
+    rig.send(key_down(Key::Delete));
+    rig.settle();
+    assert_eq!(Two::text(&a), "a鍵");
+    assert_eq!(a.borrow().composition(), None);
+}
+
+#[test]
+fn a_masked_state_moved_in_a_hook_cannot_lend_its_unpublished_mark() {
+    let parked = selected_mark().a;
+    parked.borrow_mut().set_secret(true);
+    let Fields { mut rig, a, b } = fields(Claim::Build, "other");
+    let second = b.clone();
+    rig.app().build = Box::new(move |ui| {
+        ui.text_field(A, &mut a.borrow_mut(), "", &single_style());
+        ui.text_field_with_key(
+            B,
+            &mut second.borrow_mut(),
+            "",
+            &single_style(),
+            1,
+            |state| {
+                std::mem::swap(state, &mut parked.borrow_mut());
+                true
+            },
+        );
+    });
+    rig.send(key_down(Key::Tab));
+    rig.send(key_down(Key::F(2)));
+    rig.send(text_commit("!"));
+    rig.settle();
+    assert_eq!(Two::text(&b), "a鍵!c");
+    let input = rig.script.window(rig.window).unwrap().text_input().unwrap();
+    assert_eq!(input.text, "••••");
+}
+
+#[test]
+fn changing_the_mask_finishes_a_mark_but_repeating_it_does_not() {
+    let Fields { mut rig, a, .. } = selected_mark();
+    a.borrow_mut().set_secret(false);
+    assert_eq!(a.borrow().composition(), Some((1, 4)));
+    assert_eq!(a.borrow().undo_steps(), 0);
+    a.borrow_mut().set_secret(true);
+    assert_eq!(a.borrow().composition(), None);
+    assert_eq!(a.borrow().undo_steps(), 1);
+    rig.send(text_commit("か"));
+    rig.send(text_commit("!"));
+    rig.settle();
+    assert_eq!(Two::text(&a), "a鍵!c");
+    for expected in ["a鍵c", "abc"] {
+        rig.send(key_char('z', Modifiers::META));
+        rig.settle();
+        assert_eq!(Two::text(&a), expected);
+    }
+}
+
+#[test]
+fn changing_the_mask_without_new_input_ends_native_composition() {
+    let Fields { mut rig, a, .. } = selected_mark();
+    a.borrow_mut().set_secret(true);
+    rig.send(Event::Visibility(true));
+    rig.settle();
+    let window = rig.script.window(rig.window).unwrap();
+    assert_eq!(window.composition_ends(), 1);
+    assert_eq!(window.marked_range(), None);
+    assert_eq!(window.text_input().unwrap().text, "•••");
+}
+
+#[test]
+fn a_hook_takes_plain_commits_but_the_field_handles_named_replacements() {
+    struct TakePlain;
+    impl TextFieldHook for TakePlain {
+        fn event(&mut self, _: usize, event: &Event, _: &mut TextFieldState) -> bool {
+            assert!(matches!(event, Event::Text(TextEvent::Commit(t), _) if t == "な"));
+            true
+        }
+    }
+
+    let Fields { mut rig, a, .. } = selected_mark();
+    let first = a.clone();
+    rig.app().build = Box::new(move |ui| {
+        ui.text_field_with_hook(
+            A,
+            &mut first.borrow_mut(),
+            "",
+            &single_style(),
+            &mut TakePlain,
+        );
+    });
+    rig.send(commit_replacing("か", (1, 2)));
+    rig.settle();
+    assert_eq!(Two::text(&a), "aかc");
+    assert_eq!(a.borrow().undo_steps(), 1);
+    rig.send(compose("n", (1, 1), Some((1, 2))));
+    rig.send(text_commit("な"));
+    rig.settle();
+    assert_eq!(Two::text(&a), "anc");
+    assert_eq!(a.borrow().composition(), None);
 }
 
 #[test]

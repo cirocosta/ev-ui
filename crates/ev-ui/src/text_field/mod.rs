@@ -444,8 +444,9 @@ impl TextFieldState {
     /// - the host is asked for secure event input while the field has the
     ///   keyboard.
     ///
-    /// Switching the mode shapes the field again. The text and the undo
-    /// history are kept: [`TextFieldState::text`], `selected_text` and
+    /// Switching the mode accepts any marked text as typed and shapes
+    /// the field again. The text and the undo history are kept.
+    /// [`TextFieldState::text`], `selected_text` and
     /// the undo steps stay reachable by the owner, which must not log
     /// them. A slicing bug in this field must never panic with the text
     /// in the message (Rust's char-boundary panic prints up to 256 bytes
@@ -453,12 +454,12 @@ impl TextFieldState {
     /// arithmetic goes through the snapping helpers of `buffer` only.
     pub fn set_secret(&mut self, secret: bool) {
         if self.secret != secret {
+            // native offsets change between UTF-16 units and bullets.
+            // close the mark before invalidating its publication.
+            self.end_composition(self.clock);
             self.secret = secret;
             // a field that is no secret has nothing to reveal
             self.revealed &= secret;
-            // the layout shapes again by itself (it remembers the mode it
-            // was built for) and the host is told again; the content, and
-            // so `revision`, is the same
             self.published = None;
             self.buf.replacements.clear();
             self.reveal = true;
@@ -605,11 +606,15 @@ pub struct ClipboardRequest(u64);
 
 /// Commands of the application inside a field, in the order of the events.
 pub trait TextFieldHook {
-    /// A key press or text commit at `at` in [`Ui::events`], before the
+    /// A key press or [`TextEvent::Commit`] at `at` in [`Ui::events`], before the
     /// field sees it. True takes it from the field. Replacing the state,
     /// resetting its text or changing its mask invalidates pending edits
     /// tied to the old input description, even when returning false.
     /// Taking a mark's commit leaves the marked text as typed.
+    ///
+    /// The field handles [`TextEvent::CommitReplacing`] directly, including
+    /// a native commit that names the published mark's range. Composition
+    /// updates and cancellations also bypass this hook.
     fn event(&mut self, at: usize, event: &Event, state: &mut TextFieldState) -> bool;
 
     /// Whether the field takes the next Tab press, asked after the frame's
@@ -801,8 +806,9 @@ impl Ui<'_> {
         self.text_field_inner(id, state, placeholder, style, &mut hook)
     }
 
-    /// A field whose key presses and commits pass through `hook` first, in
-    /// order, each against the text the earlier events left behind.
+    /// A field whose key presses and [`TextEvent::Commit`] callbacks pass
+    /// through [`TextFieldHook::event`] first, in order, each against the
+    /// text the earlier events left behind.
     pub fn text_field_with_hook(
         &mut self,
         id: Id,
@@ -868,25 +874,25 @@ impl Ui<'_> {
         let revision = state.revision;
         let page = rect.map_or(lh, |r| r.h);
         let mut out = Out::default();
-        let mut ended_composition = false;
         let mut earlier_copy: Option<String> = None;
         let mut events = std::mem::take(&mut self.core.events);
-        let generation = self
+        let snapshot = self
             .core
             .text_snapshot
             .filter(|(owner, _)| *owner == full)
-            .map(|(_, snapshot)| snapshot.generation);
+            .map(|(_, snapshot)| snapshot);
+        let generation = snapshot.map(|s| s.generation);
         let owns_snapshot = state.bind_replacements(&events, full, focused, generation);
+        // a programmatic edit or mask change may have finished a mark
+        // the host still holds, even when this frame received no input.
+        let mut ended_composition = !owns_snapshot && snapshot.is_some_and(|s| s.mark.is_some());
         // a newly focused field can start at its selection before its
         // first publication. named ranges still need a bound snapshot.
         let mut accepts_ime = owns_snapshot || generation.is_none();
         // a state swapped out while focused never saw its blur. keep
         // its text as typed, but never publish its mark over a different
         // native composition, even on a frame without input.
-        let lost_owner = !owns_snapshot && (state.published.is_some() || generation.is_some());
-        if state.composition.is_some()
-            && (lost_owner || (generation.is_some() && self.core.ime.retire_previous))
-        {
+        if state.composition.is_some() && (!owns_snapshot || self.core.ime.retire_evicted) {
             state.end_composition(now);
             ended_composition = true;
         }

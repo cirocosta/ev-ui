@@ -115,11 +115,11 @@ pub(crate) fn ime_binding(event: &UiEvent, marked: bool) -> Option<(ImeBinding, 
     }
 }
 
-/// a rejection requests a host resync after the batch. only a rejection
-/// of the opening mark can end it before the first field edit.
+/// a rejection requests a host resync after the batch. only an
+/// evicted callback predates every retained field edit.
 #[derive(Default)]
 pub(crate) struct ImeBatch {
-    pub retire_previous: bool,
+    pub retire_evicted: bool,
     pub needs_resync: bool,
     /// an application-defined text client does not publish a mark range.
     pub active: Option<Id>,
@@ -138,11 +138,10 @@ impl ImeBatch {
         trailing_claim: Option<bool>,
     ) -> Self {
         let mut batch = Self {
-            retire_previous: marked && evicted.is_some(),
+            retire_evicted: marked && evicted.is_some(),
             needs_resync: evicted.is_some(),
             active: None,
         };
-        let mut from_previous = marked;
         let mut pending = evicted.unwrap_or(marked);
         let mut rejected = evicted == Some(true);
         let mut first = 0;
@@ -153,7 +152,6 @@ impl ImeBatch {
                 // field mark here and reject implicit updates of the
                 // application's mark until its terminal callback.
                 batch.needs_resync |= pending || open;
-                from_previous = false;
                 pending = open;
                 rejected = open;
             }
@@ -170,24 +168,28 @@ impl ImeBatch {
                 rejected = false;
             }
             if !rejected && events[i].target != target {
-                for earlier in &events[first..i] {
-                    if earlier.ime.is_some() {
+                // roll back only this transaction's callbacks. treating
+                // an earlier update as claimed would collapse the mark's
+                // inner selection before intervening keys or clicks.
+                for earlier in &mut events[first..i] {
+                    if earlier.ime.take().is_some() {
                         earlier.consume();
                     }
                 }
+                events[i].claimed_mark = Some(false);
                 rejected = true;
                 batch.needs_resync = true;
-                batch.retire_previous |= from_previous;
             }
             let event = &mut events[i];
-            event.ime = Some(binding);
             if rejected {
                 event.consume();
-            } else if field_owner && target == owner && focus != target && !event.forwarded {
-                event.hold_for_replay();
+            } else {
+                event.ime = Some(binding);
+                if field_owner && target == owner && focus != target && !event.forwarded {
+                    event.hold_for_replay();
+                }
             }
             pending = open;
-            from_previous &= open;
         }
         if let Some(open) = trailing_claim {
             batch.needs_resync |= pending || open;

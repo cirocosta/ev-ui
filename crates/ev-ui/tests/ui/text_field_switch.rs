@@ -271,6 +271,22 @@ fn an_accepted_mark_cannot_commit_into_the_next_owner() {
 }
 
 #[test]
+fn masking_a_state_before_moving_it_cannot_transfer_the_mark() {
+    let mut t = two();
+    t.a.borrow_mut().set_text("abc");
+    t.click_a();
+    t.send(compose("k", (1, 1), Some((1, 2))));
+    t.a.borrow_mut().set_secret(true);
+    t.a.swap(&t.b);
+    t.send(key_down(Key::Tab));
+    assert_eq!(t.input().unwrap().text, "•••");
+    assert_eq!(t.b.borrow().composition(), None);
+    assert_eq!(t.ends(), 1);
+    t.send(text_commit("!"));
+    assert_eq!(Two::text(&t.b), "ak!c");
+}
+
+#[test]
 fn routing_plain_typing_to_a_field_does_not_redirect_a_mark_commit() {
     for (accepted, bounded, result) in [
         (false, false, "abc"),

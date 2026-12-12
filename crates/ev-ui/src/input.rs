@@ -72,8 +72,8 @@ pub struct UiEvent {
     // an earlier key or text commit for a field that can have lost focus by frame time
     pub(crate) forwarded: bool,
     pub(crate) ime: Option<ImeBinding>,
-    // whether a callback taken by the host or pre_input before this
-    // event left a native mark open. its text never enters the queue.
+    // whether an intercepted callback before this event left a mark
+    // open. a rejected transaction ends its field mark here as well.
     pub(crate) claimed_mark: Option<bool>,
     delivery: Cell<Delivery>,
 }
