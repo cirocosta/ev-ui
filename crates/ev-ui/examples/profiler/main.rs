@@ -3,6 +3,7 @@
 
 mod bench;
 mod canvas;
+mod capture;
 mod cli;
 mod explore;
 pub mod import;
