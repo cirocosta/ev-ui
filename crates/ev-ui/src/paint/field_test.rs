@@ -30,6 +30,14 @@ struct Field {
 impl App for Field {
     fn build(&mut self, ui: &mut Ui) {
         ui.text_field(Id::new("field"), &mut self.state, "", &self.style);
+        if !self.full && !self.state.selected_text().is_empty() {
+            // one descriptor per long paragraph, independent of line
+            // count. these fixtures have just one paragraph.
+            let (.., lines) = ui.core.texts.parts(ui.core.table.labels[0].slot);
+            if lines.lines.len() > crate::text_field::BLOCK_LINES {
+                assert_eq!(ui.core.inter.overlay_rects.len(), 1);
+            }
+        }
         if self.full && !self.state.is_empty() {
             // the old path draws a single chunk and lets the GPU clip it.
             let t = &mut ui.core.table;
@@ -38,7 +46,12 @@ impl App for Field {
             let (a, b) = self.state.selection();
             let selection = u32::try_from(a.min(b)).unwrap()..u32::try_from(a.max(b)).unwrap();
             let inter = &mut ui.core.inter;
-            lines.selection(shaped, selection, &mut inter.overlay_rects);
+            let mut rects = Vec::new();
+            lines.selection(shaped, selection, &mut rects);
+            inter.overlay_rects.clear();
+            inter
+                .overlay_rects
+                .extend(rects.into_iter().map(crate::text_field::FieldRects::One));
             inter.overlays[0].rects = 0..u32::try_from(inter.overlay_rects.len()).unwrap();
         }
     }

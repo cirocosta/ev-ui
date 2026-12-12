@@ -459,6 +459,29 @@ fn selecting_a_long_paragraph_keeps_the_full_range_and_paints_nearby_rectangles(
 }
 
 #[test]
+fn a_tall_field_only_submits_selection_and_marks_inside_the_window() {
+    let mut style = style();
+    style.max_lines = 2048;
+    let selection = style.selection;
+    let mut f = Field::with(style, 1.0, false);
+    f.focus();
+    let text = "a".repeat(65_536);
+    f.state
+        .borrow_mut()
+        .set_marks(&[(0..text.len(), selection)], 3.0);
+    f.set(&text, 0, text.len());
+    for (height, rows, marks) in [(400.0, 29, 29), (117.0, 9, 8), (810.0, 58, 58)] {
+        f.rig.send(resized(300.0, height, 1.0));
+        assert!(f.rig.frame());
+        let drawn = f.drawn.borrow();
+        let marked = drawn.selection.iter().filter(|r| r[3] < LINE).count();
+        assert_eq!(drawn.selection.len() - marked, rows, "height {height}");
+        assert_eq!(marked, marks, "height {height}");
+        assert_eq!(f.state.borrow().selected_text(), text);
+    }
+}
+
+#[test]
 fn replacing_a_long_paragraph_with_a_new_field_state_forgets_old_glyphs() {
     let mut f = Field::new();
     let mut first = None;

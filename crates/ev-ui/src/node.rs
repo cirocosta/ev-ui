@@ -220,7 +220,7 @@ pub(crate) struct Table {
     pub flows: crate::logical_flow::FrameFlows,
     pub text_claim: Option<crate::logical_flow::TextClaim>,
     pub flow_overlays: Vec<crate::text_field::FieldOverlay>,
-    pub flow_overlay_rects: Vec<Rect>,
+    pub flow_overlay_rects: Vec<crate::text_field::FieldRects>,
     pub hot: Vec<Hot>,
     pub decl: Vec<Decl>,
     /// Each distinct style of the frame once.

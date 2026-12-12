@@ -471,15 +471,27 @@ impl Painter {
                 continue;
             }
             let slot = self.slots[unit];
-            for r in &inter.overlay_rects[o.rects.start as usize..o.rects.end as usize] {
-                frame.mid(Instance::quad(*r, o.selection).radius(o.radius), slot);
-                self.emitted += 1;
+            let u = &table.units[unit];
+            let top = u.clip.y - u.origin.y;
+            for rects in &inter.overlay_rects[o.rects.start as usize..o.rects.end as usize] {
+                rects.visit(top..top + u.clip.h, |mut r| {
+                    if o.marks {
+                        r = Rect::new(r.x - o.bleed, r.y + 1.0, r.w + 2.0 * o.bleed, r.h - 2.0);
+                    }
+                    if !r
+                        .translate(u.origin.x, u.origin.y)
+                        .intersect(u.clip)
+                        .is_empty()
+                    {
+                        frame.mid(Instance::quad(r, o.selection).radius(o.radius), slot);
+                        self.emitted += 1;
+                    }
+                });
             }
             if let Some(c) = o.caret {
                 // at a line's start the caret stands before its insertion
                 // point, in the field's padding: its slot is the viewport's
                 // with the clip widened to take it
-                let u = &table.units[unit];
                 let caret = snap_caret(c, u.origin, env.scale);
                 let clip = u.clip;
                 let left = (u.origin.x + caret.x).min(clip.x);
