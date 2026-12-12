@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use ev_draw::atlas::{Atlas, GlyphKey};
+use ev_draw::atlas::{Atlas, GlyphKey, ReadyGlyph};
 use ev_draw::text::FixedShaper;
 use ev_host::Event;
 use ev_ui::{Edges, Id, Sizing, Style, TextFieldState};
@@ -219,6 +219,94 @@ fn a_deep_field_fragment_retries_the_exact_subpixel_key_on_wake() {
     assert_eq!(x, [260.0]);
     assert!(drawn(&rig).len() < 1024, "painted the entire line");
     assert!(!rig.script.wake_pending());
+}
+
+#[test]
+fn a_clipped_prefix_leaves_both_visible_glyphs_on_a_two_slot_page() {
+    for pending in [None, Some('y')] {
+        let atlas = Atlas::with_page_limit(16, 1);
+        let worker = pending.map(|c| hold(&atlas, c, 40));
+        let mut rig = clipped_word(atlas.clone());
+        if let Some(release) = worker {
+            assert_eq!(drawn(&rig), []);
+            let slot = release();
+            assert!(rig.script.wake_pending());
+            assert_eq!(rig.settle(), 1);
+            assert_eq!(drawn(&rig).first(), Some(&slot));
+        }
+        let key = |c: char| GlyphKey {
+            font: text().font,
+            glyph: c.into(),
+            size_q: 40,
+            subpixel: 0,
+        };
+        let slot = |c| {
+            let Some(ReadyGlyph::Slot(slot, entry)) = atlas.glyph_if_ready(key(c)) else {
+                panic!("missing {c}");
+            };
+            assert_eq!((entry.w, entry.h), (6, 10));
+            slot
+        };
+        let ink: Vec<_> = rig
+            .driver()
+            .presenter()
+            .0
+            .resolved()
+            .filter_map(|(i, s)| Some((i.glyph_slot()?, i.rect().x + s.offset[0])))
+            .collect();
+        assert_eq!(ink, [(slot('y'), 0.0), (slot('z'), 6.0)]);
+        assert_eq!(atlas.stats().misses, 2);
+        assert_eq!(atlas.epoch(), 0);
+        assert!(!rig.script.wake_pending());
+    }
+}
+
+fn clipped_word(atlas: Atlas) -> Rig {
+    Rig::with_atlas(200.0, 100.0, 1.0, atlas, |ui| {
+        let id = Id::new("row");
+        ui.set_scroll_offset(id, 6.0);
+        let row = Style::row().size(Sizing::Fixed(12.0), Sizing::Fixed(12.0));
+        ui.scroll(id, &row, |ui| {
+            ui.label(Id::new("label"), "xyz", &text(), false);
+        });
+    })
+}
+
+#[test]
+fn a_clipped_prefix_leaves_three_cold_budgets_for_visible_ink() {
+    // 20 columns, 18 shelves. admitting the hidden x costs one slot.
+    let atlas = Atlas::with_page_limit(259, 1);
+    let release = hold(&atlas, '一', 40);
+    let mut line = String::from("x");
+    line.extend((0x4e00..0x4e00 + 360).filter_map(char::from_u32));
+    let mut rig = Rig::with_atlas(4400.0, 100.0, 1.0, atlas.clone(), move |ui| {
+        let id = Id::new("row");
+        ui.set_scroll_offset(id, 6.0);
+        let row = Style::row().size(Sizing::Fixed(4320.0), Sizing::Fixed(12.0));
+        ui.scroll(id, &row, |ui| {
+            ui.label(Id::new("line"), &line, &text(), false);
+        });
+    });
+    let first = release();
+    assert!(rig.script.wake_pending());
+    assert_eq!(rig.settle(), 3);
+    let ink = drawn(&rig);
+    assert_eq!(ink.len(), 360);
+    assert_eq!(ink[0], first);
+    assert!(ink.iter().all(|&s| atlas.entry(s).w == 12));
+    assert_eq!(atlas.epoch(), 0);
+}
+
+#[test]
+fn a_worker_at_the_left_clip_edge_cannot_defer_the_visible_word() {
+    let atlas = Atlas::default();
+    let release = hold(&atlas, 'x', 40);
+    let mut rig = clipped_word(atlas);
+    let hidden = release();
+    assert_eq!(drawn(&rig).len(), 2);
+    assert!(!drawn(&rig).contains(&hidden));
+    assert!(!rig.script.wake_pending());
+    assert!(!rig.frame());
 }
 
 #[test]

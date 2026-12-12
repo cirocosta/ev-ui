@@ -312,15 +312,14 @@ fn clip_bounds_cover_masks_and_color_fallbacks() {
             let bounds = shaper.glyph_bounds(size_q);
             for glyph in shaped {
                 for subpixel in 0..4 {
-                    let bitmap = rasterize(
-                        &shaper,
-                        GlyphKey {
-                            font: glyph.font,
-                            glyph: glyph.glyph,
-                            size_q,
-                            subpixel,
-                        },
-                    );
+                    let key = GlyphKey {
+                        font: glyph.font,
+                        glyph: glyph.glyph,
+                        size_q,
+                        subpixel,
+                    };
+                    let ink = shaper.glyph_ink_bounds(key);
+                    let bitmap = rasterize(&shaper, key);
                     color |= bitmap.color;
                     let rect = Rect::new(
                         f32::from(bitmap.left),
@@ -329,6 +328,7 @@ fn clip_bounds_cover_masks_and_color_fallbacks() {
                         f32::from(bitmap.height),
                     );
                     assert_eq!(rect.intersect(bounds), rect, "{family} {size} {glyph:?}");
+                    assert_eq!(ink, rect, "{family} {key:?}");
                 }
             }
         }

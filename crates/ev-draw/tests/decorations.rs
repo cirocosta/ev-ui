@@ -537,6 +537,35 @@ fn a_deferred_fragment_rolls_back_the_whole_mixed_block() {
 }
 
 #[test]
+fn an_empty_bitmap_at_a_clip_edge_preserves_full_reuse() {
+    let shaped = shape(
+        &FixedShaper,
+        " x",
+        &[StyleRun {
+            len: 2,
+            style: style(BODY),
+        }],
+    );
+    let mut lines = Lines::default();
+    shaped.wrap(None, &mut lines);
+    let atlas = Atlas::default();
+    let complete = ChunkBuilder::new()
+        .try_text_lines_with_clip(
+            Point::default(),
+            &shaped,
+            &lines.lines,
+            &FixedShaper,
+            &atlas,
+            Scale(1.0),
+            &mut 2,
+            Some(Rect::new(12.0, 0.0, 12.0, 25.0)),
+        )
+        .unwrap();
+    assert!(complete);
+    assert_eq!(atlas.stats().misses, 2);
+}
+
+#[test]
 fn a_clip_keeps_visible_ink_after_an_omission_and_reuses_warm_ink() {
     let shaped = shape(
         &FixedShaper,

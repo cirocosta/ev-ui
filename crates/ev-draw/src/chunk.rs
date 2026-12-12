@@ -705,19 +705,40 @@ impl ChunkBuilder {
             for group in lines.clone() {
                 builder.place_ink(origin, shaped, group, backend, scale, |key, pen| {
                     if let Some(clip) = clip {
-                        // a warm block needs no ink bounds or clip tests.
-                        if omitted.is_none()
-                            && let Some(ready) = atlas.glyph_if_ready(key)
-                        {
-                            return Ok(match ready {
+                        let ready = || {
+                            atlas.glyph_if_ready(key).map(|r| match r {
                                 ReadyGlyph::Slot(slot, entry) => Some((slot, entry)),
                                 ReadyGlyph::Unplaceable => None,
-                            });
+                            })
+                        };
+                        // a warm block needs no ink bounds or clip tests.
+                        if omitted.is_none()
+                            && let Some(slot) = ready()
+                        {
+                            return Ok(slot);
                         }
-                        let ink = backend.glyph_bounds(key.size_q).translate(pen.x, pen.y);
-                        if ink.intersect(clip).is_empty() {
+                        let bounds = backend.glyph_bounds(key.size_q).translate(pen.x, pen.y);
+                        let visible = bounds.intersect(clip);
+                        if visible.is_empty() {
                             omitted.get_or_insert(key);
                             return Ok(None);
+                        }
+                        if visible != bounds {
+                            // a narrow glyph at the edge can evict visible
+                            // ink. only query its placement on a miss.
+                            if omitted.is_some()
+                                && let Some(slot) = ready()
+                            {
+                                return Ok(slot);
+                            }
+                            let ink = backend.glyph_ink_bounds(key);
+                            // keep empty glyphs on the ordinary lookup path.
+                            if !ink.is_empty()
+                                && ink.translate(pen.x, pen.y).intersect(clip).is_empty()
+                            {
+                                omitted.get_or_insert(key);
+                                return Ok(None);
+                            }
                         }
                     }
                     atlas
