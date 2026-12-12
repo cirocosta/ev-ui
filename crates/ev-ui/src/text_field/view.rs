@@ -163,6 +163,8 @@ pub(super) struct Source<'a> {
 struct Built {
     rev: u64,
     style: TextStyle,
+    // a multiline field in a row can scroll before its width is known.
+    single_line: bool,
     width: Option<f32>,
     mask: Mask,
     comp: Option<Range<usize>>,
@@ -403,7 +405,7 @@ impl Layout {
         // changing the line limit can resize a scrolling page without
         // changing the width or invalidating any paragraph.
         let resized = page.to_bits() != cx.page.to_bits() && self.height() > page.min(cx.page);
-        if !resized && same_pool && self.is_current(rev, &cx.style.text, cx.width, mask) {
+        if !resized && same_pool && self.is_current(rev, cx.style, cx.width, mask) {
             return Work::default();
         }
         // edits can span the displayed row, even when its own text is
@@ -412,7 +414,7 @@ impl Layout {
         let saved = self
             .built
             .as_ref()
-            .filter(|b| b.mask == mask && b.width.is_some() && !cx.style.single_line)
+            .filter(|b| b.mask == mask && !b.single_line && !cx.style.single_line)
             .and_then(|b| {
                 if edit.is_some() {
                     return buf.visible.take().map(ResizeAnchor::first_line);
@@ -474,9 +476,13 @@ impl Layout {
     }
 
     /// Whether the paragraphs are those of `rev` at this width and style.
-    fn is_current(&self, rev: u64, style: &TextStyle, width: Option<f32>, mask: Mask) -> bool {
+    fn is_current(&self, rev: u64, style: &TextFieldStyle, width: Option<f32>, mask: Mask) -> bool {
         self.built.as_ref().is_some_and(|b| {
-            b.rev == rev && b.style == *style && same_width(b.width, width) && b.mask == mask
+            b.rev == rev
+                && b.style == style.text
+                && b.single_line == style.single_line
+                && same_width(b.width, width)
+                && b.mask == mask
         })
     }
 
@@ -649,6 +655,7 @@ impl Layout {
         let built = Built {
             rev,
             style: *style,
+            single_line: field.single_line,
             width,
             mask,
             comp: buf.comp.clone(),
@@ -806,7 +813,7 @@ impl Layout {
 
     pub(super) fn edit_anchor(&self, scroll: f32) -> Option<(usize, f32)> {
         let built = self.built.as_ref()?;
-        (scroll > 0.0 && built.width.is_some() && built.mask == Mask::Plain)
+        (scroll > 0.0 && !built.single_line && built.mask == Mask::Plain)
             .then(|| self.first_line(scroll))
     }
 

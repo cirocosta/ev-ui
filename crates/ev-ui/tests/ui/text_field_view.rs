@@ -885,6 +885,43 @@ fn dragging_near_the_end_of_an_unwrapped_line_selects_the_exact_bytes() {
 }
 
 #[test]
+fn a_row_keeps_the_displayed_byte_before_its_wrap_width_is_known() {
+    use ev_ui::{Sizing, Style};
+
+    for n in [4096, 32] {
+        let state = Rc::new(RefCell::new(TextFieldState::new()));
+        state.borrow_mut().set_text(&"a\n".repeat(n));
+        state.borrow_mut().select(24, 24);
+        let draft = state.clone();
+        let row = Style::row().size(Sizing::GROW, Sizing::GROW);
+        let driver = common::driver(
+            Box::new(move |ui| {
+                ui.container(Id::new("row"), &row, |ui| {
+                    ui.text_field(FIELD, &mut draft.borrow_mut(), "", &style());
+                });
+            }),
+            300.0,
+            400.0,
+        );
+        let mut script = ev_host::Script::new(driver);
+        let window = script.windows()[0];
+        script.send(window, resized(300.0, 400.0, 1.0));
+        assert!(script.frame(window));
+        assert_eq!(state.borrow().scroll_offset(), 9.0 * LINE);
+
+        state.borrow_mut().select(0, 0);
+        state.borrow_mut().insert("b\n");
+        script.send(
+            window,
+            common::events::pointer_down(Field::x_of(1), Field::y_of(0)),
+        );
+        assert!(script.frame(window));
+        // byte 18 was first on the page. the inserted line moved it by two.
+        assert_eq!(state.borrow().selection(), (21, 21), "{n} lines");
+    }
+}
+
+#[test]
 fn the_first_frame_before_wrap_width_is_known_bounds_glyphs() {
     use ev_ui::{Sizing, Style};
 
