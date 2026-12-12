@@ -104,6 +104,16 @@ pub(super) struct Producer<'a> {
 }
 
 impl Producer<'_> {
+    // placing this glyph cleared its own key. keep its new slot
+    // discoverable unless another producer has claimed the key.
+    pub(super) fn restore_after_reset(&self) {
+        self.atlas.inner.shards[shard_of(&self.key)]
+            .cells
+            .write()
+            .entry(self.key)
+            .or_insert_with(|| Arc::clone(&self.cell));
+    }
+
     pub(super) fn current(&self, epoch: u64) -> bool {
         // a reset clears each shard before publishing the new epoch.
         // a producer that entered an already cleared shard belongs to it.

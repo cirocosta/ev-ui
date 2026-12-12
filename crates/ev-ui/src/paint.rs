@@ -45,7 +45,7 @@
 //! parent unit's text.
 
 mod field;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod field_test;
 
 use std::sync::Arc;
@@ -288,6 +288,29 @@ impl Painter {
             ..Glyphs::default()
         };
         let epoch = env.atlas.epoch();
+        self.build_units(env);
+        let after = env.atlas.epoch();
+        if after != epoch {
+            // a later chunk can evict glyphs in an earlier one. repair
+            // once with the remaining budget and rearm visible interests.
+            self.glyphs.more = false;
+            self.glyphs.wake = None;
+            self.build_units(env);
+            let current = env.atlas.epoch();
+            if current != after || self.glyphs.more {
+                // allow one restart. larger working sets cannot fit.
+                let retry = self.restart_epoch != Some(epoch);
+                self.restart_epoch = retry.then_some(current);
+                return retry;
+            }
+        }
+        if !self.glyphs.more {
+            self.restart_epoch = None;
+        }
+        self.glyphs.more
+    }
+
+    fn build_units(&mut self, env: &PaintEnv) {
         for (u, unit) in env.table.units.iter().enumerate() {
             if unit.clip.is_empty() {
                 continue;
@@ -316,18 +339,6 @@ impl Painter {
                 },
             );
         }
-        // allow one restart if painting evicted its own earlier glyphs.
-        // resets between frames already invalidate the cache on entry.
-        let current = env.atlas.epoch();
-        if current != epoch {
-            let retry = self.restart_epoch != Some(epoch);
-            self.restart_epoch = retry.then_some(current);
-            return retry;
-        }
-        if !self.glyphs.more {
-            self.restart_epoch = None;
-        }
-        self.glyphs.more
     }
 
     fn paint_unit(&mut self, env: &PaintEnv, u: usize) -> (Chunk, bool) {

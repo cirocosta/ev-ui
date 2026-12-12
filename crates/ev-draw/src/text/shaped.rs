@@ -57,6 +57,7 @@ pub struct Shaped {
     pub(super) runs: Vec<RunInfo>,
     pub(super) source: Option<Box<str>>,
     width: f32,
+    y_offsets: (f32, f32),
     len: u32,
 }
 
@@ -64,6 +65,12 @@ impl Shaped {
     /// The glyphs of every paragraph, in order.
     pub fn glyphs(&self) -> &[ShapedGlyph] {
         &self.glyphs
+    }
+
+    /// minimum and maximum vertical glyph offsets in logical pixels,
+    /// including zero. positive offsets shift ink down from its line.
+    pub fn y_offsets(&self) -> (f32, f32) {
+        self.y_offsets
     }
 
     /// The style of run `run` (a glyph's `run` field).
@@ -138,6 +145,7 @@ pub fn shape(shaper: &dyn Shaper, text: &str, runs: &[StyleRun]) -> Shaped {
     let mut paragraphs = Vec::new();
     let mut scratch = (Vec::new(), Vec::new());
     let mut offset = 0;
+    let mut y_offsets = (0.0_f32, 0.0_f32);
     for paragraph in text.split('\n') {
         let end = offset + paragraph.len();
         let first = glyphs.len();
@@ -161,6 +169,8 @@ pub fn shape(shaper: &dyn Shaper, text: &str, runs: &[StyleRun]) -> Shaped {
         let last_run = u16::try_from(infos.len().saturating_sub(1)).unwrap_or(u16::MAX);
         for glyph in &mut glyphs[first..] {
             glyph.run = glyph.run.min(last_run);
+            y_offsets.0 = y_offsets.0.min(glyph.y_offset);
+            y_offsets.1 = y_offsets.1.max(glyph.y_offset);
         }
         paragraphs.push(Paragraph {
             glyphs: first as u32..glyphs.len() as u32,
@@ -188,6 +198,7 @@ pub fn shape(shaper: &dyn Shaper, text: &str, runs: &[StyleRun]) -> Shaped {
         runs: infos,
         source: None,
         width,
+        y_offsets,
         len: text.len() as u32,
     }
 }

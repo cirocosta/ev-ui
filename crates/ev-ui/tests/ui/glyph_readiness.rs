@@ -211,6 +211,30 @@ fn a_cold_label_spends_a_bounded_budget_and_completes_without_input() {
 }
 
 #[test]
+fn repairing_an_epoch_rollover_shares_the_frames_cold_budget() {
+    let atlas = Atlas::with_page_limit(256, 1);
+    let full = GlyphKey {
+        font: FontId(9),
+        glyph: 0,
+        size_q: 40,
+        subpixel: 0,
+    };
+    atlas.glyph(full, &mut |bitmap| {
+        bitmap.width = 256;
+        bitmap.height = 256;
+        bitmap.data.resize(256 * 256, 255);
+    });
+    let mut rig = cold_text(atlas.clone());
+    assert!(rig.frame());
+    assert_eq!(atlas.epoch(), 1);
+    assert_eq!(atlas.stats().misses, 1 + 128);
+    assert_eq!(drawn(&rig), []);
+    assert_eq!(rig.settle(), 2);
+    assert_eq!(atlas.stats().misses, 1 + 321);
+    assert_eq!(drawn(&rig).len(), 321);
+}
+
+#[test]
 fn a_working_set_larger_than_the_atlas_cannot_spin_frames() {
     let mut rig = cold_text(Atlas::with_page_limit(16, 1));
     assert!(rig.settle() <= 2);

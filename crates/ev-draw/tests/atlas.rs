@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
-use ev_draw::atlas::{Atlas, AtlasUpdates, Bitmap, GlyphKey, GlyphMiss, PendingGlyph};
+use ev_draw::atlas::{Atlas, AtlasUpdates, Bitmap, GlyphKey, GlyphMiss, PendingGlyph, ReadyGlyph};
 use ev_draw::text::FontId;
 
 fn key(glyph: u32) -> GlyphKey {
@@ -298,6 +298,29 @@ fn a_reset_wakes_waiters_and_late_work_cannot_evict_the_new_epoch() {
     assert_eq!(atlas.epoch(), 1);
     assert_eq!(atlas.entry(late).w, 0);
     assert_eq!(atlas.entry(current.unwrap()).w, 8);
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn a_reset_publishes_its_first_glyph_before_waking_windows() {
+    let atlas = Atlas::with_page_limit(8, 1);
+    atlas.glyph(key(2), &mut filled(8, 8, 2));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let wake: Arc<dyn Fn() + Send + Sync> = {
+        let atlas = atlas.clone();
+        Arc::new(move || {
+            assert!(atlas.glyph_if_ready(key(2)).is_none());
+            let Some(ReadyGlyph::Slot(slot, _)) = atlas.glyph_if_ready(key(1)) else {
+                panic!("the rollover glyph must already be visible");
+            };
+            tx.send(slot).unwrap();
+        })
+    };
+    let first = atlas.glyph(key(1), &mut |bitmap| {
+        pending(&atlas).wake_when_ready(&wake);
+        filled(8, 8, 1)(bitmap);
+    });
+    assert_eq!(rx.try_recv().unwrap(), first);
     assert!(rx.try_recv().is_err());
 }
 

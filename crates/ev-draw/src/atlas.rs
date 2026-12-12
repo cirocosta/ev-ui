@@ -749,8 +749,11 @@ impl Inner {
             }
         };
         let slot = core.push_entry(entry);
-        self.seal_if_full(&mut core);
         let reset = epoch != core.epoch;
+        if reset {
+            producer.restore_after_reset();
+        }
+        self.seal_if_full(&mut core);
         let unplaceable = bitmap.width != 0
             && bitmap.height != 0
             && (entry.w == 0 || entry.h == 0 || slot == EXHAUSTED);
