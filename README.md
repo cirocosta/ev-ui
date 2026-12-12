@@ -68,8 +68,8 @@ revision for every crate. The API is still evolving.
 
 ## Window lifetime and frame cost
 
-Use `WindowConfig::run` on the main thread for a single window. For an
-existing host loop, call `WindowConfig::open` for each window and retain
+On macOS, use `WindowConfig::run` on the main thread for a single window.
+For an existing host loop, call `WindowConfig::open` for each window and retain
 the returned driver. Route events by window id and timers by
 `Driver::frame_timer()`. Intercept `CloseRequested` in the outer handler.
 The single-window driver ends the host loop on an unhandled close. Flush
@@ -112,10 +112,21 @@ at startup.
 
 ### Linux X11 preview
 
-The same single-window app and `WindowConfig::run` work unchanged on Linux
-with the `linux-preview` feature. Run the launcher on the initial thread
-with SDL2, OpenGL 4.3, and a thread-enabled libX11 built with its thread
-safety constructor (the default in modern libX11).
+The Linux launcher uses SDL2, OpenGL 4.3 and a thread-enabled libX11.
+Enable `linux-preview` and use the same app and theme factories as on macOS.
+On Linux, `WindowConfig::run` is unsafe because startup checks cannot
+detect earlier Xlib calls or concurrent SDL users.
+
+Call it on the initial thread before any Xlib or SDL video use. Until
+it returns, leave SDL video, the SDL event pump, the native window and
+its GL context exclusively to the launcher, including in app callbacks
+and on other threads. The [toggle example](crates/ev-ui/examples/toggle.rs)
+makes this call at the end of `main` on Linux.
+
+```rust
+// SAFETY: main is the initial thread and only the launcher uses Xlib and SDL.
+unsafe { window.run(|_| Toggle(false), Context::system_theme) }
+```
 
 ```sh
 SDL_VIDEODRIVER=x11 cargo run --release -p ev-ui --features linux-preview --example toggle

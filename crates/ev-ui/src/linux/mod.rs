@@ -90,18 +90,26 @@ pub(super) fn pixel_size((w, h): (f32, f32)) -> Option<(i32, i32)> {
 impl WindowConfig {
     /// Run one experimental SDL2/X11 window on Linux. Use the same app
     /// and theme factories as macOS. Requires `SDL_VIDEODRIVER=x11` and
-    /// a modern thread-enabled libX11 with its thread initializer enabled.
+    /// a thread-enabled libX11.
     ///
-    /// Call on the initial thread as the process's only window system.
     /// Committed text, pointer, keyboard, scroll, resize and close are
     /// supported. The preview does not implement native IME preedit,
     /// system clipboard, accessibility, browser, menus or multi-window.
     /// It uses a software redraw cadence, not a display presentation clock.
+    ///
+    /// # Safety
+    ///
+    /// Call on the process's initial thread before any use of SDL video
+    /// or Xlib. Until this returns, no other code (including app callbacks
+    /// and other threads) may use SDL video, pump SDL events or access the
+    /// native window or its GL context. Startup checks cannot detect prior
+    /// Xlib calls or concurrent SDL users.
     #[allow(
+        unsafe_code,
         clippy::too_many_lines,
         reason = "keep native startup and its ownership handoff together"
     )]
-    pub fn run<A: App + 'static>(
+    pub unsafe fn run<A: App + 'static>(
         self,
         app: impl FnOnce(&Context) -> A + 'static,
         theme: impl FnOnce(&Context) -> Theme + 'static,
@@ -124,11 +132,8 @@ impl WindowConfig {
         let images = ImageStore::process();
         let signal = Arc::new(std::sync::OnceLock::<ev_draw::linux_egl::SdlWake>::new());
         let notify = signal.clone();
-        // SAFETY: the initial-thread check above precedes window creation.
-        // This preview owns its SDL video lifetime and is the only window
-        // system in the process. The supported libX11 initializes threading
-        // in its loader constructor. Raw handles never leave the worker.
-        #[allow(unsafe_code)]
+        // SAFETY: the caller guarantees initial-thread startup before Xlib
+        // or SDL video use and exclusive ownership until the worker drops.
         let mut graphics = unsafe {
             GraphicsWorker::start_x11_with_options(
                 GraphicsConfig {
