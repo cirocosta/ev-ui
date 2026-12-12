@@ -98,8 +98,9 @@ Use a new directory. Inspect `comparison/README.md` and the linked PNGs
 (macOS) before sharing. Symbols, filenames, paths and process labels can be
 private. The profiler does not upload the report.
 
-Match the same workload, thread and units. Choose the two track numbers
-independently. If the executable was renamed, use `--image-alias old=new`
+Match the same workload, thread and units. For Linux perf, the event and
+its modifiers must also match. Choose the two track numbers independently.
+If the executable was renamed, use `--image-alias old=new`
 to pair the old and new module labels for comparison. Check ambiguous
 labels and sample counts. Changes in share are percentage points. Verify
 the effect on latency with a separate unprofiled timing run.

@@ -96,6 +96,8 @@ pub struct Track {
     pub name: String,
     pub kind: Kind,
     pub unit: Unit,
+    /// perf counts observations of a specific event, including its modifiers.
+    pub perf_event: Option<Box<str>>,
     pub total: u64,
     pub records: Vec<Record>,
     pub marks: Vec<Mark>,

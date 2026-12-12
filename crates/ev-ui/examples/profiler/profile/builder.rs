@@ -103,6 +103,20 @@ impl Builder {
     }
 
     pub fn track(&mut self, name: &str, kind: Kind, unit: Unit) -> Result<TrackId, String> {
+        self.add_track(name, kind, unit, None)
+    }
+
+    pub fn perf_track(&mut self, name: &str, event: &str) -> Result<TrackId, String> {
+        self.add_track(name, Kind::Points, Unit::Samples, Some(event))
+    }
+
+    fn add_track(
+        &mut self,
+        name: &str,
+        kind: Kind,
+        unit: Unit,
+        perf_event: Option<&str>,
+    ) -> Result<TrackId, String> {
         if kind == Kind::Intervals && unit != Unit::Time {
             return Err("intervals require a time unit".into());
         }
@@ -112,13 +126,14 @@ impl Builder {
         }
         self.text_left = self
             .text_left
-            .checked_sub(name.len())
+            .checked_sub(name.len() + perf_event.map_or(0, str::len))
             .ok_or("track names exceed text limit")?;
         let id = TrackId(u32::try_from(tracks.len()).unwrap());
         tracks.push(Track {
             name: name.to_owned(),
             kind,
             unit,
+            perf_event: perf_event.map(Into::into),
             total: 0,
             records: Vec::new(),
             marks: Vec::new(),

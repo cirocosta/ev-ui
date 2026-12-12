@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
 use super::{MAX_FIELD, decimal, matching_paren};
-use crate::profile::{Builder, Kind, MAX_DEPTH, Profile, SymbolId, Unit};
+use crate::profile::{Builder, MAX_DEPTH, Profile, SymbolId};
 
 pub const PERF_EXPORT: &str =
     "perf script --ns -i perf.data -F comm,pid,tid,cpu,time,event,ip,sym,dso > perf.txt";
@@ -145,7 +145,7 @@ pub fn perf(text: &str) -> Result<Profile, String> {
                     .map(|n| format!(" [CPU {n}]"))
                     .unwrap_or_default();
                 let label = format!("{} {}{}  {}", h.command, h.id, cpu, h.event);
-                *e.insert(builder.track(&label, Kind::Points, Unit::Samples)?)
+                *e.insert(builder.perf_track(&label, h.event)?)
             }
         };
         frames.clear();

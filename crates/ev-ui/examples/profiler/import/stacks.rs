@@ -203,7 +203,7 @@ fn sample_symbol(builder: &mut Builder, label: &str) -> Result<SymbolId, String>
         let site = site.trim().trim_start_matches(|c: char| {
             c == '+' || c == ',' || c.is_ascii_digit() || c.is_whitespace()
         });
-        builder.symbol(name, &format!("{image} {site}"))
+        builder.symbol(name, &format!("{image} · {site}"))
     } else {
         builder.symbol(name, image)
     }

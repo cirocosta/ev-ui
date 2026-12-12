@@ -103,6 +103,95 @@ fn image_alias_is_explicit_exact_and_keeps_source_context() {
 }
 
 #[test]
+fn aliases_follow_sample_modules_with_source_locations() {
+    let fixture = |name| {
+        let input = format!(
+            "Call graph:\n    1 Thread_1\n    + 1 visit  (in {name}) + 40  (/src/My  App/View.mm:18)  [0x1]"
+        );
+        let p = crate::import::stacks::sample(&input).unwrap();
+        Fixture::new(p, 0..1)
+    };
+    let old = fixture("App (Beta)");
+    let new = fixture("App");
+    let md = stacks(
+        new.selection(),
+        Some(old.selection()),
+        Some(("App (Beta)", "App")),
+    )
+    .unwrap();
+    assert!(md.contains("No changes among unambiguous labels."));
+    let mixed = crate::import::stacks::sample(
+        "Call graph:\n    1 Thread_1\n    + 1 start  (in App)\n    + ! 1 visit  (in App (Beta))",
+    )
+    .unwrap();
+    let mixed = Fixture::new(mixed, 0..1);
+    let result = stacks(
+        new.selection(),
+        Some(mixed.selection()),
+        Some(("App (Beta)", "App")),
+    );
+    assert!(result.unwrap_err().contains("ambiguous image alias"));
+}
+
+#[test]
+fn different_perf_events_cannot_be_compared_even_with_explicit_tracks() {
+    let fixture = |event| {
+        let p = crate::import::stacks::perf(&format!("app 1/1 1.0: {event}: 7ff5 run (app)\n"))
+            .unwrap();
+        Fixture::new(p, 0..1)
+    };
+    let mut old = fixture("cycles:u");
+    let new = fixture("cache-misses:u");
+    let track = &new.profile.tracks[0];
+    // even identical display labels must not override the event identity.
+    old.profile.tracks[0].name.clone_from(&track.name);
+    for id in [None, Some(0)] {
+        assert!(baseline(track, &new.range, &old.profile, id, None).is_err());
+        assert!(baseline(track, &new.range, &new.profile, id, None).is_ok());
+    }
+    assert!(stacks(new.selection(), Some(old.selection()), None).is_err());
+    let md = stacks(new.selection(), None, None).unwrap();
+    assert!(md.contains(&literal(&track.name)));
+}
+
+#[test]
+fn perf_event_modifiers_survive_changes_to_the_command_and_tid() {
+    let prior = crate::import::stacks::perf(
+        "old 1/1 1.0: cycles:k: 7ff5 run (app)\nold 1/1 2.0: cycles:u: 7ff5 run (app)",
+    )
+    .unwrap();
+    let next = crate::import::stacks::perf("new 9/9 1.0: cycles:u: 7ff5 run (app)").unwrap();
+    let track = &next.tracks[0];
+    assert_eq!(baseline(track, &(0..1), &prior, None, None).unwrap().0, 1);
+    assert!(baseline(track, &(0..1), &prior, Some(0), None).is_err());
+}
+
+#[test]
+fn caller_only_symbols_can_make_a_self_delta_ambiguous() {
+    let a = "_ZN3foo3bar17h0123456789abcdefE";
+    let b = "_ZN3foo3bar17h1234567890abcdefE";
+    let fixture = |input: &str| {
+        let p = crate::import::stacks::folded(input).unwrap();
+        Fixture::new(p, 0..100)
+    };
+    let old = fixture(&format!("{a} 60\n{b};idle 40\n"));
+    let new = fixture(&format!("{a};idle 90\n{b} 10\n"));
+    let md = stacks(new.selection(), Some(old.selection()), None).unwrap();
+    assert!(md.contains("Ambiguous labels excluded from changes** · 1"));
+    assert!(md.contains("+50.00 pp"));
+    assert!(!md.contains("-50.00 pp"));
+
+    // a zero self weight on the first occurrence still counts as a match.
+    let callers = fixture(&format!("{a};{b};idle 100\n"));
+    let next = fixture(&format!("{a} 100\n"));
+    let md = stacks(next.selection(), Some(callers.selection()), None).unwrap();
+    assert!(md.contains("Ambiguous labels excluded from changes** · 1"));
+    assert!(!md.contains("+100.00 pp"));
+    let md = stacks(callers.selection(), Some(callers.selection()), None).unwrap();
+    assert!(!md.contains("Ambiguous labels"));
+}
+
+#[test]
 fn demangled_collisions_cannot_generate_deltas() {
     let old = Fixture::aggregate(&[("foo::bar", "lib", 4)]);
     let new = Fixture::aggregate(&[
@@ -169,6 +258,7 @@ fn dynamic_text_stays_inside_code_spans_and_image_links_are_fixed() {
         unfiltered_weight: 8,
     });
     let md = stacks(selection, None, None).unwrap();
+    assert!(md.contains(&format!("track 1 · {} · ", literal(hostile))));
     assert!(md.contains("`[1..9)` ns · 1 interval · 0 marks · **8 ns**"));
     assert!(md.contains("Import note · `end\\x60\\n##"));
     assert!(md.contains("\\\\\\|\\r\\t\\u{202e}`"));
@@ -219,4 +309,16 @@ fn match_tracks_by_kind_unit_then_name_and_require_equal_explicit_clipping() {
             .0,
         1
     );
+    let fixture = Fixture::new(before, 0..100);
+    let current = fixture.selection();
+    for track in [2, 3] {
+        let prior_track = &current.profile.tracks[track];
+        let analysis = Analysis::new(current.profile, prior_track, current.range);
+        let prior = Selection {
+            track,
+            analysis: &analysis,
+            ..current
+        };
+        assert!(stacks(current, Some(prior), None).is_err());
+    }
 }

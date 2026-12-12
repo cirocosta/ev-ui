@@ -120,9 +120,10 @@ fn sample_rejects_empty_trees_bad_indents_and_overdrawn_parents() {
 fn sample_keeps_image_variants_and_source_paths_with_spaces() {
     let p = sample(
         "Call graph:
-    2 Thread_1
+    3 Thread_1
     + 1 visit  (in App (Beta)) + 40  (/src/My  App/View.mm:18)  [0x1]
-    + 1 visit  (in App (Beta)) + 26  (/src/My  App/View.mm:20)  [0x2]",
+    + 1 visit  (in App (Beta)) + 26  (/src/My  App/View.mm:20)  [0x2]
+    + 1 visit  (in App) + 40  (/src/My  App/View.mm:18)  [0x3]",
     )
     .unwrap();
     let sites: Vec<_> = p.tracks[0]
@@ -133,8 +134,9 @@ fn sample_keeps_image_variants_and_source_paths_with_spaces() {
     assert_eq!(
         sites,
         [
-            "App (Beta) (/src/My  App/View.mm:18)",
-            "App (Beta) (/src/My  App/View.mm:20)"
+            "App (Beta) · (/src/My  App/View.mm:18)",
+            "App (Beta) · (/src/My  App/View.mm:20)",
+            "App · (/src/My  App/View.mm:18)"
         ]
     );
 }

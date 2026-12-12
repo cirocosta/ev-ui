@@ -40,7 +40,7 @@ pub fn run(input: Input, view: Inspection) -> Result<(), String> {
     match (Recording::open(&path)?, prior) {
         (Recording::Frames(trace), None) => frames(trace, view, None),
         (Recording::Frames(trace), Some(Recording::Frames(base))) => {
-            frames(trace, view, Some(base))
+            frames(trace, view, Some(&base))
         }
         (Recording::Stacks(profile), None) => stacks(&path, profile, view, None),
         (Recording::Stacks(profile), Some(Recording::Stacks(base))) => {
@@ -50,7 +50,7 @@ pub fn run(input: Input, view: Inspection) -> Result<(), String> {
     }
 }
 
-fn frames(trace: Trace, view: Inspection, prior: Option<Trace>) -> Result<(), String> {
+fn frames(trace: Trace, view: Inspection, prior: Option<&Trace>) -> Result<(), String> {
     if view.timeline
         || view.track.is_some()
         || view.range.is_some()
@@ -60,7 +60,7 @@ fn frames(trace: Trace, view: Inspection, prior: Option<Trace>) -> Result<(), St
             "--timeline, --track, --range-ms and viewer benchmarks need a stack profile".into(),
         );
     }
-    let baseline = bench::report(trace.backend, &trace.history, prior.as_ref())?;
+    let baseline = bench::report(trace.backend, &trace.history, prior)?;
     match view.mode {
         Mode::Summary => Ok(()),
         Mode::Report(report) => {
@@ -68,7 +68,7 @@ fn frames(trace: Trace, view: Inspection, prior: Option<Trace>) -> Result<(), St
                 return Err("--baseline-track and --image-alias need stack profiles".into());
             }
             let image = cfg!(target_os = "macos").then_some("profile.png");
-            let markdown = evidence::frames(&trace, prior.as_ref(), image);
+            let markdown = evidence::frames(&trace, prior, image);
             report.write(&markdown, || {
                 #[cfg(target_os = "macos")]
                 bench::screenshot(trace.history, baseline, report.dir.join("profile.png"))?;

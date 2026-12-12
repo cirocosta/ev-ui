@@ -8,6 +8,7 @@ use std::fmt::Write;
 struct Pair<'a> {
     symbol: &'a Symbol,
     weight: [u64; 2],
+    seen: [bool; 2],
     ambiguous: bool,
 }
 
@@ -25,22 +26,20 @@ fn check_alias(
     from: &str,
     to: &str,
 ) -> Result<(), String> {
-    let has = |side: Selection<'_>, image: &str| {
-        side.analysis
-            .hot()
-            .iter()
-            .any(|&id| detail(side.profile.symbol(id)).0 == image)
-    };
-    if [from, to]
-        .iter()
-        .any(|s| s.trim().is_empty() || s.contains(" · "))
-        || !has(before, from)
-        || !has(after, to)
-    {
-        return Err("image alias needs exact before and after image names with self weight".into());
-    }
-    if has(before, to) || has(after, from) {
-        return Err("ambiguous image alias, both names occur in one selection".into());
+    for (side, expected, other) in [(before, from, to), (after, to, from)] {
+        let costs = side.analysis;
+        let image = |id| detail(side.profile.symbol(id)).0;
+        if expected.trim().is_empty()
+            || expected.contains(" · ")
+            || !costs.hot().iter().any(|&id| image(id) == expected)
+        {
+            return Err(
+                "image alias needs exact before and after image names with self weight".into(),
+            );
+        }
+        if costs.functions().iter().any(|&id| image(id) == other) {
+            return Err("ambiguous image alias, both names occur in one selection".into());
+        }
     }
     Ok(())
 }
@@ -52,7 +51,7 @@ fn pair_symbols<'a>(
 ) -> impl Iterator<Item = Pair<'a>> {
     let mut pairs = BTreeMap::new();
     for (i, side) in [before, after].iter().enumerate() {
-        for &id in side.analysis.hot() {
+        for &id in side.analysis.functions() {
             let symbol = side.profile.symbol(id);
             let (mut image, source) = detail(symbol);
             if i == 0
@@ -65,15 +64,17 @@ fn pair_symbols<'a>(
             let row = pairs.entry(key).or_insert(Pair {
                 symbol,
                 weight: [0; 2],
+                seen: [false; 2],
                 ambiguous: false,
             });
-            // Rust demangling can hide different hashes behind the same label.
-            row.ambiguous |= row.weight[i] != 0;
-            row.weight[i] = side.analysis.symbol(id).direct;
+            // a caller with zero self weight can still share a demangled label.
+            row.ambiguous |= row.seen[i];
+            row.seen[i] = true;
+            row.weight[i] += side.analysis.symbol(id).direct;
             row.symbol = symbol;
         }
     }
-    pairs.into_values()
+    pairs.into_values().filter(|row| row.weight != [0, 0])
 }
 
 pub(super) fn write(

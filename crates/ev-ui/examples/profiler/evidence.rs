@@ -28,6 +28,13 @@ pub struct Selection<'a> {
     pub query: Option<Query<'a>>,
 }
 
+const MISMATCH: &str =
+    "comparison needs the same track kind and weight unit, and the same event for perf";
+
+fn compatible(a: &Track, b: &Track) -> bool {
+    a.kind == b.kind && a.unit == b.unit && a.perf_event == b.perf_event
+}
+
 /// resolve a zero-based track index without guessing between compatible threads.
 pub fn baseline(
     after: &Track,
@@ -36,15 +43,13 @@ pub fn baseline(
     index: Option<usize>,
     requested: Option<Range<u64>>,
 ) -> Result<(usize, Range<u64>), String> {
-    let compatible = |t: &Track| t.kind == after.kind && t.unit == after.unit;
-    let mismatch = "comparison needs the same track kind and weight unit";
     let index = if let Some(i) = index {
         let track = before
             .tracks
             .get(i)
             .ok_or_else(|| format!("--baseline-track must be in 1..={}", before.tracks.len()))?;
-        if !compatible(track) {
-            return Err(mismatch.into());
+        if !compatible(track, after) {
+            return Err(MISMATCH.into());
         }
         i
     } else {
@@ -52,11 +57,11 @@ pub fn baseline(
             .tracks
             .iter()
             .enumerate()
-            .filter(|(_, t)| compatible(t))
+            .filter(|(_, t)| compatible(t, after))
             .map(|(i, _)| i)
             .collect();
         match candidates.as_slice() {
-            [] => return Err(mismatch.into()),
+            [] => return Err(MISMATCH.into()),
             &[i] => i,
             indices => {
                 let mut named = indices
@@ -131,16 +136,19 @@ pub fn stacks(
     before: Option<Selection<'_>>,
     alias: Option<(&str, &str)>,
 ) -> Result<String, String> {
+    let track = &after.profile.tracks[after.track];
     let mut out = String::from("# Stack profile\n\n");
     let mut changes = String::new();
     if let Some(prior) = before {
+        if !compatible(track, &prior.profile.tracks[prior.track]) {
+            return Err(MISMATCH.into());
+        }
         if let Some(lead) = changes::write(&mut changes, prior, after, alias)? {
             writeln!(out, "{lead}\n").unwrap();
         }
     } else if alias.is_some() {
         return Err("an image alias requires a comparison".into());
     }
-    let track = &after.profile.tracks[after.track];
     let unit = track.unit.label();
     let costs = after.analysis;
     if let Some(&first) = costs.hot().first() {
@@ -210,9 +218,10 @@ impl Selection<'_> {
         let unit = track.unit.label();
         write!(
             out,
-            "- **{run}** · {} · track {} · ",
+            "- **{run}** · {} · track {} · {} · ",
             literal(self.profile.source),
-            self.track + 1
+            self.track + 1,
+            literal(&track.name)
         )
         .unwrap();
         if track.kind != Kind::Aggregate {
