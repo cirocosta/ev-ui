@@ -119,10 +119,12 @@ On Linux, `WindowConfig::run` is unsafe because startup checks cannot
 detect earlier Xlib calls or concurrent SDL users.
 
 Call it on the initial thread before any Xlib or SDL video use. Until
-it returns, leave SDL video, the SDL event pump, the native window and
-its GL context exclusively to the launcher, including in app callbacks
-and on other threads. The [toggle example](crates/ev-ui/examples/toggle.rs)
-makes this call at the end of `main` on Linux.
+it returns, leave SDL video, the SDL event queue and filter, the native
+window and its GL context exclusively to the launcher, including in app
+callbacks and on other threads. The launcher rejects an existing event
+filter. Installing its filter clears any pending SDL events. The
+[toggle example](crates/ev-ui/examples/toggle.rs) makes this call at the
+end of `main` on Linux.
 
 ```rust
 // SAFETY: main is the initial thread and only the launcher uses Xlib and SDL.

@@ -104,13 +104,16 @@ impl WindowConfig {
     /// carry SDL queue timestamps at millisecond resolution. A software
     /// timer paces redraws without display presentation feedback.
     ///
+    /// Startup rejects an existing SDL event filter. Installing the
+    /// launcher's filter clears pending SDL events.
+    ///
     /// # Safety
     ///
     /// Call on the process's initial thread before any use of SDL video
     /// or Xlib. Until this returns, no other code (including app callbacks
-    /// and other threads) may use SDL video, pump SDL events or access the
-    /// native window or its GL context. Startup checks cannot detect prior
-    /// Xlib calls or concurrent SDL users.
+    /// and other threads) may use SDL video, the SDL event queue or filter,
+    /// the native window or its GL context. Startup checks cannot detect
+    /// prior Xlib calls or concurrent SDL users.
     #[allow(
         unsafe_code,
         clippy::too_many_lines,

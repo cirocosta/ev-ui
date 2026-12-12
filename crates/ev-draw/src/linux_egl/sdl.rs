@@ -9,6 +9,8 @@ use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+mod key_group;
+
 type Handle = *mut c_void;
 
 // One owner at a time: SDL's video subsystem is process-global. The raw
@@ -70,52 +72,7 @@ unsafe extern "C" {
 #[link(name = "libX11.so.6", kind = "dylib", modifiers = "+verbatim")]
 unsafe extern "C" {
     fn XInitThreads() -> i32;
-    fn XKeysymToKeycode(display: Handle, symbol: c_ulong) -> u8;
     fn XkbKeycodeToKeysym(display: Handle, key: u8, group: i32, level: i32) -> c_ulong;
-    fn XkbGetState(display: Handle, device: u32, state: *mut XkbState) -> i32;
-}
-
-// XkbStateRec in X11/extensions/XKBstr.h.
-#[repr(C)]
-#[derive(Default)]
-struct XkbState {
-    group: u8,
-    locked_group: u8,
-    base_group: u16,
-    latched_group: u16,
-    modifiers: [u8; 9],
-    ptr_buttons: u16,
-}
-
-// SDL2 reports both Alt_R and ISO_Level3_Shift as right Alt. even a
-// plain US keymap can have a separate virtual ISO_Level3_Shift key.
-unsafe fn right_alt_is_mode(display: Handle) -> bool {
-    const ALT_R: c_ulong = 0xffea;
-    const ISO_LEVEL3_SHIFT: c_ulong = 0xfe03;
-    const MODE_SWITCH: c_ulong = 0xff7e;
-    const CORE_KEYBOARD: u32 = 0x100;
-    // SAFETY: SDL keeps the X display alive. Xlib tracks mapping
-    // changes even when the SDL keycodes stay the same.
-    unsafe {
-        let alt = XKeysymToKeycode(display, ALT_R);
-        if alt == 0 {
-            return XKeysymToKeycode(display, ISO_LEVEL3_SHIFT) != 0
-                || XKeysymToKeycode(display, MODE_SWITCH) != 0;
-        }
-        let mode = |group| {
-            matches!(
-                XkbKeycodeToKeysym(display, alt, group, 0),
-                ISO_LEVEL3_SHIFT | MODE_SWITCH
-            )
-        };
-        // only ask the server for the active group if the same key
-        // actually switches roles across layouts.
-        if !(0..4).any(mode) {
-            return false;
-        }
-        let mut state = XkbState::default();
-        XkbGetState(display, CORE_KEYBOARD, &raw mut state) == 0 && mode(i32::from(state.group))
-    }
 }
 
 // X11 encodes Latin-1 directly and Unicode with bit 24 set. do not
@@ -224,6 +181,7 @@ pub(super) struct Sdl {
     window: Handle,
     context: Handle,
     initialized: bool,
+    filter: Option<key_group::Filter>,
     cursors: [(SdlCursor, Handle); SYSTEM_CURSORS.len()],
     cursor: Cell<Option<SdlCursor>>,
     wheel: WheelFields,
@@ -240,6 +198,7 @@ impl Sdl {
             window: null_mut(),
             context: null_mut(),
             initialized: false,
+            filter: None,
             cursors: SYSTEM_CURSORS.map(|(shape, _)| (shape, null_mut())),
             cursor: Cell::default(),
             wheel: WheelFields::from_version(linked_version()),
@@ -253,6 +212,7 @@ impl Sdl {
                 return Err(error());
             }
             out.initialized = true;
+            out.filter = Some(key_group::Filter::install()?);
             for (attr, value) in [
                 (GL_CONTEXT_MAJOR_VERSION, 4),
                 (GL_CONTEXT_MINOR_VERSION, 3),
@@ -497,7 +457,7 @@ impl Sdl {
             }
             let mut input = self.input.get();
             if input.observe(&raw) {
-                input.resolve_right_alt(|| right_alt_is_mode(events.display));
+                input.resolve_right_alt(|| key_group::right_alt_is_mode(events.display, &raw));
                 self.input.set(input);
             }
             let on = match kind {
@@ -638,6 +598,7 @@ impl Drop for Sdl {
                 SDL_DestroyWindow(self.window);
             }
             if self.initialized {
+                drop(self.filter.take());
                 SDL_QuitSubSystem(INIT_VIDEO);
             }
         }
@@ -817,6 +778,9 @@ impl QueuedInput {
         match raw.u32(0) {
             0x300 | 0x301 => {
                 self.modifiers = u16::from_ne_bytes([raw.bytes[24], raw.bytes[25]]);
+                if key_group::right_alt_press(raw) {
+                    self.right_alt_mode = None;
+                }
             }
             0x400..=0x402 => {
                 self.position = Some((raw.i32(20), raw.i32(24)));
@@ -918,6 +882,28 @@ mod tests {
         assert_eq!(modifiers(RALT | 1, None), RALT | MODE | 1);
         assert_eq!(modifiers(0, None), 0);
         assert_eq!(modifiers(RALT, Some(false)), RALT);
+    }
+
+    #[test]
+    fn right_alt_rechecks_each_press_when_sdl_combines_the_releases() {
+        // SDL may report two nearby presses as one hold with a repeat.
+        // the active group can still change between those presses.
+        const RALT: u16 = 0x0200;
+        const MODE: u16 = 0x4000;
+        for groups in [[false, true], [true, false]] {
+            let mut input = QueuedInput::default();
+            let mut press = RawEvent::default();
+            press.bytes[..4].copy_from_slice(&0x300_u32.to_ne_bytes());
+            press.bytes[16..20].copy_from_slice(&230_u32.to_ne_bytes());
+            press.bytes[20..24].copy_from_slice(&((1_u32 << 30) | 0xe6).to_ne_bytes());
+            press.bytes[24..26].copy_from_slice(&RALT.to_ne_bytes());
+            for mode in groups {
+                assert!(input.observe(&press));
+                input.resolve_right_alt(|| mode);
+                assert_eq!(input.modifiers & MODE != 0, mode);
+                press.bytes[13] = 1;
+            }
+        }
     }
 
     #[test]

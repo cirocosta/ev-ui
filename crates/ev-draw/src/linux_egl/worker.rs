@@ -90,11 +90,13 @@ impl GraphicsWorker {
     /// the detached GL context binds to the worker.
     /// fails before opening a window if the arena already has a renderer
     /// or was built on a different block provider.
+    /// startup rejects an existing SDL event filter. installing the
+    /// worker's filter clears pending SDL events.
     ///
     /// # Safety
     /// Call on the process's initial thread, before SDL video or Xlib use.
-    /// No outside code may touch the window or context while it is owned
-    /// here.
+    /// No outside code may use SDL video, the SDL event queue or filter,
+    /// the window or the context while this worker owns them.
     pub unsafe fn start_x11_with_title(
         config: GraphicsConfig,
         title: &std::ffi::CStr,
