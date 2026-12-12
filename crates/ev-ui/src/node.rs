@@ -105,14 +105,34 @@ pub(crate) struct Label {
 }
 
 /// A scroll container of the frame.
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub(crate) struct ScrollNode {
     pub node: u32,
-    /// The offset asked for, then the one applied (clamped and rounded
-    /// to device pixels).
+    /// requested offset, clamped by layout without losing fractional input.
+    pub logical: f64,
+    /// displacement used by both child positions and the paint unit.
     pub offset: f32,
+    /// scroll limit before the viewport edges are rounded.
+    pub max: f32,
     /// The content extent along the main axis.
     pub content: f32,
+}
+
+impl ScrollNode {
+    fn clamped(&self, max: f32) -> f64 {
+        self.logical.max(0.0).min(f64::from(max))
+    }
+
+    #[allow(clippy::cast_possible_truncation)] // placement uses f32 coordinates
+    fn snapped(logical: f64, scale: f32) -> f32 {
+        (logical as f32 * scale).round() / scale
+    }
+
+    pub fn place(&mut self, max: f32, scale: f32) {
+        self.max = max;
+        self.logical = self.clamped(max);
+        self.offset = Self::snapped(self.logical, scale);
+    }
 }
 
 /// An open-addressing map from id to node index. Clearing is one
@@ -316,12 +336,13 @@ impl Table {
         }
     }
 
-    /// the same tree has the same scrollers in declaration order
-    pub fn same_offsets(&self, other: &Table) -> bool {
-        self.scrolls
-            .iter()
-            .zip(&other.scrolls)
-            .all(|(a, b)| a.offset.to_bits() == b.offset.to_bits())
+    /// the same tree has the same scrollers in declaration order. a new
+    /// fraction can reuse placement while it stays on the same pixel.
+    pub fn same_offsets(&self, other: &Table, scale: f32) -> bool {
+        self.scrolls.iter().zip(&other.scrolls).all(|(a, b)| {
+            a.logical.to_bits() == b.logical.to_bits()
+                || ScrollNode::snapped(a.clamped(b.max), scale).to_bits() == b.offset.to_bits()
+        })
     }
 
     /// the tree, styles and anchors must match before comparing individual
@@ -376,7 +397,10 @@ impl Table {
         std::mem::swap(&mut self.pos, &mut other.pos);
         std::mem::swap(&mut self.clip, &mut other.clip);
         for (a, b) in self.scrolls.iter_mut().zip(&other.scrolls) {
-            a.content = b.content;
+            *a = ScrollNode {
+                logical: a.clamped(b.max),
+                ..*b
+            };
         }
     }
 

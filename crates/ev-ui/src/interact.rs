@@ -540,10 +540,9 @@ impl Interaction {
         // a plain vertical wheel also drives a horizontal scroller
         let along = if along == 0.0 { dx + dy } else { along };
         let delta = if along.is_finite() { along * unit } else { 0.0 };
-        let content = table.scroll_of(i).map_or(0.0, |s| s.content);
-        let max = (content - table.size[i][axis]).max(0.0);
+        let max = table.scroll_of(i).map_or(0.0, |s| f64::from(s.max));
         let state = states.get::<ScrollState>(&[], table.id(i));
-        let next = (state.offset - delta).clamp(0.0, max);
+        let next = (state.offset - f64::from(delta)).clamp(0.0, max);
         let distance = (next - state.offset).abs();
         state.offset = next;
         // even movement below the redraw threshold updates retained state.

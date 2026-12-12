@@ -456,16 +456,18 @@ impl Ui<'_> {
             "",
         ));
         if let Some(s) = self.core.table.scroll_of_mut(at) {
-            s.offset = offset;
+            s.logical = offset;
         }
         children(self);
         self.core.close();
     }
 
-    /// The retained offset of the scroll container `id`.
+    /// the retained offset of the scroll container `id` in logical pixels.
+    /// layout clamps it to the content. only placement rounds to device pixels.
+    #[allow(clippy::cast_possible_truncation)] // match the public layout coordinates
     pub fn scroll_offset_of(&mut self, id: Id) -> f32 {
         let full = self.core.scoped(id);
-        self.core.scroll_offset(full)
+        self.core.scroll_offset(full) as f32
     }
 
     /// Sets the retained offset of the scroll container `id` (declared in

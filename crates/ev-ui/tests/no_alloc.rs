@@ -367,6 +367,18 @@ fn a_frame_that_copies_cached_subtrees_allocates_nothing() {
         assert_eq!(steady_frame(&mut rig), 0, "frame {n}");
         assert!(rig.stats().nodes_cached > 60);
     }
+    for n in 0..35 {
+        let (count, drawn) = allocations(|| {
+            rig.send(common::events::scroll(10.0, 10.0, 0.0, -0.2));
+            rig.frame()
+        });
+        assert!(drawn);
+        if n >= 5 {
+            assert_eq!(count, 0, "fractional scroll frame {n}");
+            assert!(rig.stats().nodes_cached > 60);
+            assert_eq!(rig.stats().layers_rebuilt, 0);
+        }
+    }
 }
 
 #[test]

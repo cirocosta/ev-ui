@@ -1185,7 +1185,7 @@ impl Ui<'_> {
             clip_to: None,
         });
         if let Some(s) = self.core.table.scroll_of_mut(at) {
-            s.offset = state.scroll;
+            s.logical = f64::from(state.scroll);
         }
         let empty = state.buf.text.is_empty() && state.buf.comp.is_none();
         if empty {
