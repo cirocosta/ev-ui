@@ -1,4 +1,4 @@
-use super::parse;
+use crate::import::json::parse;
 use crate::profile::{Kind, MAX_DEPTH, Profile, Unit};
 use serde_json::json;
 

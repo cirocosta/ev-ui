@@ -3,6 +3,8 @@
 
 pub mod browser;
 pub mod instruments;
+mod json;
+mod speedscope;
 pub mod stacks;
 
 use crate::{profile::Profile, trace::Trace};
@@ -89,7 +91,7 @@ fn external(name: &str, bytes: &[u8]) -> Result<Profile, String> {
         return stacks::folded(text);
     }
     if matches!(bytes[0], b'{' | b'[') {
-        return browser::parse(bytes);
+        return json::parse(bytes);
     }
     if stacks::looks_like_sample(text) {
         return stacks::sample(text);
