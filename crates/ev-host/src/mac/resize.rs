@@ -23,34 +23,67 @@ fn pixels(size: NSSize, scale: f64) -> NSSize {
     NSSize::new((size.width * scale).round(), (size.height * scale).round())
 }
 
-fn reserve(prior: NSSize, needed: NSSize, limit: NSSize) -> NSSize {
-    if needed.width <= 0.
-        || needed.height <= 0.
-        || needed.width > limit.width
-        || needed.height > limit.height
-    {
-        return needed;
-    }
-    let held = NSSize::new(prior.width.min(limit.width), prior.height.min(limit.height));
-    if needed.width <= held.width && needed.height <= held.height {
-        return held;
+// The pool can be larger than every viewport it has served. Carry the
+// observed extents separately so speculative padding never displaces one.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Pool {
+    capacity: NSSize,
+    seen: NSSize,
+}
+
+impl Pool {
+    fn exact(size: NSSize) -> Self {
+        Self {
+            capacity: size,
+            seen: size,
+        }
     }
 
-    // A diagonal drag can grow one axis and shrink the other. Keep both
-    // extents if they fit the budget, so reversing direction is cheap.
-    let area = |size: NSSize| size.width * size.height;
-    let budget = area(needed) + EXTRA_PIXELS;
-    let both = NSSize::new(held.width.max(needed.width), held.height.max(needed.height));
-    let base = if area(both) <= budget { both } else { needed };
-    let growth = (budget / area(base)).sqrt().min(2.);
-    NSSize::new(
-        (base.width * growth).floor().min(limit.width),
-        (base.height * growth).floor().min(limit.height),
-    )
+    fn reserve(self, needed: NSSize, limit: NSSize) -> Self {
+        if needed.width <= 0.
+            || needed.height <= 0.
+            || needed.width > limit.width
+            || needed.height > limit.height
+        {
+            return Self::exact(needed);
+        }
+        let Self {
+            capacity: prior,
+            seen,
+        } = self;
+        let held = NSSize::new(prior.width.min(limit.width), prior.height.min(limit.height));
+        let both = if seen.width <= limit.width && seen.height <= limit.height {
+            NSSize::new(seen.width.max(needed.width), seen.height.max(needed.height))
+        } else {
+            needed
+        };
+        if needed.width <= held.width && needed.height <= held.height {
+            return Self {
+                capacity: held,
+                seen: both,
+            };
+        }
+
+        // A diagonal drag can grow one axis and shrink the other. Keep both
+        // extents if they fit the budget, so reversing direction is cheap.
+        let area = |size: NSSize| size.width * size.height;
+        let budget = area(needed) + EXTRA_PIXELS;
+        let base = if area(both) <= budget { both } else { needed };
+        let growth = (budget / area(base)).sqrt().min(2.);
+        let capacity = NSSize::new(
+            (base.width * growth).floor().min(limit.width),
+            (base.height * growth).floor().min(limit.height),
+        );
+        Self {
+            capacity,
+            seen: base,
+        }
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Resize {
+    pool: Cell<Pool>,
     last_request: Cell<Option<Time>>,
     timer: OnceCell<Option<CFRetained<CFRunLoopTimer>>>,
 }
@@ -95,16 +128,16 @@ impl WindowShared {
         screen: Option<NSSize>,
     ) {
         let exact = pixels(bounds.size, scale);
-        let mut drawable = exact;
+        let mut pool = Pool::exact(exact);
         if let Some(screen) = screen
             && self.reported.get().1.to_bits() == to_f32(scale).to_bits()
             && (self.live_resize() || (self.programmatic.get() && self.resize.repeated()))
         {
-            let capacity = reserve(self.layer.drawableSize(), exact, pixels(screen, scale));
+            let reserve = self.resize.pool.get().reserve(exact, pixels(screen, scale));
             // Only a repeated programmatic resize needs a timer, and only
             // if it left spare pixels. Fall back to exact if creation fails.
-            if capacity != exact && (self.live_resize() || self.resize.arm(self)) {
-                drawable = capacity;
+            if reserve.capacity != exact && (self.live_resize() || self.resize.arm(self)) {
+                pool = reserve;
             }
         }
         // implicit animations would make the layer trail the window edge.
@@ -112,20 +145,22 @@ impl WindowShared {
         CATransaction::setDisableActions(true);
         self.layer.setFrame(bounds);
         self.layer.setContentsScale(scale);
-        self.set_drawable_size(drawable);
+        self.set_drawable_size(pool);
         CATransaction::commit();
     }
 
     pub(super) fn settle_resize(&self) {
         // A drag can begin before the last programmatic timer fires.
         if !self.live_resize() {
-            self.set_drawable_size(pixels(self.layer.bounds().size, self.layer.contentsScale()));
+            let exact = pixels(self.layer.bounds().size, self.layer.contentsScale());
+            self.set_drawable_size(Pool::exact(exact));
         }
     }
 
-    fn set_drawable_size(&self, size: NSSize) {
-        if self.layer.drawableSize() != size {
-            self.layer.setDrawableSize(size);
+    fn set_drawable_size(&self, pool: Pool) {
+        self.resize.pool.set(pool);
+        if self.layer.drawableSize() != pool.capacity {
+            self.layer.setDrawableSize(pool.capacity);
         }
     }
 }
@@ -176,14 +211,16 @@ mod tests {
     fn the_first_growth_holds_a_full_sweep_without_resizing_the_pool_again() {
         let screen = NSSize::new(3024., 1964.);
         let start = NSSize::new(880., 600.);
-        let first = reserve(start, NSSize::new(882., 600.), screen);
+        let mut pool = Pool::exact(start).reserve(NSSize::new(882., 600.), screen);
+        let first = pool.capacity;
         for size in [
             NSSize::new(884., 602.),
             NSSize::new(1520., 960.),
             NSSize::new(940., 952.),
             start,
         ] {
-            assert_eq!(reserve(first, size, screen), first);
+            pool = pool.reserve(size, screen);
+            assert_eq!(pool.capacity, first);
         }
     }
 
@@ -192,9 +229,32 @@ mod tests {
         let screen = NSSize::new(3024., 1964.);
         let wide = NSSize::new(2000., 500.);
         let square = NSSize::new(1000., 1000.);
-        let first = reserve(wide, square, screen);
-        assert_eq!(reserve(first, wide, screen), first);
-        assert_eq!(reserve(first, square, screen), first);
+        let first = Pool::exact(wide).reserve(square, screen);
+        assert_eq!(first.reserve(wide, screen), first);
+        assert_eq!(first.reserve(square, screen), first);
+    }
+
+    #[test]
+    fn diagonal_reversals_keep_real_extents_after_speculative_growth() {
+        let shared = WindowShared::new(WindowId(1), CAMetalLayer::new());
+        let screen = Some(NSSize::new(3024., 1964.));
+        let sync = |size: NSSize| {
+            shared.sync_drawable(NSRect::new(NSPoint::ZERO, size), 1., screen);
+            shared
+                .reported
+                .set(((to_f32(size.width), to_f32(size.height)), 1.));
+            shared.layer.drawableSize()
+        };
+        let tall = NSSize::new(1000., 1600.);
+        let wide = NSSize::new(2000., 900.);
+        assert_eq!(sync(tall), tall);
+        shared.set_live_resize(true);
+        sync(NSSize::new(1002., 1598.));
+        let capacity = sync(wide);
+        for _ in 0..4 {
+            assert_eq!(sync(tall), capacity);
+            assert_eq!(sync(wide), capacity);
+        }
     }
 
     #[test]
@@ -206,7 +266,7 @@ mod tests {
                 NSSize::new(3025., 1861.),
                 NSSize::new(6015., 3000.),
             ] {
-                let cap = reserve(prior, needed, screen);
+                let cap = Pool::exact(prior).reserve(needed, screen).capacity;
                 assert!(cap.width >= needed.width && cap.height >= needed.height);
                 assert!(cap.width <= screen.width && cap.height <= screen.height);
                 assert!(cap.width * cap.height <= needed.width * needed.height + EXTRA_PIXELS);
@@ -216,16 +276,22 @@ mod tests {
 
     #[test]
     fn moving_to_a_smaller_screen_respects_the_visible_size() {
-        let prior = NSSize::new(3024., 1964.);
+        let prior = Pool::exact(NSSize::new(3024., 1964.));
         let small = NSSize::new(1920., 1080.);
         let needed = NSSize::new(800., 600.);
-        assert_eq!(reserve(prior, needed, small), small);
+        assert_eq!(
+            prior.reserve(needed, small),
+            Pool {
+                capacity: small,
+                seen: needed
+            }
+        );
         for size in [
             NSSize::ZERO,
             NSSize::new(2500., 600.),
             NSSize::new(100., 1200.),
         ] {
-            assert_eq!(reserve(prior, size, small), size);
+            assert_eq!(prior.reserve(size, small), Pool::exact(size));
         }
     }
 }
