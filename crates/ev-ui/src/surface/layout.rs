@@ -789,7 +789,6 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         self.sampled = self.view.sampled.then(|| Sampled {
             revision: self.external.index_revision(),
             scroll: self.view.scroll,
-            keys: self.keys(),
         });
         let viewport = self.viewport;
         for pick in &self.view.rows {
@@ -864,14 +863,16 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             return None;
         }
         let row = self.index.row(&pick.cursor);
-        let (width, scale) = sample.keys;
-        if row.hidden || row.height <= 0.0 || !row.data.ready(width, scale, self.atlas_epoch()) {
+        if row.hidden || row.height <= 0.0 {
             return None;
         }
+        // even an unprepared estimate has geometry. the displayed rows
+        // give its full width, which can extend beyond the viewport clip.
+        let first = self.shown.first()?.rect;
         let rect = Rect::new(
-            self.shown.first()?.rect.x,
+            first.x,
             window_y(self.shown_view.y, pick.top, sample.scroll),
-            f32::from_bits(width),
+            first.w,
             row.height,
         );
         // a prepared chunk that covered no sample cannot authorize an

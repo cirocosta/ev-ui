@@ -1136,6 +1136,71 @@ fn retiring_distant_chunks_on_a_quiet_frame_preserves_subpixel_hits() {
 }
 
 #[test]
+fn a_parked_pool_keeps_unsampled_hover_geometry() {
+    let (pool, mut surface, list) = fixture(768, 0.125, false);
+    assert!(surface.layout(VIEW, Scale(1.0), BUDGET).awaiting_worker);
+    let queued = pool.queued();
+    assert!(queued > 0);
+    check_unsampled_geometry(&surface, 9, 1.0);
+    assert_eq!(pool.queued(), queued);
+    let (next, changes) = grow(&list.0, 8, 1);
+    surface.set_rows(Counted(next, list.1), &changes);
+    assert!(surface.hit(Point::new(4.0, 1.0)).is_none());
+    assert_eq!(surface.presented_rect(9), None);
+}
+
+fn check_unsampled_geometry<L: RowList, P: Prepare<Row = L::Row>>(
+    surface: &Surface<L, P>,
+    id: u64,
+    y: f32,
+) {
+    assert!(!surface.shown_rows().any(|row| row.id == id));
+    let hit = surface.hit(Point::new(4.0, y)).unwrap();
+    assert_eq!((hit.id, hit.present, hit.hit), (id, true, None));
+    assert_eq!(hit.local, Point::new(4.0, 0.0));
+    assert!(!surface.hit_is_current(&hit));
+    assert_eq!(
+        surface.presented_rect(id),
+        Some(Rect::new(0.0, y, VIEW.w, 0.125))
+    );
+}
+
+#[test]
+fn stale_and_failed_chunks_keep_unsampled_geometry() {
+    use crate::surface_support::{TextPrepare, bump_epoch, everything, rows};
+    struct Labels;
+    impl Prepare for Labels {
+        type Row = R;
+        fn estimate(&self, _: &R, _: f32) -> f32 {
+            0.125
+        }
+        fn allow_inline(&self, _: &R) -> bool {
+            false
+        }
+        fn prepare(&self, row: &R, cx: &mut PrepareCx<'_>) -> Prepared {
+            assert_ne!(row.id, 10, "deliberate failed label");
+            cx.builder.use_atlas(cx.atlas);
+            let chunk = cx.builder.finish(Size::new(cx.width, 0.125), cx.arena);
+            Prepared {
+                height: 0.125,
+                chunk,
+            }
+        }
+    }
+    let atlas = ev_draw::atlas::Atlas::with_page_limit(512, 1);
+    let pool = Rig::with_atlas(TextPrepare::new(), atlas.clone()).inline_pool();
+    let mut surface = Surface::new(Arc::new(Labels), &pool);
+    let list = rows(768);
+    surface.set_rows(list.clone(), &everything(&list));
+    drain(&pool, &mut surface, VIEW);
+    assert_eq!(surface.stats().failed_prepares, 1);
+    check_unsampled_geometry(&surface, 9, 1.0);
+    bump_epoch(&atlas);
+    check_unsampled_geometry(&surface, 9, 1.0);
+    check_unsampled_geometry(&surface, 10, 1.125);
+}
+
+#[test]
 fn an_unsampled_neighbor_cannot_activate_an_invisible_action() {
     let (pool, mut surface, _) = fixture(5000, TINY, true);
     drain(&pool, &mut surface, VIEW);

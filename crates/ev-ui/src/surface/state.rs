@@ -185,11 +185,10 @@ impl View {
 }
 
 /// a sampled presentation may answer subpixel queries through its exact
-/// height index only for as long as the same geometry and chunks remain.
+/// height index while the geometry is unchanged, regardless of preparation.
 pub(super) struct Sampled {
     pub revision: u64,
     pub scroll: f64,
-    pub keys: (u32, u32),
 }
 
 /// A row as the last layout presented it: where it was drawn and the chunk
