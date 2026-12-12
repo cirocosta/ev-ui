@@ -197,6 +197,24 @@ impl Clock {
         }
     }
 
+    pub(super) fn running(&self) -> bool {
+        self.running.get()
+    }
+
+    // a paused link can still have a drawable in flight. allow two
+    // refreshes after the last target before retiring its pool.
+    pub(super) fn drawing(&self, now: Time) -> bool {
+        let (tick, interval) = self.refresh.get();
+        let target = self
+            .last_immediate
+            .get()
+            .map_or(tick, |(_, at)| at.max(tick));
+        self.in_frame.get()
+            || self.requested.get()
+            || self.running()
+            || now.since(target) < Duration::from_nanos(interval) * 2
+    }
+
     fn with_link(&self, f: impl FnOnce(&Link)) {
         if let Some(link) = self.link.borrow().as_ref() {
             f(link);
@@ -318,6 +336,7 @@ impl WindowShared {
             link.set_paused(true);
             link.disarm();
         });
+        self.resize.clock_paused();
     }
 
     /// The target of the next refresh after `now`: on the phase of the
@@ -576,6 +595,23 @@ impl WindowShared {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pool_retirement_waits_for_demand_and_recent_targets() {
+        let clock = Clock::new();
+        let ms = |n| Time::from_nanos(n * 1_000_000u64);
+        clock.refresh.set((ms(100), 16_000_000));
+        assert!(clock.drawing(ms(131)));
+        assert!(!clock.drawing(ms(132)));
+        clock.last_immediate.set(Some((ms(135), ms(148))));
+        assert!(clock.drawing(ms(179)));
+        assert!(!clock.drawing(ms(180)));
+        for flag in [&clock.running, &clock.requested, &clock.in_frame] {
+            flag.set(true);
+            assert!(clock.drawing(ms(200)));
+            flag.set(false);
+        }
+    }
 
     #[test]
     fn an_overdue_wheel_burst_waits_for_the_clock_until_quiet() {

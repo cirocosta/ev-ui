@@ -23,6 +23,10 @@ fn pixels(size: NSSize, scale: f64) -> NSSize {
     NSSize::new((size.width * scale).round(), (size.height * scale).round())
 }
 
+fn area(size: NSSize) -> f64 {
+    size.width * size.height
+}
+
 // The pool can be larger than every viewport it has served. Carry the
 // observed extents separately so speculative padding never displaces one.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -66,7 +70,6 @@ impl Pool {
 
         // A diagonal drag can grow one axis and shrink the other. Keep both
         // extents if they fit the budget, so reversing direction is cheap.
-        let area = |size: NSSize| size.width * size.height;
         let budget = area(needed) + EXTRA_PIXELS;
         let base = if area(both) <= budget { both } else { needed };
         let growth = (budget / area(base)).sqrt().min(2.);
@@ -85,12 +88,15 @@ impl Pool {
 pub(super) struct Resize {
     pool: Cell<Pool>,
     last_request: Cell<Option<Time>>,
+    wait_for_pause: Cell<bool>,
     timer: OnceCell<Option<CFRetained<CFRunLoopTimer>>>,
 }
 
 impl Resize {
     // Programmatic resizes have no equivalent of viewDidEndLiveResize.
     const QUIET: Duration = Duration::from_millis(150);
+    // a large shrink can leave more than the growth allowance.
+    const MAX_OVER_BUDGET: Duration = Duration::from_secs(1);
 
     pub(super) fn set_size_returned(&self) {
         self.last_request.set(Some(now()));
@@ -103,14 +109,37 @@ impl Resize {
     }
 
     fn arm(&self, window: &Rc<WindowShared>) -> bool {
-        let Some(timer) = self
-            .timer
-            .get_or_init(|| make_timer(Rc::downgrade(window), WindowShared::settle_resize))
-        else {
+        self.timer
+            .get_or_init(|| make_timer(Rc::downgrade(window), WindowShared::settle_when_idle));
+        self.schedule(Self::QUIET)
+    }
+
+    fn schedule(&self, delay: Duration) -> bool {
+        let Some(Some(timer)) = self.timer.get() else {
             return false;
         };
-        timer.set_next_fire_date(CFAbsoluteTimeGetCurrent() + Self::QUIET.as_secs_f64());
+        timer.set_next_fire_date(CFAbsoluteTimeGetCurrent() + delay.as_secs_f64());
         true
+    }
+
+    // stop polling during animation. only a running link will notify us
+    // when it pauses, so recent one-off frames need a timer.
+    fn defer(&self, exact: NSSize, running: bool, elapsed: Duration) -> bool {
+        if area(self.pool.get().capacity) <= area(exact) + EXTRA_PIXELS {
+            if running {
+                self.wait_for_pause.set(true);
+                return true;
+            }
+            return self.schedule(Self::QUIET);
+        }
+        let delay = Self::MAX_OVER_BUDGET.saturating_sub(elapsed);
+        !delay.is_zero() && self.schedule(delay.min(Self::QUIET))
+    }
+
+    pub(super) fn clock_paused(&self) {
+        if self.wait_for_pause.take() {
+            self.schedule(Self::QUIET);
+        }
     }
 
     pub(super) fn invalidate(&self) {
@@ -151,15 +180,34 @@ impl WindowShared {
         CATransaction::commit();
     }
 
-    pub(super) fn settle_resize(&self) {
-        // A drag can begin before the last programmatic timer fires.
-        if !self.live_resize() {
-            let exact = pixels(self.layer.bounds().size, self.layer.contentsScale());
-            self.set_drawable_size(Pool::exact(exact));
+    fn settle_when_idle(&self) {
+        // a drag can begin before the last programmatic timer fires.
+        if self.live_resize() {
+            return;
         }
+        let exact = pixels(self.layer.bounds().size, self.layer.contentsScale());
+        if self.resize.pool.get().capacity == exact {
+            return;
+        }
+        let now = now();
+        if self.clock.drawing(now)
+            && let Some(last) = self.resize.last_request.get()
+            && self
+                .resize
+                .defer(exact, self.clock.running(), now.since(last))
+        {
+            return;
+        }
+        self.set_drawable_size(Pool::exact(exact));
+    }
+
+    pub(super) fn settle_resize(&self) {
+        let exact = pixels(self.layer.bounds().size, self.layer.contentsScale());
+        self.set_drawable_size(Pool::exact(exact));
     }
 
     fn set_drawable_size(&self, pool: Pool) {
+        self.resize.wait_for_pause.set(false);
         self.resize.pool.set(pool);
         if self.layer.drawableSize() != pool.capacity {
             self.layer.setDrawableSize(pool.capacity);
@@ -197,7 +245,7 @@ mod tests {
             shared.set_live_resize(true);
             let pool = sync(large, 2., screen);
             assert_eq!(sync(small, 2., screen), pool);
-            shared.settle_resize(); // a timer from an earlier burst
+            shared.settle_when_idle(); // a timer from an earlier burst
             assert_eq!(shared.layer.drawableSize(), pool);
             shared.set_live_resize(false);
             shared.settle_resize();
@@ -207,6 +255,20 @@ mod tests {
         assert_eq!(sync(large, 1., screen), large);
         assert_eq!(sync(small, 1., None), small);
         assert!(shared.resize.timer.get().is_none());
+    }
+
+    #[test]
+    fn animation_waits_for_pause_only_within_the_spare_pixel_budget() {
+        let resize = Resize::default();
+        let viewport = NSSize::new(1024., 1024.);
+        resize.pool.set(Pool::exact(NSSize::new(3072., 1024.)));
+        assert!(resize.defer(viewport, true, Resize::MAX_OVER_BUDGET));
+        assert!(resize.wait_for_pause.get());
+        resize.clock_paused();
+        assert!(!resize.wait_for_pause.get());
+        resize.pool.set(Pool::exact(NSSize::new(3073., 1024.)));
+        assert!(!resize.defer(viewport, true, Resize::MAX_OVER_BUDGET));
+        assert!(!resize.wait_for_pause.get());
     }
 
     #[test]
