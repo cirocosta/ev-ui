@@ -201,6 +201,32 @@ fn an_uncapped_or_secret_field_measures_every_hard_line_at_once() {
 }
 
 #[test]
+fn resizing_a_restored_draft_keeps_the_caret_at_its_first_painted_row() {
+    for n in [8, 4096] {
+        let mut f = restore(&PARAGRAPH.repeat(n), PARAGRAPH.len());
+        assert_eq!(f.state.borrow().scroll_offset(), 0.0);
+        assert_eq!(f.state.borrow().multiline_caret().unwrap().y, 2.0 * LINE);
+        assert_eq!(f.text_input().unwrap().rect.y, PAD + 2.0 * LINE);
+
+        // the first paragraph wraps to three lines. widening it to one
+        // line clamps the scroll, but reversing must recover the same row.
+        for (width, y, scroll) in [
+            (104.0, 2.0 * LINE, LINE),
+            (300.0, LINE, 0.0),
+            (104.0, 2.0 * LINE, LINE),
+        ] {
+            f.rig.send(resized(width, 400.0, 1.0));
+            assert!(f.rig.frame());
+            let caret = f.state.borrow().multiline_caret().unwrap();
+            assert_eq!(caret.y, y, "{n} paragraphs at width {width}");
+            assert_eq!(f.text_input().unwrap().rect.y, PAD + y);
+            assert_eq!(f.drawn.borrow().caret[0][1], PAD + y);
+            assert_eq!(f.state.borrow().scroll_offset(), scroll);
+        }
+    }
+}
+
+#[test]
 fn resize_uses_the_painted_lines_for_input_then_publishes_the_new_caret() {
     let text = PARAGRAPH.repeat(4096);
     let first = PARAGRAPH.len() * 3072;

@@ -848,6 +848,15 @@ impl Layout {
         }
 
         work += self.cover(source, anchor, scroll, page);
+        // a restored caret can fit on the first page above the last row.
+        // save its measured position once. later resizes must keep it
+        // even when the new width clamps the scroll to zero again.
+        if reveal && self.just_indexed && *scroll == 0.0 {
+            self.anchor = Some(ResizeAnchor {
+                screen_y: self.line_metrics(anchor.at, anchor.side).0,
+                ..anchor
+            });
+        }
         work
     }
 
