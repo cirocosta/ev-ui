@@ -419,6 +419,12 @@ impl MetalRenderer {
         self.store = Some(store.clone());
     }
 
+    /// a visible image was refused a queue slot and one has since opened.
+    /// check on a store wake. the next render replaces this demand.
+    pub fn images_need_retry(&self) -> bool {
+        self.images.needs_retry(self.store.as_ref())
+    }
+
     /// The system's default device, or `None` without a Metal GPU.
     pub fn system_device() -> Option<Device> {
         MTLCreateSystemDefaultDevice()

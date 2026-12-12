@@ -155,6 +155,12 @@ impl NullRenderer {
         self
     }
 
+    /// a visible image was refused a queue slot and one has since opened.
+    /// check on a store wake. the next render replaces this demand.
+    pub fn images_need_retry(&self) -> bool {
+        self.images.needs_retry(self.store.as_ref())
+    }
+
     /// Frames whose images are still held, as a GPU would hold them.
     pub fn images_in_flight(&self) -> usize {
         self.images.in_flight()

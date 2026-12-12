@@ -22,6 +22,7 @@ pub(super) struct Images {
 pub(super) struct ImageWork {
     pub draws: u32,
     pub missing: u32,
+    pub deferred_at: Option<u64>,
     pub bytes: usize,
     /// A partial GPU upload can make progress in the next frame.
     pub pending: bool,
@@ -46,6 +47,7 @@ impl Images {
         self.resolved.resolve(store, frame);
         ImageWork {
             missing: self.resolved.counts().1,
+            deferred_at: self.resolved.deferred_at,
             budget: UPLOAD_PER_FRAME,
             ..ImageWork::default()
         }

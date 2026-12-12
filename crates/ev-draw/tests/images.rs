@@ -75,6 +75,16 @@ impl Rig {
         }
         self.renderer.render(&self.frame, &Palette::default())
     }
+
+    fn clipped_counts(&mut self, chunk: &Chunk, offset: Point, clip: Rect) -> (u32, u32, u64) {
+        self.frame
+            .begin(Size::new(400.0, 400.0), Scale(1.0), Rgba::hex(0xffff_ffff));
+        let slot = self.frame.slot(Slot::new(offset, clip, 1.0));
+        self.frame.draw(chunk, slot);
+        let stats = self.renderer.render(&self.frame, &Palette::default());
+        assert!(self.store.wait_idle(WAIT));
+        (stats.images, stats.images_missing, self.store.stats().loads)
+    }
 }
 
 fn picture(key: ImageKey) -> ImageDraw {
@@ -170,6 +180,61 @@ fn only_images_near_the_view_load() {
     assert!(matches!(rig.store.get(near), ImageState::Ready(_)));
     assert_eq!(rig.store.size(far), Some((4, 4)));
     assert_eq!(rig.store.stats().loads, 1, "the far one stayed idle");
+}
+
+#[test]
+fn clipped_images_load_when_the_clip_enters_the_window() {
+    let mut rig = rig(Budgets::default());
+    let draws: Vec<_> = (1..=64)
+        .map(|n| {
+            let key = ImageKey(n);
+            rig.store
+                .register(key, Some((8, 8)), |_| Ok(solid(8, 8, [0, 255, 0, 255])));
+            ImageDraw::new(Rect::new(0.0, 10.0, 1300.0, 40.0), key)
+        })
+        .collect();
+    let chunk = rig.chunk(false, &draws, false);
+    let mut frame =
+        |x| rig.clipped_counts(&chunk, Point::default(), Rect::new(x, 0.0, 100.0, 100.0));
+    // drawn, missing, cumulative loads on entry, after loading and on exit
+    assert_eq!(
+        [frame(1000.0), frame(380.0), frame(380.0), frame(1000.0)],
+        [(0, 0, 0), (0, 64, 64), (64, 0, 64), (0, 0, 64)]
+    );
+}
+
+#[test]
+fn clipped_images_prefetch_without_painting_the_image_or_its_fallback() {
+    let mut rig = rig(Budgets::default());
+    let (lazy, missing, fallback) = (ImageKey(1), ImageKey(2), ImageKey(3));
+    rig.store
+        .register(lazy, Some((1, 1)), |_| Ok(solid(1, 1, [0, 255, 0, 255])));
+    rig.store
+        .insert_rgba(fallback, 1, 1, vec![255, 0, 0, 255])
+        .unwrap();
+    // only the draw moves with the slot. it spans both sides of the window.
+    let rect = Rect::new(900.0, 900.0, 2200.0, 2200.0);
+    let draws = [
+        ImageDraw::new(rect, lazy),
+        ImageDraw::new(rect, missing).fallback(fallback),
+    ];
+    let chunk = rig.chunk(false, &draws, false);
+    let mut frame = |x, y| {
+        rig.clipped_counts(
+            &chunk,
+            Point::new(-2000.0, -2000.0),
+            Rect::new(x, y, 100.0, 100.0),
+        )
+    };
+    // a gap of exactly 256 pixels in either axis excludes prefetch
+    for (x, y) in [(-356.0, 0.0), (0.0, -356.0), (656.0, 0.0), (0.0, 656.0)] {
+        assert_eq!(frame(x, y), (0, 0, 0), "clip at ({x}, {y})");
+    }
+    assert_eq!(frame(-355.0, 0.0), (0, 0, 1));
+    assert_eq!(frame(0.0, -100.0), (0, 0, 1));
+    assert_eq!(frame(400.0, 0.0), (0, 0, 1));
+    assert_eq!(frame(0.0, -99.0), (2, 0, 1));
+    assert!(matches!(rig.renderer.resolved_all()[1], Drawn::Image(_, _, key) if key == fallback));
 }
 
 #[test]

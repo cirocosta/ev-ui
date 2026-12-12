@@ -14,6 +14,7 @@ pub struct Summary {
     pub worst: u64,
     pub over: usize,
     pub skipped: usize,
+    pub failed: usize,
     pub allocs: u64,
     pub bytes: u64,
     pub instructions: u64,
@@ -37,7 +38,11 @@ impl Summary {
                 *sum += n;
             }
             stats.over += usize::from(sample.interval_ns > 0 && ns > sample.interval_ns);
-            stats.skipped += usize::from(sample.skipped);
+            if sample.presentation == Some(ev_ui::Presentation::Failed) {
+                stats.failed += 1;
+            } else if !sample.submitted() {
+                stats.skipped += 1;
+            }
             stats.allocs += sample.allocs;
             stats.bytes += sample.bytes;
             stats.instructions += sample.instructions;
@@ -81,7 +86,15 @@ mod tests {
             .rev()
             .map(|number| Sample {
                 number,
-                ns: [number * 10, number, 0, 0, number * 6, number, number * 4],
+                ns: {
+                    let mut ns = [0; Scope::ALL.len()];
+                    ns[Scope::Frame as usize] = number * 10;
+                    ns[Scope::Build as usize] = number;
+                    ns[Scope::Paint as usize] = number * 6;
+                    ns[Scope::Present as usize] = number;
+                    ns[Scope::Timeline as usize] = number * 4;
+                    ns
+                },
                 interval_ns: 950,
                 ..Sample::default()
             })

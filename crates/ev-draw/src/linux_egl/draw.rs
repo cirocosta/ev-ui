@@ -84,6 +84,7 @@ fn rgba(c: Rgba) -> [f32; 4] {
 
 pub(super) struct DrawOutcome {
     pub(super) image_upload_pending: bool,
+    pub(super) deferred_at: Option<u64>,
     #[cfg(test)]
     image_upload_bytes: usize,
     #[cfg(test)]
@@ -705,6 +706,7 @@ impl RetainedGl {
         let as32 = |n: usize| n.try_into().unwrap_or(u32::MAX);
         Ok(Some(DrawOutcome {
             image_upload_pending: images.pending,
+            deferred_at: images.deferred_at,
             #[cfg(test)]
             image_upload_bytes: images.bytes,
             #[cfg(test)]
