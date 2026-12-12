@@ -268,6 +268,101 @@ fn replacing_a_surface_retires_its_wait_before_the_next_paint() {
 }
 
 #[test]
+fn a_dequeued_row_waits_for_the_builder_without_polling() {
+    check_dequeued_row(false);
+}
+
+#[test]
+fn another_surface_reusing_the_slot_does_not_make_a_dequeued_row_claimable() {
+    check_dequeued_row(true);
+}
+
+fn check_dequeued_row(reuse: bool) {
+    let heap = Arc::new(HeapBlocks::new());
+    let arena = Arena::new(heap.clone(), 1 << 14);
+    let atlas = Atlas::default();
+    let pool = Arc::new(Pool::inline(
+        Arc::new(FixedShaper),
+        atlas.clone(),
+        arena.clone(),
+    ));
+    let (started, jobs) = channel();
+    let mut surface = Surface::new(
+        Arc::new(Held {
+            started,
+            inline: false,
+        }),
+        &pool,
+    );
+    surface.set_rows(
+        List(Arc::new(vec![R(1, 0), R(2, 0)])),
+        &[Change {
+            old: 0..0,
+            new: 0..2,
+        }],
+    );
+    let rect = Rect::new(0., 0., 320., 200.);
+    let scale = ev_draw::geom::Scale(1.);
+    assert_eq!(surface.layout(rect, scale, Duration::ZERO).placeholders, 2);
+    let run_one = || {
+        let pool = pool.clone();
+        std::thread::spawn(move || pool.run_pending(1))
+    };
+    let first = run_one();
+    let (_, release) = jobs.recv_timeout(TIMEOUT).unwrap();
+    let second = run_one();
+    // the first prepare holds the shared builder. the second runner has
+    // popped its job but cannot take its parked row until the first exits.
+    let deadline = Instant::now() + TIMEOUT;
+    while pool.queued() != 0 {
+        assert!(Instant::now() < deadline, "second runner did not dequeue");
+        std::thread::yield_now();
+    }
+    let mut sibling = Surface::new(Arc::new(Lines), &pool);
+    if reuse {
+        sibling.set_rows(
+            List(Arc::new(vec![R(3, 0)])),
+            &[Change {
+                old: 0..0,
+                new: 0..1,
+            }],
+        );
+        sibling.layout(rect, scale, Duration::ZERO);
+        // retire the first key so only the second result can wake the
+        // driver, even though the first result arrives on an empty queue.
+        surface.set_rows(
+            List(Arc::new(vec![R(2, 0)])),
+            &[Change {
+                old: 0..1,
+                new: 0..0,
+            }],
+        );
+    }
+    let mut rig = Rig::with_parts(320., 200., 1., (atlas, arena, heap), |_| {});
+    let surface = Rc::new(RefCell::new(surface));
+    let paint = surface.clone();
+    rig.app().paint = Some(Box::new(move |cx| {
+        let mut surface = paint.borrow_mut();
+        surface.layout_in(cx, rect, TIMEOUT);
+        surface.paint(cx.frame());
+    }));
+    rig.send(Event::Visibility(true));
+    assert!(rig.frame());
+    let polling = rig.wants_frame();
+    release.send(()).unwrap();
+    assert_eq!(first.join().unwrap(), 1);
+    assert_eq!(second.join().unwrap(), 1);
+    assert!(!polling, "dequeued job requested another frame");
+    assert!(rig.script.wake_pending());
+    assert_eq!(rig.settle(), 1);
+    let surface = surface.borrow();
+    assert_eq!(surface.stats().stale_results, u64::from(reuse));
+    assert_eq!(surface.stats().prepares_pool, 2 - u64::from(reuse));
+    assert_eq!(surface.stats().prepares_inline, 0);
+    assert_eq!(pool.queued(), usize::from(reuse));
+}
+
+#[test]
 fn a_running_inline_eligible_job_cannot_be_claimed_by_another_frame() {
     check_held_first(true);
 }

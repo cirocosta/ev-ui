@@ -187,19 +187,23 @@ impl Queue {
         free.push(slot);
     }
 
-    /// Cancels a job that has not started.
-    fn cancel(&mut self, handle: Handle) -> bool {
+    /// only a job still in the queue can give way to inline preparation.
+    fn queued_slot(&self, handle: Handle) -> Option<usize> {
         if handle == NO_HANDLE {
-            return false;
+            return None;
         }
         #[allow(clippy::cast_possible_truncation)] // the halves of the handle
-        let (slot, generation) = (handle as u32, (handle >> 32) as u32);
-        let Some(s) = self.slots.get_mut(slot as usize) else {
+        let (slot, generation) = (handle as u32 as usize, (handle >> 32) as u32);
+        let s = self.slots.get(slot)?;
+        (s.generation == generation && !s.cancelled && s.job.is_some()).then_some(slot)
+    }
+
+    /// Cancels a job that has not started.
+    fn cancel(&mut self, handle: Handle) -> bool {
+        let Some(slot) = self.queued_slot(handle) else {
             return false;
         };
-        if s.generation != generation || s.cancelled || s.job.is_none() {
-            return false;
-        }
+        let s = &mut self.slots[slot];
         s.cancelled = true;
         s.job = None;
         self.dead += 1;
@@ -379,6 +383,12 @@ impl Shared {
     /// ran): its result will arrive.
     pub fn cancel(&self, handle: Handle) -> bool {
         self.ui_locked().cancel(handle)
+    }
+
+    /// a worker owns a job as soon as it pops it, even while waiting
+    /// for a builder or freeing chunks before starting the prepare.
+    pub fn can_cancel(&self, handle: Handle) -> bool {
+        self.ui_locked().queued_slot(handle).is_some()
     }
 
     // a chunk can own application data whose destructor calls back into
@@ -759,12 +769,16 @@ mod tests {
         let pool = Pool::inline(s, a, r);
         let log = Arc::new(Log::default());
         let handles = submit(&pool, vec![job(0, &log, 1), job(1, &log, 2)]);
+        assert!(pool.shared().can_cancel(handles[1]));
         assert!(pool.shared().cancel(handles[1]));
+        assert!(!pool.shared().can_cancel(handles[1]));
         assert!(!pool.shared().cancel(handles[1]), "once is enough");
         assert_eq!(pool.queued(), 1);
         assert_eq!(pool.run_pending(10), 1);
         assert_eq!(*locked(&log.0), vec![1]);
+        assert!(!pool.shared().can_cancel(handles[0]));
         assert!(!pool.shared().cancel(handles[0]), "it already ran");
+        assert!(!pool.shared().can_cancel(NO_HANDLE));
         assert!(!pool.shared().cancel(NO_HANDLE));
     }
 
@@ -777,6 +791,8 @@ mod tests {
         assert_eq!(pool.run_pending(10), 1);
         let new = submit(&pool, vec![job(0, &log, 2)])[0];
         assert_ne!(old, new);
+        assert!(!pool.shared().can_cancel(old));
+        assert!(pool.shared().can_cancel(new));
         assert!(!pool.shared().cancel(old));
         assert_eq!(pool.queued(), 1);
         assert!(pool.shared().cancel(new));

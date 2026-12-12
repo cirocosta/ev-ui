@@ -473,7 +473,11 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
                 immediate = true;
                 return;
             };
-            if inline && budget && self.exchange.can_inline(out.token) {
+            if inline
+                && budget
+                && self.exchange.allows_inline(out.token)
+                && self.pool.can_cancel(out.handle)
+            {
                 immediate = true;
                 return;
             }

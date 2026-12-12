@@ -175,9 +175,9 @@ impl<R, P> Exchange<R, P> {
 }
 
 impl<R: Row, P: Prepare<Row = R>> Exchange<R, P> {
-    /// a worker takes its parked row before it starts the prepare. consult
-    /// application code only after releasing the exchange lock.
-    pub fn can_inline(&self, token: u32) -> bool {
+    /// consult the application outside the exchange lock. a parked row
+    /// may already belong to a worker, so the caller also checks its handle.
+    pub fn allows_inline(&self, token: u32) -> bool {
         let parked = self.parked.lock().unwrap_or_else(PoisonError::into_inner);
         let row = parked[token as usize].as_ref().map(|(row, _)| row.clone());
         drop(parked);
