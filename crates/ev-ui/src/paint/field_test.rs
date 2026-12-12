@@ -186,6 +186,7 @@ enum Shifted {
     Vertical,
     FarHorizontal,
     FarVertical,
+    AcrossParagraphs,
     Tall,
     ExtraTall,
     PaintedSpaces,
@@ -209,6 +210,7 @@ impl Shaper for Shifted {
                 (Self::FarHorizontal, 8192) => glyph.x_offset = -49_152.0,
                 (Self::FarVertical, 100) => glyph.y_offset = 8090.0,
                 (Self::FarVertical, 8192) => glyph.y_offset = -8190.0,
+                (Self::AcrossParagraphs, 390) => glyph.y_offset = -590.0,
                 // spaces still hang in layout. rasterize them to make
                 // both clipping mistakes and excess work visible.
                 (Self::PaintedSpaces | Self::OffsetSpace(..), _)
@@ -532,6 +534,31 @@ fn offset_glyphs_match_full_paint() {
         assert_eq!(actual.len(), expected.len(), "{shifted:?}");
         assert_eq!(actual, expected);
     }
+}
+
+#[test]
+fn a_glyph_can_reach_the_clip_from_an_offscreen_paragraph() {
+    let text = "a".repeat(200) + "\n" + &"a".repeat(400);
+    let paint = |full| {
+        let (script, _) = painted_field(
+            full,
+            Arc::new(Shifted::AcrossParagraphs),
+            &text,
+            |style| {
+                style.text.size = 10.0;
+                style.text.line_height = 10.0;
+                style.padding = Edges::default();
+                style.max_lines = 64;
+            },
+            60.0,
+            1.0,
+            0.0,
+        );
+        visible_glyphs(&script)
+    };
+    let expected = paint(true);
+    assert_eq!(expected.len(), 101);
+    assert_eq!(paint(false), expected);
 }
 
 fn check_distinct_groups(single: bool) {

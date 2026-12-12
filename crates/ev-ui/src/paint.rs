@@ -1,7 +1,7 @@
 //! Retained painting: units, chunks, hashes, transients.
 //!
-//! a **unit** shares one origin and clip. a field with long paragraphs
-//! retains chunks by visible line block (see `field`). for other units
+//! a **unit** shares one origin and clip. long paragraphs and tall clipped
+//! fields retain chunks by visible line block (see `field`). for other units
 //! the subtree paints into one retained `ev_draw::Chunk`. units are the
 //! root, every `floating` layer, every `Style::layer` container, and every
 //! clipping container (including scroll containers). After layout each
@@ -257,7 +257,7 @@ impl Painter {
 
     fn build_units(&mut self, env: &PaintEnv) {
         for (u, unit) in env.table.units.iter().enumerate() {
-            if unit.kind == UnitKind::Field {
+            if field::uses_blocks(env.table, unit) {
                 self.build_field(env, unit);
                 continue;
             }
@@ -375,7 +375,7 @@ impl Painter {
             }
             let slot = frame.slot(Slot::new(unit.origin, unit.clip, 1.0));
             self.slots[u] = slot;
-            if unit.kind == UnitKind::Field {
+            if field::uses_blocks(env.table, unit) {
                 self.draw_field(env.table, unit, frame, slot);
             } else if let Some(entry) = self.chunks.get(&unit.id) {
                 frame.draw(&entry.chunk, slot);

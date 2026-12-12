@@ -106,6 +106,9 @@ pub(crate) const BLOCK_GLYPHS: usize = 128;
 pub(crate) fn nearby_lines(lines: &[Line], view: Range<f32>) -> Range<usize> {
     let first = lines.partition_point(|line| line.top + line.height <= view.start);
     let end = lines.partition_point(|line| line.top < view.end);
+    if first >= end {
+        return 0..0;
+    }
     first.saturating_sub(1)..(end + 1).min(lines.len())
 }
 
@@ -1175,8 +1178,14 @@ impl Ui<'_> {
                 .get(visible.end.saturating_sub(1))
                 .map_or(0.0, |p| p.top + p.height);
             self.spacer_of(TOP, top);
+            let mut rows = 0;
             for k in visible.clone() {
-                self.paragraph(k, &paras[k]);
+                rows += self.paragraph(k, &paras[k]);
+            }
+            let t = &mut self.core.table;
+            let unit = &mut t.units[t.decl[at].unit as usize];
+            if rows > BLOCK_LINES && unit.kind == UnitKind::Clip {
+                unit.kind = UnitKind::FieldIfClipped;
             }
             self.spacer_of(BOTTOM, state.layout.height() - after);
         }
@@ -1203,8 +1212,8 @@ impl Ui<'_> {
         self.core.close();
     }
 
-    /// A label for paragraph `k`, whose glyphs and lines the field made.
-    fn paragraph(&mut self, k: usize, p: &view::Para) {
+    /// declare paragraph `k` with its existing layout and return its row count.
+    fn paragraph(&mut self, k: usize, p: &view::Para) -> usize {
         let spec = Spec {
             id: PARA.with(k as u64),
             role: Role::None,
@@ -1248,6 +1257,7 @@ impl Ui<'_> {
             h: sizes.height,
         });
         self.core.close();
+        lines.len()
     }
 
     /// Records the selection and the caret for the painter, and asks for

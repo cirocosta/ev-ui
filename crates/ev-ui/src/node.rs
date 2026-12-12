@@ -592,11 +592,13 @@ pub(crate) enum UnitKind {
     Clip,
     /// a clipping field viewport with independently retained text blocks.
     Field,
+    /// a field of short paragraphs that can share a chunk when they fit.
+    FieldIfClipped,
 }
 
 impl UnitKind {
     pub fn clips(self) -> bool {
-        matches!(self, Self::Clip | Self::Field)
+        matches!(self, Self::Clip | Self::Field | Self::FieldIfClipped)
     }
 }
 

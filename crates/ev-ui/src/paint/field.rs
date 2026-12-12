@@ -11,9 +11,15 @@ use ev_draw::geom::{Point, Rect, Scale, Size};
 use ev_draw::text::{Line, Lines, Shaped, ShapedGlyph};
 
 use super::{PaintEnv, Painter};
-use crate::node::{NONE, Table, Unit};
+use crate::node::{NONE, Table, Unit, UnitKind};
 use crate::style::Direction;
 use crate::text_field::{BLOCK_GLYPHS, BLOCK_LINES, nearby_lines};
+
+pub(super) fn uses_blocks(table: &Table, unit: &Unit) -> bool {
+    unit.kind == UnitKind::Field
+        || (unit.kind == UnitKind::FieldIfClipped
+            && unit.clip.h < table.size[unit.root as usize][1])
+}
 
 /// the viewport contains only paragraph labels and empty spacers.
 fn labels<'a>(table: &'a Table, unit: &Unit) -> impl Iterator<Item = usize> + 'a {
@@ -56,6 +62,27 @@ fn ink_bounds(env: &PaintEnv, shaped: &Shaped) -> Rect {
     )
 }
 
+/// cover both line backgrounds and glyphs or strokes reaching the clip
+/// from outside their line boxes. rounding an empty span outwards would
+/// keep a whole block for every paragraph outside an ancestor's clip.
+fn block_range(
+    rows: &[Line],
+    visible: &Range<usize>,
+    baselines: &Range<f32>,
+    (up, down): (f32, f32),
+) -> Range<usize> {
+    let mut first = rows.partition_point(|line| line.baseline < baselines.start - down);
+    let mut end = rows.partition_point(|line| line.baseline <= baselines.end - up);
+    if !visible.is_empty() {
+        first = first.min(visible.start);
+        end = end.max(visible.end);
+    }
+    if first >= end {
+        return 0..0;
+    }
+    first / BLOCK_LINES..end.div_ceil(BLOCK_LINES)
+}
+
 impl Painter {
     pub(super) fn build_field(&mut self, env: &PaintEnv, unit: &Unit) {
         if unit.clip.is_empty() {
@@ -65,34 +92,42 @@ impl Painter {
         let [width, height] = t.size[unit.root as usize];
         let size = Size::new(width, height);
         let horizontal = t.style(unit.root as usize).direction == Direction::Row;
+        let left = unit.clip.x - unit.origin.x;
+        // the renderer snaps the slot separately, then converts
+        // bitmap positions to device pixels again. allow one pixel
+        // for snapping and a rounding step per scale, sum and
+        // conversion at the largest local coordinate.
+        let distance = unit.origin.x.abs().max(unit.origin.y.abs()) + unit.clip.w.max(unit.clip.h);
+        let slack = env.scale.recip() + 4.0 * f32::EPSILON * distance;
         for i in labels(t, unit) {
             let label = &t.labels[t.decl[i].label as usize];
             let (shaped, lines) = env.texts.parts(label.slot);
             let [x, y] = t.pos[i];
+            let top = unit.clip.y - y;
+            let bottom = top + unit.clip.h;
+            let ink = ink_bounds(env, shaped).inset(-slack);
+            let rows = &lines.lines;
+            let visible = nearby_lines(rows, top - slack..bottom + slack);
+            let baselines = top - ink.max().y..bottom - ink.y;
+            let offsets = shaped.y_offsets();
+            let all = block_range(rows, &visible, &baselines, offsets);
+            if all.is_empty() {
+                continue;
+            }
+            let regular = if offsets == (0.0, 0.0) {
+                all.clone()
+            } else {
+                block_range(rows, &visible, &baselines, (0.0, 0.0))
+            };
+            let retained = self.paragraphs.entry(t.decl[i].id).or_default();
+            retained.seen = self.epoch;
+            retained.fit(shaped, lines, regular, all, baselines);
             // use paint_unit's exact subtraction. converting both positions
             // back to device pixels can change a distant glyph's phase.
             let origin = Point::new(
                 horizontal_origin(shaped, lines, x - unit.origin.x, env.scale),
                 y - unit.origin.y,
             );
-            let top = unit.clip.y - y;
-            let bottom = top + unit.clip.h;
-            // the renderer snaps the slot separately, then converts
-            // bitmap positions to device pixels again. allow one pixel
-            // for snapping and a rounding step per scale, sum and
-            // conversion at the largest local coordinate.
-            let distance =
-                unit.origin.x.abs().max(unit.origin.y.abs()) + unit.clip.w.max(unit.clip.h);
-            let slack = env.scale.recip() + 4.0 * f32::EPSILON * distance;
-            let ink = ink_bounds(env, shaped).inset(-slack);
-            // line boxes cover backgrounds. glyphs and strokes can reach
-            // the viewport from several lines outside those boxes.
-            let rows = &lines.lines;
-            let visible = nearby_lines(rows, top..bottom);
-            let retained = self.paragraphs.entry(t.decl[i].id).or_default();
-            retained.seen = self.epoch;
-            retained.fit(shaped, lines, visible, top - ink.max().y..bottom - ink.y);
-            let left = unit.clip.x - unit.origin.x;
             let clip = left - ink.max().x..left + unit.clip.w - ink.x;
             // an ancestor can scroll across a wrapped field too. a
             // direct prefix suffices when the start is visible and no
@@ -140,7 +175,13 @@ impl Painter {
 
     pub(super) fn draw_field(&self, t: &Table, unit: &Unit, frame: &mut Frame, slot: SlotId) {
         for i in labels(t, unit) {
-            for (_, block) in &self.paragraphs[&t.decl[i].id].blocks {
+            let Some(retained) = self.paragraphs.get(&t.decl[i].id) else {
+                continue;
+            };
+            if retained.seen != self.epoch {
+                continue;
+            }
+            for (_, block) in &retained.blocks {
                 if let Some(chunk) = &block.chunk {
                     frame.draw(chunk, slot);
                 }
@@ -411,17 +452,11 @@ impl Paragraph {
         &mut self,
         shaped: &Arc<Shaped>,
         lines: &Arc<Lines>,
-        visible: Range<usize>,
+        regular: Range<usize>,
+        all: Range<usize>,
         clip: Range<f32>,
     ) {
         let rows = &lines.lines;
-        let bounds = |(up, down): (f32, f32)| {
-            let first = rows.partition_point(|line| line.baseline < clip.start - down);
-            let end = rows.partition_point(|line| line.baseline <= clip.end - up);
-            first.min(visible.start) / BLOCK_LINES..end.max(visible.end).div_ceil(BLOCK_LINES)
-        };
-        let regular = bounds((0.0, 0.0));
-        let all = bounds(shaped.y_offsets());
         if !self
             .layout
             .as_ref()
