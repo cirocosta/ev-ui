@@ -459,6 +459,32 @@ fn a_commit_naming_the_mark_is_the_same_undo_step() {
 }
 
 #[test]
+fn an_explicit_commit_can_replace_text_beside_the_mark() {
+    let mut f = field("abcd", 1, 2);
+    f.send(compose("k", (1, 1), Some((1, 2))));
+    assert_eq!(f.text(), "akcd");
+    f.send(commit_replacing("X", (3, 4)));
+    assert_eq!(f.text(), "akcX");
+    f.shortcut('z', META);
+    assert_eq!(f.text(), "akcd");
+    f.shortcut('z', META);
+    assert_eq!(f.text(), "abcd");
+}
+
+#[test]
+fn a_provisional_mark_can_be_updated_and_committed_before_publication() {
+    let mut f = field("abc", 1, 1);
+    f.rig.send(compose("k", (1, 1), Some((1, 1))));
+    f.rig.send(compose("か", (1, 1), None));
+    f.rig.send(common::events::text_commit("仮"));
+    f.rig.settle();
+    assert_eq!(f.text(), "a仮bc");
+    assert_eq!(f.state.borrow().undo_steps(), 1);
+    f.shortcut('z', META);
+    assert_eq!(f.text(), "abc");
+}
+
+#[test]
 fn a_previous_publication_under_the_same_id_cannot_claim_a_range() {
     let mut f = field("abc", 1, 1);
     let other = field("xyz", 1, 1);

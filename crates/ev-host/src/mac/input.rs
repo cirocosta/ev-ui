@@ -49,6 +49,8 @@ pub(super) struct Marked {
     /// for masked fields the displayed length can differ from `text`.
     range: (usize, usize),
     selection: (usize, usize),
+    /// the field has not published this mark in its surrounding text yet.
+    provisional: bool,
 }
 
 impl Marked {
@@ -56,6 +58,7 @@ impl Marked {
         let len = utf16_len(&input.text);
         self.range = normalize_selection(mark, len);
         self.selection = normalize_selection(input.selection, len);
+        self.provisional = false;
     }
 }
 
@@ -449,58 +452,83 @@ fn post_text(shared: &WindowShared, event: TextEvent, previous: Option<Marked>) 
     }
 }
 
-/// `insertText:replacementRange:`: final text.
-pub(super) fn insert_text(shared: &WindowShared, text: String, replacement: NSRange) {
+/// `insertText` has no selected range. `setMarkedText` supplies one,
+/// possibly `NSNotFound`. both name replacements in the same coordinates.
+pub(super) fn text_edit(
+    view: &EvView,
+    text: String,
+    selected: Option<NSRange>,
+    replacement: NSRange,
+) {
+    let shared = view.ivars();
     shared.touched.set(true);
-    let previous = shared.marked.borrow_mut().take();
-    if text.is_empty() {
+    // an empty callback cancels composition. an explicit insert beside
+    // a live mark can instead name a deletion elsewhere in the field.
+    if text.is_empty()
+        && (selected.is_some() || !range_is_set(replacement) || shared.marked.borrow().is_none())
+    {
+        let previous = shared.marked.borrow_mut().take();
         if previous.is_some() {
             post_text(shared, TextEvent::CancelCompose, previous);
         }
         return;
     }
-    let event = if previous.is_none() && range_is_set(replacement) {
-        // the accent menu replaces the character it already inserted.
-        TextEvent::CommitReplacing {
-            text,
-            range: (
-                replacement.location,
-                replacement.location.saturating_add(replacement.length),
-            ),
+    let edit = text_event(
+        text,
+        selected,
+        replacement,
+        shared.marked.borrow().as_ref(),
+        shared.input.borrow().as_ref(),
+    );
+    let Some((event, mark)) = edit else {
+        // keep the earlier mark as typed. decline the ambiguous edit
+        // and resync the input method without guessing at its target.
+        unmark_text(shared);
+        if let Some(context) = view.inputContext() {
+            try_appkit("discardMarkedText", || context.discardMarkedText());
         }
-    } else {
-        TextEvent::Commit(text)
+        return;
     };
+    let previous = shared.marked.replace(mark);
     post_text(shared, event, previous);
 }
 
-/// `setMarkedText:selectedRange:replacementRange:`: composition text.
-pub(super) fn set_marked_text(
-    shared: &WindowShared,
+fn text_event(
     text: String,
-    selected: NSRange,
+    selected: Option<NSRange>,
     replacement: NSRange,
-) {
-    shared.touched.set(true);
-    let previous = shared.marked.borrow_mut().take();
-    if text.is_empty() {
-        if previous.is_some() {
-            post_text(shared, TextEvent::CancelCompose, previous);
-        }
-        return;
-    }
-    let len = utf16_len(&text);
-    let replaced = range_is_set(replacement).then(|| {
+    previous: Option<&Marked>,
+    input: Option<&TextInput>,
+) -> Option<(TextEvent, Option<Marked>)> {
+    let mut replaced = range_is_set(replacement).then(|| {
         (
             replacement.location,
             replacement.location.saturating_add(replacement.length),
         )
     });
-    let start = match (replaced, &previous) {
+    if let (Some(range), Some(mark)) = (replaced, previous)
+        && mark.provisional
+    {
+        // markedRange already describes the new mark but the published
+        // text does not. only the exact live range is unambiguous.
+        if range != mark.range {
+            return None;
+        }
+        replaced = None;
+    }
+    let Some(selected) = selected else {
+        let event = match replaced {
+            Some(range) => TextEvent::CommitReplacing { text, range },
+            None => TextEvent::Commit(text),
+        };
+        return Some((event, None));
+    };
+    let len = utf16_len(&text);
+    let start = match (replaced, previous) {
         // the method names where the marked text goes.
         (Some((from, _)), _) => from,
         (None, Some(marked)) => marked.range.0,
-        (None, None) => shared.input.borrow().as_ref().map_or(0, |input| {
+        (None, None) => input.map_or(0, |input| {
             normalize_selection(input.selection, utf16_len(&input.text)).0
         }),
     };
@@ -510,23 +538,23 @@ pub(super) fn set_marked_text(
         len
     };
     let selection = (from, from.saturating_add(selected.length).min(len));
-    *shared.marked.borrow_mut() = Some(Marked {
+    let mark = Marked {
         text: text.clone(),
         range: (start, start.saturating_add(len)),
         selection: (
             start.saturating_add(selection.0),
             start.saturating_add(selection.1),
         ),
-    });
-    post_text(
-        shared,
+        provisional: true,
+    };
+    Some((
         TextEvent::Compose {
             text,
             selection,
             replacement: replaced,
         },
-        previous,
-    );
+        Some(mark),
+    ))
 }
 
 /// `unmarkText`: the input method accepts the marked text as it stands.
@@ -687,6 +715,7 @@ mod tests {
             text: "e\u{301}".into(),
             range: (2, 4),
             selection: (3, 3),
+            provisional: true,
         };
         let input = TextInput {
             text: "•••••".into(),
@@ -703,6 +732,66 @@ mod tests {
     }
 
     #[test]
+    fn insert_text_preserves_a_range_beside_an_accepted_mark() {
+        let input = TextInput {
+            text: "akcd".into(),
+            selection: (2, 2),
+            ..TextInput::default()
+        };
+        let mut mark = Marked {
+            text: "k".into(),
+            range: (1, 2),
+            selection: (2, 2),
+            provisional: true,
+        };
+        mark.sync(&input, (1, 2));
+        for start in [1, 3] {
+            let range = NSRange::new(start, 1);
+            let (event, after) =
+                text_event("X".into(), None, range, Some(&mark), Some(&input)).unwrap();
+            assert!(after.is_none());
+            assert!(
+                matches!(event, TextEvent::CommitReplacing { range, .. } if range == (start, start + 1))
+            );
+        }
+    }
+
+    #[test]
+    fn provisional_mark_offsets_name_the_live_mark_in_both_callbacks() {
+        let input = TextInput {
+            text: "abc".into(),
+            selection: (1, 1),
+            ..TextInput::default()
+        };
+        let selected = Some(NSRange::new(1, 0));
+        let (_, first) =
+            text_event("k".into(), selected, NSRange::new(1, 0), None, Some(&input)).unwrap();
+        let mark = first.as_ref().unwrap();
+        assert_eq!(mark.range, (1, 2));
+        let live = NSRange::new(1, 1);
+        let (event, next) =
+            text_event("か".into(), selected, live, first.as_ref(), Some(&input)).unwrap();
+        assert!(matches!(
+            event,
+            TextEvent::Compose {
+                replacement: None,
+                ..
+            }
+        ));
+        let (event, after) =
+            text_event("仮".into(), None, live, next.as_ref(), Some(&input)).unwrap();
+        assert!(matches!(event, TextEvent::Commit(_)));
+        assert!(after.is_none());
+
+        for selection in [None, selected] {
+            let other = NSRange::new(2, 1);
+            assert!(
+                text_event("X".into(), selection, other, first.as_ref(), Some(&input)).is_none()
+            );
+        }
+    }
+
+    #[test]
     fn stale_mark_updates_and_commit_restore_the_last_delivered_mark() {
         use super::super::inbox::Inbox;
         use crate::WindowId;
@@ -714,6 +803,7 @@ mod tests {
             text: text.to_owned(),
             range: (2, 3),
             selection: (3, 3),
+            provisional: true,
         };
         assert!(inbox.offer(Queued::Start, true).is_some());
         let mut current = Some(mark("a"));
