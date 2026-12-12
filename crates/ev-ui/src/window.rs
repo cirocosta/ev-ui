@@ -17,7 +17,7 @@ pub struct WindowConfig {
     /// Instances per arena block. Large retained chunks span blocks.
     /// Each instance takes 32 bytes. More blocks are allocated on demand.
     /// the default block holds 4,194,304 instances. preparation workers
-    /// [help reclaim](Arena::with_worker_uploads) up to 65,536 proven ranges
+    /// [help reclaim](ev_draw::arena::Arena::with_worker_uploads) up to 65,536 proven ranges
     /// per upload. a longer backlog can still require another block.
     pub arena_block_instances: NonZeroU32,
     /// Background workers for preparing surface rows in this window.
