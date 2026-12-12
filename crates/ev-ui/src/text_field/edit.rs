@@ -449,9 +449,16 @@ impl TextFieldState {
 /// How many visual lines a page is.
 pub(super) fn page_lines(cx: &Cx) -> usize {
     let lh = cx.style.text.line_height.max(1.0);
-    // a page is the whole lines in view, at least one
+    // division can round just below a whole line. check the candidate
+    // with the same multiplication that sized the viewport.
+    let lines = (cx.page / lh).ceil();
+    let whole = if lines * lh > cx.page {
+        lines - 1.0
+    } else {
+        lines
+    };
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let n = (cx.page / lh).floor() as usize;
+    let n = whole as usize;
     n.max(1)
 }
 
