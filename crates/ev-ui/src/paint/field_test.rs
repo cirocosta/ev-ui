@@ -50,7 +50,7 @@ impl App for Field {
     }
 }
 
-fn render(full: bool) -> Vec<Vec<u8>> {
+fn render(full: bool, single: bool, line_height: f32) -> Vec<Vec<u8>> {
     let device = MetalRenderer::system_device().unwrap();
     let blocks = Arc::new(MetalBlocks::new(device.clone()));
     let arena = Arena::new(blocks.clone(), 1 << 16);
@@ -61,8 +61,12 @@ fn render(full: bool) -> Vec<Vec<u8>> {
     let presenter = MetalPresenter::offscreen(device, renderer, 600, 400).unwrap();
     let theme = Theme::dark(&*shaper);
     let mut style = TextFieldStyle::from_theme(&theme);
+    style.min_lines = 4;
     style.max_lines = 4;
-    style.text.line_height = 12.5;
+    if single {
+        style = style.single_line();
+    }
+    style.text.line_height = line_height;
     style.text.underline = true;
     style.text.strike = true;
     style.text.background = Some(theme.background);
@@ -90,23 +94,25 @@ fn render(full: bool) -> Vec<Vec<u8>> {
         events::pointer_down(14.0, 12.0),
         events::pointer_up(14.0, 12.0),
         events::text_commit(&text),
-        events::scroll(40.0, 22.0, 0.0, 137.5),
-        events::pointer_down(84.0, 25.0),
-        events::pointer_up(84.0, 25.0),
+        events::scroll(40.0, 14.0, 0.0, 137.5),
+        events::pointer_down(84.0, 14.0),
+        events::pointer_up(84.0, 14.0),
         events::text_commit("x"),
         events::key_char('a', Modifiers::META),
-        events::scroll(40.0, 22.0, 0.0, 99.5),
+        events::scroll(40.0, 14.0, 0.0, 99.5),
         events::resized(253.0, 200.0, 1.5),
         events::resized(253.0, 200.0, 2.0),
-        events::scroll(40.0, 22.0, 0.0, 1200.25),
-        events::scroll(40.0, 22.0, 0.0, -88.5),
-        events::scroll(40.0, 22.0, 0.0, 1e6),
+        events::scroll(40.0, 14.0, 0.0, 1200.25),
+        events::scroll(40.0, 14.0, 0.0, -88.5),
+        events::scroll(40.0, 14.0, 0.0, 1e6),
+        events::scroll(40.0, 14.0, 0.0, -9.0 * line_height),
+        events::scroll(40.0, 14.0, 0.0, 1e6),
     ] {
         script.send(window, event);
         let mut n = 0;
         while script.frame(window) {
             n += 1;
-            assert!(n < 8);
+            assert!(n < 8, "failed to settle at line height {line_height}");
             let app = script.handler_mut().app_mut();
             let pixels = std::mem::take(&mut app.pixels);
             assert_ne!(pixels.len(), 0);
@@ -126,12 +132,17 @@ fn field_blocks_match_full_paint_on_metal() {
         eprintln!("no Metal device");
         return;
     }
-    let expected = render(true);
-    let actual = render(false);
-    assert_eq!(actual.len(), expected.len());
-    for (index, (a, b)) in actual.iter().zip(expected).enumerate() {
-        assert_eq!(a.len(), b.len());
-        let difference = a.iter().zip(&b).position(|(left, right)| left != right);
-        assert_eq!(difference, None, "first differing byte on frame {index}");
+    for (single, height) in [(false, 12.5), (true, 12.5), (false, 3.0)] {
+        let expected = render(true, single, height);
+        let actual = render(false, single, height);
+        assert_eq!(actual.len(), expected.len());
+        for (index, (a, b)) in actual.iter().zip(expected).enumerate() {
+            assert_eq!(a.len(), b.len());
+            let difference = a.iter().zip(&b).position(|(left, right)| left != right);
+            assert_eq!(
+                difference, None,
+                "first differing byte on frame {index}, single {single}, height {height}"
+            );
+        }
     }
 }

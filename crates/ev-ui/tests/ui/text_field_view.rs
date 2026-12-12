@@ -505,6 +505,37 @@ fn visible_field_blocks_follow_the_atlas_epoch_and_scale() {
 }
 
 #[test]
+fn a_single_unwrapped_line_paints_near_the_horizontal_clip() {
+    let text = "x".repeat(65536);
+    let mut f = Field::single();
+    f.focus();
+    for at in [0, 2000, text.len()] {
+        f.set(&text, at, at);
+        assert!(f.rig.stats().render.instances < 1024, "{:?}", f.rig.stats());
+        assert_eq!(f.selection(), (at, at));
+    }
+}
+
+#[test]
+fn the_first_frame_before_wrap_width_is_known_bounds_glyphs() {
+    let mut state = TextFieldState::new();
+    state.set_text(&"word ".repeat(14000));
+    let driver = common::driver(
+        Box::new(move |ui| {
+            ui.text_field(FIELD, &mut state, "", &style());
+        }),
+        300.0,
+        400.0,
+    );
+    let mut script = ev_host::Script::new(driver);
+    let window = script.windows()[0];
+    script.send(window, resized(300.0, 400.0, 1.0));
+    assert!(script.frame(window));
+    let instances = script.handler().stats().render.instances;
+    assert!((40..1024).contains(&instances), "{instances} instances");
+}
+
+#[test]
 fn a_draft_survives_the_field_being_hidden() {
     let state = Rc::new(RefCell::new(TextFieldState::new()));
     let show = Rc::new(RefCell::new(true));
