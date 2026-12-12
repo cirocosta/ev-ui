@@ -1,5 +1,6 @@
 //! A wall clock view. Use the same viewport for draw and hit testing.
 //! A point's statistical weight is never drawn as an elapsed interval.
+use super::events::Item;
 use super::{
     ACCENT, Action, BAND, BLUE, Bold, Canvas, Chart, DIM, Explorer, Graph, Kind, LINE, Label, MINT,
     MUTED, Normal, PANEL, Point, Rect, Small, StackId, TEXT, amount, chart::chart_label, fraction,
@@ -35,14 +36,24 @@ impl Explorer {
         s.stack_scroll = 0.;
         s.mark = None;
         s.record = Some(i);
+        self.show_event(r.at, interval.then_some(r.weight), zoom);
+        self.reveal_event(Item::Record(i));
+        self.reveal_stack(stack);
+    }
+
+    pub(super) fn choose_mark(&mut self, i: usize, zoom: bool) {
+        self.selection.mark = Some(i);
+        self.selection.record = None;
+        self.show_event(self.active().marks[i].at, None, zoom);
+        self.reveal_event(Item::Mark(i));
+    }
+
+    fn show_event(&mut self, start: u64, duration: Option<u64>, zoom: bool) {
+        let s = &mut self.selection;
         let full = &s.time.full;
-        let at = r.at.max(full.start);
-        let end = if interval {
-            (r.at + r.weight).min(full.end)
-        } else {
-            at + 1
-        };
-        if zoom && interval {
+        let at = start.max(full.start);
+        let end = (start + duration.unwrap_or(1)).min(full.end);
+        if zoom && duration.is_some() {
             s.time.show(at..end);
         } else if zoom || at >= s.time.shown.end || end <= s.time.shown.start {
             let old = s.time.shown.end - s.time.shown.start;
@@ -73,6 +84,9 @@ impl Explorer {
         .clamp(range.start, range.end - 1);
         let stack = self.active().records[i].stack;
         self.choose_record(i, stack, false);
+    }
+
+    fn reveal_stack(&mut self, stack: StackId) {
         let depth = usize::from(self.profile.node(stack).unwrap().depth);
         let page = self.chart_depth();
         let top = &mut self.selection.depth;

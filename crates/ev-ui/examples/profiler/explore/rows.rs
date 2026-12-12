@@ -8,6 +8,7 @@ pub(super) enum Tab {
     #[default]
     Bottom,
     Tree,
+    Events,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -44,11 +45,13 @@ impl Rows {
         match self.tab {
             Tab::Bottom => costs.hot.len() + self.sites.len(),
             Tab::Tree => self.tree.len(),
+            Tab::Events => costs.records.len() + costs.marks.len(),
         }
     }
 
     pub fn get(&self, i: usize, p: &Profile, costs: &Analysis) -> Entry {
         match self.tab {
+            Tab::Events => unreachable!("event pages have their own merge cursor"),
             Tab::Bottom => {
                 let mut index = i;
                 if let Some(open) = self.open
@@ -75,7 +78,7 @@ impl Rows {
     pub fn toggle(&mut self, i: usize, expected: Entry, p: &Profile, costs: &Analysis) {
         // Two clicks can arrive before the next paint. Never apply a row
         // index from the old projection to a different function.
-        if i >= self.len(costs) || self.get(i, p, costs) != expected {
+        if self.tab == Tab::Events || i >= self.len(costs) || self.get(i, p, costs) != expected {
             return;
         }
         match expected {

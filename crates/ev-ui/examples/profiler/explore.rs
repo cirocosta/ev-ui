@@ -10,6 +10,7 @@
 
 mod brush;
 mod chart;
+mod events;
 mod input;
 mod paint;
 mod rows;
@@ -66,6 +67,7 @@ enum Action {
     Step(i8),
     Observation(usize, StackId),
     Mark(usize),
+    Event(events::Item),
     All,
     Fit,
     Out,
@@ -280,7 +282,9 @@ impl Explorer {
         let tab = self.selection.rows.tab;
         self.selection = Selection::new(&self.profile, self.active(), range);
         let s = &mut self.selection;
-        s.rows.select(tab, &s.costs);
+        if tab != Tab::Events || self.profile.tracks[self.track].kind != Kind::Aggregate {
+            s.rows.select(tab, &s.costs);
+        }
     }
 
     fn zoom_into(&mut self, bar: Bar) {

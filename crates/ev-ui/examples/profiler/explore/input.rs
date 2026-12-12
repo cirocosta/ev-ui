@@ -1,4 +1,5 @@
 use super::{Action, BAND, Brush, Chart, Explorer, Graph, Point, ROW, ratio};
+use super::{Tab, events::Item};
 use ev_host::{Button, Event, Key, KeyEvent, KeyState, PointerKind, Scroll, ScrollUnit};
 use ev_ui::EventCx;
 
@@ -169,12 +170,13 @@ impl Explorer {
                     self.select_range(range);
                 }
             }
+            Action::Step(direction) if self.selection.rows.tab == Tab::Events => {
+                self.step_event(direction);
+            }
             Action::Step(direction) => self.step_record(direction),
             Action::Observation(i, stack) => self.choose_record(i, stack, zoom),
-            Action::Mark(i) => {
-                self.selection.mark = Some(i);
-                self.selection.record = None;
-            }
+            Action::Mark(i) => self.choose_mark(i, zoom),
+            Action::Event(item) => self.choose_event(item, zoom),
             Action::Fit if self.chart == Chart::Time => {
                 let s = &mut self.selection;
                 s.time.show(s.time.full.clone());
@@ -222,11 +224,7 @@ impl Explorer {
                     self.action(cx, Action::Select(bar), zoom);
                 }
             }
-            Action::Tab(tab) => {
-                let s = &mut self.selection;
-                s.rows.select(tab, &s.costs);
-                self.hits.clear();
-            }
+            Action::Tab(tab) => self.show_tab(tab),
             Action::Toggle(i, entry) => {
                 let s = &mut self.selection;
                 s.rows.toggle(i, entry, &self.profile, &s.costs);
@@ -246,6 +244,22 @@ impl Explorer {
             Action::Track(i) => self.choose_track(i),
             Action::CopyStack | Action::Copy => self.copy(cx, action == Action::CopyStack),
         }
+    }
+
+    fn show_tab(&mut self, tab: Tab) {
+        let s = &mut self.selection;
+        s.rows.select(tab, &s.costs);
+        if tab == Tab::Events {
+            let item = s
+                .mark
+                .map(Item::Mark)
+                .or_else(|| s.record.map(Item::Record));
+            self.set_chart(Chart::Time);
+            if let Some(item) = item {
+                self.reveal_event(item);
+            }
+        }
+        self.hits.clear();
     }
 
     fn copy(&self, cx: &mut EventCx, stack: bool) {

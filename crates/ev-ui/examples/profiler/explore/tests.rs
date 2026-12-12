@@ -297,6 +297,50 @@ fn interval_focus_skips_gaps_and_marker_flags_copy_event_names() {
 }
 
 #[test]
+fn event_log_aligns_clipped_intervals_and_includes_the_marker_in_the_gap() {
+    use super::events::Item;
+    let (mut rig, w) = inspect();
+    rig.send(w, key(Key::char(']')));
+    draw(&mut rig, w);
+    activate(&mut rig, w, Action::Tab(Tab::Events));
+    let view = rig.handler_mut().0.app_mut().explorer.as_mut().unwrap();
+    view.select_range(8..85);
+    assert_eq!(view.selection.costs.total(), 7);
+    assert_eq!(view.selection.rows.len(&view.selection.costs), 3);
+    view.selection.time.show(8..10);
+    rig.send(
+        w,
+        Event::Pointer(Pointer::new(PointerKind::Moved, (5., 1.))),
+    );
+    draw(&mut rig, w);
+    let log = inspect_view(&rig)
+        .hits
+        .iter()
+        .filter_map(|(_, a)| {
+            if let Action::Event(it) = a {
+                Some(*it)
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(log, [Item::Record(0), Item::Mark(0), Item::Record(1)]);
+    activate(&mut rig, w, Action::Event(Item::Record(0)));
+    rig.send(w, key(Key::Right));
+    draw(&mut rig, w);
+    assert_eq!(inspect_view(&rig).selection.mark, Some(0));
+    assert!(inspect_view(&rig).selection.time.shown.contains(&42));
+    rig.send(w, key(Key::Right));
+    draw(&mut rig, w);
+    assert_eq!(inspect_view(&rig).selection.record, Some(1));
+    assert!(inspect_view(&rig).selection.time.shown.contains(&80));
+    let area = inspect_view(&rig).layout.table;
+    click(&mut rig, w, area.x + 100., area.y + 70. + 2. * ROW, 2);
+    assert_eq!(inspect_view(&rig).selection.time.shown, 80..85);
+    assert_eq!(inspect_view(&rig).selection.costs.total(), 7);
+}
+
+#[test]
 fn clock_hover_does_not_allocate_after_warmup() {
     let (mut rig, w) = inspect();
     rig.send(w, key(Key::char(']')));

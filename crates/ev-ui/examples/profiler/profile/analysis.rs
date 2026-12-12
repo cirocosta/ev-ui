@@ -103,6 +103,7 @@ pub struct Cost {
 #[derive(Debug)]
 pub struct Analysis {
     pub records: Range<usize>,
+    pub marks: Range<usize>,
     pub hot: Vec<SymbolId>,
     pub depth: usize,
     costs: Vec<Cost>,
@@ -154,6 +155,7 @@ impl Analysis {
         }
         let mut analysis = Self {
             records,
+            marks: t.marks_inside(range),
             costs,
             start,
             paths,

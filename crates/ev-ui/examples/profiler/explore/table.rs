@@ -47,7 +47,14 @@ impl Explorer {
         let mut buf = Label::new();
         let tab = self.selection.rows.tab;
         let mut x = PAD;
-        for (kind, label) in [(Tab::Bottom, "Bottom-up"), (Tab::Tree, "Call tree")] {
+        for (kind, label) in [
+            (Tab::Bottom, "Bottom-up"),
+            (Tab::Tree, "Call tree"),
+            (Tab::Events, "Events"),
+        ] {
+            if kind == Tab::Events && self.active().kind == super::Kind::Aggregate {
+                continue;
+            }
             let w = canvas.width(Bold, label);
             let target = Rect::new(x - 6., top, w + 12., 34.);
             let selected = tab == kind;
@@ -75,39 +82,48 @@ impl Explorer {
         let desc = match tab {
             Tab::Bottom => buf.format(format_args!("{} functions", s.costs.hot.len())),
             Tab::Tree => buf.format(format_args!("{len} paths shown")),
+            Tab::Events => buf.format(format_args!(
+                "{} readings    {} markers",
+                s.costs.records.len(),
+                s.costs.marks.len()
+            )),
         };
         canvas.right(cols.right, top + 23., Small, MUTED, desc);
-        let share = if tab == Tab::Bottom {
-            "Self %"
-        } else {
-            "Total %"
-        };
-        for (edge, name) in [
-            (cols.direct, "Self"),
-            (cols.total, "Total"),
-            (cols.percent, share),
-        ] {
-            canvas.right(edge, top + 52., Small, MUTED, name);
-        }
-        canvas.text(
-            PAD,
-            top + 52.,
-            Small,
-            MUTED,
-            if tab == Tab::Bottom {
-                "Function / callers"
-            } else {
-                "Function"
-            },
-        );
         let page = self.layout.page();
         s.rows.scroll = s.rows.scroll.min(len.saturating_sub(page) as f32);
         let at = s.rows.scroll;
         let first = at as usize;
-        for i in first..(first + page).min(len) {
-            let y = top + 63. + ROW * (i - first) as f32;
-            let r = Rect::new(area.x, y, area.w, ROW);
-            self.table_row(canvas, &cols, i, r);
+        if tab == Tab::Events {
+            self.event_rows(canvas, first..(first + page).min(len), cols.right);
+        } else {
+            let share = if tab == Tab::Bottom {
+                "Self %"
+            } else {
+                "Total %"
+            };
+            for (edge, name) in [
+                (cols.direct, "Self"),
+                (cols.total, "Total"),
+                (cols.percent, share),
+            ] {
+                canvas.right(edge, top + 52., Small, MUTED, name);
+            }
+            canvas.text(
+                PAD,
+                top + 52.,
+                Small,
+                MUTED,
+                if tab == Tab::Bottom {
+                    "Function / callers"
+                } else {
+                    "Function"
+                },
+            );
+            for i in first..(first + page).min(len) {
+                let y = top + 63. + ROW * (i - first) as f32;
+                let r = Rect::new(area.x, y, area.w, ROW);
+                self.table_row(canvas, &cols, i, r);
+            }
         }
         scrollbar(
             canvas,
