@@ -47,7 +47,7 @@ fn a_dropped_chunk_keeps_its_range_until_its_frame_completes() {
     let Some(mut env) = env(64, 256) else { return };
     let mut texture = env.target(16, 16);
     let a = env.quads(&[(Rect::new(0.0, 0.0, 16.0, 16.0), RED)]);
-    let a_range = a.back();
+    let a_range = a.back_ranges().next().unwrap();
     env.begin(16.0, 16.0, 1.0, WHITE);
     let slot = env.slot(0.0, 0.0);
     env.frame.draw(&a, slot);
@@ -55,7 +55,10 @@ fn a_dropped_chunk_keeps_its_range_until_its_frame_completes() {
     // drop it while that frame may still be on the GPU, and write something else
     drop(a);
     let b = env.quads(&[(Rect::new(0.0, 0.0, 16.0, 16.0), BLUE)]);
-    assert_ne!(b.back(), a_range, "pending ranges are not reused");
+    assert!(
+        b.back_ranges().all(|r| r != a_range),
+        "pending ranges are not reused"
+    );
     env.wait();
     // the earlier frame's pixels are the chunk it drew, not the new one
     let earlier = env.read(&mut texture);
@@ -74,7 +77,10 @@ fn a_dropped_chunk_keeps_its_range_until_its_frame_completes() {
     env.wait();
     assert_eq!(env.arena.stats().pending, 0);
     let c = env.quads(&[(Rect::new(0.0, 0.0, 16.0, 16.0), GREEN)]);
-    assert_eq!(c.back(), a_range, "reused only after completion");
+    assert!(
+        c.back_ranges().eq([a_range]),
+        "reused only after completion"
+    );
 }
 
 #[test]
@@ -291,8 +297,9 @@ fn spans_outside_their_block_or_slot_table_are_not_drawn() {
     let too_long = build(200);
     let filler = build(100);
     let past_the_end = build(10);
-    assert_eq!(past_the_end.back().start, 300);
-    assert_eq!(past_the_end.back().block, 0);
+    let range = past_the_end.back_ranges().next().unwrap();
+    assert_eq!(range.start, 300);
+    assert_eq!(range.block, 0);
 
     env.begin(40.0, 10.0, 1.0, WHITE);
     let slot = env.slot(0.0, 0.0);

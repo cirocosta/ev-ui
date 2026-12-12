@@ -280,7 +280,7 @@ pub struct WindowConfig {
     /// TrueType or OpenType files registered in order before app creation.
     /// Registration failures fall back to system fonts.
     pub fonts: Vec<&'static [u8]>,
-    /// Instances per arena block. A retained chunk must fit in one block.
+    /// Instances per arena block. Large retained chunks span blocks.
     /// Each instance takes 32 bytes. More blocks are allocated on demand.
     /// the default block holds 4,194,304 instances. preparation workers
     /// [help reclaim](Arena::with_worker_uploads) up to 65,536 proven ranges

@@ -81,7 +81,7 @@ fn a_chunk_dropped_while_a_frame_is_pending_is_not_reusable_until_it_completes()
 
     // frame 1 draws a chunk of 60 instances
     let first = chunk(&arena, 60);
-    let range = first.back();
+    let range = first.back_ranges().next().unwrap();
     frame.begin(Size::new(10.0, 10.0), Scale(1.0), Rgba::TRANSPARENT);
     let slot = frame.slot(Slot::new(Point::default(), Rect::default(), 1.0));
     frame.draw(&first, slot);
@@ -90,9 +90,8 @@ fn a_chunk_dropped_while_a_frame_is_pending_is_not_reusable_until_it_completes()
 
     // the frame may still be reading the range: a new chunk goes elsewhere
     let second = chunk(&arena, 60);
-    assert_ne!(
-        second.back(),
-        range,
+    assert!(
+        second.back_ranges().all(|r| r != range),
         "the range was reused while its frame was in flight"
     );
     assert_eq!(arena.stats().pending, 60);
@@ -106,7 +105,7 @@ fn a_chunk_dropped_while_a_frame_is_pending_is_not_reusable_until_it_completes()
     renderer.render(&frame, &Palette::default());
     assert_eq!(arena.stats().pending, 0);
     drop(second);
-    assert_eq!(chunk(&arena, 60).back().block, 0);
+    assert!(chunk(&arena, 60).back_ranges().eq([range]));
 }
 
 #[cfg(target_os = "macos")]
@@ -184,7 +183,7 @@ mod metal {
         };
         let mut target = env.target(8, 8);
         let first = chunk(&env.arena, 60);
-        let range = first.back();
+        let range = first.back_ranges().next().unwrap();
         env.begin(8.0, 8.0, 1.0, Rgba::TRANSPARENT);
         let slot = env.slot(0.0, 0.0);
         env.frame.draw(&first, slot);
@@ -192,7 +191,7 @@ mod metal {
         drop(first);
         // dropped with its frame submitted and not known complete: not reusable
         let second = chunk(&env.arena, 60);
-        assert_ne!(second.back(), range);
+        assert!(second.back_ranges().all(|r| r != range));
         // an idle frame, after the GPU finished the first, collects it
         env.wait();
         env.begin(8.0, 8.0, 1.0, Rgba::TRANSPARENT);

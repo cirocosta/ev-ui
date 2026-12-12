@@ -414,7 +414,7 @@ mod tests {
             color(0x1100_00ff).into(),
         ));
         let chunk = chunk.finish(size, &arena);
-        let queued_range = chunk.back();
+        let queued_range = chunk.back_ranges().next().unwrap();
         f.draw(&chunk, slot);
         let first = worker.try_submit(&f, &p);
         entered.recv_timeout(Duration::from_secs(2)).unwrap();
