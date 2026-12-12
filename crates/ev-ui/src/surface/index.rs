@@ -70,6 +70,7 @@ struct Chunk<T> {
     tag: u16,
     /// Height of the rows whose own cover is zero.
     sum0: f64,
+    tallest: f32,
     vis0: u32,
     mind: u8,
     held: u32,
@@ -81,11 +82,13 @@ impl<T> Chunk<T> {
     fn refresh(&mut self) {
         let (mut sum, mut vis, mut mind, mut held) = (0.0, 0, u8::MAX, 0);
         self.measured = (0, 0);
+        self.tallest = 0.0;
         for r in &self.core {
             mind = mind.min(r.depth);
             held += u32::from(r.held);
             if r.cover == 0 {
                 sum += f64::from(r.h);
+                self.tallest = self.tallest.max(r.h);
                 if vis == 0 {
                     self.measured = r.measured;
                 } else if r.measured != self.measured {
@@ -102,6 +105,7 @@ impl<T> Chunk<T> {
         let hidden = self.tag > 0;
         Node {
             sum: if hidden { 0.0 } else { self.sum0 },
+            tallest: if hidden { 0.0 } else { self.tallest },
             vis: if hidden { 0 } else { self.vis0 },
             cnt: self.core.len() as u32,
             mind: self.mind,
@@ -132,6 +136,7 @@ impl<T> Chunk<T> {
 enum Walk {
     Visible,
     Positive,
+    Reaches { start: f32, y: f32 },
     Unmeasured((u32, u32)),
 }
 
@@ -141,6 +146,7 @@ impl Walk {
             && match self {
                 Self::Visible => true,
                 Self::Positive => row.h > 0.0,
+                Self::Reaches { start, y } => start + row.h > y,
                 Self::Unmeasured(key) => row.measured != key,
             }
     }
@@ -149,6 +155,7 @@ impl Walk {
         match self {
             Self::Visible => node.vis > 0,
             Self::Positive => node.sum > 0.0,
+            Self::Reaches { start, y } => start + node.tallest > y,
             Self::Unmeasured(key) => node.vis > 0 && node.measured != key,
         }
     }
@@ -531,6 +538,11 @@ impl<T> HeightIndex<T> {
 
     pub(super) fn previous_positive(&self, cursor: &mut Cursor) -> bool {
         self.previous(cursor, Walk::Positive)
+    }
+
+    /// skip rows that cannot cover `y` even at the latest possible start.
+    pub(super) fn previous_reaching(&self, cursor: &mut Cursor, start: f32, y: f32) -> bool {
+        self.previous(cursor, Walk::Reaches { start, y })
     }
 
     fn previous(&self, cursor: &mut Cursor, walk: Walk) -> bool {

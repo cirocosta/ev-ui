@@ -998,6 +998,26 @@ fn a_rounded_bottom_edge_cannot_select_a_zero_height_tail() {
 }
 
 #[test]
+fn a_fractional_origin_keeps_the_same_hit_across_collapsed_rows() {
+    let u = 2.0_f32.powi(-27);
+    let view = Rect { y: 0.1, ..VIEW };
+    for (count, height) in [(120, u), (560, u), (1536, 1.0e-13)] {
+        let mut heights = vec![1.4_f32.next_down(), 9.0 * u, 9.0 * u];
+        heights.resize(3 + count, height);
+        if count > 560 {
+            // move the last tall row beyond the center after a long tie.
+            heights.extend([u; 64]);
+        }
+        heights.push(32.0);
+        let surface = measured_heights(heights, view);
+        let at = Point::new(4.0, 1.5);
+        let hit = surface.hit(at).unwrap();
+        assert_eq!((hit.id, hit.hit), (3, Some(3)));
+        assert!(surface.hit_is_current(&hit));
+    }
+}
+
+#[test]
 fn a_rounded_offset_into_the_last_chunk_cannot_select_a_padding_leaf() {
     struct Fractional;
     impl Prepare for Fractional {

@@ -19,7 +19,8 @@
 //!   views keep both edges and seek by projected device pixel center.
 //!   invalid scales sample at 1x. the grid spans at most
 //!   [`ev_draw::image::MAX_SIDE`] centers across the viewport.
-//!   a rounded-empty run can require a second seek at the original offset.
+//!   rounded ties use the tallest unfolded row per subtree to skip
+//!   rectangles that cannot reach the center.
 //!   rows retain their exact indexed rectangles. subpixel positions
 //!   between samples require unchanged geometry and carry no action id.
 //! - **Work limits**. one pass attempts at most 512 inline preparations

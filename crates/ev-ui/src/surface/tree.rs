@@ -14,6 +14,7 @@ use std::cell::Cell;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Node {
     pub sum: f64,
+    pub tallest: f32,
     pub vis: u32,
     pub cnt: u32,
     pub mind: u8,
@@ -24,6 +25,7 @@ pub(super) struct Node {
 
 pub(super) const EMPTY: Node = Node {
     sum: 0.0,
+    tallest: 0.0,
     vis: 0,
     cnt: 0,
     mind: u8::MAX,
@@ -33,6 +35,7 @@ pub(super) const EMPTY: Node = Node {
 fn combine(a: Node, b: Node) -> Node {
     Node {
         sum: a.sum + b.sum,
+        tallest: a.tallest.max(b.tallest),
         vis: a.vis + b.vis,
         cnt: a.cnt + b.cnt,
         mind: a.mind.min(b.mind),
@@ -262,6 +265,7 @@ mod tests {
     fn leaf(sum: f64, cnt: u32, mind: u8) -> Node {
         Node {
             sum,
+            tallest: f32::from(sum > 0.0),
             vis: cnt,
             cnt,
             mind,

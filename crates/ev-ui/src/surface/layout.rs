@@ -487,28 +487,31 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     /// collapse to one point. the bottom rounds separately when adding
     /// the height to a projected top, so check the actual half-open span.
     fn sample_pick(&self, origin: f32, scroll: f64, y: f32) -> Option<Pick> {
-        let covering = |cursor, top| {
-            let start = window_y(origin, top, scroll);
-            (start <= y && y < start + self.index.row(&cursor).height)
-                .then_some(Pick { cursor, top })
-        };
-        let (mut cursor, top) = self
+        let (mut cursor, mut top) = self
             .index
             .last_start(|top| window_y(origin, top, scroll) <= y)?;
-        if let Some(pick) = covering(cursor, top) {
-            return Some(pick);
+        loop {
+            let start = window_y(origin, top, scroll);
+            if y < start + self.index.row(&cursor).height {
+                return Some(Pick { cursor, top });
+            }
+            // earlier rows end at or before this top in the index.
+            // only rounding the local coordinate and adding the origin
+            // can move one past it. allow half a step at each operation
+            // for each of the two tops. the leading edge is already kept.
+            let spacing = |v: f32| f64::from(v.next_up() - v);
+            let local = window_y(0.0, top, scroll);
+            let margin = spacing(local) + spacing(start.abs().max(origin.abs()));
+            if local <= 0.0 || f64::from(y) - f64::from(start) > margin {
+                return None;
+            }
+            // a miss skips the entire group sharing this projected top.
+            // the tallest-row summary also skips whole collapsed chunks.
+            if !self.index.previous_reaching(&mut cursor, start, y) {
+                return None;
+            }
+            top = self.index.top_of(&cursor);
         }
-        if self.index.previous_positive(&mut cursor)
-            && let Some(pick) = covering(cursor, self.index.top_of(&cursor))
-        {
-            return Some(pick);
-        }
-        // a run *after* the center can also round back onto it. seek the
-        // original position instead of walking back through that run.
-        let cursor = self
-            .index
-            .cursor_at(scroll + (f64::from(y) - f64::from(origin)))?;
-        covering(cursor, self.index.top_of(&cursor))
     }
 
     /// Prepares rows in view on the UI thread while the budget lasts: first
