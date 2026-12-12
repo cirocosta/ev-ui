@@ -31,6 +31,15 @@ pub(crate) struct TextSnapshot {
     pub mark: Option<(usize, usize)>,
 }
 
+/// a forwarded mark can precede both focus resolution and the field's
+/// first layout. keep its description separate from the current owner's.
+pub(crate) struct PendingInput {
+    pub claim: crate::logical_flow::TextClaim,
+    pub local: bool,
+    pub input: TextInput,
+    pub snapshot: TextSnapshot,
+}
+
 /// What `Core::open` needs to know about a node.
 pub(crate) struct Spec<'a> {
     pub id: Id,
@@ -142,6 +151,7 @@ pub(crate) struct Core {
     /// frame. the driver drains the queue before accepting more input.
     pub text_snapshot: Option<(Id, TextSnapshot)>,
     pub ime: crate::text_field::ImeBatch,
+    pub pending_input: Option<PendingInput>,
     /// when the queue lost field input, whether the evicted prefix left
     /// a mark awaiting its terminal callback.
     pub evicted_mark: Option<bool>,
@@ -215,6 +225,7 @@ impl Core {
             text_input: None,
             text_snapshot: None,
             ime: crate::text_field::ImeBatch::default(),
+            pending_input: None,
             evicted_mark: None,
             semantics: None,
             text_input_keep: None,
@@ -907,10 +918,37 @@ impl Core {
             .offset = offset.max(0.0);
     }
 
+    /// only the owner selected by the completed layout can publish a mark.
+    fn resolve_pending_input(&mut self, mut pending: PendingInput) {
+        let claim = pending.claim;
+        let Some(viewport) = self
+            .table
+            .rect_of(claim.viewport)
+            .filter(|_| self.inter.focus == Some(claim.owner))
+        else {
+            self.ime.needs_resync = true;
+            self.ime.active = None;
+            return;
+        };
+        if pending.local {
+            self.table.text_claim = Some(claim);
+        } else {
+            pending.input.rect.x += viewport.x;
+            pending.input.rect.y += viewport.y;
+        }
+        self.text_input_keep = None;
+        self.text_input = Some((claim.owner, pending.input, Some(pending.snapshot)));
+        self.secret_focus = claim.secret;
+        self.inter.tabs_in = claim.wants_tabs.then_some(claim.owner);
+    }
+
     /// Ends the frame's bookkeeping after layout and paint: writes back
     /// applied scroll offsets, drops what nothing used, and swaps the
     /// tables, so the frame just built is the one input resolves against.
     pub fn commit(&mut self) {
+        if let Some(pending) = self.pending_input.take() {
+            self.resolve_pending_input(pending);
+        }
         for s in &self.table.scrolls {
             let id = self.table.decl[s.node as usize].id;
             self.states.get::<ScrollState>(&[], id).offset = s.offset;

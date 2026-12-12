@@ -222,22 +222,163 @@ fn an_explicitly_forwarded_opener_can_precede_the_first_field_frame() {
     assert_eq!(Two::text(&state), "な");
 }
 
+struct Forwarded {
+    rig: common::pre_input::Rig,
+    a: Rc<RefCell<TextFieldState>>,
+    b: Rc<RefCell<TextFieldState>>,
+}
+
+#[derive(Clone, Copy)]
+enum Opening {
+    Normal,
+    Secret,
+    Overridden,
+}
+
+fn forwarded(reverse: bool, opening: Opening) -> Forwarded {
+    use std::cell::Cell;
+    let a = Rc::new(RefCell::new(TextFieldState::new()));
+    let b = Rc::new(RefCell::new(TextFieldState::new()));
+    if !matches!(opening, Opening::Normal) {
+        b.borrow_mut().set_text("秘密");
+        b.borrow_mut().set_secret(true);
+    }
+    let (first, second) = (a.clone(), b.clone());
+    let show = Rc::new(Cell::new(false));
+    let shown = show.clone();
+    let mut requested = false;
+    let mut rig = common::pre_input::Rig::new(
+        move |ui| {
+            if !shown.get() {
+                ui.focus(A);
+            } else if !requested {
+                ui.focus(B);
+                requested = true;
+            }
+            let declare_b = |ui: &mut Ui| {
+                if shown.get() {
+                    ui.text_field(B, &mut second.borrow_mut(), "", &single_style());
+                }
+            };
+            if reverse {
+                declare_b(ui);
+            }
+            ui.text_field(A, &mut first.borrow_mut(), "", &single_style());
+            if !reverse {
+                declare_b(ui);
+            }
+            if matches!(opening, Opening::Overridden) {
+                ui.focus(A);
+            }
+        },
+        Box::new(move |cx, _, e| {
+            if matches!(e, Event::Text(..)) && !show.replace(true) {
+                cx.forward_field_input(B);
+            }
+        }),
+    );
+    rig.send(common::events::resized(400.0, 300.0, 1.0));
+    rig.settle();
+    assert_eq!(rig.script.handler().focused_node_id(), Some(A));
+    assert!(
+        rig.script
+            .window(rig.window)
+            .unwrap()
+            .text_input()
+            .is_some()
+    );
+    rig.send(compose("n", (1, 1), None));
+    assert!(rig.frame());
+    let expected = if matches!(opening, Opening::Overridden) {
+        A
+    } else {
+        B
+    };
+    assert_eq!(rig.script.handler().focused_node_id(), Some(expected));
+    Forwarded { rig, a, b }
+}
+
+#[test]
+fn a_tab_before_the_next_frame_cannot_take_the_forwarded_commit() {
+    for reverse in [false, true] {
+        let Forwarded { mut rig, a, b } = forwarded(reverse, Opening::Normal);
+        let window = rig.script.window(rig.window).unwrap();
+        let publication = (window.marked_range(), window.composition_ends());
+        rig.send(key_down(Key::Tab));
+        rig.send(text_commit("な"));
+        rig.send(text_commit("!"));
+        rig.settle();
+        assert_eq!(Two::text(&a), "!", "first frame {publication:?}");
+        assert_eq!(Two::text(&b), "n");
+        assert_eq!(b.borrow().composition(), None);
+        assert_eq!(publication, (Some((0, 1)), 0));
+    }
+}
+
+#[test]
+fn a_menu_command_or_close_can_drain_input_before_the_next_frame() {
+    for close in [false, true] {
+        let Forwarded { mut rig, a, b } = forwarded(false, Opening::Normal);
+        rig.send(key_down(Key::Tab));
+        rig.send(text_commit("な"));
+        rig.send(text_commit("!"));
+        if close {
+            rig.send(Event::CloseRequested);
+        } else {
+            rig.script.command(ev_host::Command::Menu(42));
+        }
+        assert_eq!(Two::text(&a), "!");
+        assert_eq!(Two::text(&b), "n");
+        assert_eq!(rig.script.window(rig.window).is_none(), close);
+    }
+}
+
+#[test]
+fn the_first_forwarded_publication_owns_its_ranges_immediately() {
+    for stale in [false, true] {
+        let Forwarded { mut rig, a, b } = forwarded(false, Opening::Normal);
+        rig.send(commit_replacing("な", (0, 1)));
+        if stale {
+            b.borrow_mut().set_text("new");
+        }
+        rig.send(text_commit("!"));
+        rig.settle();
+        assert_eq!(Two::text(&a), "");
+        assert_eq!(Two::text(&b), if stale { "new!" } else { "な!" });
+        assert_eq!(b.borrow().composition(), None);
+    }
+}
+
+#[test]
+fn only_the_final_owner_publishes_a_forwarded_secret() {
+    for opening in [Opening::Secret, Opening::Overridden] {
+        let Forwarded { mut rig, .. } = forwarded(false, opening);
+        let accepted = matches!(opening, Opening::Secret);
+        let window = rig.script.window(rig.window).unwrap();
+        let input = window.text_input().unwrap().clone();
+        assert_eq!(input.text, if accepted { "•••" } else { "" });
+        assert_eq!(window.marked_range(), accepted.then_some((2, 3)));
+        assert_eq!(rig.script.host().secure_input().active(), accepted);
+        rig.settle();
+        let settled = rig.script.window(rig.window).unwrap().text_input().unwrap();
+        assert_eq!(settled, &input);
+    }
+}
+
 // group callbacks by the input method's terminal operations. a transaction
 // can edit a field only if every callback belongs to the final focus. on
 // rejection only the text already accepted in the previous frame survives.
-fn check_batch(marked: bool, steps: &str) {
-    let mut t = two();
-    t.click_a();
+fn check_batch(marked: Option<usize>, steps: &str) {
     let mut callbacks = Vec::new();
-    if marked {
-        t.send(compose("k", (1, 1), None));
-        callbacks.push((0, 'k'));
+    if let Some(id) = marked {
+        callbacks.push((id, 'n'));
     }
-    let mut focus = 0;
+    let mut focus = marked.unwrap_or(0);
+    let mut events = Vec::new();
     for step in steps.chars() {
         match step {
             '>' => {
-                t.rig.send(if focus == 0 {
+                events.push(if focus == 0 {
                     key_down(Key::Tab)
                 } else {
                     back_tab()
@@ -245,12 +386,12 @@ fn check_batch(marked: bool, steps: &str) {
                 focus = 1 - focus;
             }
             'b' => {
-                t.rig.send(pointer_down(5.0, 55.0));
+                events.push(pointer_down(5.0, 55.0));
                 focus = 2;
             }
             _ => {
                 callbacks.push((focus, step));
-                t.rig.send(match step {
+                events.push(match step {
                     'm' => compose("m", (1, 1), None),
                     '!' => text_commit("!"),
                     '-' => cancel_compose(),
@@ -259,7 +400,6 @@ fn check_batch(marked: bool, steps: &str) {
             }
         }
     }
-    t.rig.settle();
     let mut text = [String::new(), String::new()];
     let mut marks = [None, None];
     let mut unclaimed = 0;
@@ -270,29 +410,55 @@ fn check_batch(marked: bool, steps: &str) {
             if last != '-' {
                 text[focus].push(last);
             }
-            if matches!(last, 'm' | 'k') {
+            if matches!(last, 'm' | 'n') {
                 marks[focus] = Some((at, at + 1));
             }
-        } else if group[0].1 == 'k' {
-            text[0].push('k');
+        } else if group[0].1 == 'n' {
+            text[group[0].0].push('n');
         } else if group.len() == 1 && matches!(last, '!' | '-') {
             // unbound plain text at a blurred target goes to the application.
             unclaimed += 1;
         }
     }
-    let actual = [Two::text(&t.a), Two::text(&t.b)];
-    let live = [t.a.borrow().composition(), t.b.borrow().composition()];
-    let delivered = t
-        .rig
-        .app()
-        .events
-        .iter()
-        .filter(|(_, e)| matches!(e, Event::Text(..)))
-        .count();
+    let (a, b, delivered) = if marked == Some(1) {
+        // B received its mark through pre_input exactly one frame ago.
+        let Forwarded { mut rig, a, b } = forwarded(false, Opening::Normal);
+        for e in events {
+            rig.send(e);
+        }
+        rig.settle();
+        let count = rig
+            .app()
+            .events
+            .iter()
+            .filter(|e| matches!(e, Event::Text(..)))
+            .count();
+        (a, b, count)
+    } else {
+        let mut t = two();
+        t.click_a();
+        if marked.is_some() {
+            t.send(compose("n", (1, 1), None));
+        }
+        for e in events {
+            t.rig.send(e);
+        }
+        t.rig.settle();
+        let count = t
+            .rig
+            .app()
+            .events
+            .iter()
+            .filter(|(_, e)| matches!(e, Event::Text(..)))
+            .count();
+        (t.a, t.b, count)
+    };
+    let actual = [Two::text(&a), Two::text(&b)];
+    let live = [a.borrow().composition(), b.borrow().composition()];
     assert_eq!(
         (actual, live, delivered),
         (text, marks, unclaimed),
-        "marked={marked} steps={steps}"
+        "marked={marked:?} steps={steps}"
     );
 }
 
@@ -301,8 +467,9 @@ fn short_ime_batches_agree_with_the_transaction_model() {
     fn visit(steps: &mut String) {
         for step in ['>', 'm', '!', '-', 'b'] {
             steps.push(step);
-            check_batch(false, steps);
-            check_batch(true, steps);
+            for marked in [None, Some(0), Some(1)] {
+                check_batch(marked, steps);
+            }
             if step != 'b' && steps.len() < 5 {
                 visit(steps);
             }

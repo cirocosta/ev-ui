@@ -985,16 +985,14 @@ impl Ui<'_> {
             }
         }
         self.core.events = events;
-        if focused && !state.mark_fits_window() {
+        let awaiting_focus = self.core.inter.pending_focus.map(|(id, _)| id) == Some(full);
+        if (focused || awaiting_focus) && !state.mark_fits_window() {
             // keep the user's text as one undo step. the host cannot
             // continue a mark it cannot describe in the next window.
             state.end_composition(now);
             ended_composition = true;
         }
-        if !focused
-            && (replay_before_blur || self.core.inter.pending_focus.map(|(id, _)| id) != Some(full))
-            && state.composition.is_some()
-        {
+        if !focused && (replay_before_blur || !awaiting_focus) && state.composition.is_some() {
             // a forwarded composition can be followed by a focus change
             // before the new field has ever held focus.
             state.end_composition(now);
@@ -1072,44 +1070,57 @@ impl Ui<'_> {
             self.core.text_input_end = Some(full);
         }
         // response suppression does not hand the actual input-method owner away.
-        if focused {
+        let local = self.core.in_flow();
+        let pending = state.composition.is_some()
+            && (awaiting_focus && !focused || focused && !local && rect.is_none());
+        if focused && !pending {
             self.core.secret_focus |= state.secret;
             if wants_tabs {
                 self.core.inter.tabs_in = Some(full);
             }
-            let local = self.core.in_flow();
-            if local || rect.is_some() {
-                let caret = state.caret_rect();
-                // where the caret is drawn
-                let at = if local {
-                    self.core.table.text_claim = Some(crate::logical_flow::TextClaim {
-                        owner: full,
-                        viewport,
-                        caret,
-                        secret: state.secret,
-                        collapsed: state.buf.anchor == state.buf.head,
-                        epoch: state.epoch,
-                        wants_tabs,
-                        presentation_visible: self.core.presentation_visible,
+        }
+        if pending || (focused && (local || rect.is_some())) {
+            let caret = state.caret_rect();
+            let claim = crate::logical_flow::TextClaim {
+                owner: full,
+                viewport,
+                caret,
+                secret: state.secret,
+                collapsed: state.buf.anchor == state.buf.head,
+                epoch: state.epoch,
+                wants_tabs,
+                presentation_visible: self.core.presentation_visible,
+            };
+            let at = if local {
+                if !pending {
+                    self.core.table.text_claim = Some(claim);
+                }
+                caret
+            } else {
+                // add the pending field's origin after layout.
+                let vp = rect.filter(|_| !pending).unwrap_or_default();
+                Rect::new(
+                    vp.x + caret_left(caret.x) - if single { state.scroll } else { 0.0 },
+                    vp.y + caret.y - if single { 0.0 } else { state.scroll },
+                    CARET,
+                    caret.h,
+                )
+            };
+            match state.publish(at, generation.filter(|_| !pending)) {
+                ime::Publish::Keep => self.core.text_input_keep = Some(full),
+                ime::Publish::New(input, snapshot) if pending => {
+                    self.core.pending_input = Some(crate::core::PendingInput {
+                        claim,
+                        local,
+                        input,
+                        snapshot,
                     });
-                    caret
-                } else {
-                    let vp = rect.expect("previous viewport");
-                    Rect::new(
-                        vp.x + caret_left(caret.x) - if single { state.scroll } else { 0.0 },
-                        vp.y + caret.y - if single { 0.0 } else { state.scroll },
-                        CARET,
-                        caret.h,
-                    )
-                };
-                match state.publish(at, generation) {
-                    ime::Publish::Keep => self.core.text_input_keep = Some(full),
-                    ime::Publish::New(input, snapshot) => {
-                        self.core.text_input = Some((full, input, Some(snapshot)));
-                    }
+                }
+                ime::Publish::New(input, snapshot) => {
+                    self.core.text_input = Some((full, input, Some(snapshot)));
                 }
             }
-        } else {
+        } else if !focused {
             state.published = None;
         }
         self.core.texts.shaped += state.work.shaped;
