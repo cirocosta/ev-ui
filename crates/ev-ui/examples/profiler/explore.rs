@@ -403,14 +403,14 @@ fn tint(text: &str) -> u32 {
     if text.starts_with(['[', '(']) {
         return 0x8997ac;
     }
-    let group = text
+    // bound the trim and separator search as well as the hash.
+    let group = text[..text.floor_char_boundary(24)]
         .trim_start_matches('<')
         .split([':', '.', ' ', '/'])
         .next()
         .unwrap_or_default();
     let key = group
         .bytes()
-        .take(24)
         .fold(0_usize, |acc, b| acc.wrapping_mul(31) + usize::from(b));
     COLORS[key % COLORS.len()]
 }

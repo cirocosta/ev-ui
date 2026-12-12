@@ -79,6 +79,15 @@ fn activate(rig: &mut Rig, w: WindowId, action: Action) {
 }
 
 #[test]
+fn tint_groups_only_the_first_24_bytes_at_a_character_boundary() {
+    let angles = "<".repeat(65_535);
+    assert_eq!(tint(&format!("{angles}a")), tint(""));
+    let prefix = "a".repeat(23);
+    assert_eq!(tint(&format!("{prefix}描画")), tint(&prefix));
+    assert_eq!(tint("<core::fmt"), tint("core"));
+}
+
+#[test]
 fn functions_and_call_tree_keep_the_exact_site_and_copy_path() {
     let mut b = Builder::new("callers");
     let t = b.track("ui", Kind::Points, Unit::Time).unwrap();
