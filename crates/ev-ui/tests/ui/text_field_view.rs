@@ -1129,6 +1129,68 @@ fn paging_into_unseen_paragraphs_uses_the_new_wraps() {
 }
 
 #[test]
+fn a_cached_field_finishes_a_deferred_resize_before_reuse() {
+    use ev_ui::{Sizing, Style};
+
+    let mut state = TextFieldState::new();
+    state.set_text(&"x".repeat(70_000));
+    state.select(33, 33);
+    let row = Id::new("row");
+    let para = Id::new("p").with(0);
+    let mut rig = Rig::new(300.0, 400.0, 1.0, move |ui| {
+        let key = ui
+            .geometry()
+            .rect(row)
+            .map_or(0, |r| u64::from(r.w.to_bits()));
+        ui.cached(Id::new("outer"), key, |ui| {
+            ui.container(row, &Style::row().size(Sizing::GROW, Sizing::GROW), |ui| {
+                ui.cached(Id::new("inner"), key, |ui| {
+                    ui.text_field(FIELD, &mut state, "", &style());
+                });
+            });
+        });
+    });
+    let height = |columns| 70_000_usize.div_ceil(columns) as f32 * LINE;
+    assert_eq!(rig.rect(para).unwrap().h, height(48));
+    rig.send(resized(150.0, 400.0, 1.0));
+    rig.settle();
+    assert_eq!(rig.rect(para).unwrap().h, height(23));
+    rig.send(Event::Visibility(true));
+    assert!(rig.frame());
+    assert!(rig.stats().nodes_cached > 0, "reuse the completed range");
+    assert!(!rig.wants_frame());
+}
+
+#[test]
+fn a_hidden_cached_field_resumes_its_wrap_without_rebuilding_siblings() {
+    use ev_ui::Sizing;
+
+    let mut state = TextFieldState::new();
+    state.set_text(&"x".repeat(70_000));
+    state.select(0, 0);
+    let mut rig = Rig::new(300.0, 400.0, 1.0, move |ui| {
+        ui.cached(Id::new("draft"), 0, |ui| {
+            ui.text_field(FIELD, &mut state, "", &style());
+        });
+        ui.cached(Id::new("sibling"), 0, |ui| {
+            ui.spacer(Sizing::Fixed(1.0), Sizing::Fixed(1.0));
+        });
+    });
+    rig.send(resized(150.0, 400.0, 1.0));
+    assert!(rig.frame());
+    rig.send(Event::Visibility(false));
+    assert!(rig.frame());
+    assert!(!rig.wants_frame());
+    rig.send(Event::Visibility(true));
+    rig.settle();
+    assert_eq!(
+        rig.rect(Id::new("p").with(0)).unwrap().h,
+        70_000_usize.div_ceil(23) as f32 * LINE
+    );
+    assert_eq!(rig.stats().nodes_cached, 1, "only the sibling was copied");
+}
+
+#[test]
 fn a_deferred_resize_keeps_clicks_on_the_painted_text_and_parks_when_hidden() {
     // 70k glyphs but only 10k inked glyphs, within the test arena.
     let mut f = field(&"x      ".repeat(10_000), 0, 0);

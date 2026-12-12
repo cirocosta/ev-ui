@@ -569,6 +569,11 @@ impl Core {
         let Some(&rec) = self.prev.cached.find(key) else {
             return false;
         };
+        // keep the record for interaction queries, but let the field
+        // advance its wrap even when this is an enclosing range.
+        if rec.start.pending_fields != rec.end.pending_fields {
+            return false;
+        }
         let base = self.table.cache_position();
         if !self.copy_flow_blocks(rec.start.node, rec.end.node, base.node) {
             return false;

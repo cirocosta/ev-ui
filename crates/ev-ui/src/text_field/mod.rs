@@ -1062,9 +1062,13 @@ impl Ui<'_> {
         cx.width = wrap_to;
         state.ensure_view(&cx, max_h);
         // a frame already requested before the window hid can still run.
-        if state.layout.pending() && self.core.presentation_visible && self.core.window_visible {
+        let can_refine = self.core.presentation_visible && self.core.window_visible;
+        if state.layout.pending() && can_refine {
             state.work.wrapped += state.layout.refine(&mut state.scroll, max_h);
-            if state.layout.pending() {
+        }
+        if state.layout.pending() {
+            self.core.table.cached.pending_fields += 1;
+            if can_refine {
                 self.request_frame();
             }
         }

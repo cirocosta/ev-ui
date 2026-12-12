@@ -313,6 +313,7 @@ impl Table {
             scroll: u32::try_from(self.scrolls.len()).expect("scroll index"),
             overlay: u32::try_from(self.flow_overlays.len()).expect("overlay index"),
             claim: u32::try_from(self.absolute_claims.len()).expect("identity claim index"),
+            pending_fields: self.cached.pending_fields,
         }
     }
 
@@ -637,6 +638,7 @@ pub(crate) struct CacheKey {
 pub(crate) struct CachedRanges {
     pub records: Vec<CachedRec>,
     pub duplicate_nodes: bool,
+    pub pending_fields: u32,
     first: IdMap,
     variants: FxHashMap<CacheKey, u32>,
 }
@@ -646,6 +648,7 @@ impl CachedRanges {
         Self {
             records: Vec::new(),
             duplicate_nodes: false,
+            pending_fields: 0,
             first: IdMap::new(),
             variants: FxHashMap::default(),
         }
@@ -654,6 +657,7 @@ impl CachedRanges {
     pub fn clear(&mut self) {
         self.records.clear();
         self.duplicate_nodes = false;
+        self.pending_fields = 0;
         self.first.clear();
         self.variants.clear();
     }
@@ -690,6 +694,7 @@ pub(crate) struct CachePosition {
     pub scroll: u32,
     pub overlay: u32,
     pub claim: u32,
+    pub pending_fields: u32,
 }
 
 /// A subtree range of `Ui::cached`, declared or copied.
