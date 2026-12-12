@@ -51,7 +51,7 @@ impl Recording {
         Self::decode(&name, &bytes)
     }
 
-    fn decode(name: &str, bytes: &[u8]) -> Result<Self, String> {
+    pub(super) fn decode(name: &str, bytes: &[u8]) -> Result<Self, String> {
         let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
         if frame_header(bytes) {
             return Trace::read(bytes)

@@ -1,5 +1,6 @@
-//! run a workload once and return a recording for the normal importer.
+//! run a workload once and return the imported recording and its saved path.
 
+use crate::{import::Recording, profile::Profile};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::{
@@ -18,7 +19,7 @@ pub fn record(
     command: &[OsString],
     output: Option<&Path>,
     seconds: Option<u32>,
-) -> Result<PathBuf, String> {
+) -> Result<(Recording, PathBuf), String> {
     if command.first().is_none_or(|program| program.is_empty()) {
         return Err("record needs a command".into());
     }
@@ -50,13 +51,19 @@ pub fn record(
         .map_err(|e| format!("{}: {e}", scratch.display()))?;
     eprintln!("recording to {}", path.display());
     let result = if cfg!(target_os = "macos") {
-        instruments(command, &path, &scratch, seconds)
+        instruments(command, &path, &scratch, seconds).and_then(|()| Recording::open(&path))
     } else {
-        perf(command, &path, &scratch)
+        let raw = scratch.join("perf.data");
+        perf(
+            &mut perf_record(command, &raw),
+            &mut perf_script(&raw),
+            &raw,
+            &path,
+        )
+        .map(Recording::Stacks)
     };
     let _ = fs::remove_dir(scratch);
-    result?;
-    Ok(path)
+    Ok((result?, path))
 }
 
 fn destination(output: Option<&Path>, extension: &str, id: &str) -> Result<PathBuf, String> {
@@ -184,7 +191,7 @@ fn perf_script(raw: &Path) -> Command {
     tool
 }
 
-fn export_perf(tool: &mut Command, path: &Path) -> Result<(), String> {
+fn export_perf(tool: &mut Command, raw: &Path, path: &Path) -> Result<Profile, String> {
     let mut child = tool
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -202,20 +209,36 @@ fn export_perf(tool: &mut Command, path: &Path) -> Result<(), String> {
     if bytes.is_empty() {
         return Err("no perf samples. Try a longer workload".into());
     }
+    let Recording::Stacks(profile) = Recording::decode("recording.perf", &bytes)? else {
+        return Err("perf script produced a frame log".into());
+    };
+    // finish writing in the private directory. a hard link publishes the
+    // complete file without replacing an output created during recording.
+    let staged = raw.with_extension("perf");
     let mut output = fs::OpenOptions::new();
     #[cfg(unix)]
     output.mode(0o600);
-    output
+    let mut file = output
         .write(true)
         .create_new(true)
-        .open(path)
-        .and_then(|mut file| file.write_all(&bytes))
-        .map_err(|e| format!("{}: {e}", path.display()))
+        .open(&staged)
+        .map_err(|e| format!("{}: {e}", staged.display()))?;
+    let result = file
+        .write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::hard_link(&staged, path));
+    let _ = fs::remove_file(staged);
+    result.map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(profile)
 }
 
-fn perf(command: &[OsString], path: &Path, scratch: &Path) -> Result<(), String> {
-    let raw = scratch.join("perf.data");
-    let status = perf_record(command, &raw)
+fn perf(
+    record: &mut Command,
+    script: &mut Command,
+    raw: &Path,
+    path: &Path,
+) -> Result<Profile, String> {
+    let status = record
         .status()
         .map_err(|e| format!("cannot launch perf record ({e}). Install Linux perf"))?;
     if !raw.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
@@ -225,8 +248,8 @@ fn perf(command: &[OsString], path: &Path, scratch: &Path) -> Result<(), String>
         ));
     }
     // a workload can fail after producing useful samples. preserve the raw
-    // recording if the exporter fails.
-    export_perf(&mut perf_script(&raw), path).map_err(|e| {
+    // recording until an importable profile is safely published.
+    let profile = export_perf(script, raw, path).map_err(|e| {
         format!(
             "{e}. perf record returned {status}. Raw recording at {}",
             raw.display()
@@ -239,5 +262,5 @@ fn perf(command: &[OsString], path: &Path, scratch: &Path) -> Result<(), String>
             path.display()
         ));
     }
-    Ok(())
+    Ok(profile)
 }

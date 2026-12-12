@@ -19,8 +19,8 @@ pub fn run(input: Input, view: Inspection) -> Result<(), String> {
     };
     // read the baseline before a workload can create or replace it.
     let prior = view.baseline.as_deref().map(Recording::open).transpose()?;
-    let path = match input {
-        Input::File(path) => path,
+    let (recording, path) = match input {
+        Input::File(path) => (Recording::open(&path)?, path),
         Input::Record {
             command,
             output,
@@ -37,7 +37,7 @@ pub fn run(input: Input, view: Inspection) -> Result<(), String> {
             capture::record(&command, output.as_deref(), seconds)?
         }
     };
-    match (Recording::open(&path)?, prior) {
+    match (recording, prior) {
         (Recording::Frames(trace), None) => frames(trace, view, None),
         (Recording::Frames(trace), Some(Recording::Frames(base))) => {
             frames(trace, view, Some(&base))

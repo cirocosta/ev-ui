@@ -38,6 +38,8 @@ result. On Linux it uses `perf` with user-space CPU clock samples and DWARF
 call chains, then prints a summary. The host must allow profiling. The
 recording stays in the current directory unless you choose a new path with
 `--output` (`.trace` on macOS or `.perf` on Linux).
+If the Linux export fails or cannot be imported, the error gives the path
+to the saved `perf.data` file so you can retry the export.
 
 ## Read a stack profile
 

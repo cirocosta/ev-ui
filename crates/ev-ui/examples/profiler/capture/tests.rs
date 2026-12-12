@@ -62,32 +62,71 @@ fn default_paths_live_in_the_working_directory() {
 
 #[cfg(unix)]
 #[test]
+fn perf_export_rejects_unusable_text_before_publishing() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = std::env::temp_dir().join(format!("profile-bad-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let raw = dir.join("perf.data");
+    let path = dir.join("run.perf");
+    fs::write(&raw, b"recoverable").unwrap();
+    for (payload, message) in [
+        (b"\xff".as_slice(), "UTF-8"),
+        (b"# perf script\n", "no perf samples"),
+        (b"worker 7/7 1.100: cpu-clock:u:\nnot a stack\n", "line 2"),
+    ] {
+        let mut script = Command::new("printf");
+        script.arg("%s").arg(std::ffi::OsStr::from_bytes(payload));
+        let error = perf(&mut Command::new("true"), &mut script, &raw, &path).unwrap_err();
+        assert!(error.contains(message), "{error}");
+        assert!(error.contains(&format!("Raw recording at {}", raw.display())));
+        assert_eq!(fs::read(&raw).unwrap(), b"recoverable");
+        assert!(!path.exists());
+    }
+    fs::remove_file(raw).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn perf_export_requires_success_and_never_replaces_a_profile() {
-    let path = std::env::temp_dir().join(format!("profile-{}.perf", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("profile-ok-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let raw = dir.join("perf.data");
+    let path = dir.join("run.perf");
+    fs::write(&raw, b"samples").unwrap();
+    let run = |script: &mut Command| perf(&mut Command::new("true"), script, &raw, &path);
     let mut failed = Command::new("false");
-    assert!(
-        export_perf(&mut failed, &path)
-            .unwrap_err()
-            .contains("perf script failed")
-    );
+    assert!(run(&mut failed).unwrap_err().contains("perf script failed"));
     let mut empty = Command::new("true");
-    assert!(
-        export_perf(&mut empty, &path)
-            .unwrap_err()
-            .contains("no perf samples")
-    );
+    assert!(run(&mut empty).unwrap_err().contains("no perf samples"));
     assert!(!path.exists());
     let sample = "worker 7/7 [000] 1.100: cpu-clock:u: 10 run (worker)\n";
     let mut script = Command::new("printf");
     script.args(["%s", sample]);
-    export_perf(&mut script, &path).unwrap();
+    let profile = run(&mut script).unwrap();
+    assert_eq!(profile.tracks[0].total, 1);
+    assert!(!raw.exists());
+    fs::write(&raw, b"new samples").unwrap();
     let mut replacement = Command::new("printf");
-    replacement.arg("replacement");
-    assert!(export_perf(&mut replacement, &path).is_err());
-    let crate::import::Recording::Stacks(profile) = crate::import::Recording::open(&path).unwrap()
-    else {
+    replacement.args(["%s", "new 9/9 2.0: cpu-clock:u: 10 next (new)\n"]);
+    assert!(
+        run(&mut replacement)
+            .unwrap_err()
+            .contains("Raw recording at")
+    );
+    assert_eq!(fs::read(&raw).unwrap(), b"new samples");
+    assert_eq!(fs::read_to_string(&path).unwrap(), sample);
+    let Recording::Stacks(saved) = Recording::open(&path).unwrap() else {
         panic!()
     };
+    assert_eq!(saved.tracks[0].records, profile.tracks[0].records);
+    fs::remove_file(&path).unwrap();
+
+    // a failed workload can still leave a valid, recoverable profile.
+    let error = perf(&mut Command::new("false"), &mut replacement, &raw, &path).unwrap_err();
+    assert!(error.contains(&format!("Try profiler load {}", path.display())));
+    assert!(Recording::open(&path).is_ok());
+    assert!(!raw.exists());
     fs::remove_file(path).unwrap();
-    assert_eq!(profile.tracks[0].records.len(), 1);
+    fs::remove_dir(dir).unwrap();
 }
