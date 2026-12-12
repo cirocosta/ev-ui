@@ -441,6 +441,7 @@ impl Frame {
 
     /// A transient instance of the current layer, between its backs and
     /// its fores, such as a selection or hover highlight.
+    #[inline]
     pub fn mid(&mut self, instance: Instance, slot: SlotId) {
         self.note_glyph(&instance);
         self.mid.push((instance, slot));
@@ -448,11 +449,13 @@ impl Frame {
 
     /// A transient instance of the current layer, above its fores, such as
     /// a caret or focus ring. A higher layer still draws above it.
+    #[inline]
     pub fn over(&mut self, instance: Instance, slot: SlotId) {
         self.note_glyph(&instance);
         self.over.push((instance, slot));
     }
 
+    #[inline]
     fn note_glyph(&mut self, instance: &Instance) {
         self.slot_limit = self.slot_limit.max(instance.glyph);
         #[cfg(all(target_os = "linux", feature = "linux-preview"))]

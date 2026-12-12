@@ -1276,6 +1276,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             return;
         };
         let frame_wake = self.frame_wakes.begin(host.waker());
+        self.core.window_visible = self.frame_wakes.visible();
         #[cfg(feature = "perf")]
         crate::selection_measure::frame_start(window);
         let now = time.now;
@@ -1351,7 +1352,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             false
         };
         // hover follows the new layout before anything is painted
-        let moved = core.inter.refresh(&core.table, &core.input);
+        let moved = core.inter.refresh(&mut core.table, &core.input);
         phases.layout = nanos(t);
 
         let t = Instant::now();

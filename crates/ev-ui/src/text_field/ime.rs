@@ -290,8 +290,8 @@ impl TextFieldState {
         self.finalize(now);
     }
 
-    /// What the host should know after this frame. `rect` is the caret in
-    /// window coordinates.
+    /// `rect` is the caret in text coordinates. the driver supplies its
+    /// window rectangle after layout, even when the text stays the same.
     pub(super) fn publish(&mut self, rect: Rect, frame: u64) -> Publish {
         let len = self.buf.len();
         let (base, end) = if len <= WHOLE {

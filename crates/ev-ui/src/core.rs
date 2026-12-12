@@ -171,6 +171,8 @@ pub(crate) struct Core {
     pub input: Input,
     pub input_suppressed: bool,
     pub focus_requests_suppressed: bool,
+    /// host visibility persists across frames, independent of subtree hints.
+    pub window_visible: bool,
     pub presentation_visible: bool,
     pub press_epoch: u64,
     pub theme: Theme,
@@ -250,6 +252,7 @@ impl Core {
             input: Input::default(),
             input_suppressed: false,
             focus_requests_suppressed: false,
+            window_visible: true,
             presentation_visible: true,
             press_epoch: 0,
             theme,
@@ -358,6 +361,16 @@ impl Core {
 
     pub fn parent(&self) -> u32 {
         self.open.last().map_or(NONE, |o| o.index)
+    }
+
+    /// width available to a full-width child of this new column.
+    pub fn column_width(&self, column: &Style) -> Option<f32> {
+        crate::layout::column_width(
+            &self.table,
+            self.open.iter().map(|o| o.index as usize),
+            column.sanitized(),
+            self.input.scale.0,
+        )
     }
 
     pub fn in_flow(&self) -> bool {
@@ -555,6 +568,11 @@ impl Core {
         let Some(&rec) = self.prev.cached.find(key) else {
             return false;
         };
+        // keep the record for interaction queries, but let the field
+        // advance its wrap even when this is an enclosing range.
+        if rec.pending {
+            return false;
+        }
         let base = self.table.cache_position();
         if !self.copy_flow_blocks(rec.start.node, rec.end.node, base.node) {
             return false;
@@ -706,19 +724,21 @@ impl Core {
         self.table.cached.push(CachedRec {
             start: base,
             end: self.table.cache_position(),
+            pending: false,
             copied: true,
             from: rec.start.node,
             key: rec.key,
         });
     }
 
+    // only logical flows retain field overlays across cached builds.
     fn copy_text_claim(&mut self, range: std::ops::Range<usize>) {
         let prev = &self.prev;
         if let Some(claim) = prev.text_claim
             && Some(claim.owner) == self.inter.focus
             && prev
                 .find(claim.viewport)
-                .is_some_and(|at| range.contains(&at))
+                .is_some_and(|at| range.contains(&at) && prev.flows.containing(prev, at).is_some())
             && self.table.text_claim.is_none()
         {
             self.table.text_claim = Some(claim);
@@ -760,6 +780,7 @@ impl Core {
             key,
             start,
             end,
+            pending: false,
             copied: false,
             from: NONE,
         });
