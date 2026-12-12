@@ -120,6 +120,8 @@ struct Restart {
 struct Glyphs {
     remaining: usize,
     more: bool,
+    epoch: u64,
+    repair: bool,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -290,8 +292,7 @@ impl Painter {
         self.spare = std::mem::replace(&mut self.hashes, fresh);
     }
 
-    /// returns true when another frame can make progress on cold glyphs.
-    pub fn build(&mut self, env: &PaintEnv) -> bool {
+    pub fn build(&mut self, env: &PaintEnv) {
         self.glyphs = Glyphs {
             remaining: COLD_GLYPHS,
             ..Glyphs::default()
@@ -299,24 +300,32 @@ impl Painter {
         let epoch = env.atlas.epoch();
         self.build_units(env);
         let after = env.atlas.epoch();
-        let mut repair = false;
+        self.glyphs.epoch = after;
         if after != epoch {
             // a later chunk can evict glyphs in an earlier one. repair
             // once with the remaining budget and rearm visible interests.
             self.glyphs.more = false;
             self.glyphs.wake = None;
             self.build_units(env);
-            repair = env.atlas.epoch() != after || self.glyphs.more;
+            self.glyphs.epoch = env.atlas.epoch();
+            self.glyphs.repair = self.glyphs.epoch != after || self.glyphs.more;
         }
+    }
+
+    /// app paint or another producer can invalidate the slots after
+    /// building the chunks. check once the presenter has used them.
+    pub fn needs_frame(&mut self, atlas: &Atlas, frame: &Frame) -> bool {
+        let late_reset = (self.glyphs.more || frame.atlas_slot_limit() != 0)
+            && self.glyphs.epoch != atlas.epoch();
         if let Some(restart) = &mut self.restart {
             let spent = COLD_GLYPHS - self.glyphs.remaining;
             restart.expected = restart.expected.wrapping_add(spent as u64);
         }
-        if repair {
+        if self.glyphs.repair || late_reset {
             // another reset caused entirely by our own work means this
             // working set cannot fit. other producers may have filled the
             // page between frames or during a rasterization.
-            let actual = env.atlas.submissions();
+            let actual = atlas.submissions();
             let interruptions = match self.restart.take() {
                 None => 0,
                 // tolerate two bursts. an app uploading on every paint

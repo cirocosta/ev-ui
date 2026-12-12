@@ -9,9 +9,10 @@ use std::time::Duration;
 use ev_draw::arena::{Arena, HeapBlocks};
 use ev_draw::atlas::{Atlas, Bitmap, GlyphKey, GlyphSlot};
 use ev_draw::color::Paint;
+use ev_draw::geom::Point;
 use ev_draw::text::{FixedShaper, FontId, FontMetrics, ShapedGlyph, Shaper, StyleRun, TextStyle};
 use ev_host::{Event, Script};
-use ev_ui::{Id, Sizing, Style, TextFieldState};
+use ev_ui::{Anchor, Id, Sizing, Style, TextFieldState};
 
 use crate::common::{Rig, driver_shaped, events::resized, field};
 
@@ -89,6 +90,69 @@ fn a_visible_label_returns_before_publication_then_repaints_on_wake() {
     assert_eq!(rig.stats().layers_rebuilt, 1, "only the affected unit");
     assert_eq!(rig.stats().render.atlas_bytes, 6 * 10);
     assert_eq!(atlas.stats().misses, 3, "k, x and an empty space");
+}
+
+#[test]
+fn a_reset_in_app_paint_after_publication_retries_the_stale_frame() {
+    for floating in [false, true] {
+        let atlas = Atlas::with_page_limit(16, 1);
+        let release = hold(&atlas, 'k', 40);
+        let mut rig = Rig::with_atlas(200.0, 100.0, 1.0, atlas.clone(), move |ui| {
+            ui.label(Id::new("pending"), "k", &text(), false);
+            if floating {
+                ui.floating(
+                    Id::new("float"),
+                    Anchor::Point(Point::default()),
+                    &Style::row(),
+                    |_| {},
+                );
+            }
+        });
+        let mut once = Some(atlas.clone());
+        let mut reset = move || {
+            if let Some(atlas) = once.take() {
+                for _ in 0..2 {
+                    atlas.image(16, 16, &[0; 16 * 16 * 4]);
+                }
+            }
+        };
+        if floating {
+            rig.app().paint_float = Some(Box::new(move |_, _| reset()));
+        } else {
+            rig.app().paint = Some(Box::new(move |_| reset()));
+        }
+        let first = release();
+        assert!(rig.script.wake_pending());
+        assert!(rig.frame());
+        assert_eq!(atlas.entry(first).w, 0);
+        assert_eq!(rig.settle(), 1, "late reset in float = {floating}");
+        let visible = drawn(&rig);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(atlas.entry(visible[0]).w, 6);
+    }
+}
+
+#[test]
+fn late_resets_are_bounded_and_skip_frames_with_no_atlas_demand() {
+    for label in [false, true] {
+        let atlas = Atlas::with_page_limit(16, 1);
+        let mut rig = Rig::with_atlas(200.0, 100.0, 1.0, atlas.clone(), move |ui| {
+            if label {
+                ui.label(Id::new("x"), "x", &text(), false);
+            }
+        });
+        rig.app().paint = Some(Box::new(move |_| {
+            for _ in 0..2 {
+                atlas.image(16, 16, &[0; 16 * 16 * 4]);
+            }
+        }));
+        rig.send(Event::Visibility(true));
+        if label {
+            assert!((2..=4).contains(&rig.settle()));
+        } else {
+            assert_eq!(rig.settle(), 1);
+        }
+    }
 }
 
 #[test]

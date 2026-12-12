@@ -1230,7 +1230,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         phases.hash = nanos(t);
 
         let t = Instant::now();
-        let more_glyphs = self.painter.build(&paint_env);
+        self.painter.build(&paint_env);
         self.frame
             .begin(self.size, self.scale, core.theme.clear_color());
         self.painter.assign(&core.table);
@@ -1242,7 +1242,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             &core.theme,
             Scope::Tree,
         );
-        let mut paint_request = more_glyphs.then_some(Location::caller());
+        let mut paint_request = None;
         let mut paint_at = None;
         core.trace.surfaces.clear();
         if let Some(guard) = &mut self.scene_guard {
@@ -1324,6 +1324,9 @@ impl<A: App, P: Presenter> Driver<A, P> {
             phases,
         );
         phases.render = nanos(t);
+        if self.painter.needs_frame(&self.atlas, &self.frame) {
+            paint_request.get_or_insert(Location::caller());
+        }
         #[cfg(feature = "perf")]
         let placement = crate::selection_measure::observing(window, None).then(Instant::now);
         self.with_cx(
