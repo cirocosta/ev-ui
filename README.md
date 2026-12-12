@@ -49,6 +49,14 @@ The button has the same identity when its label changes. The click changes
 the application state after the label was chosen, so the application asks
 for one more frame. The driver coalesces requests.
 
+For a label, a filled square, and a button that opens a popover, run the
+[complete example](crates/ev-ui/examples/minimal_popover.rs) on macOS from
+this checkout. Press Escape to dismiss the popover.
+
+```sh
+cargo run --release -p ev-ui --example minimal_popover
+```
+
 ## Choose an interface
 
 | Task | Start here |

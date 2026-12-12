@@ -79,3 +79,5 @@ mod truncate;
 mod wheel_history;
 
 mod delayed_scene;
+
+mod minimal_popover;
