@@ -57,6 +57,8 @@ fn local_geometry_retains_a_lower_child_outside_the_page_clip() {
         let geometry = w.script.handler().geometry();
         let start = geometry.get(Id::within(PAGE, MIDDLE)).unwrap().index();
         let end = geometry.get(Id::within(PAGE, SECOND)).unwrap().index();
+        assert!(start < end);
+        #[cfg(feature = "probe")]
         for node in geometry
             .iter()
             .filter(|n| (start..end).contains(&n.index()))

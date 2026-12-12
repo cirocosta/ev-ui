@@ -219,12 +219,12 @@ impl<T> HeightIndex<T> {
     }
 
     /// Tree nodes visited by queries since the last reset.
-    #[cfg(feature = "probe")]
+    #[cfg(any(test, feature = "probe"))]
     pub fn steps(&self) -> u64 {
         self.tree.steps()
     }
 
-    #[cfg(feature = "probe")]
+    #[cfg(any(test, feature = "probe"))]
     pub fn reset_steps(&self) {
         self.tree.reset_steps();
     }

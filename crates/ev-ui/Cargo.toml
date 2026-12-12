@@ -10,8 +10,8 @@ doctest = false
 
 [features]
 perf = ["dep:ev-gauge", "ev-draw/perf", "ev-host/perf"]
-# the surface counts the tree nodes its queries visit, for the tests that
-# bound them; the crate's own tests enable it through the dev-dependency.
+# opt in to layout and height-index counters with --features probe.
+# a self dev-dependency would also enable them in examples and benchmarks.
 probe = []
 
 [dependencies]
@@ -27,7 +27,6 @@ objc2 = "0.6"
 objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLTexture"] }
 
 [dev-dependencies]
-ev-ui = { path = ".", features = ["probe"] }
 ev-gauge.workspace = true
 png = "0.18"
 serde.workspace = true

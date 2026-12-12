@@ -488,7 +488,7 @@ fn align(align: Align, free: f32) -> f32 {
 /// Positions the children of `i` (absolute, exact), their clips, and the
 /// scroll offset of `i` if it scrolls. `snap` rounds the results later.
 fn position_children(t: &mut Table, i: usize, scale: f32) {
-    #[cfg(feature = "probe")]
+    #[cfg(any(test, feature = "probe"))]
     {
         t.position_calls.resize(t.len(), 0);
         t.position_calls[i] += 1;

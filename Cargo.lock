@@ -153,7 +153,6 @@ dependencies = [
  "ev-draw",
  "ev-gauge",
  "ev-host",
- "ev-ui",
  "objc2",
  "objc2-metal",
  "png",

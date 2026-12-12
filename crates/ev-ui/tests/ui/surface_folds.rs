@@ -205,20 +205,25 @@ fn a_hundred_thousand_hidden_rows_cost_a_bounded_number_of_steps() {
     surface.scroll_to(Anchor::Row { id: 1, offset: 0.0 });
     settle(&mut rig, &mut surface, &pool, VIEW);
 
-    surface.reset_index_steps();
-    surface.set_folded(1, true);
-    let layout = surface.layout(VIEW, Scale(2.0), Duration::ZERO);
-    let steps = surface.index_steps();
-    assert!(steps < 1_000, "fold and layout took {steps} index steps");
+    let (layout, steps) = count_index_steps(&mut surface, |surface| {
+        surface.set_folded(1, true);
+        surface.layout(VIEW, Scale(2.0), Duration::ZERO)
+    });
+    if let Some(steps) = steps {
+        assert!(steps < 1_000, "fold and layout took {steps} index steps");
+    }
     assert_eq!(layout.rows_in_view.start, 0);
     let on_screen = visible(&surface, VIEW);
     assert_eq!(on_screen[..3], [1, 100_002, 100_003]);
 
     // the schedule window walks past the folded rows in a few steps too
     surface.scroll_by(500.0);
-    surface.reset_index_steps();
-    surface.layout(VIEW, Scale(2.0), Duration::ZERO);
-    assert!(surface.index_steps() < 3_000, "{}", surface.index_steps());
+    let (_, steps) = count_index_steps(&mut surface, |surface| {
+        surface.layout(VIEW, Scale(2.0), Duration::ZERO)
+    });
+    if let Some(steps) = steps {
+        assert!(steps < 3_000, "{steps}");
+    }
 
     surface.set_folded(1, false);
     surface.scroll_to(Anchor::Row { id: 1, offset: 0.0 });
@@ -251,17 +256,19 @@ fn unfolding_a_large_group_touches_only_the_rows_in_view() {
     assert!(folded.visible_rows < 40, "{}", folded.visible_rows);
 
     let inline_before = surface.stats().prepares_inline;
-    surface.reset_index_steps();
-    surface.set_folded(group, false);
-    // a budget that fits the rows in view, and no worker has run yet
-    let layout = rig.frame(&mut surface, VIEW, Duration::from_secs(10));
-    let steps = surface.index_steps();
+    let (layout, steps) = count_index_steps(&mut surface, |surface| {
+        surface.set_folded(group, false);
+        // a budget that fits the rows in view, and no worker has run yet
+        rig.frame(surface, VIEW, Duration::from_secs(10))
+    });
     // a row is at least one line and its padding tall
     let most = (VIEW.h / (LINE + 2.0 * PAD)).ceil() as u32 + 1;
     assert!(layout.visible_rows <= most, "{} rows", layout.visible_rows);
     assert!(layout.visible_rows > 10);
     assert_eq!(layout.rows_in_view.len(), layout.visible_rows as usize);
-    assert!(steps < 2_000, "{steps} index steps for 3,000 rows");
+    if let Some(steps) = steps {
+        assert!(steps < 2_000, "{steps} index steps for 3,000 rows");
+    }
     let inline = surface.stats().prepares_inline - inline_before;
     assert!(inline <= u64::from(most), "{inline} prepares inline");
     assert_eq!(layout.placeholders, 0, "the rows in view fit the budget");

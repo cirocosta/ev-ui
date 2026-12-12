@@ -56,21 +56,21 @@ fn unchanged_moved_and_removed_rows_use_the_presented_index_and_current_id() {
     assert!(surface.hit_is_current(&hit), "another row changed");
     let (moved, changes) = insert(&offscreen, 0, vec![row(1001, 0)]);
     surface.set_rows(moved.clone(), &changes);
-    surface.reset_index_steps();
-    assert_eq!(surface.row_index(hit.id), Some(1));
-    let seek_steps = surface.index_steps();
-    assert!(
-        seek_steps > 0,
-        "the lookup must visit a tree with multiple leaves"
-    );
-    surface.reset_index_steps();
-    assert!(surface.hit_is_current(&hit), "the shown row moved by id");
-    let hit_steps = surface.index_steps();
-    println!("current hit: {hit_steps} index steps, ID lookup: {seek_steps}");
-    assert!(
-        hit_steps <= seek_steps,
-        "validating the hit must reuse the ID lookup"
-    );
+    let (index, seek_steps) = count_index_steps(&mut surface, |s| s.row_index(hit.id));
+    assert_eq!(index, Some(1));
+    let (current, hit_steps) = count_index_steps(&mut surface, |s| s.hit_is_current(&hit));
+    assert!(current, "the shown row moved by id");
+    if let Some((seek_steps, hit_steps)) = seek_steps.zip(hit_steps) {
+        assert!(
+            seek_steps > 0,
+            "the lookup must visit a tree with multiple leaves"
+        );
+        println!("current hit: {hit_steps} index steps, ID lookup: {seek_steps}");
+        assert!(
+            hit_steps <= seek_steps,
+            "validating the hit must reuse the ID lookup"
+        );
+    }
 
     let mut wrong = hit.clone();
     wrong.id = 1001;

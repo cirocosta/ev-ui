@@ -9,8 +9,17 @@ use ev_host::{Command, Handler, Script, WindowId, WindowOptions};
 use ev_ui::{App, Driver, LogicalFlow, LogicalLayoutCx, NullPresenter, PaintCx, Theme};
 
 use super::*;
+use crate::surface_support::count_index_steps;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
+
+fn assert_shown_width<P: Prepare<Row = R>>(view: &SurfaceView<List, P>, width: f32) {
+    let shown = view.surface().shown_rows().next().unwrap();
+    // Lines builds its chunk at the width supplied to prepare.
+    assert_eq!(shown.chunk.unwrap().size().w, width);
+    #[cfg(any(feature = "probe", feature = "perf"))]
+    assert_eq!(shown.prepared_width, Some(width));
+}
 
 struct Held {
     started: Sender<(f32, Sender<()>)>,
@@ -192,10 +201,7 @@ fn hold_across_resize(logical: bool) {
     assert_eq!(layout.placeholders, 0);
     assert!(!layout.awaiting_worker && !layout.needs_frame);
     assert_eq!(view.surface().stats().stale_results, 1);
-    assert_eq!(
-        view.surface().shown_rows().next().unwrap().prepared_width,
-        Some(width)
-    );
+    assert_shown_width(view, width);
 }
 
 #[test]
@@ -405,11 +411,14 @@ fn check_held_first(inline: bool) {
     assert_eq!(surface.stats().prepares_inline, 1);
     assert_eq!(pool.queued(), 0);
     assert!(busy.awaiting_worker && busy.needs_frame);
-    surface.reset_index_steps();
-    for _ in 0..120 {
-        assert_eq!(surface.layout(rect, scale, budget), busy);
+    let ((), steps) = count_index_steps(&mut surface, |surface| {
+        for _ in 0..120 {
+            assert_eq!(surface.layout(rect, scale, budget), busy);
+        }
+    });
+    if let Some(steps) = steps {
+        assert_eq!(steps, 0, "unchanged waits reused layout");
     }
-    assert_eq!(surface.index_steps(), 0, "unchanged waits reused layout");
     release.send(()).unwrap();
     wakes.recv_timeout(TIMEOUT).unwrap();
     assert!(!surface.layout(rect, scale, budget).needs_frame);
@@ -616,16 +625,7 @@ fn staged_reflow_wakes_to_commit_the_new_width() {
     assert!(env.rig.script.wake_pending());
     assert!(env.rig.frame());
     assert!(!env.view.borrow().layout().unwrap().awaiting_worker);
-    assert_eq!(
-        env.view
-            .borrow()
-            .surface()
-            .shown_rows()
-            .next()
-            .unwrap()
-            .prepared_width,
-        Some(250.0)
-    );
+    assert_shown_width(&env.view.borrow(), 250.0);
     assert!(!env.rig.wants_frame());
 }
 

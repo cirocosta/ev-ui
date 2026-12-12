@@ -15,3 +15,10 @@ check_crate ev-gauge 'ev-gauge'
 check_crate ev-draw 'ev-draw|ev-fonts|ev-gauge'
 check_crate ev-host 'ev-host|ev-gauge'
 check_crate ev-ui 'ev-ui|ev-draw|ev-host|ev-gauge|ev-fonts'
+
+# examples share dev-dependency features. keep counters out of perf runs.
+features=$(cargo tree --locked -p ev-ui --features perf --depth 0 \
+    --prefix none --format '{f}')
+case ",$features," in
+    *,probe,*) echo 'ev-ui examples enable probe counters' >&2; exit 1 ;;
+esac

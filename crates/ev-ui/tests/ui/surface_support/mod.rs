@@ -216,6 +216,25 @@ impl Prepare for TextPrepare {
 
 pub type TestSurface = Surface<TestList, TextPrepare>;
 
+/// always exercise the operation. with `probe`, also count its index visits.
+pub fn count_index_steps<L, P, T>(
+    surface: &mut Surface<L, P>,
+    work: impl FnOnce(&mut Surface<L, P>) -> T,
+) -> (T, Option<u64>)
+where
+    L: RowList,
+    P: Prepare<Row = L::Row>,
+{
+    #[cfg(feature = "probe")]
+    surface.reset_index_steps();
+    let result = work(surface);
+    #[cfg(feature = "probe")]
+    let steps = Some(surface.index_steps());
+    #[cfg(not(feature = "probe"))]
+    let steps = None;
+    (result, steps)
+}
+
 /// The drawing side of a test: arena, atlas, renderer and frame.
 pub struct Rig {
     pub arena: Arena,
