@@ -22,6 +22,7 @@ pub(crate) struct FrameWake {
 }
 
 /// which frame waited for a result, without keeping its host alive.
+#[derive(Clone)]
 pub(crate) struct FrameWait {
     owner: Weak<AtomicU64>,
     generation: u64,

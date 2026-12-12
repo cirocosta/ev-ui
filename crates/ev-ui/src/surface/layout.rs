@@ -406,7 +406,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     /// the row's current revision and the current width and scale.
     pub(super) fn absorb(&mut self) {
         let mut done = std::mem::take(&mut self.done);
-        self.exchange.results.take(&mut done);
+        let mut wait = self.exchange.results.take(&mut done);
         if !done.is_empty() {
             self.touch();
         }
@@ -423,8 +423,10 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             match (current, result.prepared) {
                 (Some(cursor), Some((height, held))) => {
                     self.stats.prepares_pool += 1;
-                    if result.wait.is_some() {
-                        self.adopted = result.wait;
+                    if result.watched
+                        && let Some(receipt) = wait.take()
+                    {
+                        self.adopted = Some(receipt);
                     }
                     self.install(&cursor, height, held);
                 }

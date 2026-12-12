@@ -53,7 +53,7 @@ pub(super) const WARM_PRIO: u32 = 1 << 24;
 /// worker boxes the chunk, so installing it allocates nothing.
 pub(super) struct Done {
     pub key: JobKey,
-    pub wait: Option<FrameWait>,
+    pub watched: bool,
     /// absent if the prepare unwound
     pub prepared: Option<(f32, HeldBox)>,
 }
@@ -74,6 +74,9 @@ struct ResultQueue {
     done: VecDeque<Done>,
     watched: FxHashSet<JobKey>,
     wake: Option<FrameWake>,
+    // only the first matching result wakes the window. any matching
+    // result adopted from that batch can change the visible scene.
+    wait: Option<FrameWait>,
 }
 
 impl Results {
@@ -86,12 +89,11 @@ impl Results {
             if self.closed.load(Ordering::Relaxed) {
                 return;
             }
-            let frame = if q.wake.is_some() && q.watched.contains(&done.key) {
-                q.wake.take()
-            } else {
-                None
-            };
-            done.wait = frame.as_ref().map(FrameWake::wait);
+            done.watched = (q.wake.is_some() || q.wait.is_some()) && q.watched.contains(&done.key);
+            let frame = if done.watched { q.wake.take() } else { None };
+            if let Some(frame) = &frame {
+                q.wait = Some(frame.wait());
+            }
             q.done.push_back(done);
             self.ready.store(true, Ordering::Release);
             (q.done.len() == 1, frame)
@@ -112,11 +114,19 @@ impl Results {
         let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         q.watched.clear();
         q.watched.extend(keys);
-        if q.done.iter().any(|done| q.watched.contains(&done.key)) {
+        let ResultQueue { done, watched, .. } = &mut *q;
+        let mut ready = false;
+        for result in done {
+            result.watched = watched.contains(&result.key);
+            ready |= result.watched;
+        }
+        if ready {
             q.wake = None;
+            q.wait = Some(frame.wait());
             drop(q);
             frame.wake();
         } else {
+            q.wait = None;
             q.wake = Some(frame.clone());
         }
     }
@@ -137,14 +147,19 @@ impl Results {
 
     /// keep the ready receipt while a burst spans multiple passes. a
     /// producer only wakes on the transition from empty to nonempty.
-    pub fn take(&self, into: &mut Vec<Done>) {
+    pub fn take(&self, into: &mut Vec<Done>) -> Option<FrameWait> {
         if !self.pending() {
-            return;
+            return None;
         }
         let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         let count = q.done.len().min(ADOPT_RESULTS);
         into.extend(q.done.drain(..count));
         self.ready.store(!q.done.is_empty(), Ordering::Release);
+        if q.done.is_empty() {
+            q.wait.take()
+        } else {
+            q.wait.clone()
+        }
     }
 }
 
@@ -229,7 +244,7 @@ impl<R: Row, P: Prepare<Row = R>> Target for Exchange<R, P> {
             Done {
                 key,
                 prepared,
-                wait: None,
+                watched: false,
             },
             w.wake,
         );
@@ -772,7 +787,7 @@ mod tests {
         };
         let done = || Done {
             key,
-            wait: None,
+            watched: false,
             prepared: None,
         };
         let driver = FrameWakes::default();
@@ -807,7 +822,7 @@ mod tests {
             count.fetch_add(1, Ordering::SeqCst);
         }));
         let done = |id| Done {
-            wait: None,
+            watched: false,
             key: JobKey {
                 id,
                 rev: 0,
@@ -837,14 +852,16 @@ mod tests {
         assert!(driver.take());
         assert_eq!(wakes.load(Ordering::SeqCst), 1);
         let mut taken = Vec::new();
-        results.take(&mut taken);
+        assert!(results.take(&mut taken).is_some());
         assert_eq!(taken.len(), 5);
+        assert!(taken[0].watched);
+        assert!(taken[1..].iter().all(|result| !result.watched));
         // drained: the next result wakes again
         results.push(done(9), &wake);
         assert_eq!(wakes.load(Ordering::SeqCst), 2);
         let mut none = Vec::new();
         taken.clear();
-        results.take(&mut taken);
+        assert!(results.take(&mut taken).is_none());
         results.take(&mut none);
         assert_eq!((taken.len(), none.len()), (1, 0));
 

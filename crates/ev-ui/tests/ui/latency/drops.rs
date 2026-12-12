@@ -137,40 +137,52 @@ enum Arrival {
 
 #[test]
 fn a_coalesced_row_completion_arms_the_new_submission() {
-    row_completion(Arrival::BeforeWake);
+    row_completion(Arrival::BeforeWake, false);
 }
 
 #[test]
 fn a_completed_row_consumed_before_its_wake_arms_the_new_submission() {
-    row_completion(Arrival::BeforeFrame);
+    row_completion(Arrival::BeforeFrame, false);
 }
 
 #[test]
 fn a_row_completed_during_paint_arms_the_new_submission() {
-    row_completion(Arrival::DuringFrame);
+    row_completion(Arrival::DuringFrame, false);
 }
 
-fn row_completion(arrival: Arrival) {
-    use crate::surface_support::{Rig, VIEW, everything, rows};
+#[test]
+fn a_stale_first_result_cannot_hide_the_next_watched_row() {
+    row_completion(Arrival::DuringFrame, true);
+}
+
+fn row_completion(arrival: Arrival, stale_first: bool) {
+    use crate::surface_support::{Rig, VIEW, everything, remove, rows};
 
     let mut script = script();
     let window = after_startup(&mut script);
     let rig = Rig::new();
     let pool = std::rc::Rc::new(rig.inline_pool());
     let mut surface = rig.surface(&pool);
-    let list = rows(1);
+    let count = 1 + usize::from(stale_first);
+    let list = rows(count);
     surface.set_rows(list.clone(), &everything(&list));
     let worker = pool.clone();
     let mut paints = 0;
     script.handler_mut().app_mut().paint = Some(Box::new(move |cx| {
         paints += 1;
         if paints == 2 && arrival == Arrival::DuringFrame {
-            assert_eq!(worker.run_pending(1), 1);
+            assert_eq!(worker.run_pending(count), count);
+            if stale_first {
+                let first = usize::try_from(rig.prepare.prepared()[0] - 1).unwrap();
+                let (shorter, changes) = remove(&list, first..first + 1);
+                surface.set_rows(shorter, &changes);
+            }
         }
         let layout = surface.layout_in(cx, VIEW, Duration::ZERO);
         if paints == 1 {
-            assert_eq!(layout.placeholders, 1);
+            assert_eq!(layout.placeholders, 1 + u32::from(stale_first));
         } else {
+            assert_eq!(surface.stats().stale_results, u64::from(stale_first));
             assert_eq!(surface.stats().prepares_pool, 1);
             assert_eq!(layout.placeholders, 0);
             assert!(!layout.needs_frame);
