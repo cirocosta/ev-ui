@@ -126,6 +126,15 @@ struct Built {
     comp: Option<Range<usize>>,
 }
 
+/// the first visible byte can land inside a different line after a
+/// resize. keep that byte and its screen position across width changes.
+#[derive(Copy, Clone)]
+struct ResizeAnchor {
+    at: usize,
+    side: Affinity,
+    screen_y: f32,
+}
+
 /// The paragraphs of a field's text.
 #[derive(Default)]
 pub(crate) struct Layout {
@@ -134,6 +143,7 @@ pub(crate) struct Layout {
     next_generation: u64,
     /// paragraphs before this cursor are known to be at the target width
     next_wrap: Option<usize>,
+    anchor: Option<ResizeAnchor>,
     /// The paragraphs a pass shaped, before they go into `paras`.
     fresh: Vec<Para>,
 }
@@ -353,6 +363,7 @@ impl Layout {
         };
         let mut start = bytes.start;
         if reshape {
+            self.forget_anchor();
             for body in buf.text[bytes].split('\n') {
                 let len = body.len();
                 let rel = buf.comp.as_ref().and_then(|c| {
@@ -443,6 +454,10 @@ impl Layout {
         wrapped
     }
 
+    pub fn forget_anchor(&mut self) {
+        self.anchor = None;
+    }
+
     /// keep a visible caret fixed, otherwise anchor the first visible
     /// line. one page of paragraphs on either side covers even a page
     /// motion across paragraphs each reduced to a single line.
@@ -457,15 +472,22 @@ impl Layout {
         if !self.pending() {
             return 0;
         }
-        let caret = self.caret(buf.head, side);
-        let (at, affinity) = if caret.y >= *scroll && caret.y < *scroll + page {
-            (buf.head, side)
-        } else {
-            self.index_at(Point::new(0.0, *scroll))
-        };
-        let offset = self.caret(at, affinity).y - *scroll;
+        let anchor = self.anchor.unwrap_or_else(|| {
+            let caret = self.caret(buf.head, side);
+            let (at, side) = if caret.y + caret.h > *scroll && caret.y < *scroll + page {
+                (buf.head, side)
+            } else {
+                self.index_at(Point::new(0.0, *scroll))
+            };
+            ResizeAnchor {
+                at,
+                side,
+                screen_y: self.caret(at, side).y - *scroll,
+            }
+        });
+        self.anchor = Some(anchor);
         let head = self.para_of(buf.head);
-        let first = self.para_of(at);
+        let first = self.para_of(anchor.at);
         let mut wrapped = 0;
         let around = |k: usize| k.saturating_sub(rows)..k.saturating_add(rows).saturating_add(1);
         for k in [head, first] {
@@ -479,7 +501,7 @@ impl Layout {
             let k = self.para_of(buf.anchor);
             wrapped += self.rewrap(k..k + 1);
         }
-        *scroll = (self.caret(at, affinity).y - offset).max(0.0);
+        *scroll = (self.caret(anchor.at, anchor.side).y - anchor.screen_y).max(0.0);
         wrapped
     }
 

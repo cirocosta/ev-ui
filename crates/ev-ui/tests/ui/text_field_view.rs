@@ -555,3 +555,27 @@ fn rewrapping_above_a_scrolled_view_preserves_the_partial_top_line() {
     f.click_at(Field::x_of(1), Field::y_of(0));
     assert_eq!(f.selection(), (at, at));
 }
+
+#[test]
+fn resizing_back_restores_the_same_partial_line_inside_a_paragraph() {
+    let text = format!("{}{}", "x".repeat(4000), "\na".repeat(300));
+    let mut f = field(&text, 0, 0);
+    f.send(scroll(50.0, 20.0, 0.0, -(20.0 * LINE + 3.0)));
+    // 48 -> 49 -> 48 characters per line. the first visible byte
+    // becomes an interior byte of a new line at the wider width.
+    for row in [20.0, 20.0, 24.0] {
+        if row > 20.0 {
+            f.send(scroll(50.0, 20.0, 0.0, -4.0 * LINE));
+        }
+        f.send(resized(302.0, 400.0, 1.0));
+        assert_eq!(f.state.borrow().scroll_offset(), (row - 1.0) * LINE + 3.0);
+        f.send(resized(300.0, 400.0, 1.0));
+        assert_eq!(f.state.borrow().scroll_offset(), row * LINE + 3.0);
+    }
+
+    // selecting a different position makes it the new reference.
+    f.click_at(Field::x_of(36), Field::y_of(0));
+    assert_eq!(f.selection(), (24 * 48 + 36, 24 * 48 + 36));
+    f.send(resized(302.0, 400.0, 1.0));
+    assert_eq!(f.state.borrow().scroll_offset(), 24.0 * LINE + 3.0);
+}

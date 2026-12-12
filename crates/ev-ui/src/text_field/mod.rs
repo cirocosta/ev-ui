@@ -377,6 +377,7 @@ impl TextFieldState {
     /// cluster moves to the start of the cluster, and one past the end to
     /// the end.
     pub fn select(&mut self, anchor: usize, head: usize) {
+        self.layout.forget_anchor();
         self.buf.anchor = anchor;
         self.buf.head = head;
         self.buf.snap_selection();
@@ -1576,6 +1577,7 @@ impl TextFieldState {
         // from running away meanwhile
         self.scroll = self.scroll.max(0.0);
         if (self.scroll - before).abs() > f32::EPSILON || dt == 0.0 {
+            self.layout.forget_anchor();
             self.ensure_layout(cx);
             let at = self.text_point((p.x, p.y), vp, single);
             self.drag_to(at);
@@ -1610,6 +1612,9 @@ impl TextFieldState {
         let max = (extent - room).max(0.0);
         let next = (self.scroll - delta).clamp(0.0, max);
         let moved = (next - self.scroll).abs() > 1e-3;
+        if moved {
+            self.layout.forget_anchor();
+        }
         self.scroll = next;
         // a field with nothing to scroll leaves the wheel to its owner
         max > 0.0 || moved

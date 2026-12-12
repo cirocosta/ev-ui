@@ -211,6 +211,7 @@ impl TextFieldState {
         now: Time,
         keep_x: bool,
     ) {
+        self.layout.forget_anchor();
         self.buf.anchor = anchor;
         self.buf.head = head;
         self.buf.snap_selection();
