@@ -38,6 +38,26 @@ use ev_draw::text::Shaper;
 
 use super::state::HeldBox;
 
+pub(super) enum PoolWake {
+    Callback(Arc<dyn Fn() + Send + Sync>),
+    #[cfg(any(target_os = "macos", test))]
+    Window(ev_host::Waker),
+}
+
+impl PoolWake {
+    /// a matching frame already owns the window's host signal. a custom
+    /// callback still needs its independent empty-to-nonempty edge.
+    pub fn first_result(&self, matched: bool) {
+        match (self, matched) {
+            (Self::Callback(wake), _) => wake(),
+            #[cfg(any(target_os = "macos", test))]
+            (Self::Window(host), false) => host.wake(),
+            #[cfg(any(target_os = "macos", test))]
+            (Self::Window(_), true) => {}
+        }
+    }
+}
+
 /// What a job runs with: the worker's builder and the shared text and
 /// drawing state.
 pub(super) struct Worker<'a> {
@@ -45,7 +65,7 @@ pub(super) struct Worker<'a> {
     pub shaper: &'a dyn Shaper,
     pub atlas: &'a Atlas,
     pub arena: &'a Arena,
-    pub wake: &'a (dyn Fn() + Send + Sync),
+    pub wake: &'a PoolWake,
 }
 
 /// Whoever owns the payload of queued jobs: a job is a `token` that the
@@ -245,7 +265,7 @@ pub(super) struct Shared {
     pub shaper: Arc<dyn Shaper>,
     pub atlas: Atlas,
     pub arena: Arena,
-    pub wake: Arc<dyn Fn() + Send + Sync>,
+    pub wake: PoolWake,
     inline_builder: Mutex<ChunkBuilder>,
     /// What the UI thread's calls (`submit`, `cancel`) took of the queue
     /// lock: acquisitions, and nanoseconds spent waiting for it. For the
@@ -380,7 +400,7 @@ impl Shared {
             shaper: &*self.shaper,
             atlas: &self.atlas,
             arena: &self.arena,
-            wake: &*self.wake,
+            wake: &self.wake,
         };
         target.run(token, &mut worker);
     }
@@ -437,6 +457,7 @@ impl Drop for Lifeline {
 // reserve before spawning. a closed window's blocked callbacks must still
 // count against later opens, even when every pool has only one worker.
 const WORKER_LIMIT: usize = 256;
+static WORKER_SLOTS: AtomicUsize = AtomicUsize::new(WORKER_LIMIT);
 
 struct WorkerSlots {
     available: &'static AtomicUsize,
@@ -532,9 +553,20 @@ impl Pool {
         arena: Arena,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> io::Result<Self> {
-        static AVAILABLE: AtomicUsize = AtomicUsize::new(WORKER_LIMIT);
-        let slots = WorkerSlots::reserve(&AVAILABLE, threads)?;
-        Self::start(slots, shaper, atlas, arena, wake)
+        let slots = WorkerSlots::reserve(&WORKER_SLOTS, threads)?;
+        Self::start(slots, shaper, atlas, arena, PoolWake::Callback(wake))
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn try_for_window(
+        threads: usize,
+        shaper: Arc<dyn Shaper>,
+        atlas: Atlas,
+        arena: Arena,
+        host: ev_host::Waker,
+    ) -> io::Result<Self> {
+        let slots = WorkerSlots::reserve(&WORKER_SLOTS, threads)?;
+        Self::start(slots, shaper, atlas, arena, PoolWake::Window(host))
     }
 
     fn start(
@@ -542,7 +574,7 @@ impl Pool {
         shaper: Arc<dyn Shaper>,
         atlas: Atlas,
         arena: Arena,
-        wake: Arc<dyn Fn() + Send + Sync>,
+        wake: PoolWake,
     ) -> io::Result<Self> {
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue::new()),
@@ -821,7 +853,7 @@ mod tests {
 
     impl Target for Count {
         fn run(&self, _: u32, w: &mut Worker<'_>) {
-            (w.wake)();
+            w.wake.first_result(false);
             self.0.fetch_add(1, Ordering::SeqCst);
         }
     }
@@ -848,7 +880,7 @@ mod tests {
             locked(&wait).recv_timeout(Duration::from_secs(5)).unwrap();
         });
         let (s, a, r) = parts();
-        let pool = Pool::start(reserve(2).unwrap(), s, a, r, wake).unwrap();
+        let pool = Pool::start(reserve(2).unwrap(), s, a, r, PoolWake::Callback(wake)).unwrap();
         assert_eq!(reserve(1).err().unwrap().kind(), io::ErrorKind::WouldBlock);
         drop(reserve(0).unwrap());
         submit(

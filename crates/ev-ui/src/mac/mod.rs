@@ -387,14 +387,13 @@ impl WindowConfig {
         register_fonts(&*shaper, &fonts);
         let cache = Arc::new(ShapeCache::new(DEFAULT_CACHE_BYTES));
         let waker = host.waker();
-        let wake = waker.clone();
         let pool = Arc::new(
-            Pool::try_new(
+            Pool::try_for_window(
                 prepare_threads.get(),
                 Arc::clone(&shaper),
                 atlas.clone(),
                 arena.clone(),
-                Arc::new(move || wake.wake()),
+                waker.clone(),
             )
             .map_err(|e| format!("unable to start surface preparation workers ({e})"))?,
         );
