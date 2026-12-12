@@ -852,6 +852,16 @@ impl Ui<'_> {
             .filter(|(owner, _)| *owner == full)
             .map(|(_, snapshot)| snapshot.generation);
         let owns_snapshot = state.bind_replacements(&events, full, focused, generation);
+        // a state swapped out while focused never saw its blur. keep
+        // its text as typed, but never publish its mark over a different
+        // native composition, even on a frame without input.
+        if !owns_snapshot
+            && state.composition.is_some()
+            && (state.published.is_some() || generation.is_some())
+        {
+            state.end_composition(now);
+            ended_composition = true;
+        }
         let rules = keys::Rules {
             submit: style.submit,
             single_line: single,

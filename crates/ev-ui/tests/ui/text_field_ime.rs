@@ -614,3 +614,25 @@ fn a_mark_before_another_edited_paragraph_keeps_its_own_offsets() {
     f.shortcut('z', META);
     assert_eq!(f.text(), "大阪\n雪");
 }
+
+#[test]
+fn a_swapped_out_mark_cannot_be_republished_under_the_same_id() {
+    let mut f = field("abc", 1, 2);
+    f.send(compose("k", (1, 1), Some((1, 2))));
+    let other = field("xyz", 0, 1);
+    f.state.swap(&other.state);
+    f.send(ev_host::Event::Visibility(true));
+    f.send(compose("q", (1, 1), Some((0, 1))));
+    assert_eq!(f.text(), "qyz");
+    assert_eq!(host_mark(&f), Some((0, 1)));
+    let before = composition_ends(&f);
+    f.state.swap(&other.state);
+    f.send(ev_host::Event::Visibility(true));
+    assert_eq!(f.text(), "akc");
+    assert_eq!(host_mark(&f), None);
+    assert_eq!(f.state.borrow().composition(), None);
+    assert_eq!(composition_ends(&f), before + 1);
+    assert_eq!(f.state.borrow().undo_steps(), 1);
+    f.shortcut('z', META);
+    assert_eq!(f.text(), "abc");
+}
