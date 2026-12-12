@@ -134,7 +134,6 @@ impl Ui<'_> {
         events.retain_mut(|event| {
             if replay_edits
                 && !suppressed
-                && !event.consumed()
                 && event.target.is_some_and(|id| {
                     event.forwarded
                         || self.core.prev.find(id).is_some_and(|at| {
@@ -150,8 +149,7 @@ impl Ui<'_> {
                     ev_host::Event::Text(..) => true,
                     _ => false,
                 };
-                if edit {
-                    event.forwarded = true;
+                if edit && event.replay() {
                     return true;
                 }
             }
@@ -1070,6 +1068,10 @@ impl Ui<'_> {
     /// surrounds it, for the node `id`, which must hold focus to count.
     /// The driver forwards it after the frame, and sends `None` when no
     /// focused node published one.
+    ///
+    /// a mark started here owns its updates and terminal callback. the
+    /// driver discards the queued transaction if a callback changes
+    /// targets. the application maps ranges within its own description.
     pub fn set_text_input(&mut self, id: Id, input: TextInput) {
         self.core.text_input = Some((self.core.scoped(id), input, None));
     }

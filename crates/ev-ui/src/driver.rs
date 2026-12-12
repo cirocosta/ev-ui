@@ -787,15 +787,15 @@ impl<A: App, P: Presenter> Driver<A, P> {
     }
 
     fn queue(&mut self, event: &Event, target: Option<Id>, consumed: bool) -> &mut UiEvent {
-        let events = &mut self.core.events;
-        let order = next_event_order(events);
-        if events.len() >= EVENT_LIMIT {
-            let oldest = events.remove(0);
-            if let Some((_, snapshot)) = self.core.text_snapshot {
-                let marked = self.core.evicted_mark.unwrap_or(snapshot.mark.is_some());
-                if let Some((_, open)) = crate::text_field::ime_binding(&oldest, marked) {
-                    self.core.evicted_mark = Some(open);
-                }
+        let order = next_event_order(&self.core.events);
+        if self.core.events.len() >= EVENT_LIMIT {
+            let oldest = self.core.events.remove(0);
+            let marked = self
+                .core
+                .evicted_mark
+                .unwrap_or_else(|| self.marked(self.text_owner));
+            if let Some((_, open)) = crate::text_field::ime_binding(&oldest, marked) {
+                self.core.evicted_mark = Some(open);
             }
             let pastes = &mut self.core.clipboard.pastes;
             if pastes
@@ -805,6 +805,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
                 pastes.remove(0);
             }
         }
+        let events = &mut self.core.events;
         events.push(UiEvent::new(event.clone(), order, target, consumed));
         events.last_mut().expect("queued event")
     }
@@ -1175,6 +1176,15 @@ impl<A: App, P: Presenter> Driver<A, P> {
         let t = Instant::now();
         let frame_start = t;
         self.core.begin(self.size, self.scale, now, window);
+        let marked = self.marked(self.text_owner);
+        self.core.ime = crate::text_field::ImeBatch::bind(
+            &mut self.core.events,
+            self.text_owner,
+            self.core.text_snapshot.is_some(),
+            self.core.inter.focus,
+            marked,
+            self.core.evicted_mark.take(),
+        );
         self.stats.cause = self.cause.take().unwrap_or(Cause::of("host"));
         self.core.stats = self.stats;
         self.core.frame_time = *time;
@@ -1503,18 +1513,22 @@ impl<A: App, P: Presenter> Driver<A, P> {
         }
     }
 
-    fn should_end_composition(&self, handover: bool, ended: Option<Id>) -> bool {
+    fn marked(&self, owner: Option<Id>) -> bool {
+        self.core.text_snapshot.map_or_else(
+            || owner.is_some() && self.core.ime.active == owner,
+            |(_, snapshot)| snapshot.mark.is_some(),
+        )
+    }
+
+    fn should_end_composition(&self, owner: Option<Id>, ended: Option<Id>) -> bool {
         // the input method already holds the latest mark. ending an
         // older transaction now would discard the new mark's text.
-        if self
-            .core
-            .text_snapshot
-            .is_some_and(|(_, snapshot)| snapshot.mark.is_some())
-        {
+        if self.marked(owner) {
             return false;
         }
         // undo can end marked text without moving its keyboard owner.
-        (handover && self.text_input.is_some())
+        self.core.ime.needs_resync
+            || (owner != self.text_owner && self.text_input.is_some())
             || ended.is_some_and(|id| {
                 self.text_owner.is_none_or(|owner| owner == id) || self.core.inter.focus == Some(id)
             })
@@ -1603,7 +1617,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         // owner may already have a mark of its own, so even equal
         // descriptions from different nodes must reach the host.
         let handover = owner != self.text_owner;
-        if self.should_end_composition(handover, ended)
+        if self.should_end_composition(owner, ended)
             && let Some(w) = self.window.and_then(|id| host.window(id))
         {
             w.end_composition();

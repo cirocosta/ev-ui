@@ -15,6 +15,8 @@ use common::field::{BUTTON, single_style};
 use ev_host::{Event, Host, Key, TextEvent, TextInput};
 use ev_ui::{Id, Role, Sizing, Style, TextFieldState, Ui};
 
+mod transactions;
+
 #[test]
 fn quit_wake_observes_queued_text_before_checking_receipt() {
     let mut fixture = two();

@@ -96,7 +96,7 @@ use crate::ui::Ui;
 
 use buffer::Buffer;
 use edit::History;
-pub(crate) use ime::{ime_binding, reject_stale_ranges};
+pub(crate) use ime::{ImeBatch, ime_binding};
 pub(crate) use view::FieldOverlay;
 use view::{Layout, Mask};
 
@@ -846,7 +846,6 @@ impl Ui<'_> {
         let page = rect.map_or(lh, |r| r.h);
         let mut out = Out::default();
         let mut ended_composition = false;
-        let mut rejected_mark = false;
         let mut earlier_copy: Option<String> = None;
         let events = std::mem::take(&mut self.core.events);
         let generation = self
@@ -862,7 +861,9 @@ impl Ui<'_> {
         // its text as typed, but never publish its mark over a different
         // native composition, even on a frame without input.
         let lost_owner = !owns_snapshot && (state.published.is_some() || generation.is_some());
-        if state.composition.is_some() && (lost_owner || self.core.text_input_end == Some(full)) {
+        if state.composition.is_some()
+            && (lost_owner || (generation.is_some() && self.core.ime.retire_previous))
+        {
             state.end_composition(now);
             ended_composition = true;
         }
@@ -874,27 +875,18 @@ impl Ui<'_> {
         for (at, e) in events.iter().filter(|e| e.is_public()).enumerate() {
             let mine = e.target == Some(full);
             let keyboard = mine && (focused || e.forwarded);
-            // a rewritten or swapped state cannot inherit an old mark.
-            // its terminal commit must not fall through to plain typing.
-            if mine && e.ime.is_some() && (!keyboard || !accepts_ime) {
-                // a transient target must not replace the end request
-                // for the field that still owns the host description.
-                ended_composition |= keyboard;
-                e.consume();
-                continue;
-            }
-            // the host cannot discard a rejected mark until after this
-            // batch. its pending updates and commit still belong to it.
-            if keyboard
-                && let Event::Text(t, _) = &e.event
-                && ime::named_range(t).is_none()
-                && (rejected_mark
-                    || (e.ime == Some(ImeBinding::Continuation) && state.buf.comp.is_none()))
-            {
-                rejected_mark = matches!(t, TextEvent::Compose { text, .. } if !text.is_empty());
-                ended_composition = true;
-                e.consume();
-                continue;
+            if let Some(binding) = e.ime {
+                if !mine || e.consumed() {
+                    continue;
+                }
+                // a rewritten state or rejected opener cannot supply a
+                // mark. a subsequent selection starts a new transaction.
+                let missing = binding == ImeBinding::Continuation && state.buf.comp.is_none();
+                if !keyboard || !accepts_ime || missing {
+                    ended_composition |= keyboard;
+                    e.consume();
+                    continue;
+                }
             }
             let cx = Cx {
                 shaper: self.shaper,
@@ -972,9 +964,7 @@ impl Ui<'_> {
                     }
                 }
                 Event::Text(t, _) if keyboard && !e.consumed() => {
-                    let rejected = state.text_event(t, e.order, &cx);
-                    rejected_mark = rejected && matches!(t, TextEvent::Compose { .. });
-                    ended_composition |= rejected;
+                    ended_composition |= state.text_event(t, e.order, &cx);
                     e.consume();
                 }
                 Event::Pointer(p) => {

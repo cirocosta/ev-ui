@@ -118,6 +118,29 @@ fn extending_the_selection_allocates_only_the_text_input() {
 }
 
 #[test]
+fn plain_commits_cost_no_more_than_typing_the_same_key() {
+    let mut input = Field::new();
+    let mut keys = Field::new();
+    warm(&mut input);
+    warm(&mut keys);
+    for _ in 0..20 {
+        let mut key = key_down_with(Key::char('x'), NONE);
+        if let Event::Key(k) = &mut key {
+            k.text = Some("x".into());
+        }
+        keys.rig.send(key);
+        input.rig.send(common::events::text_commit("x"));
+        let (a, _) = allocations(|| keys.rig.frame());
+        let (b, _) = allocations(|| input.rig.frame());
+        assert_eq!(input.text(), keys.text());
+        assert!(
+            b <= a,
+            "plain text allocated {b} times for {a} key allocations"
+        );
+    }
+}
+
+#[test]
 fn a_steady_masked_frame_allocates_nothing() {
     let mut f = Field::new();
     f.state.borrow_mut().set_secret(true);

@@ -141,6 +141,7 @@ pub(crate) struct Core {
     /// the field description that owns all ranges queued since the last
     /// frame. the driver drains the queue before accepting more input.
     pub text_snapshot: Option<(Id, TextSnapshot)>,
+    pub ime: crate::text_field::ImeBatch,
     /// when the queue lost field input, whether the evicted prefix left
     /// a mark awaiting its terminal callback.
     pub evicted_mark: Option<bool>,
@@ -213,6 +214,7 @@ impl Core {
             cursor: None,
             text_input: None,
             text_snapshot: None,
+            ime: crate::text_field::ImeBatch::default(),
             evicted_mark: None,
             semantics: None,
             text_input_keep: None,
@@ -256,17 +258,7 @@ impl Core {
         self.cursor = None;
         self.text_input = None;
         self.text_input_keep = None;
-        let evicted = self.evicted_mark.take();
-        self.text_input_end = self.text_snapshot.and_then(|(owner, snapshot)| {
-            crate::text_field::reject_stale_ranges(
-                &mut self.events,
-                owner,
-                self.inter.focus,
-                snapshot.mark.is_some(),
-                evicted,
-            )
-            .then_some(owner)
-        });
+        self.text_input_end = None;
         self.secret_focus = false;
         self.clipboard.order = None;
         self.inter.overlays.clear();

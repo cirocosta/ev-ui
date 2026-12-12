@@ -110,71 +110,92 @@ pub(crate) fn ime_binding(event: &UiEvent, marked: bool) -> Option<(ImeBinding, 
     }
 }
 
-/// a mark owns the following implicit updates and commit or cancel.
-/// check the entire queue before any field sees it. focus can change
-/// between callbacks, and the new owner may be built before the old one.
-pub(crate) fn reject_stale_ranges(
-    events: &mut [UiEvent],
-    owner: Id,
-    focus: Option<Id>,
-    marked: bool,
-    evicted: Option<bool>,
-) -> bool {
-    let mut start = evicted.unwrap_or(marked).then_some(0);
-    let mut target = Some(owner);
-    let mut rejecting = evicted == Some(true);
-    let mut rejected = evicted.is_some();
-    for i in 0..events.len() {
-        let event = &events[i];
-        let Some((binding, open)) = ime_binding(event, start.is_some()) else {
-            continue;
+/// a rejection requests a host resync after the batch. only a rejection
+/// of the opening mark can end it before the first field edit.
+#[derive(Default)]
+pub(crate) struct ImeBatch {
+    pub retire_previous: bool,
+    pub needs_resync: bool,
+    /// an application-defined text client does not publish a mark range.
+    pub active: Option<Id>,
+}
+
+impl ImeBatch {
+    /// bind a mark through its terminal callback before application routing.
+    /// invalidate only that transaction if a callback crosses targets.
+    pub(crate) fn bind(
+        events: &mut [UiEvent],
+        owner: Option<Id>,
+        field_owner: bool,
+        focus: Option<Id>,
+        marked: bool,
+        evicted: Option<bool>,
+    ) -> Self {
+        let mut batch = Self {
+            retire_previous: marked && evicted.is_some(),
+            needs_resync: evicted.is_some(),
+            active: None,
         };
-        if binding != ImeBinding::Continuation {
-            target = if binding == ImeBinding::Named {
-                Some(owner)
-            } else {
-                event.target
+        let mut from_previous = marked;
+        let mut pending = evicted.unwrap_or(marked);
+        let mut rejected = evicted == Some(true);
+        let mut first = 0;
+        let mut target = owner;
+        for i in 0..events.len() {
+            let Some((binding, open)) = ime_binding(&events[i], pending) else {
+                continue;
             };
-            start = Some(i);
-            rejecting = false;
-        }
-        let Some(first) = start else { continue };
-        // a different target may handle an intact sequence itself. only
-        // the published field is known to require focus at build time.
-        let blurred = target == Some(owner) && focus != target;
-        if !rejecting && (event.target != target || blurred) {
-            for earlier in &events[first..i] {
-                if matches!(earlier.event, Event::Text(..)) {
-                    earlier.consume();
+            if binding != ImeBinding::Continuation {
+                target = if binding == ImeBinding::Named {
+                    owner.or(events[i].target)
+                } else {
+                    events[i].target
+                };
+                first = i;
+                rejected = false;
+            }
+            if !rejected && events[i].target != target {
+                for earlier in &events[first..i] {
+                    if earlier.ime.is_some() {
+                        earlier.consume();
+                    }
                 }
+                rejected = true;
+                batch.needs_resync = true;
+                batch.retire_previous |= from_previous;
             }
-            rejecting = true;
-        }
-        if rejecting {
-            event.consume();
-            rejected = true;
-        }
-        if !open {
-            start = None;
-        }
-        // later application routing must distinguish a terminal commit
-        // from ordinary typing, even if the owner is no longer built.
-        events[i].ime = Some(binding);
-    }
-    // an unfinished mark at a transient target cannot survive a focus
-    // round trip. a completed same-target application sequence can.
-    if let Some(first) = start
-        && !rejecting
-        && focus != target
-    {
-        for event in &events[first..] {
-            if event.ime.is_some() {
+            let event = &mut events[i];
+            event.ime = Some(binding);
+            if rejected {
                 event.consume();
+            } else if field_owner && target == owner && focus != target && !event.forwarded {
+                event.hold_for_replay();
+            }
+            pending = open;
+            from_previous &= open;
+        }
+        if pending && !rejected {
+            // pre_input may forward the opening mark to a field whose
+            // focus request will only take effect when this frame commits.
+            if target == focus
+                || events[first..]
+                    .iter()
+                    .any(|e| e.ime.is_some() && e.forwarded)
+            {
+                batch.active = target;
+            } else {
+                // an unfinished mark cannot survive a focus round trip.
+                // an explicit underlay replay can still finalize it on blur.
+                for event in &events[first..] {
+                    if event.ime.is_some() {
+                        event.hold_for_replay();
+                    }
+                }
+                batch.needs_resync = true;
             }
         }
-        rejected = true;
+        batch
     }
-    rejected
 }
 
 /// index the window once per batch with named ranges. a split surrogate
