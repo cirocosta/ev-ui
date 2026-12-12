@@ -146,6 +146,14 @@ pub struct Span {
 const SEED: u64 = 0x243F_6A88_85A3_08D3;
 
 /// What one window draws.
+///
+/// drawing records descriptions, without keeping chunks alive. a frame
+/// can be submitted repeatedly while its chunks live. after a chunk
+/// drops, a submission still protects its ranges through GPU completion
+/// if the arena has not reclaimed any of them. once a range is reclaimed,
+/// the whole submission fails. rebuild the frame from current chunks.
+/// Metal reports the error via `take_error`, Linux returns an error and
+/// the headless renderer sets `RenderStats::skipped`.
 pub struct Frame {
     pub(crate) reclaims: FrameReclaims,
     size: Size,
@@ -157,9 +165,11 @@ pub struct Frame {
     fore: Vec<Span>,
     // one immutable owner per pair of back and fore spans. the low bits
     // mark which sides exist. index lists only depend on span addresses.
-    owners: Vec<u64>,
+    pub(crate) owners: Vec<u64>,
     // owner tickets are local to an arena. zero with owners means mixed.
-    arena_id: u64,
+    pub(crate) arena_id: u64,
+    pub(crate) arena_epoch: u64,
+    block_capacity: u32,
     mid: Vec<(Instance, SlotId)>,
     over: Vec<(Instance, SlotId)>,
     images: Vec<(ImageDraw, SlotId)>,
@@ -205,6 +215,8 @@ impl Frame {
         self.fore.clone_from(&src.fore);
         self.owners.clone_from(&src.owners);
         self.arena_id = src.arena_id;
+        self.arena_epoch = src.arena_epoch;
+        self.block_capacity = src.block_capacity;
         self.mid.clone_from(&src.mid);
         self.over.clone_from(&src.over);
         self.images.clone_from(&src.images);
@@ -225,6 +237,8 @@ impl Frame {
             fore: Vec::new(),
             owners: Vec::new(),
             arena_id: 0,
+            arena_epoch: 0,
+            block_capacity: 0,
             mid: Vec::new(),
             over: Vec::new(),
             images: Vec::new(),
@@ -255,6 +269,8 @@ impl Frame {
         self.fore.clear();
         self.owners.clear();
         self.arena_id = 0;
+        self.arena_epoch = 0;
+        self.block_capacity = 0;
         self.mid.clear();
         self.over.clear();
         self.images.clear();
@@ -320,7 +336,8 @@ impl Frame {
     }
 
     /// Appends the chunk's back and fore ranges to the current layer,
-    /// skipping empty ones.
+    /// skipping empty ones. use chunks from the renderer's arena as
+    /// described by [`Self::draw_spans`].
     #[inline]
     pub fn draw(&mut self, chunk: &Chunk, slot: SlotId) {
         self.draw_spans(chunk, slot);
@@ -328,18 +345,29 @@ impl Frame {
     }
 
     /// appends all instance ranges in paint order, leaving images to the caller.
+    ///
+    /// the first nonempty chunk selects the arena. a different renderer
+    /// arena or mixed ownership rejects the whole submission. as with
+    /// out-of-bounds spans in Metal, subsequent foreign chunks whose
+    /// ranges all extend past the block capacity are culled instead.
     #[inline]
     pub fn draw_spans(&mut self, chunk: &Chunk, slot: SlotId) {
-        self.slot_limit = self.slot_limit.max(chunk.atlas_slot_limit());
-        #[cfg(all(target_os = "linux", feature = "linux-preview"))]
-        self.note_slot_min(chunk.atlas_slot_min());
         let backs = chunk.back_ranges();
         let fores = chunk.fore_ranges();
         if chunk.instance_id != 0 {
-            let id = chunk.arena().id();
+            let arena = chunk.arena();
             if self.owners.is_empty() {
-                self.arena_id = id;
-            } else if self.arena_id != id {
+                self.arena_id = arena.id();
+                self.arena_epoch = arena.epoch();
+                self.block_capacity = arena.block_capacity();
+            } else if self.arena_id != arena.id() {
+                if chunk
+                    .back_ranges()
+                    .chain(chunk.fore_ranges())
+                    .all(|r| r.start + r.len > self.block_capacity)
+                {
+                    return;
+                }
                 self.arena_id = 0;
             }
             self.owners.push(chunk.instance_id);
@@ -349,6 +377,9 @@ impl Frame {
                 self.owners.push((chunk.instance_id & !3) | sides);
             }
         }
+        self.slot_limit = self.slot_limit.max(chunk.atlas_slot_limit());
+        #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+        self.note_slot_min(chunk.atlas_slot_min());
         for back in backs {
             self.back.push(Span { range: back, slot });
             self.signature = fold(self.signature, 1, back, slot);

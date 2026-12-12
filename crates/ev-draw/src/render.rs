@@ -49,7 +49,8 @@ pub struct RenderStats {
     /// What resolving and encoding the frame's images cost the render
     /// thread, in nanoseconds.
     pub image_nanos: u64,
-    /// Nothing was drawn because a screen drawable was unavailable or unnecessary.
+    /// no drawable was available or needed, or the headless renderer
+    /// rejected a frame with stale or foreign instance ranges.
     pub skipped: bool,
 }
 
@@ -325,7 +326,15 @@ impl Renderer for NullRenderer {
     /// The palette is not consulted: nothing is drawn, so no color is
     /// resolved.
     fn render(&mut self, frame: &Frame, _palette: &Palette) -> RenderStats {
-        let serial = self.arena.begin_frame();
+        if cfg!(debug_assertions) {
+            self.validate(frame);
+        }
+        let Ok(serial) = self.arena.begin_submission(frame) else {
+            return RenderStats {
+                skipped: true,
+                ..RenderStats::default()
+            };
+        };
         // a frame is complete once the next one begins: nothing is queued
         self.arena
             .collect_frame(Completed::new(serial - 1), &frame.reclaims);
@@ -334,9 +343,6 @@ impl Renderer for NullRenderer {
 
         self.slots.clear();
         self.slots.extend_from_slice(frame.slots());
-        if cfg!(debug_assertions) {
-            self.validate(frame);
-        }
 
         let capacity = self.arena.block_capacity();
         // a matching hash is not proof: compare the lists and the layer

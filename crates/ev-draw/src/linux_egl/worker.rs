@@ -230,10 +230,9 @@ impl GraphicsWorker {
         let Some(slot) = self.free.iter_mut().find(|s| s.is_some()) else {
             return Ok(None);
         };
+        // a rejected replay consumes neither a packet nor a serial.
+        let serial = self.arena.begin_submission(frame).map_err(str::to_owned)?;
         let mut packet = slot.take().expect("checked free packet");
-        // Protect borrowed frame metadata before the foreground can drop
-        // its last chunk and reuse a retained range.
-        let serial = self.arena.begin_frame();
         packet.serial = serial;
         packet.configure = configure;
         packet.frame.copy_submission_from(frame);
@@ -416,6 +415,8 @@ mod tests {
         let chunk = chunk.finish(size, &arena);
         let queued_range = chunk.back_ranges().next().unwrap();
         f.draw(&chunk, slot);
+        let mut stale = Frame::new();
+        stale.copy_submission_from(&f);
         let first = worker.try_submit(&f, &p);
         entered.recv_timeout(Duration::from_secs(2)).unwrap();
         drop(chunk);
@@ -449,6 +450,8 @@ mod tests {
         }
         let reused = arena.upload(&[Instance::default()]);
         assert_eq!(reused.range(), queued_range, "old range was not retired");
+        assert!(worker.try_submit(&stale, &p).is_err());
+        assert!(worker.free.iter().all(Option::is_some));
         assert_eq!(worker.try_submit(&f, &p).unwrap(), Some(3));
         let packet = worker.rx.recv_timeout(Duration::from_secs(2)).unwrap();
         let report = worker.reclaim(packet).unwrap();

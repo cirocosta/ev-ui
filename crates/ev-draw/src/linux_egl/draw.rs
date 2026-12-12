@@ -619,7 +619,10 @@ impl RetainedGl {
             buf.reserve(gl, bytes.len().max(16))?;
             buf.write(gl, 0, bytes);
         }
-        let serial = serial.unwrap_or_else(|| self.arena.begin_frame());
+        let serial = match serial {
+            Some(serial) => serial,
+            None => self.arena.begin_submission(frame).map_err(str::to_owned)?,
+        };
         if !frame.image_draws().is_empty()
             && let (Some(pass), Some(store)) = (&mut self.images, &self.image_store)
         {

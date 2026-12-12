@@ -17,11 +17,11 @@
 //!   spans or the layer boundaries change (`Frame::spans_signature`, then
 //!   an exact comparison). A pure scroll writes the slot table.
 //! - `render_to` never waits for the GPU. A completion handler on each
-//!   command buffer records the finished serial. the next call hands it to
+//!   command buffer records the finished serial. the next submission hands it to
 //!   `Arena::collect_frame` and picks buffers whose last frame is done.
 //! - `Target::Layer` asks for the drawable last, just before the render pass
 //!   begins; a layer with none skips the frame (`RenderStats::skipped`).
-//!   A skipped frame is not a frame: it takes no serial (`begin_frame`
+//!   A skipped frame is not a frame: it takes no serial (`begin_submission`
 //!   runs only once the command buffer is certain to commit) and tags no
 //!   buffer, so repeated skips reuse the same buffers and
 //!   `submitted_serial` stays equal to the last committed frame. What it
@@ -501,7 +501,7 @@ impl MetalRenderer {
     }
 
     /// The newest frame serial whose command buffer completed. Serials
-    /// count frames submitted, from 1, as `Arena::begin_frame` does.
+    /// count frames submitted, from 1, as `Arena::begin_submission` does.
     pub fn completed_serial(&self) -> u64 {
         self.completion.serial.load(Ordering::Acquire)
     }
@@ -730,10 +730,6 @@ impl MetalRenderer {
         #[cfg(feature = "perf")] mut timing: Option<&mut RenderTiming>,
     ) -> Result<(RenderStats, Option<CommandBuffer>), MetalError> {
         let completed = self.completion.serial.load(Ordering::Acquire);
-        // the completion handlers recorded this serial after the GPU
-        // finished the command buffer of that frame and every earlier one
-        self.arena
-            .collect_frame(Completed::new(completed), &frame.reclaims);
         self.sync_blocks();
 
         self.images.collect(completed);
@@ -814,14 +810,7 @@ impl MetalRenderer {
         #[cfg(feature = "perf")]
         record(&mut timing, |t| &mut t.encode, encode);
 
-        // the frame is certain now: only a submitted frame gets a serial,
-        // and with it the buffers it reads. A skipped or failed one took
-        // none, so it leaves nothing that waits for a completion that
-        // never comes (`submitted_serial` stays at the last real frame).
-        self.serial = self.arena.begin_frame();
-        self.images.retain(self.serial);
-        self.ring.mark_taken(self.serial);
-        self.lists.mark_current(self.serial);
+        self.reserve_submission(frame, completed)?;
         self.finish(
             &command_buffer,
             drawable,
@@ -844,6 +833,22 @@ impl MetalRenderer {
             skipped: false,
         };
         Ok((stats, Some(command_buffer)))
+    }
+
+    // only a command buffer certain to commit gets a serial. reserve
+    // before collecting since a second encode of the same frame may
+    // still need ranges whose original reader just completed.
+    fn reserve_submission(&mut self, frame: &Frame, completed: u64) -> Result<(), MetalError> {
+        self.serial = self
+            .arena
+            .begin_submission(frame)
+            .map_err(MetalError::new)?;
+        self.arena
+            .collect_frame(Completed::new(completed), &frame.reclaims);
+        self.images.retain(self.serial);
+        self.ring.mark_taken(self.serial);
+        self.lists.mark_current(self.serial);
+        Ok(())
     }
 
     fn encode_commands(
