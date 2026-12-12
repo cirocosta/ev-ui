@@ -29,6 +29,7 @@ unsafe extern "C" {
     fn SDL_InitSubSystem(flags: u32) -> i32;
     fn SDL_QuitSubSystem(flags: u32);
     fn SDL_GetVersion(v: *mut u8);
+    fn SDL_WasInit(flags: u32) -> u32;
     fn SDL_GetError() -> *const c_char;
     fn SDL_ClearError();
     fn SDL_GetCurrentVideoDriver() -> *const c_char;
@@ -226,6 +227,10 @@ impl Sdl {
     ) -> Result<(Self, DetachedGl), String> {
         if std::env::var_os("SDL_VIDEODRIVER").as_deref() != Some(std::ffi::OsStr::new("x11")) {
             return Err("explicit SDL_VIDEODRIVER=x11 required for GL handoff".into());
+        }
+        // SAFETY: this queries SDL's subsystem flags before we start video.
+        if unsafe { SDL_WasInit(INIT_VIDEO) } != 0 {
+            return Err("this launcher requires ownership of SDL video startup".into());
         }
         // SAFETY: requested before the SDL video subsystem initializes.
         if unsafe { XInitThreads() } == 0 {
