@@ -9,7 +9,7 @@ use super::{
     sdl::{Sdl, SdlCursor, SdlSize, SdlStamped, SdlWake},
     surface::{Configure, Surface},
 };
-use crate::arena::Arena;
+use crate::arena::{Arena, RendererClaim};
 use crate::atlas::Atlas;
 use crate::color::Palette;
 use crate::frame::Frame;
@@ -63,6 +63,9 @@ impl SubmissionReport {
 /// Only shutdown waits for the thread; no UI frame waits for GL.
 pub struct GraphicsWorker {
     arena: Arena,
+    // the producer can still reserve serials after the GL thread exits.
+    // keep the claim through the join in Drop.
+    _claim: Arc<RendererClaim>,
     surface: Arc<Surface>,
     tx: Option<mpsc::SyncSender<Box<Packet>>>,
     rx: mpsc::Receiver<Box<Packet>>,
@@ -85,11 +88,13 @@ pub struct GraphicsConfig {
 impl GraphicsWorker {
     /// SDL owns the window and event pump on the calling thread; only
     /// the detached GL context binds to the worker.
+    /// fails before opening a window if the arena already has a renderer
+    /// or was built on a different block provider.
     ///
     /// # Safety
     /// Call on the process's initial thread, before SDL video or Xlib use.
     /// No outside code may touch the window or context while it is owned
-    /// here, or render to the same arena while this worker retires frames.
+    /// here.
     pub unsafe fn start_x11_with_title(
         config: GraphicsConfig,
         title: &std::ffi::CStr,
@@ -120,6 +125,7 @@ impl GraphicsWorker {
             pixel_size,
             images,
         } = config;
+        let claim = arena.claim_renderer(blocks.as_ref())?;
         let surface = Arc::new(Surface::new(pixel_size)?);
         // SAFETY: the caller provides the native video contract; the checkout
         // detaches and the thread joins before the owner can destroy it.
@@ -127,6 +133,7 @@ impl GraphicsWorker {
             unsafe { Sdl::new_x11_checkout(pixel_size.0, pixel_size.1, title)? };
         let published = surface.clone();
         let graphics_arena = arena.clone();
+        let graphics_claim = Arc::clone(&claim);
         let image_store = images.clone();
         let (tx, incoming) = mpsc::sync_channel::<Box<Packet>>(SLOTS);
         let (outgoing, rx) = mpsc::sync_channel(SLOTS);
@@ -138,6 +145,7 @@ impl GraphicsWorker {
                     checkout,
                     blocks,
                     graphics_arena,
+                    graphics_claim,
                     atlas,
                     pixel_size.0,
                     pixel_size.1,
@@ -171,6 +179,7 @@ impl GraphicsWorker {
         match checked.recv() {
             Ok(Ok(())) => Ok(Self {
                 arena,
+                _claim: claim,
                 surface,
                 tx: Some(tx),
                 rx,
@@ -370,6 +379,27 @@ mod tests {
                 before_draw,
             )
         }
+    }
+
+    #[test]
+    #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
+    fn the_producer_keeps_the_timeline_after_the_gl_thread_exits() {
+        let blocks = Arc::new(RetainedBlocks::default());
+        let arena = Arena::new(blocks.clone(), 256);
+        let mut worker = start_held(
+            blocks.clone(),
+            arena.clone(),
+            Atlas::default(),
+            (16, 16),
+            || {},
+            || {},
+        )
+        .unwrap();
+        drop(worker.tx.take());
+        worker.thread.take().unwrap().join().unwrap();
+        assert!(arena.claim_renderer(blocks.as_ref()).is_err());
+        drop(worker);
+        assert!(arena.claim_renderer(blocks.as_ref()).is_ok());
     }
 
     #[test]

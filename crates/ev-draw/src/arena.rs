@@ -14,8 +14,10 @@
 //! The Metal renderer makes one from the serial its command buffers'
 //! completion handlers record, and the headless renderer from its own frame
 //! order, so safe code outside the crate cannot free a range a frame in
-//! flight reads, whatever serial it names. The arena's own tests, inside
-//! the crate, drive it directly.
+//! flight reads, whatever serial it names.
+//! a completion covers every earlier submission, so each arena admits
+//! only one renderer at a time. Metal command buffers keep that claim
+//! until they finish, even if the renderer has already been dropped.
 //!
 //! Ownership of a range. Only the arena allocates and releases ranges, and
 //! it hands them out through two types that outside code cannot build. A
@@ -74,7 +76,7 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::thread;
 #[cfg(feature = "perf")]
 use std::time::{Duration, Instant};
@@ -406,8 +408,12 @@ struct Batch {
     blocked: bool,
 }
 
+/// held by the renderer and any outstanding work on its queue.
+pub(crate) struct RendererClaim(());
+
 #[derive(Default)]
 struct State {
+    renderer: Weak<RendererClaim>,
     free: FreeList,
     /// deadlines never decrease, including after replay deferrals.
     pending: VecDeque<(u64, Range, u32)>,
@@ -640,6 +646,9 @@ thread_local! {
 }
 
 /// A shared allocator of instance memory. Cloning shares it.
+/// use a separate provider and arena for each concurrent renderer.
+/// replacing a renderer after its queue retires does not restore
+/// atlas updates or GL block uploads consumed by its predecessor.
 #[derive(Clone)]
 pub struct Arena {
     inner: Arc<Inner>,
@@ -688,6 +697,24 @@ impl Arena {
     /// Instances per block.
     pub fn block_capacity(&self) -> u32 {
         self.inner.capacity
+    }
+
+    // an independent queue cannot attest that earlier submissions finished.
+    // serialize construction across arena clones, never the frame path.
+    pub(crate) fn claim_renderer(
+        &self,
+        blocks: &dyn Blocks,
+    ) -> Result<Arc<RendererClaim>, &'static str> {
+        if !std::ptr::addr_eq(self.inner.provider.as_ref(), blocks) {
+            return Err("renderer blocks do not belong to this arena");
+        }
+        let mut state = self.inner.shared.state.lock();
+        if state.renderer.upgrade().is_some() {
+            return Err("arena already has a renderer or pending commands");
+        }
+        let claim = Arc::new(RendererClaim(()));
+        state.renderer = Arc::downgrade(&claim);
+        Ok(claim)
     }
 
     /// on a preparation worker, allow uploads to this arena to reclaim
@@ -1260,6 +1287,22 @@ mod tests {
             };
             n
         ]
+    }
+
+    #[test]
+    fn simultaneous_constructors_claim_only_one_timeline() {
+        let (arena, blocks) = arena(1);
+        let start = std::sync::Barrier::new(2);
+        let claim = || {
+            start.wait();
+            arena.claim_renderer(blocks.as_ref())
+        };
+        thread::scope(|scope| {
+            let other = scope.spawn(claim);
+            let local = claim();
+            let remote = other.join().unwrap();
+            assert_ne!(local.is_ok(), remote.is_ok());
+        });
     }
 
     #[test]

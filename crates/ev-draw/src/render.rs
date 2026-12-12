@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use crate::arena::{Arena, Completed, HeapBlocks, Range};
+use crate::arena::{Arena, Completed, HeapBlocks, Range, RendererClaim};
 use crate::atlas::{Atlas, AtlasUpdates};
 use crate::color::Palette;
 use crate::frame::{Frame, Slot, Span};
@@ -85,6 +85,7 @@ pub trait Renderer {
 /// buffer finishes.
 pub struct NullRenderer {
     arena: Arena,
+    _claim: Arc<RendererClaim>,
     blocks: Arc<HeapBlocks>,
     atlas: Atlas,
     updates: AtlasUpdates,
@@ -125,10 +126,16 @@ struct Segment {
 }
 
 impl NullRenderer {
-    /// `blocks` must be the provider that `arena` was built on, so that
-    /// instances can be read back.
+    /// uses the arena's heap blocks to read back the resolved draws.
+    ///
+    /// # Panics
+    /// panics if `blocks` is not the provider of `arena` or the arena
+    /// already has a renderer.
     pub fn new(arena: Arena, blocks: Arc<HeapBlocks>, atlas: Atlas) -> Self {
         Self {
+            _claim: arena
+                .claim_renderer(blocks.as_ref())
+                .expect("null renderer"),
             arena,
             blocks,
             atlas,

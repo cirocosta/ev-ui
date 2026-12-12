@@ -7,7 +7,7 @@ use super::{
     context::Gl,
     flight::{CAPACITY, Queue},
 };
-use crate::arena::{Arena, Completed, FrameReclaims};
+use crate::arena::{Arena, Completed, FrameReclaims, RendererClaim};
 use crate::atlas::{Atlas, BatchLimits, UploadBatch};
 use crate::color::{Palette, Rgba};
 use crate::frame::{Frame, Slot, SlotId, Span};
@@ -143,6 +143,7 @@ pub(super) struct RetainedGl {
     palette_location: glow::UniformLocation,
     blocks: Arc<RetainedBlocks>,
     arena: Arena,
+    _claim: Arc<RendererClaim>,
     atlas: Atlas,
     batches: Vec<UploadBatch>,
     glyph_pages: Pages,
@@ -178,10 +179,12 @@ impl RetainedGl {
         width: i32,
         height: i32,
     ) -> Result<Self, String> {
+        let claim = arena.claim_renderer(blocks.as_ref())?;
         // SAFETY: the ignored tests own SDL in a fresh serial test process.
         let (window, checkout) =
             unsafe { super::sdl::Sdl::new_x11_checkout(width, height, c"preview renderer test")? };
-        let mut renderer = Self::new_x11_worker(checkout, blocks, arena, atlas, width, height)?;
+        let mut renderer =
+            Self::new_x11_worker(checkout, blocks, arena, claim, atlas, width, height)?;
         renderer.test_window = Some(window);
         Ok(renderer)
     }
@@ -190,28 +193,12 @@ impl RetainedGl {
         checkout: super::sdl::DetachedGl,
         blocks: Arc<RetainedBlocks>,
         arena: Arena,
+        claim: Arc<RendererClaim>,
         atlas: Atlas,
         width: i32,
         height: i32,
     ) -> Result<Self, String> {
-        Self::with_context(
-            Gl::x11_worker(checkout)?,
-            blocks,
-            arena,
-            atlas,
-            width,
-            height,
-        )
-    }
-
-    fn with_context(
-        context: Gl,
-        blocks: Arc<RetainedBlocks>,
-        arena: Arena,
-        atlas: Atlas,
-        width: i32,
-        height: i32,
-    ) -> Result<Self, String> {
+        let context = Gl::x11_worker(checkout)?;
         let gl = &context.gl;
         let program = program(gl, include_str!("quad.vert"), include_str!("quad.frag"))?;
         // SAFETY: setup owns all resources and GL context is current.
@@ -259,6 +246,7 @@ impl RetainedGl {
             palette_location,
             blocks,
             arena,
+            _claim: claim,
             atlas,
             batches: Vec::new(),
             glyph_pages: Pages::default(),

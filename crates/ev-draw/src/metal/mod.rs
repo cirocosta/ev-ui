@@ -90,7 +90,7 @@ use self::images::{MetalTexture, MetalTextures, Params};
 pub use self::offscreen::OffscreenTarget;
 use self::pipeline::{Pipeline, Pipelines};
 use self::presented::Presented;
-use crate::arena::{Arena, Completed};
+use crate::arena::{Arena, Completed, RendererClaim};
 use crate::atlas::{Atlas, BatchLimits, UploadBatch};
 use crate::color::{Palette, Rgba};
 use crate::frame::Frame;
@@ -193,8 +193,9 @@ pub enum Present {
 }
 
 /// What command buffer completion handlers tell the next frame.
-#[derive(Default)]
 struct Completion {
+    // command handlers retain this even after the renderer is gone.
+    _claim: Arc<RendererClaim>,
     serial: AtomicU64,
     gpu_nanos: AtomicU64,
     /// The last presented time, as `f64` seconds bits; zero until one.
@@ -359,15 +360,18 @@ fn clear_color(clear: Rgba) -> MTLClearColor {
 }
 
 impl MetalRenderer {
-    /// The renderer for `device`. `blocks` must be the provider `arena`
-    /// was built on, and `atlas` the one chunks rasterize into. Compiles
-    /// the shader; the message of a compile error is in the `Err`.
+    /// builds the renderer for `device` and the atlas used to build chunks.
+    /// fails if `blocks` is not the provider of `arena`, the arena already
+    /// has a renderer or outstanding commands, or Metal setup fails.
     pub fn new(
         device: Device,
         arena: Arena,
         blocks: Arc<MetalBlocks>,
         atlas: Atlas,
     ) -> Result<Self, MetalError> {
+        let claim = arena
+            .claim_renderer(blocks.as_ref())
+            .map_err(MetalError::new)?;
         if usize::from(atlas.page_limit()) > atlas_pages::MAX_PAGES {
             return Err(MetalError::new(format!(
                 "the atlas allows {} pages per kind and the renderer binds {}",
@@ -406,7 +410,13 @@ impl MetalRenderer {
             pages: AtlasPages::new(&device)?,
             ring: Ring::default(),
             lists: IndexLists::default(),
-            completion: Arc::new(Completion::default()),
+            completion: Arc::new(Completion {
+                _claim: claim,
+                serial: AtomicU64::new(0),
+                gpu_nanos: AtomicU64::new(0),
+                presented: AtomicU64::new(0),
+                ring: Presented::default(),
+            }),
             serial: 0,
             track_presented: false,
             text_contrast: DEFAULT_TEXT_CONTRAST,
@@ -1001,9 +1011,14 @@ impl MetalRenderer {
         // touches the `Arc` it owns.
         unsafe { command_buffer.addCompletedHandler(RcBlock::as_ptr(&handler)) };
         if let (true, Some(drawable)) = (self.track_presented, drawable) {
-            let completion = Arc::clone(&self.completion);
+            // feedback can lag GPU completion. a retained drawable must
+            // not keep the arena claimed for the old queue.
+            let completion = Arc::downgrade(&self.completion);
             let presented =
                 RcBlock::new(move |drawable: NonNull<ProtocolObject<dyn MTLDrawable>>| {
+                    let Some(completion) = completion.upgrade() else {
+                        return;
+                    };
                     // SAFETY: Metal passes the presented drawable, alive for
                     // the duration of the handler.
                     let seconds = unsafe { drawable.as_ref() }.presentedTime();
@@ -1013,7 +1028,8 @@ impl MetalRenderer {
                     // a frame the system dropped reports no time
                     completion.ring.publish(serial, seconds);
                 });
-            // SAFETY: Metal copies the block; it only touches its own `Arc`.
+            // SAFETY: Metal copies the block. it accesses the ring only
+            // while it holds a strong reference to its owner.
             unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&presented)) };
         }
         match (drawable, present) {

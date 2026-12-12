@@ -39,6 +39,38 @@ fn await_idle(arena: &Arena) {
 }
 
 #[test]
+#[should_panic(expected = "arena already has a renderer")]
+fn a_cloned_arena_cannot_open_a_second_headless_timeline() {
+    let blocks = Arc::new(HeapBlocks::new());
+    let arena = Arena::new(blocks.clone(), 1);
+    let _first = NullRenderer::new(arena.clone(), blocks.clone(), Atlas::default());
+    NullRenderer::new(arena, blocks, Atlas::default());
+}
+
+#[test]
+#[should_panic(expected = "renderer blocks do not belong to this arena")]
+fn a_headless_timeline_requires_the_arenas_own_provider() {
+    let arena = Arena::new(Arc::new(HeapBlocks::new()), 1);
+    NullRenderer::new(arena, Arc::new(HeapBlocks::new()), Atlas::default());
+}
+
+#[test]
+fn a_headless_timeline_can_resume_after_its_renderer_drops() {
+    let blocks = Arc::new(HeapBlocks::new());
+    let arena = Arena::new(blocks.clone(), 1);
+    let open = || NullRenderer::new(arena.clone(), blocks.clone(), Atlas::default());
+    let mut first = open();
+    let frame = Frame::new();
+    let palette = Palette::default();
+    drop(chunk(&arena, 1));
+    first.render(&frame, &palette);
+    assert_eq!(arena.stats().pending, 1);
+    drop(first);
+    open().render(&frame, &palette);
+    assert_eq!(arena.stats().pending, 0);
+}
+
+#[test]
 fn a_frame_reclaims_at_most_one_batch_and_idle_finishes_without_another_frame() {
     for count in [0, 255, 256, 257, 100_000] {
         let heap = Arc::new(HeapBlocks::new());

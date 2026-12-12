@@ -152,7 +152,74 @@ impl MetalRenderer {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use objc2_metal::MTLCommandQueue;
+
     use super::*;
+    use crate::arena::{Arena, HeapBlocks};
+    use crate::atlas::Atlas;
+    use crate::color::{Palette, Rgba};
+    use crate::frame::Frame;
+    use crate::geom::{Scale, Size};
+    use crate::metal::{MetalBlocks, Present, Target};
+    use crate::render::NullRenderer;
+
+    #[test]
+    fn a_metal_timeline_requires_its_own_blocks_and_rejects_headless_readers() {
+        let Some(device) = MetalRenderer::system_device() else {
+            eprintln!("skipped: no Metal device");
+            return;
+        };
+        let blocks = Arc::new(MetalBlocks::new(device.clone()));
+        let arena = Arena::new(blocks.clone(), 1);
+        let foreign = Arc::new(MetalBlocks::new(device.clone()));
+        assert!(
+            MetalRenderer::new(device.clone(), arena.clone(), foreign, Atlas::default()).is_err()
+        );
+        let _renderer =
+            MetalRenderer::new(device, arena.clone(), blocks, Atlas::default()).unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            NullRenderer::new(arena, Arc::new(HeapBlocks::new()), Atlas::default())
+        }));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_metal_timeline_lasts_until_the_last_command_completion() {
+        let Some(device) = MetalRenderer::system_device() else {
+            eprintln!("skipped: no Metal device");
+            return;
+        };
+        let blocks = Arc::new(MetalBlocks::new(device.clone()));
+        let arena = Arena::new(blocks.clone(), 1);
+        let open = |atlas| MetalRenderer::new(device.clone(), arena.clone(), blocks.clone(), atlas);
+        assert!(open(Atlas::with_page_limit(64, 17)).is_err());
+        let mut first = open(Atlas::default()).unwrap();
+        assert!(open(Atlas::default()).is_err());
+
+        let mut target = first.create_offscreen(1, 1).unwrap();
+        let mut frame = Frame::new();
+        frame.begin(Size::new(1.0, 1.0), Scale(1.0), Rgba::TRANSPARENT);
+        // reserve the preceding queue position so the frame cannot finish
+        // before we try to start a new renderer.
+        let gate = first.queue.commandBuffer().unwrap();
+        gate.enqueue();
+        let stats = first.render_to(
+            &frame,
+            &Palette::default(),
+            Target::Offscreen(&mut target),
+            Present::Now,
+        );
+        drop(first);
+        let premature = open(Atlas::default());
+        gate.commit();
+        assert!(!stats.skipped);
+        assert!(premature.is_err());
+        let pixels = target.read().unwrap();
+        let _second = open(Atlas::default()).unwrap();
+        assert_eq!(target.read().unwrap(), pixels);
+    }
 
     #[test]
     fn sizes_are_checked() {
