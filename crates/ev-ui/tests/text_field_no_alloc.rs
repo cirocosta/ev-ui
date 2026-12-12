@@ -60,6 +60,26 @@ fn warm(f: &mut Field) {
 }
 
 #[test]
+fn editing_a_restored_draft_does_not_reallocate_the_document() {
+    let text = "a paragraph of draft text\n".repeat(40_000);
+    let note = "one more detail ".repeat(64);
+    for limit in [None, Some(text.len() + note.len())] {
+        let mut state =
+            limit.map_or_else(ev_ui::TextFieldState::new, ev_ui::TextFieldState::bounded);
+        let before = thread_counts().1;
+        state.set_text(&text);
+        let loaded = thread_counts().1;
+        assert!(loaded - before < text.len() as u64 + 16 * 1024);
+        let at = text.len() / 2;
+        state.select(at, at);
+        state.insert(&note);
+        let bytes = thread_counts().1 - loaded;
+        assert_eq!(&state.text()[at..at + note.len()], note);
+        assert!(bytes < 16 * 1024, "first edit requested {bytes} bytes");
+    }
+}
+
+#[test]
 fn a_steady_focused_frame_allocates_nothing() {
     let mut f = Field::new();
     warm(&mut f);

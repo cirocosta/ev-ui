@@ -407,6 +407,13 @@ impl TextFieldState {
         if !self.fits(self.buf.len(), text.len()) {
             return;
         }
+        // when loading a large draft already requires an allocation,
+        // leave space for typing so the first edit needn't grow it again.
+        if text.len() >= 64 * 1024 && text.len() > self.buf.text.capacity() {
+            let room = self.max_bytes.unwrap_or(usize::MAX) - text.len();
+            let extra = text.len() - self.buf.len() + room.min(4096);
+            self.buf.text.reserve(extra);
+        }
         self.buf.splice(0..self.buf.len(), text);
         self.buf.comp = None;
         self.composition = None;
