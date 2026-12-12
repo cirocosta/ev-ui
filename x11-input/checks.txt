@@ -1,0 +1,60 @@
+9042ed29db09ac4469a8331f46ba73a5aaf5b4d5 405 source files byte-identical to archive SHA256 5ccfaaed0e9248296c692759b90a0a846f4dbe233b83246029ec926f9f8bb80b
+
+linux-suite totals 1761 passed, 0 failed, 18 ignored
+linux-x11 totals 15 passed, 0 failed, 0 ignored
+macos-check totals 1957 passed, 0 failed, 4 ignored
+us verified all 48 Right Alt+q results in order and 48 Alt releases
+de verified all 48 Right Alt+q results in order and 48 Alt releases
+us,de verified all 48 Right Alt+q results in order and 48 Alt releases
+verified 4 Super+C shortcuts, no stray text, and all 8 queued press and release events in /a b order
+verified 12 Right Alt / AltGr terminal byte sequences and both a then Ctrl+C sequences
+verified 5 queued input timestamps are ordered, not in the future, and each at least 50 ms old
+verified toggle hashes before and after restore, close status, all 5 startup refusals and final draft selection
+draft-initial.png stripped PNG (520, 420)
+draft-resized.png stripped PNG (448, 420)
+00-initial.png stripped PNG (800, 600)
+01-click.png stripped PNG (800, 600)
+02-space.png stripped PNG (800, 600)
+03-return.png stripped PNG (800, 600)
+04-resize.png stripped PNG (480, 240)
+05-click-after-resize.png stripped PNG (480, 240)
+06-reveal.png stripped PNG (480, 240)
+07-tab-space.png stripped PNG (480, 240)
+
+test linux_egl::draw::tests::clipped_round_segments_match_point_distance_oracle ... ok
+test linux_egl::draw::tests::first_text_only_frame_releases_previous_oversize_attachment ... ok
+test linux_egl::draw::tests::image_upload_is_bounded_preserves_layer_order_and_reuses_texture ... ok
+test linux_egl::draw::tests::mixed_atlas_pages_grow_without_reuploading_or_losing_old_pixels ... ok
+test linux_egl::draw::tests::only_current_needed_thumbnail_is_protected ... ok
+test linux_egl::draw::tests::retired_draw_has_complete_pixels ... ok
+test linux_egl::draw::tests::saturated_draw_submits_only_after_a_slot_retires ... ok
+test linux_egl::draw::tests::sliced_upload_preserves_thumbnail_across_layers ... ok
+test linux_egl::draw::tests::sliced_upload_waits_for_an_evictable_slot_without_retrying ... ok
+test linux_egl::draw::tests::unused_thumbnail_remains_evictable_in_the_store ... ok
+test linux_egl::worker::tests::held_worker_does_not_block_admission_or_lose_the_last_frame ... ok
+test linux_egl::worker::tests::queued_surface_serials_do_not_revive_after_resize_a_b_a ... ok
+test linux_egl::worker::tests::reset_discards_queued_and_mixed_atlas_slots_but_fresh_frame_draws ... ok
+test linux_egl::worker::tests::startup_keeps_a_requested_size_below_the_legacy_preview_minimum ... ok
+test linux_egl::worker::tests::the_producer_keeps_the_timeline_after_the_gl_thread_exits ... ok
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 189 filtered out; finished in 1.02s
+
+test arena_tests::scale::audit_arena_lifecycle ... ignored, release-mode arena lifecycle timing probe
+test arena_tests::scale::audit_retire_burst ... ignored, release-mode retirement timing probe
+test linux::input::keyboard_tests::alt_gr_leaves_text_to_the_input_method_when_forwarding ... ok
+test linux::input::keyboard_tests::an_unpaired_shortcut_dispatches_as_soon_as_the_queue_is_empty ... ok
+test linux::input::keyboard_tests::focused_grid_receives_each_printable_press_or_shortcut_once ... ok
+test linux::input::keyboard_tests::list_sees_the_shifted_character_without_a_second_text_event ... ok
+test linux::input::keyboard_tests::repeats_and_modifier_keys_pair_only_delivered_presses ... ok
+test linux::input::keyboard_tests::shifted_shortcuts_only_take_their_own_layout_symbol ... ok
+test linux::input::keyboard_tests::slash_opens_find_and_forwards_only_the_following_text_before_the_next_frame ... ok
+test linux::input::keyboard_tests::super_echo_never_consumes_an_independent_commit_across_batches ... ok
+test linux::input::keyboard_tests::text_keys_leave_no_orphan_releases_when_focus_or_modifiers_change ... ok
+test linux::input::tests::focus_loss_ends_the_held_pointer_and_keeps_monotonic_input_timestamps ... ok
+test linux::input::tests::function_key_scans_name_the_press_and_release ... ok
+test linux::input::tests::physical_codes_and_modifier_releases_survive_the_sdl_mapping ... ok
+test linux::input::tests::return_keypad_enter_shift_tab_space_and_close_map_to_the_driver ... ok
+test linux::tests::only_a_current_success_restores_the_stale_atlas_retry ... ok
+test linux::tests::stale_atlas_replies_cannot_spin_or_reopen_a_superseded_scene ... ok
+test linux::tests::startup_off_the_initial_thread_is_rejected_before_any_native_calls ... ok
+test linux::tests::wait_is_idle_without_timers_or_frames_and_rounds_short_waits_up ... ok
+test surface_bounds::paced_surface_layout ... ignored, paced native CPU measurement

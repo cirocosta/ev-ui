@@ -1,0 +1,6 @@
+grid -> command 1 Text("a")
+grid -> command 2 Key(Key { name: "c", text: "", modifiers: 4 })
+normal bytes 61 03
+grid -> command 1 Text("a")
+grid -> command 2 Key(Key { name: "c", text: "", modifiers: 4 })
+batched bytes 61 03

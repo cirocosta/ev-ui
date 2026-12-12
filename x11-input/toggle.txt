@@ -1,0 +1,54 @@
+revision 9042ed29db09ac4469a8331f46ba73a5aaf5b4d5
+DISPLAY=:99 SDL_VIDEODRIVER=x11 GALLIUM_DRIVER=llvmpipe
+b2fde8a2efe09dcc3356d5f63d118d9bf6db8e4dab830f3f1ed6bc91736c8681  target/release/examples/toggle
+Toggle
+WM_PROTOCOLS(ATOM): protocols  WM_DELETE_WINDOW, WM_TAKE_FOCUS, _NET_WM_PING
+WM_NORMAL_HINTS(WM_SIZE_HINTS):
+		user specified location: 240, 212
+		program specified minimum size: 200 by 120
+		program specified maximum size: 4096 by 4096
+  Map State: IsViewable
+  Position: 242,252 (screen: 0)
+  Geometry: 800x600
+00-initial.png 800x600 colors=28 hash=88b4c0eb41e814028cc9f5dfa86fd92c95734a7ff2905c7c4b7221b5515a9bb5
+xdotool mousemove --window <window> 37 30 click 1
+xdotool mousemove 30 30
+  Map State: IsViewable
+  Position: 242,252 (screen: 0)
+  Geometry: 800x600
+01-click.png 800x600 colors=32 hash=6edfaf6f8d376683cef1ed05c5e8c65bcdb7cc046e25dad13f15c2b22d2328ab
+xdotool key space
+  Map State: IsViewable
+  Position: 242,252 (screen: 0)
+  Geometry: 800x600
+02-space.png 800x600 colors=35 hash=84b9ad23b2d389af7d09b4b6473a0d9753112f5b6f6640474056368d97044161
+xdotool key Return
+  Map State: IsViewable
+  Position: 242,252 (screen: 0)
+  Geometry: 800x600
+03-return.png 800x600 colors=32 hash=6edfaf6f8d376683cef1ed05c5e8c65bcdb7cc046e25dad13f15c2b22d2328ab
+xdotool windowsize --sync <window> 480 240
+  Map State: IsViewable
+  Position: 242,252 (screen: 0)
+  Geometry: 480x240
+04-resize.png 480x240 colors=32 hash=073971e67c137d26b46b40de4cd2008441bc861d9bba61ae2ce883e13f2dd477
+xdotool mousemove --window <window> 37 30 click 1
+xdotool mousemove 30 30
+  Map State: IsViewable
+  Position: 242,252 (screen: 0)
+  Geometry: 480x240
+05-click-after-resize.png 480x240 colors=35 hash=7ede0341e87e99893b33ec8b99a4193bac95878091d9e7feebccecf81e2935db
+xdotool windowminimize --sync <window>
+  Map State: IsUnMapped
+xdotool windowactivate --sync <window>
+XGetWindowProperty[_NET_ACTIVE_WINDOW] failed (code=1)
+  Map State: IsViewable
+  Position: 242,252 (screen: 0)
+  Geometry: 480x240
+06-reveal.png 480x240 colors=35 hash=7ede0341e87e99893b33ec8b99a4193bac95878091d9e7feebccecf81e2935db
+xdotool key Tab space
+  Map State: IsViewable
+  Position: 242,252 (screen: 0)
+  Geometry: 480x240
+07-tab-space.png 480x240 colors=32 hash=073971e67c137d26b46b40de4cd2008441bc861d9bba61ae2ce883e13f2dd477
+Alt+F4 closed the app with exit code 0

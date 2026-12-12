@@ -1,0 +1,18 @@
+build=1 queued=2 peak=2
+build=2 queued=2 peak=2
+build=3 queued=2 peak=2
+build=4 queued=2 peak=2
+build=5 queued=2 peak=2
+build=6 queued=2 peak=2
+build=7 queued=1 peak=2
+build=8 queued=0 peak=2
+build=9 queued=0 peak=2
+build=10 queued=0 peak=2
+build=11 queued=0 peak=2
+build=12 queued=0 peak=2
+build=13 queued=0 peak=2
+build=14 queued=0 peak=2
+build=15 queued=0 peak=2
+build=16 queued=0 peak=2
+build=17 queued=0 peak=2
+final builds=17 queued=0 peak=2 selection="review"
