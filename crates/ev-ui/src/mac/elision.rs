@@ -16,6 +16,7 @@ struct Content {
     chunk: Option<Chunk>,
     release: bool,
     image: Option<ImageDraw>,
+    capture: bool,
 }
 
 impl App for Content {
@@ -32,6 +33,9 @@ impl App for Content {
         }
         if let Some(draw) = self.image {
             frame.image(draw, slot);
+        }
+        if self.capture {
+            cx.capture(7);
         }
     }
 }
@@ -79,6 +83,22 @@ fn first_pixel(script: &mut Bench) -> [u8; 4] {
     let presenter = script.handler_mut().presenter_mut();
     let pixels = presenter.offscreen.as_mut().unwrap().read().unwrap();
     pixels[..4].try_into().unwrap()
+}
+
+#[test]
+fn capture_serials_do_not_replace_the_last_window_submission() {
+    let Some((mut script, _, _)) = setup() else {
+        return;
+    };
+    assert_eq!(tick(&mut script), 1);
+    script.handler_mut().app_mut().capture = true;
+    // each request submits both the window frame and the readback.
+    assert_eq!(tick(&mut script), 3);
+    assert_eq!(tick(&mut script), 5);
+    script.handler_mut().app_mut().capture = false;
+    assert_eq!(tick(&mut script), 6);
+    assert_eq!(tick(&mut script), 6);
+    assert_eq!(script.handler().elided_frames(), 1);
 }
 
 #[test]

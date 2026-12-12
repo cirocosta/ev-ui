@@ -421,9 +421,12 @@ impl MetalRenderer {
 
     /// reuse the last successful draw with identical commands and no
     /// intervening render attempts. on success, advance the image clock
-    /// and discard the frame. missing or prefetched draws, fallbacks and
-    /// new textures leave the frame intact for an ordinary render.
+    /// and discard the frame. a reported drop, missing or prefetched
+    /// draws, fallbacks and new textures leave it intact for a new render.
     pub fn reuse_frame(&mut self, frame: &mut Frame) -> bool {
+        if self.completion.ring.last_was_dropped(self.serial) {
+            return false;
+        }
         let draws = frame.image_draws();
         if draws.is_empty() {
             if let Some(store) = &self.store {
