@@ -64,10 +64,9 @@ fn suppress_after_immediate(
     target: Time,
     immediate: (Time, Time),
     interval: u64,
-    fresh_request: bool,
 ) -> bool {
     let half = Duration::from_nanos(interval / 2);
-    !fresh_request && now.since(immediate.0) < half && target.since(immediate.1) < half
+    now.since(immediate.0) < half && target.since(immediate.1) < half
 }
 
 fn wheel_waits_for_clock(
@@ -113,9 +112,7 @@ pub(super) struct Clock {
     in_frame: Cell<bool>,
     /// one no-clock follow-up is queued; cleared only when it is delivered.
     fallback_pending: Cell<bool>,
-    /// A request came after the last frame ended.
-    fresh_request: Cell<bool>,
-    /// Start and refresh target of the last immediate frame, until a tick sees it.
+    /// Last immediate frame, until a display tick or a new external request.
     last_immediate: Cell<Option<(Time, Time)>>,
     /// The last tick's target and the refresh interval in nanoseconds.
     refresh: Cell<(Time, u64)>,
@@ -139,12 +136,17 @@ impl Clock {
             next_wheel_fallback: Cell::new(0),
             in_frame: Cell::new(false),
             fallback_pending: Cell::new(false),
-            fresh_request: Cell::new(false),
             last_immediate: Cell::new(None),
             refresh: Cell::new((Time::default(), DEFAULT_INTERVAL)),
             lead: Cell::new(None),
             armed: Cell::new(None),
         }
+    }
+
+    fn suppress_tick(&self, now: Time, target: Time, interval: u64) -> bool {
+        self.last_immediate
+            .take()
+            .is_some_and(|immediate| suppress_after_immediate(now, target, immediate, interval))
     }
 
     pub(super) fn begin_wheel_dispatch(&self, scroll: &Scroll) {
@@ -272,15 +274,15 @@ impl WindowShared {
     /// Asks for one frame. See the module contract.
     pub(super) fn request_frame(&self, defer_wheel: impl FnOnce() -> bool) {
         let clock = &self.clock;
-        if clock.requested.replace(true) {
-            return;
-        }
+        let pending = clock.requested.replace(true);
         if clock.in_frame.get() {
             // asked from inside a frame: `end_frame` resumes the link.
             return;
         }
-        clock.fresh_request.set(true);
-        if clock.running.get() {
+        // coalesce the wake, but keep the next tick for new input even
+        // when the previous frame already asked for another one.
+        clock.last_immediate.set(None);
+        if pending || clock.running.get() {
             return;
         }
         if clock.live_resize.get() {
@@ -380,7 +382,7 @@ impl WindowShared {
         }
         clock.deferred.set(Some(Deferred::Resize));
         clock.requested.set(true);
-        clock.fresh_request.set(true);
+        clock.last_immediate.set(None);
         if !clock.running.get() && !clock.in_frame.get() {
             self.resume();
         }
@@ -474,7 +476,6 @@ impl WindowShared {
     pub(super) fn end_frame(&self) {
         let clock = &self.clock;
         clock.in_frame.set(false);
-        clock.fresh_request.set(false);
         // during a drag a fallback can still be inside AppKit's transaction.
         if !clock.live_resize.get() {
             self.layer.setPresentsWithTransaction(false);
@@ -524,9 +525,7 @@ impl WindowShared {
             return;
         }
         // an immediate frame just went out for this refresh.
-        if let Some(immediate) = clock.last_immediate.take()
-            && suppress_after_immediate(now, target, immediate, interval, clock.fresh_request.get())
-        {
+        if clock.suppress_tick(now, target, interval) {
             return;
         }
         if clock.live_resize.get() {
@@ -596,6 +595,34 @@ mod tests {
     }
 
     #[test]
+    fn new_input_keeps_the_next_tick_even_with_a_follow_up_pending() {
+        use objc2_quartz_core::CAMetalLayer;
+
+        let ms = |value| Time::from_nanos(value * 1_000_000u64);
+        for fresh in [false, true] {
+            let shared = WindowShared::new(crate::WindowId(1), CAMetalLayer::new());
+            let clock = &shared.clock;
+            // stand in for the display link so the test schedules no callbacks.
+            clock.running.set(true);
+            shared.request_frame(|| false);
+            assert!(shared.begin_frame(FrameTime {
+                kind: FrameKind::Immediate,
+                now: ms(9),
+                target: ms(16),
+                interval: 16_000_000,
+            }));
+            shared.request_frame(|| false);
+            shared.end_frame();
+            if fresh {
+                shared.request_frame(|| false);
+            }
+            assert!(clock.requested.get());
+            assert_eq!(clock.suppress_tick(ms(12), ms(16), 16_000_000), !fresh);
+            assert!(!clock.suppress_tick(ms(13), ms(16), 16_000_000));
+        }
+    }
+
+    #[test]
     fn a_recent_immediate_does_not_suppress_a_different_refresh_target() {
         let immediate = (Time::from_nanos(9_000_000), Time::from_nanos(16_000_000));
         assert!(!suppress_after_immediate(
@@ -603,28 +630,18 @@ mod tests {
             Time::from_nanos(32_000_000),
             immediate,
             16_000_000,
-            false,
         ));
         assert!(suppress_after_immediate(
             Time::from_nanos(12_000_000),
             Time::from_nanos(16_000_000),
             immediate,
             16_000_000,
-            false,
-        ));
-        assert!(!suppress_after_immediate(
-            Time::from_nanos(12_000_000),
-            Time::from_nanos(16_000_000),
-            immediate,
-            16_000_000,
-            true,
         ));
         assert!(!suppress_after_immediate(
             Time::from_nanos(17_000_000),
             Time::from_nanos(16_000_000),
             immediate,
             16_000_000,
-            false,
         ));
     }
 

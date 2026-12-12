@@ -59,6 +59,39 @@ fn assert_lines(lines: &Lines, expected: &[(Range<u32>, f32)]) {
 }
 
 #[test]
+fn optional_positions_cover_controls_alignment_and_rewrap() {
+    use ev_draw::text::Align;
+
+    let text = "ab\u{200b}c\t ".repeat(200);
+    let s = shaped(&text);
+    let plain = shaped(&text);
+    let before = s.heap_bytes();
+    assert!(s.index_positions());
+    let after = s.heap_bytes();
+    assert!(after > before && after - before < text.len());
+    assert!(s.index_positions());
+    assert_eq!(s.heap_bytes(), after);
+    assert!(!shaped("tiny").index_positions());
+    assert!(!shaped(&format!("{text}\n{text}")).index_positions());
+
+    let mut lines = wrap(&s, None);
+    for (width, align) in [
+        (None, Align::Start),
+        (None, Align::Center),
+        (Some(120.0), Align::Start),
+    ] {
+        s.wrap(width, &mut lines);
+        lines.align(align, s.width() + 19.0);
+        for offset in (0..=s.len()).step_by(7) {
+            let expected = lines.caret(&plain, offset, Affinity::Upstream);
+            assert_eq!(lines.caret(&s, offset, Affinity::Upstream), expected);
+            let at = Point::new(expected.x, expected.y);
+            assert_eq!(lines.index_at(&s, at), lines.index_at(&plain, at));
+        }
+    }
+}
+
+#[test]
 fn simple_wrap() {
     let s = shaped("hello world foo");
     let lines = wrap(&s, Some(66.0));
