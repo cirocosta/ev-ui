@@ -466,8 +466,6 @@ pub struct Driver<A: App, P: Presenter> {
     input_nanos: u64,
     oldest_input: Option<ev_host::Time>,
     pending: Option<PendingSubmission>,
-    /// an untracked presenter can accept frames even while hidden.
-    hidden: bool,
     /// One entry per frame attempt. Captures can advance the serial too.
     submissions: [Option<NonZeroU64>; 8],
     scene_guard: Option<Box<crate::scene_guard::SceneGuard>>,
@@ -475,6 +473,16 @@ pub struct Driver<A: App, P: Presenter> {
 
 fn nanos(since: Instant) -> u64 {
     u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// a hide during this frame can precede its visibility event. use the
+/// same startup exception as Metal until `AppKit` confirms occlusion.
+fn scene_visible(window: &mut dyn Window) -> bool {
+    #[cfg(target_os = "macos")]
+    if window.as_any().is::<ev_host::mac::MacWindow>() {
+        return !ev_host::mac::is_confirmed_occluded(window);
+    }
+    window.is_visible()
 }
 
 impl<A: App, P: Presenter> Driver<A, P> {
@@ -516,7 +524,6 @@ impl<A: App, P: Presenter> Driver<A, P> {
             input_nanos: 0,
             oldest_input: None,
             pending: None,
-            hidden: false,
             submissions: [None; 8],
             scene_guard,
         }
@@ -1440,15 +1447,25 @@ impl<A: App, P: Presenter> Driver<A, P> {
         self.stats.presented = self.submissions.map(|s| presenter.presented_at(s?.get()));
         self.submissions.rotate_right(1);
         self.submissions[0] = submitted.and_then(NonZeroU64::new);
+        let Some(update) = &mut self.core.semantics else {
+            return;
+        };
         if disposition == Presentation::Failed {
-            self.core.semantics = None;
-        } else if !self.hidden
-            && disposition == Presentation::Submitted
+            // a later draw may still show this change. only the one-shot
+            // announcement belongs exclusively to the failed attempt.
+            if let Some(snapshot) = update
+                && !snapshot.announcement.is_empty()
+            {
+                Arc::make_mut(snapshot).announcement.clear();
+            }
+        } else if disposition == Presentation::Submitted
             && (submitted.is_some() || (previous == 0 && serial == 0))
-            && let Some(semantics) = self.core.semantics.take()
             && let Some(w) = host.window(window)
+            && scene_visible(w)
         {
-            w.set_semantics(semantics);
+            let snapshot = update.take();
+            self.core.semantics = None;
+            w.set_semantics(snapshot);
         }
     }
 
@@ -1666,14 +1683,11 @@ impl<A: App, P: Presenter> Handler for Driver<A, P> {
                 self.queue(&event, None, false);
                 self.want(host, Cause::of("focus"));
             }
-            Event::Visibility(visible) => {
-                self.hidden = !visible;
-                if *visible {
-                    self.pending = None;
-                    self.want(host, Cause::of("visible"));
-                }
+            Event::Visibility(true) => {
+                self.pending = None;
+                self.want(host, Cause::of("visible"));
             }
-            Event::Focus(true) => {}
+            Event::Focus(true) | Event::Visibility(false) => {}
             Event::Browser(_) => {
                 self.with_cx(host, (window, "native browser"), false, |app, cx| {
                     app.event(cx, None, &event);

@@ -1063,9 +1063,10 @@ impl Ui<'_> {
     }
 
     /// stages a screen reader snapshot for this scene. `None` clears it.
-    /// the latest request, including its announcement, waits for a visible
-    /// submission. a skipped frame keeps the request and a terminal failure
-    /// drops it. submission does not establish when the pixels reach the screen.
+    /// the latest request waits for a visible submission. a skipped frame
+    /// keeps its announcement too. a terminal failure drops the announcement
+    /// and waits for new demand without scheduling a retry. submission does
+    /// not establish when the pixels reach the screen.
     ///
     /// call when meaning, geometry or focus changes. omitting the call keeps
     /// the previous request, including one awaiting retry. to report a change
