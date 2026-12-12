@@ -1,4 +1,4 @@
-ev-ui 8cf691fd1ee6e4920057cbd34658397fba5af89c | detached AppKit client -> Script -> Driver -> offscreen Metal + CoreText | scripted calls, no live input method
+ev-ui 85bb1c13b8174723459bbbe2b422cf50068df266 | detached AppKit client -> Script -> Driver -> offscreen Metal + CoreText | scripted calls, no live input method
 test fixture | EvHostView created on main thread | no NSWindow, application run loop or OS input
 NSTextInputClient | publication | markedRange None -> None | selectedRange Some((0, 0)) | ends 0
 NSTextInputClient | insertText "a" | replacement None | mark None
@@ -71,7 +71,7 @@ event from detached view | Commit("!")
 publishing a new generation with a still-marked a before draining
 NSTextInputClient | publication | markedRange None -> None | selectedRange Some((0, 0)) | ends 0
 native terminal dispatched | ordered retirement requested a frame
-inbox delivered Text(Commit("!"), Time(837143352860875))
+inbox delivered Text(Commit("!"), Time(838448314729458))
 NSTextInputClient | publication | markedRange None -> None | selectedRange Some((2, 2)) | ends 1
 stale inbox | text "a!", mark None, undo steps 2
 test fixture | EvHostView created on main thread | no NSWindow, application run loop or OS input
@@ -91,7 +91,7 @@ event from detached view | Commit("!")
 publishing a new generation with a still-marked a before draining
 NSTextInputClient | publication | markedRange None -> None | selectedRange Some((0, 0)) | ends 0
 native terminal dispatched | ordered retirement requested a frame
-inbox delivered Text(Commit("!"), Time(837143364831000))
+inbox delivered Text(Commit("!"), Time(838448320260250))
 NSTextInputClient | publication | markedRange None -> None | selectedRange Some((2, 2)) | ends 1
 stale inbox | text "a!", mark None, undo steps 2
 test fixture | EvHostView created on main thread | no NSWindow, application run loop or OS input
@@ -110,8 +110,8 @@ NSTextInputClient | insertText "!" | replacement None | mark None
 event from detached view | Commit("!")
 publishing a new generation with a still-marked a before draining
 NSTextInputClient | publication | markedRange None -> None | selectedRange Some((0, 0)) | ends 0
-inbox delivered Text(CancelCompose, Time(837143372103083))
-inbox delivered Text(Commit("!"), Time(837143372140708))
+inbox delivered Text(CancelCompose, Time(838448326420583))
+inbox delivered Text(Commit("!"), Time(838448326442083))
 NSTextInputClient | publication | markedRange None -> None | selectedRange Some((1, 1)) | ends 0
 stale inbox | text "!", mark None, undo steps 1
 test fixture | EvHostView created on main thread | no NSWindow, application run loop or OS input
