@@ -220,7 +220,7 @@ pub(super) struct Paragraph {
     pub(super) seen: u64,
     layout: Option<Layout>,
     blocks: VecDeque<(usize, Block)>,
-    vertical: Vec<Displaced<Vec<f32>>>,
+    vertical: Vec<Displaced>,
     spare: Vec<LineFragment>,
 }
 
@@ -241,21 +241,75 @@ struct Fragments {
 
 /// a group whose ink can reach the clip from outside its usual span.
 #[derive(Debug, PartialEq)]
-struct Displaced<T> {
+struct Displaced {
     number: usize,
-    ink: T,
+    ink: Ink,
+}
+
+/// a gap between two marks can span the whole viewport. keep their
+/// actual positions, avoiding a separate allocation for a lone pair.
+#[derive(Debug, PartialEq)]
+enum Ink {
+    Pair(f32, f32),
+    Many(Vec<f32>),
+}
+
+impl Displaced {
+    fn collect(
+        number: usize,
+        mut positions: impl Iterator<Item = f32>,
+        previous: Option<&mut Self>,
+    ) -> Option<Self> {
+        let a = positions.next()?;
+        let b = positions.next().unwrap_or(a);
+        let ink = if let Some(c) = positions.next() {
+            // a fractional scroll may revisit this group before its pen
+            // converges. keep the allocation across those refreshes.
+            let mut points = match previous.map(|d| &mut d.ink) {
+                Some(Ink::Many(v)) => std::mem::take(v),
+                _ => Vec::new(),
+            };
+            points.clear();
+            points.reserve(3 + positions.size_hint().1.unwrap_or(0).min(BLOCK_GLYPHS));
+            points.extend([a, b, c]);
+            for p in positions {
+                if points.last() != Some(&p) {
+                    points.push(p);
+                }
+            }
+            points.sort_unstable_by(f32::total_cmp);
+            points.dedup();
+            Ink::Many(points)
+        } else {
+            Ink::Pair(a, b)
+        };
+        Some(Self { number, ink })
+    }
+
+    fn touches(&self, clip: &Range<f32>) -> bool {
+        match &self.ink {
+            Ink::Pair(a, b) => {
+                let inside = |&p: &f32| p >= clip.start && p <= clip.end;
+                inside(a) || inside(b)
+            }
+            Ink::Many(points) => {
+                let first = points.partition_point(|&p| p < clip.start);
+                points.get(first).is_some_and(|&p| p <= clip.end)
+            }
+        }
+    }
 }
 
 /// merge the ordinary range with displaced groups in document order.
 /// a distant mark does not pull all the intervening groups into paint.
-fn groups<'a, T>(
+fn groups<'a>(
     range: Range<usize>,
-    displaced: &'a [Displaced<T>],
-    visible: impl Fn(&T) -> bool + Copy + 'a,
+    displaced: &'a [Displaced],
+    clip: &'a Range<f32>,
 ) -> impl Iterator<Item = usize> + 'a {
     let before = displaced.partition_point(|d| d.number < range.start);
     let after = displaced.partition_point(|d| d.number < range.end);
-    let touches = move |d: &Displaced<T>| visible(&d.ink).then_some(d.number);
+    let touches = move |d: &Displaced| d.touches(clip).then_some(d.number);
     displaced[..before]
         .iter()
         .filter_map(touches)
@@ -266,7 +320,9 @@ fn groups<'a, T>(
 #[derive(Default, Debug, PartialEq)]
 struct Pens {
     x: Vec<f32>,
-    displaced: Vec<Displaced<(f32, f32)>>,
+    displaced: Vec<Displaced>,
+    // only backwards advances need explicit bounds on ordinary pen travel.
+    spans: Vec<(f32, f32)>,
     // a field has one style unless composition introduces run edges.
     // keep the exact pen at each change, relative to the line's glyphs.
     changes: Vec<(usize, f32)>,
@@ -277,6 +333,7 @@ impl Pens {
     fn clear(&mut self) {
         self.x.clear();
         self.displaced.clear();
+        self.spans.clear();
         self.changes.clear();
     }
 
@@ -286,11 +343,15 @@ impl Pens {
     fn refresh(&mut self, glyphs: &[ShapedGlyph], start: f32, ordered: bool) -> usize {
         if self.x.is_empty() {
             self.x.reserve(glyphs.len().div_ceil(BLOCK_GLYPHS));
+            if !ordered {
+                self.spans.reserve(glyphs.len().div_ceil(BLOCK_GLYPHS));
+            }
         }
         let mut pen = start;
         let mut extra = 0;
         let mut run = glyphs[0].run;
         let mut changes = 0;
+        let mut shifted = [0.0; BLOCK_GLYPHS];
         for (i, group) in glyphs.chunks(BLOCK_GLYPHS).enumerate() {
             let x = pen;
             if let Some(old) = self.x.get_mut(i) {
@@ -301,7 +362,8 @@ impl Pens {
             } else {
                 self.x.push(pen);
             }
-            let (mut min, mut max) = (f32::INFINITY, f32::NEG_INFINITY);
+            let (mut min, mut max) = (x, x);
+            let mut count = 0;
             for (j, glyph) in group.iter().enumerate() {
                 if glyph.run != run {
                     run = glyph.run;
@@ -313,26 +375,29 @@ impl Pens {
                     changes += 1;
                 }
                 if glyph.x_offset != 0.0 {
-                    let ink = pen + glyph.x_offset;
-                    min = min.min(ink);
-                    max = max.max(ink);
-                }
-                if !ordered {
-                    min = min.min(pen);
-                    max = max.max(pen);
+                    shifted[count] = pen + glyph.x_offset;
+                    count += 1;
                 }
                 pen += glyph.advance;
-            }
-            let present = self.displaced.get(extra).is_some_and(|d| d.number == i);
-            if min < x || max > pen || !ordered {
                 if !ordered {
                     min = min.min(pen);
                     max = max.max(pen);
                 }
-                let bounds = Displaced {
-                    number: i,
-                    ink: (min, max),
-                };
+            }
+            if ordered {
+                max = pen;
+            } else if let Some(span) = self.spans.get_mut(i) {
+                *span = (min, max);
+            } else {
+                self.spans.push((min, max));
+            }
+            let outside = shifted[..count]
+                .iter()
+                .copied()
+                .filter(|&p| p < min || p > max);
+            let old = self.displaced.get_mut(extra).filter(|d| d.number == i);
+            let present = old.is_some();
+            if let Some(bounds) = Displaced::collect(i, outside, old) {
                 if present {
                     self.displaced[extra] = bounds;
                 } else {
@@ -401,7 +466,6 @@ impl Fragments {
         let glyphs = &shaped.glyphs()[line.glyphs.start as usize..line.glyphs.end as usize];
         self.refresh(glyphs, x + line.left, ordered);
         let pens = &self.pens.x;
-        let visible = |&(min, max): &(f32, f32)| max >= clip.start && min <= clip.end;
         let range = if ordered {
             let first = pens
                 .partition_point(|&pen| pen < clip.start)
@@ -411,12 +475,13 @@ impl Fragments {
         } else {
             // for backwards advances, keep the contiguous range covering
             // all visible pens so a decoration can double back too.
-            let mut hits = groups(0..0, &self.pens.displaced, visible);
-            let first = hits.next().unwrap_or(0);
-            first..hits.last().unwrap_or(first) + 1
+            let spans = &self.pens.spans;
+            let visible = |&(min, max): &(f32, f32)| max >= clip.start && min <= clip.end;
+            let first = spans.iter().position(visible).unwrap_or(0);
+            first..spans.iter().rposition(visible).map_or(0, |last| last + 1)
         };
         let first_part = parts.len();
-        for number in groups(range, &self.pens.displaced, visible) {
+        for number in groups(range, &self.pens.displaced, &clip) {
             let lo = line.glyphs.start + u32::try_from(number * BLOCK_GLYPHS).unwrap();
             let hi = lo
                 .saturating_add(u32::try_from(BLOCK_GLYPHS).unwrap())
@@ -467,34 +532,22 @@ impl Paragraph {
         } else {
             if self.vertical.is_empty() {
                 for (number, block) in rows.chunks(BLOCK_LINES).enumerate() {
-                    let mut ink = Vec::new();
-                    for line in block {
+                    let positions = block.iter().flat_map(|line| {
                         let range = line.glyphs.start as usize..line.glyphs.end as usize;
-                        for g in &shaped.glyphs()[range] {
-                            if g.y_offset != 0.0 {
-                                let y = line.baseline + g.y_offset;
-                                if ink.last() != Some(&y) {
-                                    ink.push(y);
-                                }
-                            }
-                        }
-                    }
-                    if !ink.is_empty() {
-                        // the gap between two marks may span the whole
-                        // viewport. cache their actual baselines once.
-                        ink.sort_unstable_by(f32::total_cmp);
-                        ink.dedup();
-                        self.vertical.push(Displaced { number, ink });
+                        shaped.glyphs()[range]
+                            .iter()
+                            .filter(|g| g.y_offset != 0.0)
+                            .map(|g| line.baseline + g.y_offset)
+                    });
+                    if let Some(ink) = Displaced::collect(number, positions, None) {
+                        self.vertical.push(ink);
                     }
                 }
             }
             regular
         };
         let mut kept = 0;
-        for number in groups(range, &self.vertical, |ink| {
-            let first = ink.partition_point(|&y| y < clip.start);
-            ink.get(first).is_some_and(|&y| y <= clip.end)
-        }) {
+        for number in groups(range, &self.vertical, &clip) {
             while self.blocks.get(kept).is_some_and(|b| b.0 < number) {
                 self.blocks.remove(kept);
             }
@@ -740,6 +793,9 @@ mod tests {
             // run edges before and after convergence must keep their
             // original pens, just like displaced glyphs.
             glyphs[0].run = 1;
+            glyphs[1].x_offset = 10_000.0;
+            glyphs[2].x_offset = -20_000.0;
+            glyphs[3].x_offset = 30_000.0;
             glyphs[len - 1].run = 2;
             glyphs[len - 1].x_offset = -10_000_000.0;
             let mut pens = Pens::default();

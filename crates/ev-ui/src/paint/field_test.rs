@@ -197,6 +197,8 @@ enum Shifted {
     Vertical,
     FarHorizontal,
     FarVertical,
+    HorizontalOffsets([f32; 3]),
+    Backwards,
     VerticalPair(f32, f32),
     AcrossParagraphs,
     Tall,
@@ -220,6 +222,18 @@ impl Shaper for Shifted {
             match (self, glyph.cluster) {
                 (Self::FarHorizontal, 128) => glyph.x_offset = 48_384.0,
                 (Self::FarHorizontal, 8192) => glyph.x_offset = -49_152.0,
+                (Self::HorizontalOffsets(offsets), at) => {
+                    if let Some(&x) = offsets.get(at as usize % 128) {
+                        glyph.x_offset = x;
+                    }
+                }
+                (Self::Backwards, at) => match at % 128 {
+                    0 => glyph.x_offset = -500_000.0,
+                    1 => glyph.x_offset = 500_000.0,
+                    3 => glyph.advance = -1200.0,
+                    4 => glyph.advance = 1212.0,
+                    _ => {}
+                },
                 (Self::FarVertical, 100) => glyph.y_offset = 8090.0,
                 (Self::FarVertical, 8192) => glyph.y_offset = -8190.0,
                 (Self::VerticalPair(y, _), 100) | (Self::VerticalPair(_, y), 101) => {
@@ -669,6 +683,52 @@ fn check_distinct_groups(single: bool) {
 #[test]
 fn a_far_horizontal_offset_skips_the_gap_between_groups() {
     check_distinct_groups(true);
+}
+
+#[test]
+fn a_long_line_skips_gaps_between_displaced_glyphs() {
+    let text = "a".repeat(65_536);
+    let offsets = Shifted::HorizontalOffsets;
+    for (shaper, underline, visible) in [
+        (offsets([-500_000.0, 500_000.0, 0.0]), false, 48),
+        (offsets([-500_000.0, 500_000.0, -196_608.0]), true, 48),
+        (offsets([-500_000.0, -12.0, 0.0]), true, 48),
+        (offsets([-196_608.0, 196_608.0, 0.0]), true, 49),
+        (Shifted::Backwards, true, 47),
+    ] {
+        let paint = |full| {
+            let (mut script, _) = painted_field(
+                full,
+                Arc::new(shaper),
+                &text,
+                |style| {
+                    style.fill = None;
+                    style.single_line = true;
+                    style.padding = Edges::default();
+                    style.text.size = 10.0;
+                    style.text.line_height = 10.0;
+                    style.text.underline = underline;
+                },
+                300.0,
+                1.0,
+                0.0,
+            );
+            let window = script.windows()[0];
+            [0.0, -195_415.0, -1200.0, -1e6, 1e6].map(|delta| {
+                script.send(window, events::scroll(12.0, 8.0, delta, 0.0));
+                while script.frame(window) {}
+                if !full {
+                    let sent = script.handler().stats().render.instances;
+                    assert!(sent < 1024, "{shaper:?} at {delta} sent {sent}");
+                }
+                (visible_glyphs(&script), visible_rules(&script))
+            })
+        };
+        let expected = paint(true);
+        assert_eq!(expected[0].0.len(), visible, "{shaper:?}");
+        assert_eq!(expected[0].1.len(), usize::from(underline));
+        assert_eq!(paint(false), expected, "{shaper:?}");
+    }
 }
 
 #[test]
