@@ -37,6 +37,17 @@ mod scoped;
 use isolated::Class;
 pub use scoped::{ImageRegistration, RetiredImage};
 
+/// whether a caller needs to retry an image load after [`ImageStore::try_demand`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Demand {
+    /// ready, loading or queued. use [`ImageStore::peek`] to read its state.
+    Active,
+    /// the normal queue was full. retry on the next generation change.
+    Deferred,
+    /// the key is missing or the load has failed.
+    Unavailable,
+}
+
 /// Makes the GPU texture of an image; a renderer attaches one.
 pub trait TextureFactory: Send + Sync {
     /// Creates a texture holding `pixels`. Called on worker threads.
@@ -1027,26 +1038,41 @@ impl ImageStore {
     /// [`Self::drain_changed`]. redraw visible images on that wake or call
     /// `demand` or [`Self::get`] again to retry admission.
     pub fn demand(&self, key: ImageKey) {
+        self.try_demand(key);
+    }
+
+    /// like [`Self::demand`], but reports whether this key needs another
+    /// attempt. useful when a view needs the image size before it can
+    /// emit a draw. keep just the [`Demand::Deferred`] keys and retry them
+    /// on a [`Self::generation`] change, even if [`Self::drain_changed`] is empty.
+    pub fn try_demand(&self, key: ImageKey) -> Demand {
         let s = self.shared();
         {
             let table = s.table.read();
-            match table.map.get(&key) {
-                None => return,
-                Some(entry) => {
-                    entry.used.fetch_max(s.now(), Ordering::Relaxed);
-                    if !matches!(entry.kind, Kind::Idle | Kind::Evicted) {
-                        return;
-                    }
-                }
+            let Some(entry) = table.map.get(&key) else {
+                return Demand::Unavailable;
+            };
+            entry.used.fetch_max(s.now(), Ordering::Relaxed);
+            match entry.kind {
+                Kind::Failed => return Demand::Unavailable,
+                Kind::Queued(_) | Kind::Loading | Kind::Ready => return Demand::Active,
+                Kind::Idle | Kind::Evicted => {}
             }
         }
         let mut table = s.table.write();
-        let rejected = table.map.get_mut(&key).is_some_and(|entry| {
-            matches!(entry.kind, Kind::Idle | Kind::Evicted)
-                && s.start(entry, key, Admission::Demand).is_err()
-        });
-        if rejected {
+        let Some(entry) = table.map.get_mut(&key) else {
+            return Demand::Unavailable;
+        };
+        if matches!(entry.kind, Kind::Idle | Kind::Evicted)
+            && s.start(entry, key, Admission::Demand).is_err()
+        {
             s.reject(table, key);
+            return Demand::Unavailable;
+        }
+        match entry.kind {
+            Kind::Failed => Demand::Unavailable,
+            Kind::Queued(_) | Kind::Loading | Kind::Ready => Demand::Active,
+            Kind::Idle | Kind::Evicted => Demand::Deferred,
         }
     }
 

@@ -307,3 +307,39 @@ fn worker_start_failure_does_not_strand_loads_or_scoped_retirement() {
     assert!(!store.contains(ImageKey(1)));
     assert!(store.resolve(ImageKey(2)).is_some());
 }
+
+#[test]
+fn metadata_demand_reports_only_keys_that_need_another_attempt() {
+    let store = stepped();
+    let waiting = ImageKey(1);
+    let other = ImageKey(2);
+    assert_eq!(store.try_demand(waiting), Demand::Unavailable);
+    store.register(waiting, None, replacement);
+    for n in 0..normal::PENDING {
+        store.request(ImageKey(10 + n as u64), replacement);
+    }
+    store.request(other, replacement);
+    assert_eq!(store.try_demand(other), Demand::Unavailable);
+    let generation = store.generation();
+    assert_eq!(store.try_demand(waiting), Demand::Deferred);
+    assert_eq!(store.try_demand(ImageKey(10)), Demand::Active);
+    assert_eq!(store.generation(), generation);
+    store.remove(ImageKey(10));
+    assert_eq!(store.generation(), generation + 1);
+    assert_eq!(store.try_demand(waiting), Demand::Active);
+    assert_eq!(store.try_demand(waiting), Demand::Active);
+    step(&store);
+    assert_eq!(store.size(waiting), Some(SIZE));
+    assert_eq!(store.try_demand(waiting), Demand::Active);
+    store.remove(waiting);
+    assert_eq!(store.try_demand(waiting), Demand::Unavailable);
+}
+
+#[test]
+fn a_failed_worker_start_needs_no_capacity_retry() {
+    let store = ImageStore::new();
+    store.shared().queue.lock().fail_normal_spawn = Some(0);
+    store.register(key(), None, replacement);
+    assert_eq!(store.try_demand(key()), Demand::Unavailable);
+    assert!(matches!(store.peek(key()), ImageState::Failed(_)));
+}

@@ -44,8 +44,8 @@ use crate::geom::Rect;
 pub use pass::{FrameImages, ResolvedImage};
 pub use place::{Fit, ImageStyle, Placed, place_image, place_image_with};
 pub use store::{
-    Budgets, DecodedReservation, ImageRegistration, ImageStats, ImageStore, LoadCtx, Loader,
-    RetiredImage, TextureFactory,
+    Budgets, DecodedReservation, Demand, ImageRegistration, ImageStats, ImageStore, LoadCtx,
+    Loader, RetiredImage, TextureFactory,
 };
 
 /// The longest side of an image, in pixels: what Metal textures allow.
