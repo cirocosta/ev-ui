@@ -631,16 +631,21 @@ fn inherited_clip_surface_slots_preserve_full_rows_and_reject_hidden_hits() {
             .iter()
             .all(|clip| clip[0] == 0.0 && clip[2] == 80.0)
     );
+    let idle = env.rig.stats().render;
     env.rig.send(pointer_move(70.0, 20.0));
     settle(&mut env);
     assert!(env.view.borrow().hover().is_some());
     assert!(slots(&env.rig).iter().all(|clip| clip[2] == 80.0));
+    let highlighted = env.rig.stats().render;
+    assert_eq!(highlighted.instances, idle.instances + 1);
+    assert_eq!(highlighted.slot_bytes, idle.slot_bytes);
     env.rig.send(pointer_move(150.0, 20.0));
     env.rig.send(pointer_down(150.0, 20.0));
     env.rig.send(pointer_up(150.0, 20.0));
     settle(&mut env);
     assert!(env.seen.borrow().last().unwrap().click.is_none());
     assert!(env.view.borrow().hover().is_none());
+    assert_eq!(env.rig.stats().render.slot_bytes, idle.slot_bytes);
     let (anchor, retained) = {
         let view = env.view.borrow();
         let surface = view.surface();
