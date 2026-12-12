@@ -24,6 +24,7 @@ use ev_host::{Event, Pointer, PointerKind, Script, Time, WindowId, WindowOptions
 use crate::grid::{CursorShape, GridCursor, GridLines, GridStyle, GridView, LineBuf, attr};
 use crate::{App, Driver, Id, NullPresenter, PaintCx, Theme, Ui};
 
+const WARMUP: usize = 8;
 const SAMPLES: usize = 60;
 const COLS: usize = 200;
 const ROWS: usize = 60;
@@ -243,27 +244,28 @@ pub fn steady(run: &mut Run) {
     run.note("chunks_built", (built(&f) - before) as f64);
 }
 
+fn changing_frames(run: &mut Run, mut f: Fixture, update: impl Fn(&mut Source, usize)) {
+    for n in 0..WARMUP {
+        update(&mut f.source.borrow_mut(), n);
+        nudge(&mut f.script, f.window);
+    }
+    // count only timed frames. the first redraw repeats the initial screen.
+    let before = built(&f);
+    for n in WARMUP..WARMUP + SAMPLES {
+        update(&mut f.source.borrow_mut(), n);
+        run.sample(|| nudge(&mut f.script, f.window));
+    }
+    let chunks = built(&f) - before;
+    assert_eq!(chunks, (ROWS * SAMPLES) as u64);
+    run.note("chunks_built_per_frame", chunks as f64 / SAMPLES as f64);
+}
+
 /// A full-screen redraw: every one of the 60 lines has a new revision, so
 /// 60 chunks of 200 cells are built on the UI thread.
 pub fn redraw(run: &mut Run) {
-    // two screens' worth of revisions to alternate between
-    let revisions: Vec<Vec<Arc<PerfLine>>> =
-        (0..SAMPLES as u64 + 8).map(|r| screen(r + 1)).collect();
-    let mut f = bench(revisions[0].clone(), ROWS);
-    let before = built(&f);
-    for (n, screen) in revisions.iter().enumerate() {
-        f.source.borrow_mut().all.clone_from(screen);
-        if n < 8 {
-            nudge(&mut f.script, f.window);
-            continue;
-        }
-        run.sample(|| nudge(&mut f.script, f.window));
-    }
-    let frames = revisions.len() as f64;
-    run.note(
-        "chunks_built_per_frame",
-        (built(&f) - before) as f64 / frames,
-    );
+    let revisions: Vec<_> = (1..=(WARMUP + SAMPLES) as u64).map(screen).collect();
+    let f = bench(revisions[0].clone(), ROWS);
+    changing_frames(run, f, |s, n| s.all.clone_from(&revisions[n]));
 }
 
 /// The view is at the bottom while 2,000 lines arrive per frame: the grid
@@ -271,27 +273,10 @@ pub fn redraw(run: &mut Run) {
 pub fn scroll_burst(run: &mut Run) {
     const BATCH: usize = 2000;
     const HISTORY: usize = 5000;
-    let frames = SAMPLES + 8;
-    let total = HISTORY + frames * BATCH;
+    let total = HISTORY + (WARMUP + SAMPLES) * BATCH;
     let all: Vec<Arc<PerfLine>> = (0..total as u64)
         .map(|id| Arc::new(line(id + 1, 1)))
         .collect();
-    let mut f = bench(all, HISTORY);
-    let before = built(&f);
-    for n in 0..frames {
-        {
-            let mut s = f.source.borrow_mut();
-            s.start += BATCH;
-        }
-        if n < 8 {
-            nudge(&mut f.script, f.window);
-            continue;
-        }
-        run.sample(|| nudge(&mut f.script, f.window));
-    }
-    run.note(
-        "chunks_built_per_frame",
-        (built(&f) - before) as f64 / frames as f64,
-    );
+    changing_frames(run, bench(all, HISTORY), |s, _| s.start += BATCH);
     run.note("lines_per_frame", BATCH as f64);
 }
