@@ -49,6 +49,11 @@ The button has the same identity when its label changes. The click changes
 the application state after the label was chosen, so the application asks
 for one more frame. The driver coalesces requests.
 
+For a small stateful app, see the [to-do list](crates/ev-ui/examples/todo_list.rs).
+Type a task and press Enter to append it; click a row to toggle it. Use
+`cargo run --release -p ev-ui --example todo_list` on macOS, or select the
+same example with the Linux X11 preview command below.
+
 ## Choose an interface
 
 | Task | Start here |
