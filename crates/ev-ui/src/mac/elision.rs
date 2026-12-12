@@ -85,6 +85,32 @@ fn first_pixel(script: &mut Bench) -> [u8; 4] {
     pixels[..4].try_into().unwrap()
 }
 
+#[cfg(feature = "perf")]
+#[test]
+fn a_draw_trace_measures_identical_frames_only_while_active() {
+    use crate::selection_measure;
+
+    let Some((mut script, _, _)) = setup() else {
+        return;
+    };
+    let window = script.windows()[0];
+    assert_eq!(tick(&mut script), 1);
+    assert_eq!(tick(&mut script), 1);
+    selection_measure::start_draws(window);
+    tick(&mut script);
+    tick(&mut script);
+    let report = selection_measure::stop().unwrap();
+    assert_eq!(report.draws.len(), 2);
+    for (draw, serial) in report.draws.iter().zip([2, 3]) {
+        assert!(!draw.skipped);
+        assert_eq!(draw.serial, Some(serial));
+        assert!(draw.render_timing.unwrap().commit.is_some());
+    }
+    assert!(!script.frame(window));
+    assert_eq!(tick(&mut script), 3);
+    assert_eq!(script.handler().elided_frames(), 2);
+}
+
 #[test]
 fn capture_serials_do_not_replace_the_last_window_submission() {
     let Some((mut script, _, _)) = setup() else {

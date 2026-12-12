@@ -188,6 +188,8 @@ pub struct Chunk {
     slot_limit: u32,
     #[cfg(all(target_os = "linux", feature = "linux-preview"))]
     slot_min: u32,
+    #[cfg(target_os = "macos")]
+    pub(crate) opaque_candidate: bool,
     conditional_copy: bool,
 }
 
@@ -642,7 +644,12 @@ impl ChunkBuilder {
     /// Uploads the instances to `arena`, returns the chunk, and resets the
     /// builder for the next one, keeping its capacity.
     pub fn finish(&mut self, size: Size, arena: &Arena) -> Chunk {
-        let glyphs = self.back.iter().chain(&self.fore).map(|item| item.glyph);
+        let back = self.back.iter();
+        #[cfg(target_os = "macos")]
+        let mut opaque_candidate = false;
+        #[cfg(target_os = "macos")]
+        let back = back.inspect(|item| opaque_candidate |= item.opaque_candidate());
+        let glyphs = back.chain(&self.fore).map(|item| item.glyph);
         #[cfg(not(all(target_os = "linux", feature = "linux-preview")))]
         let slot_limit = glyphs.max().unwrap_or(0);
         #[cfg(all(target_os = "linux", feature = "linux-preview"))]
@@ -680,6 +687,8 @@ impl ChunkBuilder {
             slot_limit,
             #[cfg(all(target_os = "linux", feature = "linux-preview"))]
             slot_min,
+            #[cfg(target_os = "macos")]
+            opaque_candidate,
             conditional_copy: std::mem::take(&mut self.conditional_copy),
         }
     }

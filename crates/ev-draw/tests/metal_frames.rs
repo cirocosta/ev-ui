@@ -187,6 +187,58 @@ fn paint_order_holds_when_mask_and_color_glyphs_interleave() {
 }
 
 #[test]
+fn only_frames_with_a_possible_opaque_back_need_depth() {
+    let Some(mut env) = env(64, 256) else { return };
+    let size = Size::new(16.0, 16.0);
+    let rect = Rect::new(0.0, 0.0, size.w, size.h);
+    let mut builder = ChunkBuilder::new();
+    builder.back(Instance::quad(rect, Paint::indexed(7)));
+    let indexed = builder.finish(size, &env.arena);
+    let mut palette = Palette::default();
+    env.begin(size.w, size.h, 1.0, WHITE);
+    let slot = env.slot(0.0, 0.0);
+    env.frame.draw_spans(&indexed, slot);
+    // a changed palette must not require a chunk or index list rebuild
+    for color in [Rgba::TRANSPARENT, GREEN] {
+        palette.set(PaletteIndex(7), color);
+        let (pixels, stats) = env.render(&palette);
+        assert_eq!(stats.draw_calls, 2);
+        assert_eq!(stats.index_list_reused, color == GREEN);
+        assert_eq!(pixels.at(8, 8), if color == GREEN { GREEN } else { WHITE });
+    }
+
+    for back in [
+        Instance::quad(rect, RED.into()).radius(2.0),
+        Instance::quad(rect, RED.with_alpha(254).into()),
+        Instance::quad(
+            rect,
+            Paint::Indexed {
+                index: PaletteIndex(7),
+                alpha: 254,
+            },
+        ),
+        Instance::quad(rect, RED.into()).border(1.0, BLUE.into()),
+        Instance::shadow(rect, RED.into(), 0.0, 2.0),
+        Instance::segment(Point::default(), Point::new(12.0, 12.0), 2.0, RED.into()),
+    ] {
+        builder.back(back);
+        builder.fore(Instance::quad(Rect::new(0.0, 0.0, 2.0, 2.0), BLACK.into()));
+        let blended = builder.finish(size, &env.arena);
+        env.begin(size.w, size.h, 1.0, WHITE);
+        let slot = env.slot(0.0, 0.0);
+        env.frame.draw(&blended, slot);
+        for x in [0.0, 1.0] {
+            env.frame.slot_mut(slot).offset[0] = x;
+            let (pixels, stats) = env.render(&palette);
+            assert_eq!(stats.draw_calls, 2, "only back and fore for {back:?}");
+            assert_eq!(stats.instances, 2);
+            assert_eq!(pixels.at(x as usize, 0), BLACK);
+            assert_ne!(pixels.at(8, 8), WHITE);
+        }
+    }
+}
+
+#[test]
 fn chunks_in_several_blocks_draw_correctly() {
     let Some(mut env) = env(64, 256) else { return };
     // 50 instances do not share a 64-instance block with another chunk
@@ -210,7 +262,7 @@ fn chunks_in_several_blocks_draw_correctly() {
         env.frame.draw(c, slot);
     }
     let (pixels, stats) = env.render(&Palette::default());
-    assert_eq!(stats.draw_calls, 4, "one draw per block run");
+    assert_eq!(stats.draw_calls, 8, "opaque and blended draws per back run");
     assert_eq!(stats.instances, 200);
     for i in 0..4u8 {
         for j in 0..50u8 {
@@ -229,7 +281,7 @@ fn chunks_in_several_blocks_draw_correctly() {
         env.frame.draw(&chunks[i], slot);
     }
     let (_, stats) = env.render(&Palette::default());
-    assert_eq!(stats.draw_calls, 4);
+    assert_eq!(stats.draw_calls, 8);
     assert_eq!(stats.instances, 200);
 }
 
