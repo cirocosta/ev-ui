@@ -310,18 +310,21 @@ fn render_one(
         &world.chunks
     };
     fill(frame, chunks, scene, first, tick);
-    submit(world, frame, palette, run)
+    submit(world, run, |renderer, target| {
+        renderer.render_to(frame, palette, target, Present::Now)
+    })
 }
 
-fn submit(world: &World, frame: &Frame, palette: &Palette, run: Option<&mut Run>) -> RenderStats {
+fn submit<T>(
+    world: &World,
+    run: Option<&mut Run>,
+    draw: impl FnOnce(&mut MetalRenderer, Target<'_>) -> T,
+) -> T {
     let mut renderer = world.renderer.borrow_mut();
     let mut offscreen = world.target.borrow_mut();
-    let mut draw = || {
-        let target = Target::Offscreen(&mut offscreen);
-        renderer.render_to(frame, palette, target, Present::Now)
-    };
+    let draw = || draw(&mut renderer, Target::Offscreen(&mut offscreen));
     let stats = if let Some(run) = run {
-        run.sample(&mut draw)
+        run.sample(draw)
     } else {
         draw()
     };
@@ -331,9 +334,9 @@ fn submit(world: &World, frame: &Frame, palette: &Palette, run: Option<&mut Run>
     stats
 }
 
-/// Four full-window back fills. The translucent control has the same
-/// geometry and must blend every layer.
-pub fn stacked<const ALPHA: u8>(run: &mut Run) {
+/// Four moving full-window back fills. Both the translucent and rounded
+/// controls must blend every layer.
+pub fn stacked<const ALPHA: u8, const ROUNDED: bool>(run: &mut Run) {
     let Some(world) = WORLD.with(Clone::clone) else {
         println!("draw.metal: skipped, no Metal device");
         run.record(Sample::default());
@@ -346,7 +349,8 @@ pub fn stacked<const ALPHA: u8>(run: &mut Run) {
             index: PaletteIndex(index),
             alpha: ALPHA,
         };
-        builder.back(Instance::quad(Rect::new(0.0, 0.0, size.w, size.h), fill));
+        let quad = Instance::quad(Rect::new(0.0, 0.0, size.w, size.h), fill);
+        builder.back(if ROUNDED { quad.radius(8.0) } else { quad });
     }
     let chunk = builder.finish(size, &world.arena);
     let palette = palette();
@@ -355,20 +359,35 @@ pub fn stacked<const ALPHA: u8>(run: &mut Run) {
     let slot = frame.slot(Slot::new(Point::default(), Rect::default(), 1.0));
     frame.draw(&chunk, slot);
     for _ in 0..8 {
-        submit(&world, &frame, &palette, None);
+        submit(&world, None, |renderer, target| {
+            renderer.render_to(&frame, &palette, target, Present::Now)
+        });
     }
-    let mut gpu = Duration::ZERO;
+    let mut gpu = [Duration::ZERO; SAMPLES];
+    let mut encode = [Duration::ZERO; SAMPLES];
     let mut stats = RenderStats::default();
-    for _ in 0..SAMPLES {
-        stats = submit(&world, &frame, &palette, Some(run));
+    for tick in 0..SAMPLES {
+        frame.slot_mut(slot).offset[0] = ((tick + 1) % 8) as f32;
+        let serial = world.renderer.borrow().submitted_serial() + 1;
+        let timing;
+        (stats, timing) = submit(&world, Some(run), |renderer, target| {
+            renderer.render_measured(&frame, &palette, target, Present::Now)
+        });
+        let renderer = world.renderer.borrow();
+        assert_eq!(renderer.completed_serial(), serial);
         assert_eq!(stats.instances, 4);
-        gpu += world
-            .renderer
-            .borrow()
-            .last_gpu_time()
-            .expect("completed frame");
+        let interval = timing.encode.expect("encoded frame");
+        encode[tick] = interval.end.saturating_sub(interval.begin);
+        gpu[tick] = renderer.last_gpu_time().expect("completed frame");
     }
-    run.note("gpu_us", gpu.as_secs_f64() * 1e6 / SAMPLES as f64);
+    let p95 = |samples: &mut [Duration; SAMPLES]| {
+        samples.sort_unstable();
+        samples[(SAMPLES * 95).div_ceil(100) - 1].as_secs_f64() * 1e6
+    };
+    let total: Duration = gpu.iter().sum();
+    run.note("gpu_us", total.as_secs_f64() * 1e6 / SAMPLES as f64);
+    run.note("gpu_p95_us", p95(&mut gpu));
+    run.note("encode_p95_us", p95(&mut encode));
     run.note("draw_calls", f64::from(stats.draw_calls));
     run.note("instances", f64::from(stats.instances));
 }

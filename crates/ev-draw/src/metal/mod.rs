@@ -17,8 +17,9 @@
 //!   an exact comparison). A pure scroll writes the slot table.
 //! - In the same render pass, a first draw per back run writes opaque
 //!   pixel-aligned fills and their depths. The blended draws then keep
-//!   paint order and skip covered fragments. Without depth storage or
-//!   above 2^24 retained entries the blended draws alone paint everything.
+//!   paint order and skip covered fragments. The blended draws alone
+//!   paint frames without opaque candidates, without depth storage or
+//!   above 2^24 retained entries.
 //! - `render_to` never waits for the GPU. A completion handler on each
 //!   command buffer records the finished serial; the next call hands it to
 //!   `Arena::collect`, and picks per-frame buffers whose last frame is done.
@@ -815,7 +816,7 @@ impl MetalRenderer {
         #[cfg(feature = "perf")] timing: &mut Option<&mut RenderTiming>,
     ) -> Result<(u32, u32, u32), MetalError> {
         let instances = self.lists.entries_before(self.lists.runs.len());
-        let entries = if self.pipelines.depth.is_some() && !frame.back().is_empty() {
+        let entries = if self.pipelines.depth.is_some() && frame.opaque_candidate {
             instances
         } else {
             0

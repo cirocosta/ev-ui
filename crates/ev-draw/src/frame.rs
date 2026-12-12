@@ -165,6 +165,9 @@ pub struct Frame {
     slot_limit: u32,
     #[cfg(all(target_os = "linux", feature = "linux-preview"))]
     slot_min: u32,
+    /// A retained back might write depth. No instance scan at submission.
+    #[cfg(target_os = "macos")]
+    pub(crate) opaque_candidate: bool,
 }
 
 impl Default for Frame {
@@ -221,6 +224,8 @@ impl Frame {
             slot_limit: 0,
             #[cfg(all(target_os = "linux", feature = "linux-preview"))]
             slot_min: 0,
+            #[cfg(target_os = "macos")]
+            opaque_candidate: false,
         }
     }
 
@@ -240,6 +245,10 @@ impl Frame {
         self.starts.push(Start::default());
         self.signature = SEED;
         self.slot_limit = 0;
+        #[cfg(target_os = "macos")]
+        {
+            self.opaque_candidate = false;
+        }
         #[cfg(all(target_os = "linux", feature = "linux-preview"))]
         {
             self.slot_min = 0;
@@ -310,6 +319,10 @@ impl Frame {
         #[cfg(all(target_os = "linux", feature = "linux-preview"))]
         self.note_slot_min(chunk.atlas_slot_min());
         if !back.is_empty() {
+            #[cfg(target_os = "macos")]
+            {
+                self.opaque_candidate |= chunk.opaque_candidate;
+            }
             self.back.push(Span { range: back, slot });
             self.signature = fold(self.signature, 1, back, slot);
         }

@@ -198,6 +198,17 @@ impl Instance {
         decode(self.fill, self.shape & FILL_INDEXED != 0)
     }
 
+    // only rule out fixed properties here. opaque_vertex checks the
+    // current palette, slot opacity and device-pixel alignment.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn opaque_candidate(&self) -> bool {
+        let alpha = match self.fill_paint() {
+            Paint::Literal(color) => color.a,
+            Paint::Indexed { alpha, .. } => alpha,
+        };
+        self.glyph == 0 && self.shape & (SOFT | SEGMENT | !FLAGS) == 0 && alpha == 255
+    }
+
     pub fn border_paint(&self) -> Paint {
         decode(self.border, self.shape & BORDER_INDEXED != 0)
     }
