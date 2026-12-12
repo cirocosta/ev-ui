@@ -27,6 +27,24 @@ pub(crate) struct Buffer {
     pub head: usize,
     /// The marked text of an input method, inside `text`.
     pub comp: Option<Range<usize>>,
+    /// bytes at each end untouched since the last layout
+    pub(super) unchanged: Option<Unchanged>,
+}
+
+/// Common ends compose across a batch without keeping an edit history.
+/// The prefix is measured from the start and the suffix from the end,
+/// so neither needs rebasing when the edit changes the buffer length.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Unchanged {
+    pub prefix: usize,
+    pub suffix: usize,
+}
+
+impl Unchanged {
+    pub fn exclude(&mut self, range: &Range<usize>, len: usize) {
+        self.prefix = self.prefix.min(range.start);
+        self.suffix = self.suffix.min(len - range.end);
+    }
 }
 
 /// What a word move or a word delete walks over.
@@ -149,6 +167,13 @@ impl Buffer {
     /// Replaces `range` with `with` and moves nothing else: the caller
     /// sets the selection.
     pub fn splice(&mut self, range: Range<usize>, with: &str) {
+        let len = self.len();
+        self.unchanged
+            .get_or_insert(Unchanged {
+                prefix: len,
+                suffix: len,
+            })
+            .exclude(&range, len);
         self.text.replace_range(range, with);
     }
 

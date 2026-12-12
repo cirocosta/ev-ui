@@ -2,35 +2,23 @@
 //! question geometry answers (where a caret is, which index a point is
 //! over, where a visual line ends, what a selection covers).
 //!
-//! Each `'\n'`-separated paragraph is shaped on its own and kept with its
-//! lines, its height and its distance from the top. A change of the text
-//! compares the paragraphs of the new text with the old ones from both
-//! ends, by a hash of their content, and shapes only the ones between: typing
-//! in a 64 KiB draft re-shapes one paragraph and re-wraps it, and the
-//! pass that finds it costs one scan of the text (splitting and hashing),
-//! not shaping. The new paragraphs replace the old ones in the retained
-//! vector with one splice: unchanged paragraphs are not cloned or moved
-//! (their `Arc`s are not touched), and their distances from the top are
-//! written again only when the change moved them. A new width re-wraps every paragraph (a resize, not
-//! typing); a new style shapes them all.
+//! Each hard line owns its glyphs and soft wraps. The buffer tracks the
+//! unchanged ends of a batch of edits. Only the paragraphs intersecting
+//! the splice and changed composition are split and shaped. A different
+//! style or mask invalidates all glyphs. A new width reuses them.
 //!
-//! Only the paragraphs in view are given to the toolkit as labels, so the
-//! retained chunk and the glyph work do not grow with the draft either.
-//!
-//! Limits: one paragraph of 64 KiB without a newline is shaped whole on
-//! every keystroke; left-to-right text only.
+//! Only the paragraphs in view are given to the toolkit as labels.
+//! Shaping is contextual across a whole paragraph. Text is left to right.
 
-use std::hash::Hasher;
 use std::ops::Range;
 use std::sync::Arc;
 
 use ev_draw::geom::{Point, Rect};
 use ev_draw::text::{Affinity, Lines, Shaped, Shaper, StyleRun, TextStyle, shape};
-use rustc_hash::FxHasher;
 
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::buffer::Buffer;
+use super::buffer::{Buffer, Unchanged};
 
 /// What a masked field shows for each grapheme cluster.
 pub(crate) const BULLET: char = '\u{2022}';
@@ -55,7 +43,6 @@ pub(crate) struct Para {
     pub start: usize,
     /// Bytes, without the newline.
     pub len: usize,
-    key: u64,
     pub shaped: Arc<Shaped>,
     pub lines: Arc<Lines>,
     /// Distance from the top of the text.
@@ -123,6 +110,7 @@ struct Built {
     style: TextStyle,
     width: Option<f32>,
     mask: Mask,
+    comp: Option<Range<usize>>,
 }
 
 /// The paragraphs of a field's text.
@@ -132,8 +120,6 @@ pub(crate) struct Layout {
     built: Option<Built>,
     total: f32,
     next_generation: u64,
-    /// The splits of the new text, reused between passes.
-    splits: Vec<(usize, usize, u64)>,
     /// The paragraphs a pass shaped, before they go into `paras`.
     fresh: Vec<Para>,
 }
@@ -165,20 +151,6 @@ fn same_width(a: Option<f32>, b: Option<f32>) -> bool {
         (Some(a), Some(b)) => a.to_bits() == b.to_bits(),
         _ => false,
     }
-}
-
-fn key_of(text: &str, comp: Option<(usize, usize)>) -> u64 {
-    let mut h = FxHasher::default();
-    h.write(text.as_bytes());
-    h.write_usize(text.len());
-    match comp {
-        Some((a, b)) => {
-            h.write_usize(a + 1);
-            h.write_usize(b);
-        }
-        None => h.write_usize(0),
-    }
-    h.finish()
 }
 
 impl Layout {
@@ -285,14 +257,50 @@ impl Layout {
         (Self::shape_para(shaper, &shown, comp, style), map, shown)
     }
 
-    /// Brings the paragraphs up to date with the buffer. Returns what it
-    /// shaped and wrapped; nothing when nothing changed. A new style or
-    /// mask shapes every paragraph again.
-    // the steps of one pass over the paragraphs, in order
-    #[allow(clippy::too_many_lines)]
+    /// old paragraphs to replace and the corresponding bytes of the new text
+    fn changed(
+        &self,
+        buf: &mut Buffer,
+        style: &TextStyle,
+        mask: Mask,
+    ) -> (Range<usize>, Range<usize>) {
+        let edit = buf.unchanged.take();
+        let Some(built) = &self.built else {
+            return (0..0, 0..buf.len());
+        };
+        if built.style != *style || built.mask != mask {
+            return (0..self.paras.len(), 0..buf.len());
+        }
+        let last = self.paras.last().expect("a built layout has a paragraph");
+        let old_len = last.start + last.len;
+        let mut ends = match edit {
+            Some(ends) => ends,
+            // ending a composition can remove an underline without editing
+            None if built.comp != buf.comp => Unchanged {
+                prefix: old_len,
+                suffix: old_len,
+            },
+            None => return (0..self.paras.len(), 0..buf.len()),
+        };
+        if built.comp != buf.comp {
+            if let Some(old) = &built.comp {
+                ends.exclude(old, old_len);
+            }
+            if let Some(new) = &buf.comp {
+                ends.exclude(new, buf.len());
+            }
+        }
+        let first = self.para_of(ends.prefix);
+        let last = self.para_of(old_len - ends.suffix);
+        let start = self.paras[first].start;
+        let end = self.paras[last].start + self.paras[last].len;
+        (first..last + 1, start..buf.len() - (old_len - end))
+    }
+
+    /// brings the paragraphs up to date with the buffer
     pub fn ensure(
         &mut self,
-        buf: &Buffer,
+        buf: &mut Buffer,
         rev: u64,
         style: &TextStyle,
         width: Option<f32>,
@@ -303,112 +311,81 @@ impl Layout {
             return Work::default();
         }
         let mut work = Work::default();
-        let restyled = self
-            .built
-            .as_ref()
-            .is_none_or(|b| b.style != *style || b.mask != mask);
         let rewrap = self
             .built
             .as_ref()
-            .is_none_or(|b| !same_width(b.width, width));
-        let text = buf.text.as_str();
-        let comp = buf.comp.clone().filter(|c| c.start < c.end);
-
-        self.splits.clear();
-        let mut start = 0;
-        for line in text.split('\n') {
-            let rel = comp.as_ref().and_then(|c| {
-                let (lo, hi) = (c.start.max(start), c.end.min(start + line.len()));
-                (lo < hi).then_some((lo - start, hi - start))
-            });
-            self.splits.push((start, line.len(), key_of(line, rel)));
-            start += line.len() + 1;
-        }
-        let new = &self.splits;
-        let old = &self.paras;
-        let (mut prefix, mut suffix) = (0, 0);
-        if !restyled {
-            let same = |o: &Para, n: &(usize, usize, u64)| o.key == n.2 && o.len == n.1;
-            while prefix < old.len().min(new.len()) && same(&old[prefix], &new[prefix]) {
-                prefix += 1;
+            .is_some_and(|b| !same_width(b.width, width));
+        let reshape = self
+            .built
+            .as_ref()
+            .is_none_or(|b| b.rev != rev || b.style != *style || b.mask != mask);
+        let (old, bytes) = if reshape {
+            self.changed(buf, style, mask)
+        } else {
+            (0..0, 0..0)
+        };
+        let mut start = bytes.start;
+        if reshape {
+            for body in buf.text[bytes].split('\n') {
+                let len = body.len();
+                let rel = buf.comp.as_ref().and_then(|c| {
+                    let (lo, hi) = (c.start.max(start), c.end.min(start + len));
+                    (lo < hi).then(|| (lo - start, hi - start))
+                });
+                let (glyphs, map, shown) = Self::shape_body(shaper, body, rel, style, mask);
+                let mut lines = Lines::default();
+                glyphs.wrap(width, &mut lines);
+                let generation = self.generation();
+                self.fresh.push(Para {
+                    start,
+                    len,
+                    shaped: Arc::new(glyphs),
+                    height: lines.size.h,
+                    lines: Arc::new(lines),
+                    top: 0.0,
+                    generation,
+                    map,
+                    shown,
+                });
+                work.shaped += 1;
+                work.wrapped += 1;
+                start += len + 1;
             }
-            while suffix < old.len().min(new.len()) - prefix
-                && same(&old[old.len() - 1 - suffix], &new[new.len() - 1 - suffix])
-            {
-                suffix += 1;
-            }
         }
-
-        // the paragraphs between the unchanged ends are the only ones that
-        // are shaped: they replace the old ones in the retained vector,
-        // and the unchanged paragraphs stay where they are (not cloned,
-        // their reference counts untouched)
-        let splits = std::mem::take(&mut self.splits);
-        let mut fresh = std::mem::take(&mut self.fresh);
-        let changed = prefix..splits.len() - suffix;
-        for &(start, len, key) in &splits[changed.clone()] {
-            let body = &text[start..start + len];
-            let rel = comp.as_ref().and_then(|c| {
-                let (lo, hi) = (c.start.max(start), c.end.min(start + len));
-                (lo < hi).then_some((lo - start, hi - start))
-            });
-            let (glyphs, map, shown) = Self::shape_body(shaper, body, rel, style, mask);
-            let mut lines = Lines::default();
-            glyphs.wrap(width, &mut lines);
-            work.shaped += 1;
-            work.wrapped += 1;
-            fresh.push(Para {
-                start,
-                len,
-                key,
-                shaped: Arc::new(glyphs),
-                lines: Arc::new(lines),
-                top: 0.0,
-                height: 0.0,
-                generation: self.generation(),
-                map,
-                shown,
-            });
-        }
-        // where the first unchanged paragraph after the change sat
-        let old_end = self.paras.len() - suffix;
-        let was_at = self.paras.get(old_end).map(|p| p.top);
-        self.paras.splice(prefix..old_end, fresh.drain(..));
-        self.fresh = fresh;
-
-        // positions in the text of the paragraphs after the change
-        let shifted = self
-            .paras
-            .get(changed.end)
-            .is_some_and(|p| p.start != splits[changed.end].0);
-        if shifted {
-            for (p, split) in self.paras[changed.end..]
-                .iter_mut()
-                .zip(&splits[changed.end..])
+        let changed = old.start..old.start + self.fresh.len();
+        let was_at = self.paras.get(old.end).map(|p| p.top);
+        if reshape {
+            self.paras.splice(old, self.fresh.drain(..));
+            if self
+                .paras
+                .get(changed.end)
+                .is_some_and(|p| p.start != start)
             {
-                p.start = split.0;
+                for p in &mut self.paras[changed.end..] {
+                    p.start = start;
+                    start += p.len + 1;
+                }
             }
         }
         if rewrap {
-            // a new width breaks every paragraph again
-            for k in (0..prefix).chain(changed.end..splits.len()) {
+            for k in (0..changed.start).chain(changed.end..self.paras.len()) {
                 let p = &mut self.paras[k];
                 let mut lines = Lines::default();
                 p.shaped.wrap(width, &mut lines);
                 p.lines = Arc::new(lines);
-                p.generation = self.next_generation + 1;
                 self.next_generation += 1;
+                p.generation = self.next_generation;
                 work.wrapped += 1;
             }
         }
-        self.splits = splits;
 
-        self.place(prefix, changed.end, was_at, rewrap);
+        self.place(changed.start, changed.end, was_at, rewrap);
         self.built = Some(Built {
             rev,
             style: *style,
             width,
             mask,
+            comp: buf.comp.clone(),
         });
         work
     }
@@ -619,9 +596,9 @@ mod tests {
     #[test]
     fn an_edit_reshapes_only_its_paragraph() {
         let mut layout = Layout::default();
-        let text = "alpha\nbeta\ngamma\ndelta";
+        let mut text = buf("alpha\nbeta\ngamma\ndelta");
         let work = layout.ensure(
-            &buf(text),
+            &mut text,
             1,
             &style(),
             Some(200.0),
@@ -629,9 +606,15 @@ mod tests {
             Mask::Plain,
         );
         assert_eq!(work.shaped, 4);
-        let edited = "alpha\nbeta!\ngamma\ndelta";
+        let table = layout.paras().as_ptr();
+        let shaped: Vec<_> = layout
+            .paras()
+            .iter()
+            .map(|p| Arc::as_ptr(&p.shaped))
+            .collect();
+        text.splice(10..10, "!");
         let work = layout.ensure(
-            &buf(edited),
+            &mut text,
             2,
             &style(),
             Some(200.0),
@@ -641,10 +624,16 @@ mod tests {
         assert_eq!(work.shaped, 1);
         let starts: Vec<usize> = layout.paras().iter().map(|p| p.start).collect();
         assert_eq!(starts, vec![0, 6, 12, 18]);
-        // a newline splits one paragraph in two: two are shaped
-        let split = "alpha\nbe\nta!\ngamma\ndelta";
+        assert_eq!(layout.paras().as_ptr(), table, "the vector was kept");
+        for k in [0, 2, 3] {
+            let p = &layout.paras()[k];
+            assert_eq!(Arc::as_ptr(&p.shaped), shaped[k], "paragraph {k}");
+            assert_eq!(Arc::strong_count(&p.shaped), 1, "paragraph {k} not cloned");
+        }
+        assert_ne!(Arc::as_ptr(&layout.paras()[1].shaped), shaped[1]);
+        text.splice(8..8, "\n");
         let work = layout.ensure(
-            &buf(split),
+            &mut text,
             3,
             &style(),
             Some(200.0),
@@ -653,9 +642,8 @@ mod tests {
         );
         assert_eq!(work.shaped, 2);
         assert_eq!(layout.paras().len(), 5);
-        // a new width wraps again and shapes nothing
         let work = layout.ensure(
-            &buf(split),
+            &mut text,
             3,
             &style(),
             Some(20.0),
@@ -668,80 +656,103 @@ mod tests {
     }
 
     #[test]
-    fn an_edit_keeps_the_unchanged_paragraphs_in_place() {
+    fn equal_paragraphs_follow_the_splice() {
+        let mut text = buf("a\na\na\n");
         let mut layout = Layout::default();
-        let text = "alpha\nbeta\ngamma\ndelta";
         layout.ensure(
-            &buf(text),
+            &mut text,
             1,
             &style(),
-            Some(200.0),
+            Some(100.0),
             &FixedShaper,
             Mask::Plain,
         );
-        let table = layout.paras().as_ptr();
-        let shaped: Vec<_> = layout
-            .paras()
-            .iter()
-            .map(|p| Arc::as_ptr(&p.shaped))
-            .collect();
+        let second = Arc::clone(&layout.paras()[1].shaped);
+        text.splice(0..0, "a\n");
         layout.ensure(
-            &buf("alpha\nbeta!\ngamma\ndelta"),
+            &mut text,
             2,
             &style(),
-            Some(200.0),
+            Some(100.0),
             &FixedShaper,
             Mask::Plain,
         );
-        assert_eq!(layout.paras().as_ptr(), table, "the vector was kept");
-        for k in [0, 2, 3] {
-            let p = &layout.paras()[k];
-            assert_eq!(Arc::as_ptr(&p.shaped), shaped[k], "paragraph {k}");
-            assert_eq!(Arc::strong_count(&p.shaped), 1, "paragraph {k} not cloned");
+        assert!(Arc::ptr_eq(&second, &layout.paras()[2].shaped));
+    }
+
+    fn check_against_fresh(field: &mut crate::TextFieldState, mask: Mask) {
+        let layout = &mut field.layout;
+        let mut fresh = Layout::default();
+        let width = Some(36.0);
+        layout.ensure(
+            &mut field.buf,
+            field.revision,
+            &style(),
+            width,
+            &FixedShaper,
+            mask,
+        );
+        fresh.ensure(
+            &mut field.buf.clone(),
+            1,
+            &style(),
+            width,
+            &FixedShaper,
+            mask,
+        );
+        assert_eq!(layout.height(), fresh.height());
+        assert_eq!(layout.paras().len(), fresh.paras().len());
+        for (p, q) in layout.paras().iter().zip(fresh.paras()) {
+            assert_eq!(
+                (p.start, p.len, p.top, p.height),
+                (q.start, q.len, q.top, q.height)
+            );
+            assert_eq!(p.shaped.glyphs(), q.shaped.glyphs());
+            assert_eq!(p.lines.lines, q.lines.lines);
+            assert_eq!(p.map, q.map);
+            assert_eq!(p.shown, q.shown);
+            for g in p.shaped.glyphs() {
+                assert_eq!(p.shaped.style(g.run), q.shaped.style(g.run));
+            }
         }
-        assert_ne!(Arc::as_ptr(&layout.paras()[1].shaped), shaped[1]);
+        for (at, _) in field.buf.text.char_indices() {
+            let side = Affinity::Downstream;
+            let caret = layout.caret(at, side);
+            assert_eq!(caret, fresh.caret(at, side));
+            let point = Point::new(caret.x, caret.y + caret.h / 2.0);
+            assert_eq!(layout.index_at(point), fresh.index_at(point));
+        }
     }
 
     #[test]
     fn edits_leave_the_same_table_as_a_fresh_layout() {
-        let steps = [
-            "a\nb\nc\nd\ne",
-            "a\nb\nxx yy zz ww vv uu tt ss rr qq pp oo\nd\ne",
-            "a\nb\nc\nd\ne",
-            "a\nb\nc\ne",
-            "a\n\nb\nc\ne\nf\ng",
-            "z",
-            "",
-            "a\nb\nc",
-        ];
-        let mut layout = Layout::default();
-        for (rev, text) in steps.iter().enumerate() {
-            // a narrow box, so paragraphs wrap to several lines
-            layout.ensure(
-                &buf(text),
-                rev as u64 + 1,
-                &style(),
-                Some(60.0),
-                &FixedShaper,
-                Mask::Plain,
-            );
-            let mut fresh = Layout::default();
-            fresh.ensure(
-                &buf(text),
-                1,
-                &style(),
-                Some(60.0),
-                &FixedShaper,
-                Mask::Plain,
-            );
-            let table = |l: &Layout| -> Vec<(usize, usize, f32, f32)> {
-                l.paras()
-                    .iter()
-                    .map(|p| (p.start, p.len, p.top, p.height))
-                    .collect()
-            };
-            assert_eq!(table(&layout), table(&fresh), "after {text:?}");
-            assert_eq!(layout.height().to_bits(), fresh.height().to_bits());
+        use crate::text_field::edit::Kind;
+        use ev_host::Time;
+
+        let now = Time::default();
+        for mask in [Mask::Plain, Mask::Bullets, Mask::Revealed] {
+            let mut field = crate::TextFieldState::new();
+            field.set_text("a\nb\nc\nd\ne\n");
+            check_against_fresh(&mut field, mask);
+            field.replace(4..5, "xx yy zz ww\n界e\u{301}", Kind::Other, now);
+            check_against_fresh(&mut field, mask);
+            field.undo(now);
+            check_against_fresh(&mut field, mask);
+            field.redo(now);
+            check_against_fresh(&mut field, mask);
+            // several edits between frames, including a join and a split
+            field.replace(1..2, "", Kind::Other, now);
+            field.replace(0..0, "new\n", Kind::Other, now);
+            field.replace(5..6, "three\n", Kind::Other, now);
+            check_against_fresh(&mut field, mask);
+            field.buf.comp = Some(1..6);
+            field.bump(now);
+            check_against_fresh(&mut field, mask);
+            field.buf.comp = None;
+            field.bump(now);
+            check_against_fresh(&mut field, mask);
+            field.set_text("");
+            check_against_fresh(&mut field, mask);
         }
     }
 
@@ -750,7 +761,14 @@ mod tests {
         let mut layout = Layout::default();
         let mut marked = buf("ab\ncdefgh");
         marked.comp = Some(5..7);
-        layout.ensure(&marked, 1, &style(), Some(200.0), &FixedShaper, Mask::Plain);
+        layout.ensure(
+            &mut marked,
+            1,
+            &style(),
+            Some(200.0),
+            &FixedShaper,
+            Mask::Plain,
+        );
         let underlined = |p: &Para| -> Vec<bool> {
             let glyphs = p.shaped.glyphs();
             glyphs
@@ -765,7 +783,14 @@ mod tests {
         );
         // ending the composition shapes that paragraph again, plain
         marked.comp = None;
-        let work = layout.ensure(&marked, 2, &style(), Some(200.0), &FixedShaper, Mask::Plain);
+        let work = layout.ensure(
+            &mut marked,
+            2,
+            &style(),
+            Some(200.0),
+            &FixedShaper,
+            Mask::Plain,
+        );
         assert_eq!(work.shaped, 1);
         assert!(underlined(&layout.paras()[1]).iter().all(|u| !u));
     }
@@ -775,7 +800,7 @@ mod tests {
         let mut layout = Layout::default();
         // 6 px per character: 5 characters fit in 30 px
         layout.ensure(
-            &buf("aaaa bbbb\ncc"),
+            &mut buf("aaaa bbbb\ncc"),
             1,
             &style(),
             Some(30.0),

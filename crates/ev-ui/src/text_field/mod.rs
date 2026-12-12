@@ -352,8 +352,7 @@ impl TextFieldState {
         if !self.fits(self.buf.len(), text.len()) {
             return;
         }
-        self.buf.text.clear();
-        self.buf.text.push_str(text);
+        self.buf.splice(0..self.buf.len(), text);
         self.buf.comp = None;
         self.composition = None;
         self.buf.anchor = self.buf.len();
@@ -1381,13 +1380,14 @@ fn unpress(keys: &mut Vec<KeyPress>, k: &KeyEvent) {
 impl TextFieldState {
     /// Brings the layout up to date and counts what it did.
     fn ensure_layout(&mut self, cx: &Cx) {
+        let mask = self.mask();
         let w = self.layout.ensure(
-            &self.buf,
+            &mut self.buf,
             self.revision,
             &cx.style.text,
             cx.width,
             cx.shaper,
-            self.mask(),
+            mask,
         );
         self.work.shaped += w.shaped;
         self.work.wrapped += w.wrapped;
@@ -1619,6 +1619,7 @@ impl TextFieldState {
         }
         // a newline and a space are one byte: no offset moves
         self.buf.text = self.buf.text.replace('\n', " ");
+        self.buf.unchanged = Some(buffer::Unchanged::default());
         self.revision += 1;
         self.clean_at = self.revision;
     }
