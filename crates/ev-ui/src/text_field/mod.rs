@@ -51,9 +51,10 @@
 //! use. a distant scroll can land on an estimated paragraph. subsequent
 //! height changes keep the visible text anchored. single-line and secret
 //! fields, small drafts and uncapped fields measure the whole text.
-//! native windows prepare bounded runs of offscreen paragraphs on the
-//! window's workers. a custom driver without that pool measures them in
-//! later frames. a single hard line always shapes as one unit.
+//! native windows queue up to 64 KiB of offscreen text per worker job.
+//! each hard line shapes as a unit. a line over that limit runs on the
+//! UI thread in a later frame even if it is still offscreen. a custom
+//! driver without that pool measures all paragraphs on the UI thread.
 //!
 //! Long drafts rewrap the viewport and selection first. Offscreen
 //! paragraphs retain their previous heights until later frames update
