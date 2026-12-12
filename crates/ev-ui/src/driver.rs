@@ -791,6 +791,11 @@ impl<A: App, P: Presenter> Driver<A, P> {
     }
 
     fn want(&mut self, host: &mut dyn Host, cause: Cause) {
+        self.supersede_retry();
+        self.request_frame(host, cause);
+    }
+
+    fn supersede_retry(&mut self) {
         // independent demand supersedes a queued retry. keep the limit
         // on consecutive misses, but watch the new scene if it submits.
         self.pending = match self.pending {
@@ -798,7 +803,6 @@ impl<A: App, P: Presenter> Driver<A, P> {
             Some(PendingSubmission::Retry) => Some(PendingSubmission::Parked),
             other => other,
         };
-        self.request_frame(host, cause);
     }
 
     /// preserve the first cause since the previous frame.
@@ -1368,6 +1372,13 @@ impl<A: App, P: Presenter> Driver<A, P> {
         let Some(window) = self.window else {
             return;
         };
+        // the host can retire a composition without going through want.
+        // its frame still has to run if the drop retry was canceled.
+        self.take_composition_end(host);
+        let marked = self.marked(self.text_owner);
+        if marked && self.core.claimed_mark.is_some() {
+            self.supersede_retry();
+        }
         if self.pending == Some(PendingSubmission::DropRetry)
             && (self.drop_watch.serial.is_none() || !host.window(window).is_some_and(scene_visible))
         {
@@ -1377,7 +1388,6 @@ impl<A: App, P: Presenter> Driver<A, P> {
             self.drop_watch.cancel(&mut self.presenter);
             return;
         }
-        self.take_composition_end(host);
         let frame_wake = self.frame_wakes.begin(host.waker());
         self.core.window_visible = self.frame_wakes.visible();
         #[cfg(feature = "perf")]
@@ -1391,7 +1401,6 @@ impl<A: App, P: Presenter> Driver<A, P> {
         let frame_start = t;
         // resolve crossed callbacks before deciding which fields a
         // cached declaration can keep without running.
-        let marked = self.marked(self.text_owner);
         self.core.ime = crate::text_field::ImeBatch::bind(
             self.core.events.make_contiguous(),
             self.text_owner,

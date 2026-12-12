@@ -240,6 +240,55 @@ fn hiding_cancels_the_watch_and_a_queued_retry() {
 }
 
 #[test]
+fn a_native_composition_end_supersedes_a_queued_drop_retry() {
+    use common::events::compose;
+    use common::field::{FIELD, single_style};
+    use ev_ui::TextFieldState;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    for (hide, flush) in [(true, false), (true, true), (false, false)] {
+        let mut script = script();
+        let window = script.windows()[0];
+        let field = Rc::new(RefCell::new(TextFieldState::new()));
+        let state = field.clone();
+        script.handler_mut().app_mut().build = Box::new(move |ui| {
+            ui.focus(FIELD);
+            ui.text_field(FIELD, &mut state.borrow_mut(), "", &single_style());
+        });
+        while script.frame(window) {}
+        script.send(window, compose("k", (1, 1), None));
+        while script.frame(window) {}
+        assert_eq!(field.borrow().composition(), Some((0, 1)));
+        let presenter = script.handler().presenter();
+        presenter.report_drop(presenter.serial());
+        assert!(script.wake_pending());
+        assert!(script.window(window).unwrap().frame_requested());
+
+        script.retire_composition(window);
+        if hide {
+            script.send(window, Event::Visibility(false));
+        }
+        if flush {
+            let (driver, host) = script.split_mut();
+            driver.flush_pending_input(host);
+        } else {
+            assert!(script.frame(window));
+        }
+        assert_eq!(field.borrow().composition(), None, "flush={flush}");
+        assert_eq!(field.borrow().undo_steps(), 1);
+        if !hide {
+            // the field changed independently of the dropped frame.
+            let presenter = script.handler().presenter();
+            presenter.report_drop(presenter.serial());
+            assert!(script.wake_pending());
+            assert!(script.frame(window));
+            assert!(!script.frame(window));
+        }
+    }
+}
+
+#[test]
 fn the_app_can_hide_the_window_during_the_drop_wake() {
     let mut script = script();
     let window = script.windows()[0];
