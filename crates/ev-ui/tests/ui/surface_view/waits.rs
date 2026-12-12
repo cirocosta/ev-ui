@@ -329,6 +329,7 @@ fn a_result_arriving_between_layout_and_parking_is_delivered() {
     assert!(env.rig.frame());
     assert!(!env.rig.wants_frame());
     assert!(env.rig.script.wake_pending());
+    assert_eq!(env.rig.app().wakes, 1);
     assert!(env.rig.frame());
     assert_eq!(env.view.borrow().surface().stats().prepares_pool, 1);
     assert!(!env.rig.wants_frame());

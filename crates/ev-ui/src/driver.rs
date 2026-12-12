@@ -1745,7 +1745,14 @@ impl<A: App, P: Presenter> Handler for Driver<A, P> {
             self.flush_pending_input(host);
         }
         let completed = self.frame_wakes.take();
-        if self.app.host_wake(host) || completed {
+        if self.app.host_wake(host)
+            || completed
+            || (self.presenter.images_need_retry()
+                && self
+                    .window
+                    .and_then(|id| host.window(id))
+                    .is_some_and(scene_visible))
+        {
             self.want(host, Cause::of("wake"));
         }
     }

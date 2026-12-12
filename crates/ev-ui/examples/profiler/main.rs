@@ -174,7 +174,7 @@ fn main() -> Result<(), String> {
             _ => return Err(format!("unknown argument {arg}")),
         }
     }
-    bench::run(frames, null, screenshot)
+    bench::run(frames, null, screenshot.as_deref())
 }
 
 #[cfg(test)]
