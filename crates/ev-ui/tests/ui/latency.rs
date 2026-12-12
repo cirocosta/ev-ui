@@ -415,8 +415,8 @@ fn a_rejected_headless_replay_discards_input_without_requesting_a_retry() {
     stale.draw(&builder.finish(Size::default(), &arena), slot);
     let parts = (Atlas::default(), arena.clone(), heap);
     let mut rig = common::Rig::with_parts(240.0, 160.0, 1.0, parts, |ui| {
-        let style = Style::row().size(Sizing::Fixed(100.0), Sizing::Fixed(40.0));
-        ui.clickable(Id::new("target"), Role::Button, "target", &style, |_, _| {});
+        let row = Style::row().size(Sizing::Fixed(100.0), Sizing::Fixed(40.0));
+        ui.clickable(Id::new("target"), Role::Button, "target", &row, |_, _| {});
     });
     rig.script.command(Command::Menu(1));
     rig.settle();
