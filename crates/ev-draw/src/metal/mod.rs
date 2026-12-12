@@ -428,7 +428,7 @@ impl MetalRenderer {
     /// and discard the frame. a reported drop, missing or prefetched
     /// draws, fallbacks and new textures leave it intact for a new render.
     pub fn reuse_frame(&mut self, frame: &mut Frame) -> bool {
-        if self.completion.ring.last_was_dropped(self.serial) {
+        if self.was_dropped(self.serial) {
             return false;
         }
         let draws = frame.image_draws();
@@ -537,6 +537,13 @@ impl MetalRenderer {
             .ring
             .get(serial)
             .map(Duration::from_secs_f64)
+    }
+
+    /// true only for a tracked drawable explicitly reported dropped.
+    /// a later drop in the same slot (serial modulo 16) replaces it.
+    /// missing feedback, including offscreen draws, returns false.
+    pub fn was_dropped(&self, serial: u64) -> bool {
+        self.completion.ring.was_dropped(serial)
     }
 
     /// The serial of the most recent frame `render_to` began (zero before
