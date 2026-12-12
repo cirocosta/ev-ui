@@ -446,19 +446,17 @@ fn scroll_offsets_follow_random_wheels_and_stay_clamped() {
                 }
             });
         });
-        let mut offset = 0.0f32;
+        let mut offset = 0.0f64;
         for _ in 0..25 {
             let dy = rng.float(-120.0, 120.0);
             rig.send(common::events::scroll(10.0, 10.0, 0.0, dy));
             rig.settle();
-            // the applied offset is rounded to a device pixel, and the
-            // next wheel starts from it
-            offset = ((offset - dy).clamp(0.0, (content - view).max(0.0)) * 2.0).round() / 2.0;
+            offset = (offset - f64::from(dy)).clamp(0.0, f64::from((content - view).max(0.0)));
             let first = xywh(&rig, Id::within(Id::new("s"), Id::new("r").with(0)));
-            assert!(
-                (first[1] + offset).abs() <= 0.5 + 1e-3,
-                "seed {seed}: first row at {} for offset {offset}",
-                first[1]
+            assert_eq!(
+                f64::from(first[1]),
+                -(offset * 2.0).round() / 2.0,
+                "seed {seed}"
             );
         }
     }
@@ -492,6 +490,24 @@ fn nested_scroll_containers_scroll_the_one_under_the_pointer() {
     rig.settle();
     assert!((xywh(&rig, row(0))[1] + 120.0).abs() < 1e-3);
     assert!(xywh(&rig, inner)[1].abs() < 1e-3);
+    // even a full pixel of tiny deltas stays with the clamped inner scroller.
+    let tick = |sign: f32| common::events::scroll(10.0, 10.0, 0.0, sign / 1024.0);
+    for _ in 0..1024 {
+        rig.send(tick(-1.0));
+    }
+    assert!(!rig.frame());
+    // 119.5 still rounds to 120. the next tick changes the visible pixel.
+    for _ in 0..512 {
+        rig.send(tick(1.0));
+    }
+    assert!(!rig.frame());
+    rig.send(tick(1.0));
+    assert!(rig.frame());
+    assert_eq!(xywh(&rig, row(0))[1], -119.0);
+    rig.send(tick(-1.0));
+    assert!(rig.frame());
+    assert_eq!(xywh(&rig, row(0))[1], -120.0);
+    assert_eq!(xywh(&rig, inner)[1], 0.0);
     // below the inner one, over the outer one's own content, the outer moves
     rig.send(common::events::scroll(10.0, 100.0, 0.0, -50.0));
     rig.settle();
