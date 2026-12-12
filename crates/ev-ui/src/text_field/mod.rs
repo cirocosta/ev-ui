@@ -672,7 +672,7 @@ impl Ui<'_> {
     /// paste is being replayed on an overlay's opening frame.
     pub fn take_pasted_image_for(&mut self, field: Id) -> Option<ev_host::ClipboardImage> {
         let owns_paste = if self.core.input_suppressed {
-            self.core.clipboard.pastes.last().is_some_and(|(order, _)| {
+            self.core.clipboard.pastes.back().is_some_and(|(order, _)| {
                 self.core.events.iter().any(|event| {
                     event.order == *order && event.forwarded && event.target == Some(field)
                 })
