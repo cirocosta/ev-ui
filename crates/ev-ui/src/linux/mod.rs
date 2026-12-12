@@ -245,6 +245,33 @@ fn sized<A: App>(driver: &mut Driver<A, OpenGl>, host: &mut Desktop) {
     driver.event(host, WINDOW, Event::Resized { size, scale });
 }
 
+// count raw events, including text paired with a key. poll once per
+// event, before delivering a press so even the last press of the batch
+// can see its text. a drained queue never delays dispatch.
+fn input_batch<T>(
+    next: &mut Option<T>,
+    mut poll: impl FnMut() -> Result<Option<T>, String>,
+    is_press: impl Fn(&T) -> bool,
+    mut deliver: impl FnMut(T, Option<&mut T>) -> Result<bool, String>,
+) -> Result<(), String> {
+    for _ in 0..INPUT_BATCH {
+        let Some(event) = next.take() else {
+            break;
+        };
+        let peek = is_press(&event);
+        if peek {
+            *next = poll()?;
+        }
+        if !deliver(event, next.as_mut())? {
+            break;
+        }
+        if !peek {
+            *next = poll()?;
+        }
+    }
+    Ok(())
+}
+
 fn desktop_loop<A: App>(
     driver: &mut Driver<A, OpenGl>,
     host: &mut Desktop,
@@ -253,20 +280,20 @@ fn desktop_loop<A: App>(
 ) -> Result<(), String> {
     let mut input = Input::default();
     let mut next_frame = None;
-    let mut event = None;
+    let mut event: Option<SdlStamped> = None;
     while !host.quit {
-        // Drain at most one bounded group so a busy pointer cannot starve frames.
-        for _ in 0..INPUT_BATCH {
-            let Some(sdl) = event.take() else {
-                break;
-            };
-            dispatch(sdl, &mut input, driver, host, graphics)?;
-            if host.quit {
-                return Ok(());
-            }
-            event = graphics.borrow().window_event(0)?;
+        input_batch(
+            &mut event,
+            || graphics.borrow().window_event(0),
+            |sdl| matches!(sdl.event, SdlEvent::Key { down: true, .. }),
+            |sdl, next| {
+                dispatch(sdl, next, &mut input, driver, host, graphics)?;
+                Ok(!host.quit)
+            },
+        )?;
+        if host.quit {
+            return Ok(());
         }
-        input.end_batch(event.is_some());
         reap(driver, host, graphics)?;
         if pending.swap(false, Ordering::AcqRel) {
             driver.presenter_mut().atlas_retry.reset();
@@ -403,6 +430,7 @@ fn reap<A: App>(
 
 fn dispatch<A: App>(
     sdl: SdlStamped,
+    next: Option<&mut SdlStamped>,
     input: &mut Input,
     driver: &mut Driver<A, OpenGl>,
     host: &mut Desktop,
@@ -439,7 +467,15 @@ fn dispatch<A: App>(
     }
     let text_focus =
         matches!(sdl.event, SdlEvent::Key { down: true, .. }) && input::text_focus(driver);
-    if let Some(event) = input.event(sdl, host.now(), text_focus) {
+    if let Some(mut event) = input.event(sdl, host.now(), text_focus) {
+        if let Event::Key(key) = &mut event
+            && let Some(next) = next
+            && let SdlEvent::Text(text) = next.event
+            && input::pair_text(key, text.as_str(), text.shift_symbol())
+        {
+            // the paired text still counts against the raw event budget.
+            next.event = SdlEvent::Other;
+        }
         driver.presenter_mut().atlas_retry.reset();
         driver.event(host, WINDOW, event);
     }

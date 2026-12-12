@@ -18,30 +18,10 @@ pub(super) struct Input {
     left: bool,
     // one bit per SDL scancode, for downs the driver actually received.
     held: [u64; 8],
-    echo: Option<char>,
 }
 
 #[allow(clippy::cast_precision_loss)] // Window pixels fit in f32 exactly.
 impl Input {
-    pub(super) fn end_batch(&mut self, more_queued: bool) {
-        if !more_queued {
-            self.echo = None;
-        }
-    }
-
-    fn commit(&mut self, text: &str, now: Time) -> Option<Event> {
-        // X11 can echo a shortcut as text. only its immediately following
-        // single character can be an echo. composition has no key identity.
-        let mut chars = text.chars();
-        if let Some(base) = self.echo.take()
-            && let (Some(typed), None) = (chars.next(), chars.next())
-            && typed.to_lowercase().eq(base.to_lowercase())
-        {
-            return None;
-        }
-        Some(Event::Text(TextEvent::Commit(text.into()), now))
-    }
-
     fn key(&mut self, event: KeyEvent, scancode: i32, raw: u16, text_focus: bool) -> Option<Event> {
         let scan = usize::try_from(scancode).ok()?;
         let word = self.held.get_mut(scan / 64)?;
@@ -57,15 +37,10 @@ impl Input {
             let alt_gr = raw & (KMOD_RALT | KMOD_MODE) != 0;
             let m = event.modifiers;
             let shortcut = m.meta() || !alt_gr && (m.ctrl() || m.alt());
-            if text_focus && !shortcut && printable(event.key) {
+            if (text_focus || alt_gr) && !shortcut && printable(event.key) {
                 // SDL owns this press, including dead keys with no commit.
                 return None;
             }
-            self.echo = match event.key {
-                Key::Space => Some(' '),
-                key if shortcut => key.base_char(),
-                _ => None,
-            };
             *word |= bit;
         }
         Some(Event::Key(event))
@@ -80,12 +55,9 @@ impl Input {
         now: Time,
         text_focus: bool,
     ) -> Option<Event> {
-        if let SdlEvent::Text(text) = event {
-            return self.commit(text.as_str(), now);
-        }
-        self.echo = None;
         let modifiers = mods(raw);
         Some(match event {
+            SdlEvent::Text(text) => Event::Text(TextEvent::Commit(text.as_str().into()), now),
             SdlEvent::Key {
                 down,
                 symbol,
@@ -154,6 +126,33 @@ impl Input {
     }
 }
 
+// SDL's X11 backend queues a press and its text together. merge just a
+// matching single character so handling the key also handles its text.
+// independent input method commits still get their own event.
+pub(super) fn pair_text(key: &mut KeyEvent, text: &str, symbol: Option<char>) -> bool {
+    if key.state != KeyState::Down {
+        return false;
+    }
+    let mut chars = text.chars();
+    let (Some(c), None) = (chars.next(), chars.next()) else {
+        return false;
+    };
+    let m = key.modifiers;
+    match &mut key.key {
+        Key::Char { base, typed }
+            if symbol == Some(*base) || base.to_lowercase().eq(c.to_lowercase()) =>
+        {
+            *typed = c;
+        }
+        Key::Space if c == ' ' => {}
+        _ => return false,
+    }
+    if !(m.meta() || m.ctrl() || m.alt()) {
+        key.text = Some(text.into());
+    }
+    true
+}
+
 fn printable(key: Key) -> bool {
     // dead keys and keypad keys may carry only an SDL scancode. include
     // alphanumeric, punctuation, keypad and international positions.
@@ -204,7 +203,7 @@ fn key_event(
         modifiers,
         repeat,
         time: now,
-        // SDL_TEXTINPUT is authoritative; never insert again from KeyDown.
+        // only a paired SDL_TEXTINPUT can supply text.
         ..KeyEvent::new(if down { KeyState::Down } else { KeyState::Up }, key)
     }
 }
