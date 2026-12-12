@@ -6,6 +6,7 @@ pub mod analysis;
 pub mod axis;
 mod builder;
 pub mod graph;
+pub mod relations;
 mod report;
 #[cfg(test)]
 mod tests;

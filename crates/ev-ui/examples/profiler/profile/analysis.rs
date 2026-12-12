@@ -179,15 +179,20 @@ impl Analysis {
         &self.paths[self.start[id.index()]..self.start[id.index() + 1]]
     }
 
+    pub(super) fn self_sites(&self) -> impl Iterator<Item = StackId> + '_ {
+        self.paths
+            .iter()
+            .copied()
+            .filter(|&id| self.cost(id).direct > 0)
+    }
+
     /// Collect exact leaf sites only when an inspector row is expanded.
     pub fn contributors(&self, p: &Profile, symbol: SymbolId, out: &mut Vec<StackId>) {
         use std::cmp::Reverse;
         out.clear();
         out.extend(
-            self.paths
-                .iter()
-                .copied()
-                .filter(|&id| self.cost(id).direct > 0 && p.node(id).unwrap().symbol == symbol),
+            self.self_sites()
+                .filter(|&id| p.node(id).unwrap().symbol == symbol),
         );
         out.sort_unstable_by_key(|&id| {
             let cost = self.cost(id);
