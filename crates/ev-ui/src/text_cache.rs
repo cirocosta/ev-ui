@@ -1,7 +1,7 @@
 //! Shaped text kept by node id, so a steady frame shapes nothing.
 //!
 //! A label's entry holds its string (compared byte for byte each frame,
-//! never hashed), the style it was shaped with, the shaped glyphs, and
+//! without hashing), the style it was shaped with, the shaped glyphs, and
 //! the lines for the width it was last wrapped to. Shaping reruns only
 //! when the string, the font, the size or the line height differs; the
 //! paint fields (color, underline, strike, background) are not part of
@@ -28,7 +28,9 @@
 //! one shaping side by side on the same baseline (the head, the ellipsis
 //! glyphs, the tail), each line placed by `left`, so nothing is shaped
 //! again when the width changes. The cut is redone only when the width
-//! (clamped to the natural width) changes.
+//! (clamped to the natural width) changes. Newly shaped short titles can
+//! reuse another node's glyphs, even after it left the view. The key is
+//! the exact first line with its ellipsis and all its style runs.
 //!
 //! Limits: text is left to right; the minimum width is computed from the
 //! same break rules as `ev_draw::text` (whitespace, hyphen, CJK).
@@ -36,7 +38,9 @@
 use std::sync::Arc;
 
 use ev_draw::geom::Size;
-use ev_draw::text::{Line, Lines, Shaped, ShapedGlyph, Shaper, StyleRun, TextStyle, shape};
+use ev_draw::text::{
+    Line, Lines, ShapeCache, Shaped, ShapedGlyph, Shaper, StyleRun, TextStyle, shape,
+};
 use rustc_hash::FxHashMap;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -45,6 +49,11 @@ use crate::style::Truncate;
 
 /// Widths within this much of the natural width do not wrap.
 const EPSILON: f32 = 1e-3;
+
+// keep a few hundred recent titles per driver. bypass long lines before
+// hashing or copying a cache key, so a large label cannot displace the list.
+const TITLE_CACHE_BYTES: usize = 1 << 20;
+const MAX_TITLE_BYTES: usize = 256;
 
 /// A place where a truncated text may be cut: glyph `glyph` is the first
 /// one after the cut, and `x` is the advance of everything before it.
@@ -179,6 +188,8 @@ pub(crate) struct TextCache {
     pub wrapped: u32,
     /// The style runs of a marked label being shaped, reused.
     runs: Vec<StyleRun>,
+    /// private to this driver's shaper, allocated on the first short title.
+    titles: Option<Box<ShapeCache>>,
 }
 
 /// True when a line may break after `c`.
@@ -232,6 +243,7 @@ impl TextCache {
             shaped: 0,
             wrapped: 0,
             runs: Vec::new(),
+            titles: None,
         }
     }
 
@@ -342,12 +354,7 @@ impl TextCache {
             e.mark_styles.clear();
             e.mark_styles.extend_from_slice(marked.styles);
             let rev = self.stamp();
-            Self::reshape(
-                shaper,
-                &mut self.entries[slot as usize],
-                (wrap, rev),
-                &mut self.runs,
-            );
+            self.reshape(shaper, slot, wrap, rev);
             self.shaped += 1;
         } else {
             if held_paint != paint_now {
@@ -495,14 +502,13 @@ impl TextCache {
         slot
     }
 
-    fn reshape(
-        shaper: &dyn Shaper,
-        e: &mut Entry,
-        (wrap, rev): (bool, u64),
-        scratch: &mut Vec<StyleRun>,
-    ) {
+    // keep the aligned ShapeCache constructor off the steady label path's stack.
+    #[inline(never)]
+    fn reshape(&mut self, shaper: &dyn Shaper, slot: u32, wrap: bool, rev: u64) {
+        let e = &mut self.entries[slot as usize];
+        let scratch = &mut self.runs;
         if e.truncate != Truncate::None {
-            Self::reshape_truncating(shaper, e, rev, scratch);
+            Self::reshape_truncating(shaper, e, rev, scratch, &mut self.titles);
             return;
         }
         e.cuts = None;
@@ -569,12 +575,15 @@ impl TextCache {
         e: &mut Entry,
         rev: u64,
         scratch: &mut Vec<StyleRun>,
+        titles: &mut Option<Box<ShapeCache>>,
     ) {
+        const ELLIPSIS: char = '\u{2026}';
         let line = e.text.split('\n').next().unwrap_or("");
         let line_len = line.len();
         e.shown.clear();
+        e.shown.reserve(line_len + ELLIPSIS.len_utf8());
         e.shown.push_str(line);
-        e.shown.push('\u{2026}');
+        e.shown.push(ELLIPSIS);
         // no marks: the one run lives on the stack, as it always did
         let single;
         let runs: &[StyleRun] = if e.marks.is_empty() {
@@ -587,7 +596,13 @@ impl TextCache {
             Self::marked_runs(e, line_len, e.shown.len(), scratch);
             scratch
         };
-        let whole = shape(shaper, &e.shown, runs);
+        let whole = if line_len <= MAX_TITLE_BYTES {
+            titles
+                .get_or_insert_with(|| Box::new(ShapeCache::new(TITLE_CACHE_BYTES)))
+                .shape(shaper, &e.shown, runs)
+        } else {
+            Arc::new(shape(shaper, &e.shown, runs))
+        };
         let glyphs = whole.glyphs();
         let text_glyphs = glyphs
             .iter()
@@ -596,14 +611,23 @@ impl TextCache {
         // a glyph that starts a new cluster on a grapheme boundary is a
         // legal place to cut: marks with a cluster of their own, and the
         // inside of a ligature, are not
-        let mut cuts = vec![Cut { glyph: 0, x: 0.0 }];
+        let mut cuts = Vec::with_capacity(text_glyphs.min(MAX_TITLE_BYTES) + 2);
+        cuts.push(Cut { glyph: 0, x: 0.0 });
+        // every byte of an ASCII line starts a grapheme: splitting at
+        // the first newline has already excluded CRLF pairs.
+        let ascii = line.is_ascii();
         let mut bounds = line.grapheme_indices(true).map(|(at, _)| at).peekable();
         let mut x = 0.0f32;
         for (k, g) in glyphs[..text_glyphs].iter().enumerate() {
             if k > 0 && g.cluster != glyphs[k - 1].cluster {
-                let at = g.cluster as usize;
-                while bounds.next_if(|&b| b < at).is_some() {}
-                if bounds.peek() == Some(&at) {
+                let boundary = if ascii {
+                    true
+                } else {
+                    let at = g.cluster as usize;
+                    while bounds.next_if(|&b| b < at).is_some() {}
+                    bounds.peek() == Some(&at)
+                };
+                if boundary {
                     cuts.push(Cut { glyph: k as u32, x });
                 }
             }
@@ -629,7 +653,7 @@ impl TextCache {
         e.natural = x;
         // it can always shrink to the ellipsis
         e.min_content = ellipsis.min(x);
-        e.shaped = Arc::new(whole);
+        e.shaped = whole;
         e.cuts = Some(Cuts {
             text_glyphs: text_glyphs as u32,
             points: cuts,
@@ -1077,6 +1101,76 @@ mod tests {
 
         fn rasterize(&self, key: ev_draw::atlas::GlyphKey, out: &mut ev_draw::atlas::Bitmap) {
             FixedShaper.rasterize(key, out);
+        }
+    }
+
+    #[test]
+    fn truncating_labels_share_only_the_same_visible_text_and_runs() {
+        let shaper = Counting(std::sync::atomic::AtomicU32::new(0));
+        let calls = || shaper.0.load(std::sync::atomic::Ordering::Relaxed);
+        let mut cache = TextCache::new();
+        let hit = style().with_paint(Paint::indexed(5));
+        let add = |cache: &mut TextCache, id, text: &str, ranges: &[_], mark: &TextStyle| {
+            cache
+                .label_marked(
+                    &shaper,
+                    (Id::new("title").with(id), None),
+                    (text, &style(), false),
+                    Truncate::End,
+                    &Marked {
+                        ranges,
+                        style: mark,
+                        styles: &[],
+                    },
+                )
+                .slot
+        };
+        cache.begin();
+        let a = add(&mut cache, 1, "a日bc\ndetail", &[1..4, 5..6], &hit);
+        let glyphs = Arc::clone(cache.parts(a).0);
+        cache.sweep();
+        cache.begin();
+        cache.sweep();
+        cache.begin();
+        let b = add(&mut cache, 2, "a日bc\nother", &[1..4, 5..6], &hit);
+        assert_eq!(calls(), 1);
+        assert!(Arc::ptr_eq(&glyphs, cache.parts(b).0));
+
+        add(&mut cache, 3, "a日bc", &[1..4, 4..5], &hit);
+        add(&mut cache, 4, "a日bc", &[1..4, 5..6], &style());
+        add(&mut cache, 5, "a日bd", &[1..4, 5..6], &hit);
+        assert_eq!(calls(), 4, "range, paint and text all matter");
+    }
+
+    #[test]
+    fn long_titles_and_plain_captions_leave_no_glyphs_after_a_sweep() {
+        let mut cache = TextCache::new();
+        let long = "ü".repeat(MAX_TITLE_BYTES / 2 + 1);
+        cache.begin();
+        cache.label_truncating(
+            &FixedShaper,
+            Id::new("long"),
+            None,
+            &long,
+            &style(),
+            false,
+            Truncate::Middle,
+        );
+        cache.label(
+            &FixedShaper,
+            Id::new("caption"),
+            None,
+            "short",
+            &style(),
+            false,
+        );
+        let payloads = cache.payloads();
+        cache.sweep();
+        cache.begin();
+        cache.sweep();
+        assert!(cache.titles.is_none());
+        for (glyphs, lines) in payloads {
+            assert!(glyphs.upgrade().is_none() && lines.upgrade().is_none());
         }
     }
 

@@ -395,7 +395,8 @@ pub struct FrameStats {
     pub frames: u64,
     /// Nodes declared, the implicit root included.
     pub nodes: u32,
-    /// Texts shaped (a string or style changed).
+    /// Labels that needed new shaped text, including hits in the cache
+    /// for truncating labels.
     pub texts_shaped: u32,
     /// Texts broken into lines again (a width changed).
     pub texts_wrapped: u32,

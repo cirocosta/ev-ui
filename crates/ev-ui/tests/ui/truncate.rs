@@ -258,6 +258,25 @@ fn a_steady_frame_shapes_and_cuts_nothing() {
 }
 
 #[test]
+fn a_returning_title_reuses_its_glyphs_until_the_driver_cache_is_cleared() {
+    let mut env = env("ae\u{301}iou", 19.0, Truncate::Middle, true);
+    let first = env.xs();
+    env.text.replace("another title".to_owned());
+    env.redraw();
+    assert_eq!(env.calls(), 2);
+
+    env.text.replace("ae\u{301}iou".to_owned());
+    env.redraw();
+    assert_eq!(env.calls(), 2, "the first title is still warm");
+    assert_eq!(env.xs(), first);
+
+    env.rig.driver_mut().clear_caches();
+    env.redraw();
+    assert_eq!(env.calls(), 3, "clear_caches forces a cold shape");
+    assert_eq!(env.xs(), first);
+}
+
+#[test]
 fn the_full_text_is_the_accessibility_label() {
     let env = env("abcdefghij", 40.0, Truncate::End, false);
     let geo = env.rig.driver().geometry();
