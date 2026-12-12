@@ -1,4 +1,4 @@
-//! an explicit display drop can wake one rebuild of the latest visible scene.
+//! bounded recovery when the display explicitly drops a visible scene.
 
 use super::*;
 
@@ -25,6 +25,45 @@ fn an_idle_drop_waits_for_a_new_tick_at_startup_and_after_resize() {
         assert!(!script.frame(window));
         assert!(script.next_timer_delay().is_none());
     }
+}
+
+#[test]
+fn a_window_can_lose_its_first_two_draws_but_stops_after_the_third() {
+    let mut script = script_with(true, Atlas::default());
+    let window = script.windows()[0];
+    let tick = Duration::from_millis(10);
+    script.set_refresh_interval(tick);
+    assert!(script.frame(window));
+    for serial in 1..=2 {
+        let dropped_at = script.host().now();
+        script.handler().presenter().report_drop(serial);
+        assert!(script.wake_pending(), "no wake for startup draw {serial}");
+        assert!(script.frame(window));
+        assert_eq!(script.host().now(), dropped_at + tick);
+        assert_eq!(script.handler().presenter().serial(), serial + 1);
+        assert!(!script.frame(window));
+        script.handler_mut().reset_latency();
+    }
+    script.handler().presenter().report_drop(3);
+    assert!(!script.wake_pending());
+    script.host().waker().wake();
+    assert!(script.wake_pending());
+    assert!(!script.frame(window));
+    assert!(script.next_timer_delay().is_none());
+}
+
+#[test]
+fn a_later_resize_still_gets_only_one_drop_retry() {
+    let mut script = script();
+    let window = script.windows()[0];
+    assert!(script.frame(window));
+    assert!(script.resize(window, (240.0, 160.0), 2.0));
+    script.handler().presenter().report_drop(2);
+    assert!(script.wake_pending());
+    assert!(script.frame(window));
+    script.handler().presenter().report_drop(3);
+    assert!(!script.wake_pending());
+    assert!(!script.frame(window));
 }
 
 #[test]

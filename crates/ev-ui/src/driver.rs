@@ -31,8 +31,9 @@
 //!   renew the retry allowance;
 //! - the display explicitly dropped the latest visible submission. its
 //!   callback wakes one retry on a fresh display tick, even if later
-//!   frames reused the same pixels. fresh work keeps its normal timing.
-//!   the retry cannot start another retry.
+//!   frames reused the same pixels. only consecutive drops of the first
+//!   build and its retry request a second tick. fresh work keeps its normal
+//!   timing.
 //! - a layout change moved a different node under a stationary pointer
 //!   (that frame already shows the new hover; a focus or press change
 //!   asks for one more).
@@ -456,16 +457,20 @@ struct DropWatch {
 }
 
 impl DropWatch {
+    fn eligible(&self, pending: Option<PendingSubmission>, frames: u64) -> bool {
+        match pending {
+            None | Some(PendingSubmission::Parked) => true,
+            // a new window can lose both its first draw and the next
+            // tick. only that first retry can request one more tick.
+            Some(PendingSubmission::DropRetry) => frames == 1 && self.serial.is_some(),
+            Some(PendingSubmission::Retry) => false,
+        }
+    }
+
     // the callback can arrive during present. arm before committing and
     // check the actual submission serial when the host delivers the wake.
-    fn arm(
-        &self,
-        presenter: &mut impl Presenter,
-        visible: bool,
-        pending: Option<PendingSubmission>,
-    ) -> bool {
-        let independent = matches!(pending, None | Some(PendingSubmission::Parked));
-        let signal = self.signal.as_ref().filter(|_| visible && independent);
+    fn arm(&self, presenter: &mut impl Presenter, eligible: bool) -> bool {
+        let signal = self.signal.as_ref().filter(|_| eligible);
         presenter.wake_on_drop(signal) && signal.is_some()
     }
 
@@ -1696,11 +1701,12 @@ impl<A: App, P: Presenter> Driver<A, P> {
             if !visible {
                 revision = None;
             }
+            let watch = visible && self.drop_watch.eligible(self.pending, self.stats.frames);
             // a draw trace needs the presenter's actual outcome and timing
             // even when the window could keep showing the same pixels.
             #[cfg(feature = "perf")]
             if measure_begin.is_some() {
-                armed = self.drop_watch.arm(presenter, visible, self.pending);
+                armed = self.drop_watch.arm(presenter, watch);
                 let (stats, timing) = presenter.present_measured(&self.frame, palette, w, time);
                 render_timing = timing;
                 return stats;
@@ -1722,7 +1728,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
                     ..RenderStats::default()
                 };
             }
-            armed = self.drop_watch.arm(presenter, visible, self.pending);
+            armed = self.drop_watch.arm(presenter, watch);
             presenter.present(&self.frame, palette, w, time)
         });
         // None means there was no attempt to classify.
