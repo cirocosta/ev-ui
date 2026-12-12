@@ -185,8 +185,12 @@ impl Area {
     }
 
     fn clip(&mut self, slot: &Slot) -> Option<()> {
-        // nonpositive clip dimensions mean no clipping at all.
-        if slot.clip[2] <= 0.0 || slot.clip[3] <= 0.0 {
+        // quads test the logical size, segments the scaled size. If
+        // either rounds or flushes to zero the shader disables clipping.
+        if slot.clip[2..]
+            .iter()
+            .any(|&v| v < f32::MIN_POSITIVE || v * self.scale < f32::MIN_POSITIVE)
+        {
             return None;
         }
         self.include(slot.clip, [0.0; 2])

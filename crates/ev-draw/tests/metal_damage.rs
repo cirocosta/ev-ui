@@ -6,6 +6,7 @@ mod support;
 use ev_draw::color::{Palette, Rgba};
 use ev_draw::frame::Slot;
 use ev_draw::geom::{Point, Rect, Scale};
+use ev_draw::instance::Instance;
 use ev_draw::metal::{OffscreenTarget, Present, Target};
 use support::{BLUE, Env, GREEN, RED, WHITE, env, quad, text_chunk};
 
@@ -199,6 +200,31 @@ fn changing_target_count_and_transactions_do_not_carry_history() {
     );
     assert_eq!(stats.draw_calls, 0);
     assert_eq!(env.read(&mut targets[2]).at(21, 5), BLUE);
+}
+
+#[test]
+fn a_segment_with_a_clip_that_underflows_can_draw_anywhere() {
+    let Some(mut env) = env(64, 64) else { return };
+    let mut target = env.target(100, 60);
+    env.begin(200.0, 120.0, 0.5, BLUE);
+    let slot = env.frame.slot(Slot::new(
+        Point::default(),
+        Rect::new(1.0, 2.0, f32::from_bits(1), 4.0),
+        1.0,
+    ));
+    env.frame.over(
+        Instance::segment(
+            Point::new(40.0, 20.0),
+            Point::new(60.0, 20.0),
+            6.0,
+            RED.into(),
+        ),
+        slot,
+    );
+    env.render_into(&mut target, &Palette::default());
+    env.wait();
+    env.begin(200.0, 120.0, 0.5, BLUE);
+    compare(&mut env, &mut target, false, "underflowed segment clip");
 }
 
 #[test]
