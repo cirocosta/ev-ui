@@ -360,11 +360,7 @@ impl Table {
         std::mem::swap(&mut self.pos, &mut other.pos);
         std::mem::swap(&mut self.clip, &mut other.clip);
         for (a, b) in self.scrolls.iter_mut().zip(&other.scrolls) {
-            a.offset = b.offset;
             a.content = b.content;
-        }
-        for (a, b) in self.labels.iter_mut().zip(&other.labels) {
-            a.h = b.h;
         }
     }
 
@@ -377,6 +373,7 @@ impl Table {
 
     /// Stores a node's declaration; returns its index and the index of an
     /// earlier node with the same id, which keeps the id.
+    #[inline]
     pub fn push(&mut self, hot: Hot, decl: Decl) -> (usize, Option<usize>) {
         self.push_node::<false>(hot, decl)
     }
@@ -387,6 +384,7 @@ impl Table {
         self.push_node::<true>(hot, decl)
     }
 
+    #[inline]
     fn push_node<const RESERVED: bool>(&mut self, hot: Hot, decl: Decl) -> (usize, Option<usize>) {
         let at = self.hot.len();
         let index = u32::try_from(at).unwrap_or(u32::MAX - 1);
@@ -492,6 +490,9 @@ impl Table {
             .modal_root()
             .map_or(0, |root| self.decl[root].unit as usize);
         for in_float in [true, false] {
+            if in_float && self.floats.is_empty() {
+                continue;
+            }
             for (u, unit) in self.units.iter().enumerate().rev() {
                 if unit.in_float != in_float || u < floor {
                     continue;

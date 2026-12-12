@@ -171,6 +171,8 @@ pub(crate) struct TextCache {
     /// The payload of a slot that holds nothing, shared by all of them.
     empty: (Arc<Shaped>, Arc<Lines>),
     epoch: u64,
+    // live at frame start and not yet touched. new entries start seen.
+    unseen: usize,
     next_rev: u64,
     /// Counters for the frame being built.
     pub shaped: u32,
@@ -225,6 +227,7 @@ impl TextCache {
                 Arc::new(Lines::default()),
             ),
             epoch: 0,
+            unseen: 0,
             next_rev: 1,
             shaped: 0,
             wrapped: 0,
@@ -235,6 +238,7 @@ impl TextCache {
     /// Starts a frame: resets the counters.
     pub fn begin(&mut self) {
         self.epoch += 1;
+        self.unseen = self.map.len();
         self.shaped = 0;
         self.wrapped = 0;
     }
@@ -318,9 +322,7 @@ impl TextCache {
                 None => self.insert(id),
             },
         };
-        let epoch = self.epoch;
-        let e = &mut self.entries[slot as usize];
-        e.seen = epoch;
+        let e = self.mark(slot);
         let ((held_shape, held_paint), (shape_now, paint_now)) = (split(&e.style), split(style));
         // a marked text keeps its shape under any style change: the runs
         // are shaped together, so a paint change shapes again
@@ -411,14 +413,12 @@ impl TextCache {
                 None => self.insert(id),
             },
         };
-        let epoch = self.epoch;
         let rev = if self.entries[slot as usize].external == Some(generation) {
             None
         } else {
             Some(self.stamp())
         };
-        let e = &mut self.entries[slot as usize];
-        e.seen = epoch;
+        let e = self.mark(slot);
         if let Some(rev) = rev {
             e.external = Some(generation);
             e.text.clear();
@@ -779,10 +779,18 @@ impl TextCache {
     /// Marks an entry as used this frame, for a label that was copied
     /// rather than declared.
     pub fn touch(&mut self, slot: u32) {
-        let epoch = self.epoch;
-        if let Some(e) = self.entries.get_mut(slot as usize) {
-            e.seen = epoch;
+        if self.entries.get(slot as usize).is_some_and(|e| e.live) {
+            self.mark(slot);
         }
+    }
+
+    fn mark(&mut self, slot: u32) -> &mut Entry {
+        let e = &mut self.entries[slot as usize];
+        if e.seen != self.epoch {
+            e.seen = self.epoch;
+            self.unseen -= 1;
+        }
+        e
     }
 
     /// Weak references to the payloads of the live entries.
@@ -799,8 +807,11 @@ impl TextCache {
     /// of a large label go as soon as the retained chunks that draw them
     /// do, not when another label takes the slot.
     pub fn sweep(&mut self) {
+        // stable frames need no pass over the cache's high-water mark.
+        if self.unseen == 0 {
+            return;
+        }
         let epoch = self.epoch;
-        let mut died = false;
         for (slot, e) in self.entries.iter_mut().enumerate() {
             if e.live && e.seen != epoch {
                 e.live = false;
@@ -811,13 +822,11 @@ impl TextCache {
                 e.lines = Arc::clone(&self.empty.1);
                 e.external = None;
                 self.free.push(u32::try_from(slot).unwrap_or(u32::MAX));
-                died = true;
             }
         }
-        if died {
-            let entries = &self.entries;
-            self.map.retain(|_, &mut slot| entries[slot as usize].live);
-        }
+        self.unseen = 0;
+        let entries = &self.entries;
+        self.map.retain(|_, &mut slot| entries[slot as usize].live);
     }
 }
 
@@ -1030,7 +1039,11 @@ mod tests {
         cache.label(&FixedShaper, Id::new("b"), None, "y", &style(), false);
         cache.sweep();
         cache.begin();
-        cache.label(&FixedShaper, Id::new("b"), None, "y", &style(), false);
+        let b = cache
+            .label(&FixedShaper, Id::new("b"), None, "y", &style(), false)
+            .slot;
+        cache.touch(b);
+        cache.touch(b);
         assert_eq!(cache.shaped, 0);
         cache.sweep();
         cache.begin();
