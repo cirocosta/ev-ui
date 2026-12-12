@@ -9,6 +9,10 @@
 //! its chunk is rebuilt only when the hash differs from the one stored
 //! for the unit's id, else the retained chunk is drawn again with a slot.
 //!
+//! an in-flight glyph defers the whole label or field block. the partial
+//! unit has no reusable hash. visible misses subscribe the current frame
+//! to publication. only absent keys spend the window's cold glyph budget.
+//!
 //! What the hash covers, for each node the unit paints, in paint order:
 //! the node's rectangle relative to the unit's origin (quantized to 1/64
 //! pixel), fill, border width and paint, corner radius, and for a label
@@ -44,8 +48,10 @@ mod field;
 #[cfg(all(test, target_os = "macos"))]
 mod field_test;
 
+use std::sync::Arc;
+
 use ev_draw::arena::Arena;
-use ev_draw::atlas::Atlas;
+use ev_draw::atlas::{Atlas, GlyphMiss};
 use ev_draw::chunk::{Chunk, ChunkBuilder};
 use ev_draw::color::{Paint, Rgba};
 use ev_draw::frame::{Frame, Slot, SlotId};
@@ -54,6 +60,7 @@ use ev_draw::instance::Instance;
 use ev_draw::text::Shaper;
 use rustc_hash::FxHashMap;
 
+use crate::frame_wake::FrameWake;
 use crate::id::Id;
 use crate::interact::Interaction;
 use crate::node::{NONE, Table, UnitKind, flag};
@@ -66,7 +73,7 @@ use crate::theme::{FocusRing, Theme};
 const SKIPPED: SlotId = SlotId(u32::MAX);
 
 struct ChunkEntry {
-    hash: u64,
+    hash: Option<u64>,
     seen: u64,
     chunk: Chunk,
 }
@@ -97,6 +104,32 @@ pub(crate) struct PaintEnv<'a> {
     pub atlas: &'a Atlas,
     pub arena: &'a Arena,
     pub scale: f32,
+    pub frame_wake: &'a FrameWake,
+}
+
+// one allowance shared by tree, fields and floats. hits do not spend it.
+const COLD_GLYPHS: usize = 128;
+
+#[derive(Default)]
+struct Glyphs {
+    remaining: usize,
+    more: bool,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl Glyphs {
+    fn defer(&mut self, miss: GlyphMiss, env: &PaintEnv) {
+        match miss {
+            GlyphMiss::Absent => self.more = true,
+            GlyphMiss::Pending(glyph) => {
+                let wake = self.wake.get_or_insert_with(|| {
+                    let frame = env.frame_wake.clone();
+                    Arc::new(move || frame.wake())
+                });
+                glyph.wake_when_ready(wake);
+            }
+        }
+    }
 }
 
 /// The retained chunks, by unit id.
@@ -104,6 +137,8 @@ pub(crate) struct Painter {
     chunks: FxHashMap<Id, ChunkEntry>,
     paragraphs: FxHashMap<Id, field::Paragraph>,
     builder: ChunkBuilder,
+    glyphs: Glyphs,
+    restart_epoch: Option<u64>,
     hashes: Vec<u64>,
     spare: Vec<u64>,
     slots: Vec<SlotId>,
@@ -216,6 +251,8 @@ impl Painter {
             chunks: FxHashMap::default(),
             paragraphs: FxHashMap::default(),
             builder: ChunkBuilder::new(),
+            glyphs: Glyphs::default(),
+            restart_epoch: None,
             hashes: Vec::new(),
             spare: Vec::new(),
             slots: Vec::new(),
@@ -244,9 +281,17 @@ impl Painter {
         self.spare = std::mem::replace(&mut self.hashes, fresh);
     }
 
-    /// Rebuilds the chunk of every unit whose hash changed or is new.
-    pub fn build(&mut self, env: &PaintEnv) {
+    /// returns true when another frame can make progress on cold glyphs.
+    pub fn build(&mut self, env: &PaintEnv) -> bool {
+        self.glyphs = Glyphs {
+            remaining: COLD_GLYPHS,
+            ..Glyphs::default()
+        };
+        let epoch = env.atlas.epoch();
         for (u, unit) in env.table.units.iter().enumerate() {
+            if unit.clip.is_empty() {
+                continue;
+            }
             if unit.kind == UnitKind::Field {
                 self.build_field(env, unit);
                 continue;
@@ -255,29 +300,42 @@ impl Painter {
             if let Some(entry) = self.chunks.get_mut(&unit.id) {
                 entry.seen = self.epoch;
                 // a stale chunk has glyphs of an atlas epoch that is gone
-                if entry.hash == hash && !entry.chunk.is_stale(env.atlas) {
+                if entry.hash == Some(hash) && !entry.chunk.is_stale(env.atlas) {
                     continue;
                 }
             }
-            let chunk = self.paint_unit(env, u);
+            let (chunk, complete) = self.paint_unit(env, u);
             self.rebuilt += 1;
             self.emitted += chunk.instance_count();
             self.chunks.insert(
                 unit.id,
                 ChunkEntry {
-                    hash,
+                    hash: complete.then_some(hash),
                     seen: self.epoch,
                     chunk,
                 },
             );
         }
+        // allow one restart if painting evicted its own earlier glyphs.
+        // resets between frames already invalidate the cache on entry.
+        let current = env.atlas.epoch();
+        if current != epoch {
+            let retry = self.restart_epoch != Some(epoch);
+            self.restart_epoch = retry.then_some(current);
+            return retry;
+        }
+        if !self.glyphs.more {
+            self.restart_epoch = None;
+        }
+        self.glyphs.more
     }
 
-    fn paint_unit(&mut self, env: &PaintEnv, u: usize) -> Chunk {
+    fn paint_unit(&mut self, env: &PaintEnv, u: usize) -> (Chunk, bool) {
         let t = env.table;
         let unit = &t.units[u];
         let root = unit.root as usize;
         let b = &mut self.builder;
+        let mut complete = true;
         let o = unit.origin;
         visit(t, u, |i, only_decoration| {
             let rect = Rect::new(
@@ -309,17 +367,26 @@ impl Painter {
             }
             if t.has(i, flag::TEXT) && !only_decoration {
                 let (shaped, lines) = env.texts.parts(t.labels[t.decl[i].label as usize].slot);
-                b.text(
+                if let Err(miss) = b.try_text_lines(
                     Point::new(rect.x, rect.y),
                     shaped,
-                    lines,
+                    &lines.lines,
                     env.shaper,
                     env.atlas,
                     Scale(env.scale),
-                );
+                    &mut self.glyphs.remaining,
+                ) {
+                    complete = false;
+                    if !t.rect(i).intersect(t.clip[i]).is_empty() {
+                        self.glyphs.defer(miss, env);
+                    }
+                }
             }
         });
-        b.finish(Size::new(t.size[root][0], t.size[root][1]), env.arena)
+        (
+            b.finish(Size::new(t.size[root][0], t.size[root][1]), env.arena),
+            complete,
+        )
     }
 
     /// Drops chunks of units that no frame used since the last sweep.
@@ -525,7 +592,7 @@ pub(crate) fn snap_caret(c: Rect, origin: Point, scale: f32) -> Rect {
 /// What the application's `paint` can use: this frame's rectangles and
 /// the frame to draw into.
 pub struct PaintCx<'f> {
-    pub(crate) frame_wake: &'f crate::frame_wake::FrameWake,
+    pub(crate) frame_wake: &'f FrameWake,
     pub(crate) table: &'f Table,
     pub(crate) frame: &'f mut Frame,
     pub(crate) scale: Scale,

@@ -1,0 +1,251 @@
+//! a worker may be descheduled between claiming a glyph and publishing it.
+
+#[cfg(target_os = "macos")]
+mod metal;
+
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
+
+use ev_draw::atlas::{Atlas, GlyphKey, GlyphSlot};
+use ev_draw::color::Paint;
+use ev_draw::text::{FixedShaper, FontId, Shaper, TextStyle};
+use ev_host::{Event, Script};
+use ev_ui::{Id, Sizing, Style, TextFieldState};
+
+use crate::common::{Rig, driver_with, events::resized, field};
+
+fn text() -> TextStyle {
+    TextStyle {
+        font: FontId(0),
+        size: 10.0,
+        line_height: 12.0,
+        paint: Paint::indexed(3),
+        underline: false,
+        strike: false,
+        background: None,
+    }
+}
+
+fn hold(atlas: &Atlas, letter: char, size_q: u16) -> impl FnOnce() -> GlyphSlot + use<> {
+    let key = GlyphKey {
+        font: text().font,
+        glyph: u32::from(letter),
+        size_q,
+        subpixel: 0,
+    };
+    hold_key(atlas.clone(), key, Arc::new(FixedShaper))
+}
+
+fn hold_key(atlas: Atlas, key: GlyphKey, shaper: Arc<dyn Shaper>) -> impl FnOnce() -> GlyphSlot {
+    let (entered, ready) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let producer = std::thread::spawn(move || {
+        let mut released = false;
+        let slot = atlas.glyph(key, &mut |bitmap| {
+            entered.send(()).unwrap();
+            // watchdog only. success requires the foreground to release us.
+            released = resume.recv_timeout(Duration::from_secs(5)).is_ok();
+            shaper.rasterize(key, bitmap);
+        });
+        (slot, released)
+    });
+    ready.recv().unwrap();
+    move || {
+        let _ = release.send(());
+        let (slot, released) = producer.join().unwrap();
+        assert!(released, "the frame waited for the held glyph producer");
+        slot
+    }
+}
+
+fn drawn(rig: &Rig) -> Vec<GlyphSlot> {
+    rig.driver()
+        .presenter()
+        .0
+        .resolved()
+        .filter_map(|(i, _)| i.glyph_slot())
+        .collect()
+}
+
+#[test]
+fn a_visible_label_returns_before_publication_then_repaints_on_wake() {
+    let atlas = Atlas::default();
+    let release = hold(&atlas, 'k', 40);
+    let mut rig = Rig::with_atlas(200.0, 100.0, 1.0, atlas.clone(), |ui| {
+        ui.label(Id::new("pending"), "kk", &text(), false);
+        ui.container(Id::new("other"), &Style::row().layer(), |ui| {
+            ui.label(Id::new("ready"), "x ", &text(), false);
+        });
+    });
+    let before = drawn(&rig);
+    let slot = release();
+    assert_eq!(before.len(), 1, "the other key paints immediately");
+    assert!(!rig.wants_frame(), "waiting for publication must not poll");
+    assert!(rig.script.wake_pending());
+    assert!(!rig.script.wake_pending());
+    assert_eq!(rig.settle(), 1);
+    assert_eq!(drawn(&rig), [slot, slot, before[0]]);
+    assert_eq!(rig.stats().layers_rebuilt, 1, "only the affected unit");
+    assert_eq!(rig.stats().render.atlas_bytes, 6 * 10);
+    assert_eq!(atlas.stats().misses, 3, "k, x and an empty space");
+}
+
+#[test]
+fn scale_a_b_a_drops_the_superseded_interest_and_rearms_the_current_one() {
+    let atlas = Atlas::default();
+    let a = hold(&atlas, 'k', 40);
+    let b = hold(&atlas, 'k', 80);
+    let mut rig = Rig::with_atlas(200.0, 100.0, 1.0, atlas, |ui| {
+        ui.label(Id::new("pending"), "k", &text(), false);
+    });
+    for scale in [2.0, 1.0] {
+        rig.send(resized(200.0, 100.0, scale));
+        assert_eq!(rig.settle(), 1);
+        assert_eq!(drawn(&rig), []);
+    }
+    b();
+    assert!(!rig.script.wake_pending());
+    let current = a();
+    assert!(rig.script.wake_pending());
+    assert_eq!(rig.settle(), 1);
+    assert_eq!(drawn(&rig), [current]);
+}
+
+#[test]
+fn reset_rearms_the_same_key_and_ignores_late_publication() {
+    let atlas = Atlas::with_page_limit(16, 1);
+    let old = hold(&atlas, 'k', 40);
+    let mut rig = Rig::with_atlas(200.0, 100.0, 1.0, atlas.clone(), |ui| {
+        ui.label(Id::new("pending"), "k", &text(), false);
+    });
+    for _ in 0..2 {
+        atlas.image(16, 16, &[0; 16 * 16 * 4]);
+    }
+    let new = hold(&atlas, 'k', 40);
+    assert!(rig.script.wake_pending(), "a reset invalidates the receipt");
+    assert_eq!(rig.settle(), 1);
+    assert_eq!(drawn(&rig), []);
+    old();
+    assert!(!rig.script.wake_pending());
+    let current = new();
+    assert!(rig.script.wake_pending());
+    assert_eq!(rig.settle(), 1);
+    assert_eq!(drawn(&rig), [current]);
+}
+
+#[test]
+fn clipped_content_does_not_request_a_frame_and_is_fresh_when_revealed() {
+    let atlas = Atlas::default();
+    let release = hold(&atlas, 'k', 40);
+    let mut rig = Rig::with_atlas(200.0, 100.0, 1.0, atlas, |ui| {
+        ui.container(
+            Id::new("panel"),
+            &Style::column().width(Sizing::Fixed(0.0)).clip(),
+            |ui| {
+                ui.label(Id::new("pending"), "k", &text(), false);
+            },
+        );
+    });
+    let slot = release();
+    assert!(!rig.script.wake_pending());
+    rig.app().build = Box::new(|ui| {
+        ui.container(
+            Id::new("panel"),
+            &Style::column().width(Sizing::Fixed(100.0)).clip(),
+            |ui| {
+                ui.label(Id::new("pending"), "k", &text(), false);
+            },
+        );
+    });
+    rig.send(Event::Visibility(true));
+    assert_eq!(rig.settle(), 1);
+    assert_eq!(drawn(&rig), [slot]);
+}
+
+#[test]
+fn a_long_field_rebuilds_its_missing_line_block_on_publication() {
+    let atlas = Atlas::default();
+    let release = hold(&atlas, 'k', 40);
+    let mut state = TextFieldState::new();
+    state.set_text(&"k".repeat(1_000));
+    let mut rig = Rig::with_atlas(200.0, 100.0, 1.0, atlas, move |ui| {
+        ui.text_field(field::FIELD, &mut state, "", &field::style());
+    });
+    assert_eq!(drawn(&rig), []);
+    let slot = release();
+    assert!(rig.script.wake_pending());
+    assert_eq!(rig.settle(), 1);
+    let glyphs = drawn(&rig);
+    assert_ne!(glyphs.len(), 0);
+    assert!(glyphs.iter().all(|s| *s == slot));
+}
+
+fn cold_text(atlas: Atlas) -> Rig {
+    let many: String = (0x4e00..0x4e00 + 321).filter_map(char::from_u32).collect();
+    let driver = driver_with(
+        Box::new(move |ui| {
+            ui.label(Id::new("cold"), &many, &text(), false);
+        }),
+        4000.0,
+        100.0,
+        atlas,
+    );
+    let script = Script::new(driver);
+    let window = script.windows()[0];
+    let mut rig = Rig { script, window };
+    rig.send(resized(4000.0, 100.0, 1.0));
+    rig
+}
+
+#[test]
+fn a_cold_label_spends_a_bounded_budget_and_completes_without_input() {
+    let atlas = Atlas::default();
+    let mut rig = cold_text(atlas.clone());
+    assert!(rig.frame());
+    assert_eq!(atlas.stats().misses, 128);
+    assert_eq!(drawn(&rig), [], "never show a truncated label");
+    assert_eq!(rig.settle(), 2);
+    assert_eq!(atlas.stats().misses, 321);
+    assert_eq!(drawn(&rig).len(), 321);
+    assert!(!rig.script.wake_pending());
+}
+
+#[test]
+fn a_working_set_larger_than_the_atlas_cannot_spin_frames() {
+    let mut rig = cold_text(Atlas::with_page_limit(16, 1));
+    assert!(rig.settle() <= 2);
+    assert!(!rig.script.wake_pending());
+}
+
+#[test]
+fn resets_between_frames_do_not_strand_a_cold_label() {
+    let atlas = Atlas::with_page_limit(256, 1);
+    let mut rig = cold_text(atlas.clone());
+    assert!(rig.frame());
+    let pixels = vec![0; 256 * 256 * 4];
+    for _ in 0..3 {
+        atlas.image(256, 256, &pixels);
+    }
+    assert_eq!(atlas.epoch(), 2);
+    assert_eq!(rig.settle(), 3);
+    assert_eq!(drawn(&rig).len(), 321);
+}
+
+#[test]
+fn an_empty_clip_cannot_spend_the_next_visible_layers_budget() {
+    let atlas = Atlas::default();
+    let many: String = (0x4e00..0x4e00 + 321).filter_map(char::from_u32).collect();
+    let rig = Rig::with_atlas(200.0, 100.0, 1.0, atlas.clone(), move |ui| {
+        ui.container(
+            Id::new("hidden"),
+            &Style::column().width(Sizing::Fixed(0.0)).clip(),
+            |ui| ui.label(Id::new("cold"), &many, &text(), false),
+        );
+        ui.container(Id::new("visible"), &Style::row().layer(), |ui| {
+            ui.label(Id::new("visible"), "x", &text(), false);
+        });
+    });
+    assert_eq!(rig.frames(), 1);
+    assert_eq!(atlas.stats().misses, 1);
+    assert_eq!(drawn(&rig).len(), 1);
+}

@@ -19,7 +19,8 @@
 //!   drag, a click, a scroll offset) or is queued for the application
 //!   (a primary press or release on nothing is queued without asking, so
 //!   an idle window stays idle; the next frame lists it);
-//! - a visible row completed, `App::wake` returned true, or `App::command` ran.
+//! - a visible row or glyph completed, cold glyph work remains,
+//!   `App::wake` returned true, or `App::command` ran.
 //! - the last frame called `Ui::request_frame` or `PaintCx::request_frame`;
 //! - a time asked for with `request_frame_at` arrived: the driver keeps
 //!   the earliest and arms one host timer ([`Driver::frame_timer`]), so tooltips,
@@ -34,6 +35,12 @@
 //! frame with none of these reasons requests no next frame. The cursor
 //! follows the hovered node's `Style::cursor` on every pointer move
 //! without a frame.
+//!
+//! labels and fields rasterize at most 128 absent glyphs per frame on
+//! the UI thread. a label or field block missing a glyph defers its ink.
+//! the driver asks for another frame when the budget runs out. if another
+//! thread owns the glyph, the visible content waits for a completion wake.
+//! the visible working set must fit in the atlas.
 //!
 //! Limits: one window; the first `Resized` event of the window starts the
 //! first frame.
@@ -148,7 +155,7 @@ pub trait App {
     fn event(&mut self, _cx: &mut EventCx, _target: Option<Id>, _event: &Event) {}
 
     /// Another thread woke the UI: check published state and return true
-    /// if application state needs a frame. visible surface results request
+    /// if application state needs a frame. visible rows and glyphs request
     /// their own frame even when this returns false.
     fn wake(&mut self) -> bool {
         false
@@ -1209,6 +1216,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         let t = Instant::now();
         self.painter.begin();
         let paint_env = PaintEnv {
+            frame_wake: &frame_wake,
             table: &core.table,
             texts: &core.texts,
             shaper: &*self.shaper,
@@ -1222,7 +1230,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         phases.hash = nanos(t);
 
         let t = Instant::now();
-        self.painter.build(&paint_env);
+        let more_glyphs = self.painter.build(&paint_env);
         self.frame
             .begin(self.size, self.scale, core.theme.clear_color());
         self.painter.assign(&core.table);
@@ -1234,7 +1242,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             &core.theme,
             Scope::Tree,
         );
-        let mut paint_request = None;
+        let mut paint_request = more_glyphs.then_some(Location::caller());
         let mut paint_at = None;
         core.trace.surfaces.clear();
         if let Some(guard) = &mut self.scene_guard {

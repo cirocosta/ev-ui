@@ -23,6 +23,7 @@ mod commands;
 mod differential;
 mod dump;
 mod frame_cause;
+mod glyph_readiness;
 mod grid_view;
 mod guides;
 mod identity_scope;

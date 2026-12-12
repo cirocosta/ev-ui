@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
 
+use ev_draw::atlas::GlyphMiss;
 use ev_draw::chunk::{Chunk, ChunkBuilder};
 use ev_draw::frame::{Frame, SlotId};
 use ev_draw::geom::{Point, Scale, Size};
@@ -22,9 +23,6 @@ fn labels<'a>(table: &'a Table, unit: &Unit) -> impl Iterator<Item = usize> + 'a
 
 impl Painter {
     pub(super) fn build_field(&mut self, env: &PaintEnv, unit: &Unit) {
-        if unit.clip.is_empty() {
-            return;
-        }
         let t = env.table;
         let [width, height] = t.size[unit.root as usize];
         let size = Size::new(width, height);
@@ -56,10 +54,23 @@ impl Painter {
                 {
                     continue;
                 }
-                let chunk = layout.build(number, &mut self.builder, env, size);
-                self.rebuilt += 1;
-                self.emitted += chunk.instance_count();
-                *slot = Some(chunk);
+                match layout.build(
+                    number,
+                    &mut self.builder,
+                    env,
+                    size,
+                    &mut self.glyphs.remaining,
+                ) {
+                    Ok(chunk) => {
+                        self.rebuilt += 1;
+                        self.emitted += chunk.instance_count();
+                        *slot = Some(chunk);
+                    }
+                    Err(miss) => {
+                        *slot = None;
+                        self.glyphs.defer(miss, env);
+                    }
+                }
             }
             // one snapshot per visible paragraph, even when blocks have
             // survived edits to many different versions of the draft.
@@ -152,15 +163,17 @@ impl Layout {
         builder: &mut ChunkBuilder,
         env: &PaintEnv,
         size: Size,
-    ) -> Chunk {
-        builder.text_lines(
+        remaining: &mut usize,
+    ) -> Result<Chunk, GlyphMiss> {
+        builder.try_text_lines(
             self.origin,
             &self.shaped,
             self.block(number),
             env.shaper,
             env.atlas,
             Scale(self.scale),
-        );
-        builder.finish(size, env.arena)
+            remaining,
+        )?;
+        Ok(builder.finish(size, env.arena))
     }
 }

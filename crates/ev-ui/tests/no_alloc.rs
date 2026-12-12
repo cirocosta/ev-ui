@@ -277,12 +277,11 @@ fn a_press_and_release_allocate_nothing() {
     assert_eq!(count, 0);
 }
 
-/// What re-shaping one label allocates, counted frame by frame: the
-/// shaper's four vectors (runs, glyphs, paragraphs, break flags), the
-/// `Arc<Shaped>`, the lines vector and its `Arc<Lines>`, and the `Box` of
-/// placed texts of the rebuilt chunk. The old chunk's instances go back to
-/// the arena, and the label's string buffer is reused.
-const RESHAPE: u64 = 8;
+/// a reshape allocates the shaper's four vectors (runs, glyphs, paragraphs,
+/// break flags), the `Arc<Shaped>`, the lines vector and its `Arc<Lines>`.
+/// the label's layout lives in the text cache, so painting the line slice
+/// needs no additional box of placed texts in the retained chunk.
+const RESHAPE: u64 = 7;
 
 #[test]
 fn a_changed_label_allocates_only_what_the_reshape_needs() {
@@ -318,7 +317,7 @@ fn a_changed_label_allocates_only_what_the_reshape_needs() {
 #[test]
 fn a_resize_shapes_nothing() {
     // texts here do not wrap, so a resize changes rectangles and rebuilds
-    // chunks (which allocates their boxes) but must not shape anything
+    // chunks but must not shape anything
     let (mut rig, _) = chrome_rig();
     let sizes = [(1100.0, 800.0), (1280.0, 800.0)];
     for _ in 0..3 {
