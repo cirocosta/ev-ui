@@ -128,7 +128,10 @@ vertex OpaqueOut opaque_vertex(uint vertex_id [[vertex_id]],
   Slot slot = slots[pair.y];
   out.fill = paint(in.fill, (in.shape & FILL_INDEXED) != 0, palette) * slot.opacity;
   float4 rect = float4(in.rect) * u.scale;
-  if (out.fill.a != 1.0 || any(rect != floor(rect))) {
+  // keep half-pixel precision across the unclipped extent. At 2^23
+  // float spacing reaches one pixel. Even a tiny clip can then expose
+  // different edge coverage in the blended shader's local coordinates.
+  if (out.fill.a != 1.0 || any(rect.zw >= 8388608.0) || any(rect != floor(rect))) {
     return out;
   }
   // no antialiasing outset here. Every covered pixel writes depth.
