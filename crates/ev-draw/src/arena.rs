@@ -444,6 +444,14 @@ impl State {
         count != 0
     }
 
+    fn take_before_growth(&mut self, len: u32) -> Option<Range> {
+        let range = self
+            .free
+            .take(len)
+            .or_else(|| self.free.take_hidden_fit(len))?;
+        Some(self.record_take(range))
+    }
+
     fn record_take(&mut self, range: Range) -> Range {
         self.live += u64::from(range.len);
         self.room_for_releases();
@@ -555,6 +563,8 @@ fn drain(shared: &Shared, capacity: u32) {
 thread_local! {
     // identity only, never dereferenced. the scope borrows the arena.
     static WORKER_ARENA: Cell<*const Inner> = const { Cell::new(std::ptr::null()) };
+    #[cfg(test)]
+    pub(crate) static GROWTH_HANDOFF: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
 }
 
 /// A shared allocator of instance memory. Cloning shares it.
@@ -608,7 +618,8 @@ impl Arena {
     /// on a preparation worker, allow uploads to this arena to reclaim
     /// already proven ranges before growing. retry every [`COLLECT_BATCH`]
     /// ranges, stopping at the first fit or after [`DEFAULT_BLOCK_CAPACITY`]
-    /// ranges per upload. a fit beyond that limit may still cost a block.
+    /// ranges per upload, even for larger blocks. a fit beyond that limit
+    /// may still cost a block to keep the worker available for other jobs.
     /// only the calling thread participates, for the duration of `work`.
     /// keep this scope off the frame thread, including inline preparation.
     pub fn with_worker_uploads<T>(&self, work: impl FnOnce() -> T) -> T {
@@ -781,7 +792,7 @@ impl Inner {
         if let Some(range) = st.free.take(len) {
             return st.record_take(range);
         }
-        if st.reclaims.eligible > 0 && std::ptr::eq(WORKER_ARENA.get(), self) {
+        if std::ptr::eq(WORKER_ARENA.get(), self) {
             if let Some(range) = st.free.take_hidden_fit(len) {
                 return st.record_take(range);
             }
@@ -789,15 +800,23 @@ impl Inner {
             // this upload. leave the growth mutex available to other callers.
             let end = st.growth_end();
             while st.reclaim_for_growth(end, self.capacity) {
-                let range = st.free.take(len).or_else(|| st.free.take_hidden_fit(len));
-                if let Some(range) = range {
-                    return st.record_take(range);
+                if let Some(range) = st.take_before_growth(len) {
+                    return range;
                 }
                 if st.reclaimed == end {
                     break;
                 }
                 MutexGuard::unlock_fair(st);
+                #[cfg(test)]
+                if let Some(handoff) = GROWTH_HANDOFF.take() {
+                    handoff();
+                }
                 st = self.shared.state.lock();
+                // another collector may have made room and finished our
+                // entire prefix. check before helping again or waiting to grow.
+                if let Some(range) = st.take_before_growth(len) {
+                    return range;
+                }
             }
         }
         drop(st);
@@ -811,9 +830,8 @@ impl Inner {
         let opened = {
             let mut st = self.shared.state.lock();
             // a collect or another grower may have made room while we waited.
-            let range = st.free.take(len).or_else(|| st.free.take_hidden_fit(len));
-            if let Some(range) = range {
-                return st.record_take(range);
+            if let Some(range) = st.take_before_growth(len) {
+                return range;
             }
             // only a holder of growth changes the count, so it is stable
             // after we drop the state lock to ask the provider.

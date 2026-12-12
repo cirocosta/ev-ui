@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::arena::{
     Arena, Block, Blocks, COLLECT_BATCH, Completed, DEFAULT_BLOCK_CAPACITY, FrameReclaims,
-    HeapBlocks, Lease,
+    GROWTH_HANDOFF, HeapBlocks, Lease,
 };
 use crate::instance::Instance;
 
@@ -156,35 +156,113 @@ fn growth_assistance_is_bounded_and_scoped_to_the_worker_and_arena() {
 
 #[test]
 fn growth_assistance_does_not_wait_for_a_slow_provider() {
+    check_slow_provider(Assist::Alone);
+}
+
+#[test]
+fn growth_handoff_rechecks_a_fit_left_by_another_collector() {
+    check_slow_provider(Assist::LastBatch);
+}
+
+#[test]
+fn growth_handoff_rechecks_a_hidden_fit_left_by_another_collector() {
+    check_slow_provider(Assist::HiddenFit);
+}
+
+#[test]
+fn worker_checks_a_hidden_fit_when_the_collector_finished_first() {
+    check_slow_provider(Assist::AlreadyCollected);
+}
+
+#[test]
+fn growth_handoff_takes_a_fit_before_helping_with_more_releases() {
+    check_slow_provider(Assist::MoreBatches);
+}
+
+#[derive(Clone, Copy)]
+enum Assist {
+    Alone,
+    LastBatch,
+    HiddenFit,
+    AlreadyCollected,
+    MoreBatches,
+}
+
+fn check_slow_provider(case: Assist) {
+    let (capacity, request) = match case {
+        Assist::Alone => (4096, 4096),
+        Assist::LastBatch => (768, 768),
+        Assist::HiddenFit | Assist::AlreadyCollected => (17 * 769, 769),
+        Assist::MoreBatches => (1024, 768),
+    };
+    let handoff = !matches!(case, Assist::Alone | Assist::AlreadyCollected);
     let slow = Arc::new(Slow {
         heap: HeapBlocks::new(),
         gate: Gate::default(),
         created: AtomicU32::new(0),
     });
-    let arena = Arena::new(slow.clone(), 4096);
+    let arena = Arena::new(slow.clone(), capacity);
     let _held = arena.hold_reclaimer();
-    for _ in 0..4096 {
-        drop(arena.upload(&[Instance::default()]));
+    let mut separators = Vec::new();
+    if matches!(case, Assist::HiddenFit | Assist::AlreadyCollected) {
+        // the first 752 releases form a run of 769. the next 16 put
+        // undersized runs of the same class ahead of it in the list.
+        for _ in 0..751 {
+            drop(arena.upload(&[Instance::default()]));
+        }
+        drop(arena.upload(&instances(18)));
+        for _ in 0..16 {
+            separators.push(arena.upload(&[Instance::default()]));
+            drop(arena.upload(&instances(768)));
+        }
+    } else {
+        for _ in 0..capacity {
+            drop(arena.upload(&[Instance::default()]));
+        }
     }
     let grower = {
         let arena = arena.clone();
         std::thread::spawn(move || arena.upload(&[Instance::default()]))
     };
     slow.gate.wait_for_arrival();
-    arena.collect(Completed::new(arena.begin_frame()));
+    let done_serial = Completed::new(arena.begin_frame());
+    arena.collect(done_serial);
+    if matches!(case, Assist::AlreadyCollected) {
+        arena.collect(done_serial);
+        arena.collect(done_serial);
+        assert_eq!(arena.reclaim_stats().eligible, 0);
+    }
     let (done, finished) = mpsc::channel();
     let worker = {
         let arena = arena.clone();
         std::thread::spawn(move || {
-            let full = arena.with_worker_uploads(|| arena.upload(&instances(4096)));
+            if handoff {
+                let other = arena.clone();
+                GROWTH_HANDOFF.set(Some(Box::new(move || {
+                    let left = if matches!(case, Assist::MoreBatches) {
+                        256
+                    } else {
+                        0
+                    };
+                    assert_eq!(other.reclaim_stats().growth_reclaims, 256);
+                    assert_eq!(other.reclaim_stats().eligible, left + 256);
+                    other.collect(done_serial);
+                    assert_eq!(other.reclaim_stats().eligible, left);
+                })));
+            }
+            let full = arena.with_worker_uploads(|| arena.upload(&instances(request)));
             done.send(full).unwrap();
         })
     };
     let reused = finished.recv_timeout(WATCHDOG);
     slow.gate.open();
-    assert_eq!(reused.expect("worker waited for growth").range().block, 0);
-    assert_eq!(grower.join().unwrap().range().block, 1);
     worker.join().unwrap();
+    let _grown = grower.join().unwrap();
+    assert_eq!(reused.expect("worker waited for growth").range().block, 0);
+    assert_eq!(slow.created.load(Ordering::SeqCst), 2);
+    if handoff {
+        assert_eq!(arena.reclaim_stats().growth_reclaims, 256);
+    }
 }
 
 #[test]
