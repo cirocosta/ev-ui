@@ -1,17 +1,19 @@
-//! compare actual CoreText and Metal pixels with full paragraph paint.
+//! compare visible glyphs and native Metal pixels with full paragraph paint.
 //! no window or app event loop is required.
 
 use std::sync::Arc;
 
-use ev_draw::arena::Arena;
-use ev_draw::atlas::Atlas;
-use ev_draw::metal::{MetalBlocks, MetalRenderer};
-use ev_draw::text::CoreTextShaper;
-use ev_host::{Modifiers, Script, WindowOptions};
+use ev_draw::arena::{Arena, HeapBlocks};
+use ev_draw::atlas::{Atlas, Bitmap, GlyphKey};
+use ev_draw::geom::Rect;
+use ev_draw::render::NullRenderer;
+use ev_draw::text::{FixedShaper, FontId, FontMetrics, ShapedGlyph, Shaper, StyleRun};
+use ev_host::{Script, WindowOptions};
 
 use crate::node::UnitKind;
 use crate::{
-    App, Capture, Driver, Id, MetalPresenter, PaintCx, TextFieldState, TextFieldStyle, Theme, Ui,
+    App, Capture, Driver, Edges, Id, NullPresenter, PaintCx, TextFieldState, TextFieldStyle, Theme,
+    Ui,
 };
 
 #[allow(dead_code)]
@@ -50,7 +52,13 @@ impl App for Field {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn render(full: bool, single: bool, line_height: f32) -> Vec<Vec<u8>> {
+    use crate::MetalPresenter;
+    use ev_draw::metal::{MetalBlocks, MetalRenderer};
+    use ev_draw::text::CoreTextShaper;
+    use ev_host::Modifiers;
+
     let device = MetalRenderer::system_device().unwrap();
     let blocks = Arc::new(MetalBlocks::new(device.clone()));
     let arena = Arena::new(blocks.clone(), 1 << 16);
@@ -126,9 +134,10 @@ fn render(full: bool, single: bool, line_height: f32) -> Vec<Vec<u8>> {
     frames
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn field_blocks_match_full_paint_on_metal() {
-    if MetalRenderer::system_device().is_none() {
+    if ev_draw::metal::MetalRenderer::system_device().is_none() {
         eprintln!("no Metal device");
         return;
     }
@@ -144,5 +153,109 @@ fn field_blocks_match_full_paint_on_metal() {
                 "first differing byte on frame {index}, single {single}, height {height}"
             );
         }
+    }
+}
+
+/// offsets can move ink across the clip even when its line or pen is far away.
+struct Shifted {
+    single: bool,
+}
+
+impl Shaper for Shifted {
+    fn font(&self, name: &str, weight: u16, italic: bool) -> FontId {
+        FixedShaper.font(name, weight, italic)
+    }
+
+    fn metrics(&self, font: FontId) -> FontMetrics {
+        FixedShaper.metrics(font)
+    }
+
+    fn shape(&self, text: &str, runs: &[StyleRun], out: &mut Vec<ShapedGlyph>) {
+        FixedShaper.shape(text, runs, out);
+        for glyph in out {
+            match (self.single, glyph.cluster) {
+                // lines 7 and 16 paint into lines 9 and 12.
+                (false, 70) => glyph.y_offset = 20.0,
+                (false, 161) => glyph.y_offset = -40.0,
+                // distant pens on both sides paint at x = 2400.
+                (true, 0) => glyph.x_offset = 2400.0,
+                (true, 800) => glyph.x_offset = -2400.0,
+                _ => {}
+            }
+        }
+    }
+
+    fn rasterize(&self, key: GlyphKey, out: &mut Bitmap) {
+        FixedShaper.rasterize(key, out);
+    }
+}
+
+fn shifted_glyphs(full: bool, single: bool) -> Vec<Rect> {
+    let heap = Arc::new(HeapBlocks::new());
+    let arena = Arena::new(heap.clone(), 4096);
+    let atlas = Atlas::default();
+    let shaper = Arc::new(Shifted { single });
+    let renderer = NullRenderer::new(arena.clone(), heap, atlas.clone());
+    let theme = Theme::dark(&*shaper);
+    let mut style = TextFieldStyle::from_theme(&theme);
+    style.text.size = 10.0;
+    style.text.line_height = 10.0;
+    style.padding = Edges::default();
+    style.border = None;
+    style.max_lines = 4;
+    style.single_line = single;
+    let mut state = TextFieldState::new();
+    state.set_text(&"a".repeat(1024));
+    state.select(0, 0);
+    let app = Field {
+        state,
+        style,
+        full,
+        pixels: Vec::new(),
+    };
+    let driver = Driver::new(
+        app,
+        NullPresenter(renderer),
+        shaper,
+        atlas,
+        arena,
+        WindowOptions::default(),
+        theme,
+    );
+    let mut script = Script::new(driver);
+    let window = script.windows()[0];
+    let delta = if single { -2400.0 } else { -90.0 };
+    for event in [
+        events::resized(60.0, 100.0, 1.0),
+        events::scroll(5.0, 5.0, 0.0, delta),
+    ] {
+        script.send(window, event);
+        while script.frame(window) {}
+    }
+    script
+        .handler()
+        .presenter()
+        .0
+        .resolved()
+        .filter_map(|(instance, slot)| {
+            instance.glyph_slot()?;
+            let [x, y, w, h] = slot.clip;
+            let rect = instance
+                .rect()
+                .translate(slot.offset[0], slot.offset[1])
+                .intersect(Rect::new(x, y, w, h));
+            (!rect.is_empty()).then_some(rect)
+        })
+        .collect()
+}
+
+#[test]
+fn offset_glyphs_match_full_paint() {
+    for single in [true, false] {
+        let expected = shifted_glyphs(true, single);
+        assert_eq!(expected.len(), if single { 12 } else { 42 });
+        let actual = shifted_glyphs(false, single);
+        assert_eq!(actual.len(), expected.len(), "single {single}");
+        assert_eq!(actual, expected);
     }
 }

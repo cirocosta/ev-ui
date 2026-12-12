@@ -41,7 +41,7 @@
 //! parent unit's text.
 
 mod field;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod field_test;
 
 use ev_draw::arena::Arena;
@@ -246,6 +246,16 @@ impl Painter {
 
     /// Rebuilds the chunk of every unit whose hash changed or is new.
     pub fn build(&mut self, env: &PaintEnv) {
+        let epoch = env.atlas.epoch();
+        self.build_units(env);
+        if env.atlas.epoch() != epoch {
+            // a later chunk can evict glyphs in an earlier one. repair
+            // stale chunks once, even if the whole frame cannot fit.
+            self.build_units(env);
+        }
+    }
+
+    fn build_units(&mut self, env: &PaintEnv) {
         for (u, unit) in env.table.units.iter().enumerate() {
             if unit.kind == UnitKind::Field {
                 self.build_field(env, unit);

@@ -505,6 +505,67 @@ fn visible_field_blocks_follow_the_atlas_epoch_and_scale() {
 }
 
 #[test]
+fn a_new_field_block_that_rolls_the_atlas_keeps_earlier_glyphs_visible() {
+    use ev_draw::atlas::{Atlas, GlyphKey};
+    use ev_draw::text::FontId;
+
+    let atlas = Atlas::with_page_limit(16, 1);
+    let mut state = TextFieldState::new();
+    state.set_text(&("a".repeat(8 * 48) + "b"));
+    state.select(0, 0);
+    let mut rig = Rig::with_atlas(300.0, 400.0, 1.0, atlas.clone(), move |ui| {
+        ui.text_field(FIELD, &mut state, "", &style());
+    });
+    // the page holds two 6 x 10 masks. fill the other half so the
+    // newly visible b evicts the a in the retained block.
+    let epoch = atlas.epoch();
+    let key = GlyphKey {
+        font: FontId(9),
+        glyph: 0,
+        size_q: 40,
+        subpixel: 0,
+    };
+    atlas.glyph(key, &mut |bitmap| {
+        bitmap.width = 6;
+        bitmap.height = 10;
+        bitmap.data.resize(60, 255);
+    });
+    assert_eq!(atlas.epoch(), epoch);
+    rig.send(scroll(30.0, 12.0, 0.0, -5.0 * LINE));
+    assert!(rig.frame());
+    assert_eq!(atlas.epoch(), epoch + 1);
+    let glyphs = rig
+        .driver()
+        .presenter()
+        .0
+        .resolved()
+        .filter_map(|(instance, _)| instance.glyph_slot());
+    let mut count = 0;
+    for slot in glyphs {
+        assert_ne!(atlas.entry(slot).w, 0, "stale slot {slot:?}");
+        count += 1;
+    }
+    assert_eq!(count, 8 * 48 + 1);
+}
+
+#[test]
+fn fractional_scale_scroll_keeps_the_same_field_block() {
+    let rebuilt = [style(), single_style()].map(|style| {
+        let (dx, dy) = if style.single_line {
+            (-1.0, 0.0)
+        } else {
+            (0.0, -1.0)
+        };
+        let mut f = Field::with(style, 1.5, false);
+        f.set(&"a".repeat(65536), 0, 0);
+        f.send(scroll(30.0, 12.0, dx, dy));
+        assert!(f.state.borrow().scroll_offset() > 0.0);
+        f.rig.stats().layers_rebuilt
+    });
+    assert_eq!(rebuilt, [0, 0], "vertical and horizontal");
+}
+
+#[test]
 fn a_single_unwrapped_line_paints_near_the_horizontal_clip() {
     let text = "x".repeat(65536);
     let mut f = Field::single();

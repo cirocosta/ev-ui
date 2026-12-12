@@ -32,7 +32,12 @@ impl Painter {
             let label = &t.labels[t.decl[i].label as usize];
             let (shaped, lines) = env.texts.parts(label.slot);
             let [x, y] = t.pos[i];
-            let origin = Point::new(x - unit.origin.x, y - unit.origin.y);
+            // both positions are snapped. subtract in device pixels so
+            // fractional scales don't change the key on a pure scroll.
+            let local = |pos: f32, base: f32| {
+                ((pos * env.scale).round() - (base * env.scale).round()) / env.scale
+            };
+            let origin = Point::new(local(x, unit.origin.x), local(y, unit.origin.y));
             let top = unit.clip.y - y;
             // the field uses one font size. when line boxes are shorter
             // than an em, glyphs can overhang by more than a whole line.
@@ -40,7 +45,11 @@ impl Painter {
                 let style = shaped.style(g.run);
                 (style.size - style.line_height).max(0.0)
             });
-            let visible = nearby_lines(&lines.lines, top - bleed..top + unit.clip.h + bleed);
+            let (up, down) = shaped.y_offsets();
+            let visible = nearby_lines(
+                &lines.lines,
+                top - bleed - down..top + unit.clip.h + bleed - up,
+            );
             let range = visible.start / BLOCK_LINES..visible.end.div_ceil(BLOCK_LINES);
             let retained = self.paragraphs.entry(t.decl[i].id).or_default();
             retained.seen = self.epoch;
