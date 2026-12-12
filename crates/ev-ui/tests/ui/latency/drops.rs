@@ -267,6 +267,23 @@ fn hiding_cancels_the_watch_and_a_queued_retry() {
 }
 
 #[test]
+fn canceling_a_drop_retry_cannot_suppress_an_explicit_input_flush() {
+    let mut script = script();
+    let window = script.windows()[0];
+    assert!(script.frame(window));
+    // a press on empty space queues input without requesting a frame.
+    script.send(window, common::events::pointer_down(300.0, 250.0));
+    assert!(!script.frame(window));
+    assert!(script.handler().app().events.is_empty());
+    script.handler().presenter().report_drop(1);
+    assert!(script.wake_pending());
+    script.send(window, Event::Visibility(false));
+    let (driver, host) = script.split_mut();
+    driver.flush_pending_input(host);
+    assert!(matches!(&driver.app().events[..], [(_, Event::Pointer(_))]));
+}
+
+#[test]
 fn a_native_composition_end_supersedes_a_queued_drop_retry() {
     use common::events::compose;
     use common::field::{FIELD, single_style};

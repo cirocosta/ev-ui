@@ -624,6 +624,8 @@ impl<A: App, P: Presenter> Driver<A, P> {
             || (self.core.claimed_mark.is_some() && self.marked(self.text_owner))
             || self.take_composition_end(host)
         {
+            // even events that never requested a frame must reach the owner now.
+            self.supersede_retry();
             let now = host.now();
             self.run_frame(host, &FrameTime::new(now, now, 0));
         }
