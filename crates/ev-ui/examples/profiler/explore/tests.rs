@@ -451,6 +451,34 @@ fn event_log_aligns_clipped_intervals_and_includes_the_marker_in_the_gap() {
 }
 
 #[test]
+fn hovering_the_import_notice_reveals_the_notes_without_steady_allocations() {
+    let (mut rig, w) = inspect();
+    let view = rig.handler_mut().0.app_mut().explorer.as_mut().unwrap();
+    let notes = &mut Arc::get_mut(&mut view.profile).unwrap().notes;
+    notes.push("Skipped events with unsupported phases (9702)".into());
+    notes.push("Skipped unpaired B/E events (8)".into());
+    let footer = view.layout.detail.max();
+    let mut hover = |right: f32| {
+        let p = (footer.x - right, footer.y + 14.);
+        rig.send(w, Event::Pointer(Pointer::new(PointerKind::Moved, p)));
+        draw(&mut rig, w);
+        rig.handler().0.stats().render.instances
+    };
+    let closed = hover(40.);
+    let open = hover(195.);
+    // fixed shaper emits one glyph per non-space character.
+    assert!(open >= closed + 60);
+    assert_eq!(hover(40.), closed);
+    assert_eq!(hover(195.), open);
+    let before = ev_gauge::alloc::thread_counts();
+    for _ in 0..10 {
+        assert_eq!(hover(40.), closed);
+        assert_eq!(hover(195.), open);
+    }
+    assert_eq!(ev_gauge::alloc::thread_counts(), before);
+}
+
+#[test]
 fn clock_hover_does_not_allocate_after_warmup() {
     let (mut rig, w) = inspect();
     rig.send(w, key(Key::char(']')));

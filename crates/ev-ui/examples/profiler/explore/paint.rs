@@ -300,9 +300,22 @@ impl Explorer {
         let y = canvas.area.max().y - 28.;
         canvas.fill(Rect::new(0., y, canvas.area.w, 28.), PANEL, 0.);
         canvas.fill(Rect::new(0., y, canvas.area.w, 1.), LINE, 0.);
-        canvas.text(
+        let label = match self.active().kind {
+            _ if self.active().records.is_empty() => "Markers",
+            Kind::Points => "Sampled stacks",
+            Kind::Aggregate => "Unclocked stacks",
+            Kind::Intervals => "Exclusive spans",
+        };
+        let right = canvas.area.w - PAD;
+        canvas.right(right, y + 18., Small, MINT, label);
+        let mut edge = right - canvas.width(Small, label);
+        if !self.profile.notes.is_empty() {
+            edge = self.import_notes(canvas, edge - 16., y);
+        }
+        canvas.fit(
             PAD,
             y + 18.,
+            edge - PAD - 12.,
             Small,
             MUTED,
             if self.active().records.is_empty() {
@@ -315,13 +328,39 @@ impl Explorer {
                 "Scroll depth     Pinch to zoom     Double-click to focus     Esc back     G timeline     [ ] track"
             },
         );
-        let label = match self.active().kind {
-            _ if self.active().records.is_empty() => "Markers",
-            Kind::Points => "Sampled stacks",
-            Kind::Aggregate => "Unclocked stacks",
-            Kind::Intervals => "Exclusive spans",
-        };
-        canvas.right(canvas.area.w - PAD, y + 18., Small, MINT, label);
+    }
+
+    fn import_notes(&self, canvas: &mut Canvas, right: f32, y: f32) -> f32 {
+        let notes = &self.profile.notes;
+        let mut buf = Label::new();
+        let label = buf.format(format_args!("Import notes ({})", notes.len()));
+        let width = canvas.width(Small, label) + 16.;
+        let badge = Rect::new(right - width, y + 3., width, 22.);
+        let hot = self.tracks.is_none() && self.brush.is_none() && self.over(badge);
+        canvas.fill(badge, if hot { FOCUS } else { RAISED }, 5.);
+        canvas.text(badge.x + 8., y + 18., Small, ACCENT, label);
+        if hot {
+            let text = notes
+                .iter()
+                .map(|s| canvas.width(Small, s))
+                .fold(0., f32::max);
+            let width = (text + 28.).min(canvas.area.w - 2. * PAD);
+            let height = 16. + 19. * notes.len() as f32;
+            let panel = Rect::new(canvas.area.w - PAD - width, y - height - 4., width, height);
+            canvas.fill(panel, PANEL, 6.);
+            canvas.outline(panel, 0x485463, 1., 6.);
+            for (i, note) in notes.iter().enumerate() {
+                canvas.fit(
+                    panel.x + 13.,
+                    panel.y + 21. + 19. * i as f32,
+                    width - 26.,
+                    Small,
+                    TEXT,
+                    note,
+                );
+            }
+        }
+        badge.x
     }
 }
 
