@@ -144,13 +144,13 @@ impl Explorer {
             let item = stream.take(track);
             let (at, label, id, cost, selected, color, rank) = match item {
                 Item::Record(i) => {
-                    let obs = track.records[i];
+                    let obs = self.record_in_range(i);
                     let id = self.profile.node(obs.stack).unwrap().symbol;
                     (
-                        obs.at.max(selected_view.range.start),
+                        obs.at,
                         if intervals { "Span" } else { "Sample" },
                         id,
-                        Some(track.weight(obs, &selected_view.range)),
+                        Some(obs.weight),
                         selected_view.record == Some(i),
                         tint(&self.profile.symbol(id).name),
                         i,
@@ -173,7 +173,7 @@ impl Explorer {
                 canvas.fill(rect, if selected { FOCUS } else { RAISED }, 0.);
             }
             self.hits.push((rect, Action::Event(item)));
-            canvas.text(PAD, y + 16., Small, BLUE, timestamp(&mut buf, at, 1));
+            canvas.text(PAD, y + 16., Small, BLUE, timestamp(&mut buf, at));
             canvas.fill(Rect::new(when, y + 9., 8., 8.), color, 2.);
             canvas.text(when + 14., y + 16., Small, MUTED, label);
             canvas.fit(

@@ -218,7 +218,7 @@ impl Timeline {
     }
 }
 
-fn project(delta: u64, extent: u64, width: usize) -> usize {
+pub(crate) fn project(delta: u64, extent: u64, width: usize) -> usize {
     let x = u128::from(delta) * width as u128 / u128::from(extent);
     usize::try_from(x).unwrap()
 }

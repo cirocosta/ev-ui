@@ -362,6 +362,51 @@ fn marker_only_tracks_open_the_event_list_and_step_coincident_flags() {
 }
 
 #[test]
+fn clicking_an_interval_caller_inspects_the_clipped_exclusive_leaf() {
+    let (mut rig, w) = inspect();
+    let view = rig.handler_mut().0.app_mut().explorer.as_mut().unwrap();
+    view.select_range(0..1);
+    assert_eq!(view.record_in_range(0).weight, 3);
+    view.select_range(8..85);
+    rig.send(w, key(Key::char(']')));
+    rig.send(w, key(Key::char('g')));
+    draw(&mut rig, w);
+    let chart = inspect_view(&rig).layout.chart;
+    click(&mut rig, w, chart.x + 1., chart.y + BAND + 5., 2);
+    let view = inspect_view(&rig);
+    assert_eq!(view.selection.record, Some(0));
+    assert_eq!(
+        view.selection.focus.unwrap().stack,
+        view.active().records[0].stack
+    );
+    let first = view.record_in_range(0);
+    let last = view.record_in_range(1);
+    assert_eq!((first.at, first.weight), (8, 2));
+    assert_eq!((last.at, last.weight), (80, 5));
+    assert_eq!(view.selection.time.shown, 8..10);
+    assert_eq!(view.selection.costs.total(), 7);
+}
+
+#[test]
+fn clock_labels_keep_nanoseconds_on_long_recordings() {
+    let mut label = Label::new();
+    assert_eq!(
+        time::timestamp(&mut label, 30_071_999_960),
+        "30071.999960 ms"
+    );
+    assert_eq!(
+        time::timestamp(&mut label, 30_071_999_961),
+        "30071.999961 ms"
+    );
+    assert_eq!(time::timestamp(&mut label, 30_071_999_000), "30071.999 ms");
+    assert_eq!(time::timestamp(&mut label, 30_071_000_000), "30071 ms");
+    assert_eq!(
+        time::timestamp(&mut label, u64::MAX),
+        "18446744073709.551615 ms"
+    );
+}
+
+#[test]
 fn event_log_aligns_clipped_intervals_and_includes_the_marker_in_the_gap() {
     use super::events::Item;
     let (mut rig, w) = inspect();

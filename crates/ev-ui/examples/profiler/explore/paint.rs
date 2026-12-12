@@ -91,15 +91,18 @@ impl Explorer {
         self.histogram(canvas, area, range);
         let mut buf = Label::new();
         let active = self.active();
-        let unit = if active.kind == Kind::Aggregate {
-            active.unit
-        } else {
-            Unit::Time
-        };
-        let start = amount(&mut buf, unit, range.start);
-        let x = canvas.text(PAD, 134., Small, BLUE, start);
-        let x = canvas.text(x + 6., 134., Small, DIM, "-");
-        let x = canvas.text(x + 6., 134., Small, BLUE, amount(&mut buf, unit, range.end));
+        let mut x = PAD;
+        for at in [range.start, range.end] {
+            if at == range.end {
+                x = canvas.text(x + 6., 134., Small, DIM, "-") + 6.;
+            }
+            let label = if active.kind == Kind::Aggregate {
+                amount(&mut buf, active.unit, at)
+            } else {
+                super::time::timestamp(&mut buf, at)
+            };
+            x = canvas.text(x, 134., Small, BLUE, label);
+        }
         if self.brush.is_some() {
             canvas.text(
                 x + 16.,
@@ -122,7 +125,9 @@ impl Explorer {
         } else {
             x
         };
-        if !active.records.is_empty() {
+        let x = if active.records.is_empty() {
+            x
+        } else {
             let label = buf.format(format_args!(
                 "{} {}",
                 costs.records.len(),
@@ -142,8 +147,8 @@ impl Explorer {
                 TEXT,
                 amount(&mut buf, active.unit, costs.total()),
             );
-            canvas.text(x + 7., 134., Small, MUTED, desc);
-        }
+            canvas.text(x + 7., 134., Small, MUTED, desc)
+        };
         let w = canvas.area.w;
         self.button(
             canvas,
@@ -151,17 +156,14 @@ impl Explorer {
             "All data",
             Action::All,
         );
-        canvas.right(
-            w - PAD - 87.,
-            134.,
-            Small,
-            DIM,
-            if self.selection.range == full {
-                "Drag to select a range"
-            } else {
-                "Drag center or edges"
-            },
-        );
+        let hint = if self.selection.range == full {
+            "Drag to select a range"
+        } else {
+            "Drag center or edges"
+        };
+        if x + 12. + canvas.width(Small, hint) < w - PAD - 87. {
+            canvas.right(w - PAD - 87., 134., Small, DIM, hint);
+        }
     }
 
     fn histogram(&self, canvas: &mut Canvas, area: Rect, range: &std::ops::Range<u64>) {

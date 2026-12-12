@@ -336,7 +336,7 @@ impl Explorer {
                 area.y + 57.,
                 Small,
                 super::BLUE,
-                super::time::timestamp(&mut buf, m.at, 1),
+                super::time::timestamp(&mut buf, m.at),
             );
             canvas.fit(left, area.y + 85., width, Bold, TEXT, &event.name);
             canvas.fit(left, area.y + 107., width, Normal, MUTED, &event.detail);
@@ -364,14 +364,14 @@ impl Explorer {
             Action::Copy,
         );
         if let Some(i) = self.selection.record {
-            let r = self.active().records[i];
+            let r = self.record_in_range(i);
             canvas.fit(
                 left + 62.,
                 area.y + 23.,
                 width - 125.,
                 Small,
                 super::BLUE,
-                super::time::timestamp(&mut buf, r.at, 1),
+                super::time::timestamp(&mut buf, r.at),
             );
         }
         self.stack_details(canvas, focus.stack);
