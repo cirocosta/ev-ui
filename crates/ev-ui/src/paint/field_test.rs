@@ -189,7 +189,7 @@ enum Shifted {
     Tall,
     ExtraTall,
     PaintedSpaces,
-    OffsetSpace,
+    OffsetSpace(u32, f32),
 }
 
 impl Shaper for Shifted {
@@ -211,10 +211,14 @@ impl Shaper for Shifted {
                 (Self::FarVertical, 8192) => glyph.y_offset = -8190.0,
                 // spaces still hang in layout. rasterize them to make
                 // both clipping mistakes and excess work visible.
-                (Self::PaintedSpaces | Self::OffsetSpace, _) if glyph.glyph == u32::from(' ') => {
+                (Self::PaintedSpaces | Self::OffsetSpace(..), _)
+                    if glyph.glyph == u32::from(' ') =>
+                {
                     glyph.glyph = u32::from('s');
-                    if matches!(self, Self::OffsetSpace) && glyph.cluster == 900 {
-                        glyph.x_offset = -5340.0;
+                    if let Self::OffsetSpace(at, offset) = *self
+                        && glyph.cluster == at
+                    {
+                        glyph.x_offset = offset;
                     }
                 }
                 // lines 7 and 16 paint into lines 9 and 12.
@@ -425,12 +429,14 @@ fn horizontal_clips_with_zero_width_glyphs_match_full_paint() {
 
 #[test]
 fn hanging_spaces_in_wrapped_lines_paint_only_near_the_viewport() {
-    for (prefix, shaper, count) in [
-        (12, Shifted::PaintedSpaces, 20),
-        (82, Shifted::PaintedSpaces, 40),
-        (12, Shifted::OffsetSpace, 21),
+    for (prefix, tail, shaper, count) in [
+        (12, 4096, Shifted::PaintedSpaces, 20),
+        (82, 4096, Shifted::PaintedSpaces, 40),
+        (12, 4096, Shifted::OffsetSpace(900, -5340.0), 21),
+        (12, 65_536, Shifted::OffsetSpace(65_547, -393_222.0), 21),
+        (82, 65_536, Shifted::OffsetSpace(65_617, -393_222.0), 41),
     ] {
-        let text = "a".repeat(prefix) + &" ".repeat(4096);
+        let text = "a".repeat(prefix) + &" ".repeat(tail);
         let paint = |full| {
             let (script, _) = painted_field(
                 full,
@@ -449,8 +455,8 @@ fn hanging_spaces_in_wrapped_lines_paint_only_near_the_viewport() {
             if !full {
                 let instances = script.handler().stats().render.instances;
                 assert!(
-                    instances < 2048,
-                    "{prefix} leading letters, {instances} instances"
+                    instances < 512,
+                    "{prefix} leading letters, {tail} spaces, {instances} instances"
                 );
             }
             visible_glyphs(&script)
@@ -545,6 +551,50 @@ fn check_distinct_groups(single: bool) {
 #[test]
 fn a_far_horizontal_offset_skips_the_gap_between_groups() {
     check_distinct_groups(true);
+}
+
+#[test]
+fn a_shifted_color_glyph_stays_below_the_underline_and_strike() {
+    let text = "a".repeat(8192) + "\u{1f642}";
+    let order = |full| {
+        let (script, _) = painted_field(
+            full,
+            Arc::new(Shifted::FarHorizontal),
+            &text,
+            |style| {
+                style.text.size = 10.0;
+                style.text.line_height = 10.0;
+                style.text.underline = true;
+                style.text.strike = true;
+                style.padding = Edges::default();
+                style.single_line = true;
+            },
+            60.0,
+            1.0,
+            0.0,
+        );
+        script
+            .handler()
+            .presenter()
+            .0
+            .resolved()
+            .filter_map(|(instance, slot)| {
+                let [x, y, w, h] = slot.clip;
+                let rect = instance
+                    .rect()
+                    .translate(slot.offset[0], slot.offset[1])
+                    .intersect(Rect::new(x, y, w, h));
+                (!rect.is_empty()
+                    && (instance.is_color_bitmap()
+                        || (instance.glyph_slot().is_none() && rect.h <= 1.0)))
+                    .then_some((instance.is_color_bitmap(), rect))
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = order(true);
+    assert_eq!(expected.len(), 3);
+    assert!(expected[0].0);
+    assert_eq!(order(false), expected);
 }
 
 #[test]
