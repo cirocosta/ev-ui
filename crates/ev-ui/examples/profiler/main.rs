@@ -2,61 +2,106 @@
 #![allow(clippy::cast_precision_loss)]
 
 mod bench;
+mod canvas;
+#[cfg(target_os = "macos")]
+mod native;
 mod record;
 mod stats;
+mod view;
 
-use ev_draw::color::{Paint, Rgba};
-use ev_draw::frame::Slot;
-use ev_draw::geom::{Point, Rect};
-use ev_draw::instance::Instance;
+use ev_draw::atlas::Atlas;
+use ev_draw::text::Shaper;
 use ev_host::{Command, Event, Handler, Host, WindowId, WindowOptions};
-use ev_ui::{App, Driver, Id, PaintCx, Presenter, Role, Sizing, Ui};
-use std::time::Instant;
+use ev_ui::{App, Capture, Driver, EventCx, Id, Latency, PaintCx, Presenter, Role, Sizing, Ui};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use canvas::{Canvas, Fonts};
 use record::{History, Scope};
+use view::{View, timed};
 
 #[global_allocator]
 static ALLOC: ev_gauge::alloc::Counting = ev_gauge::alloc::Counting;
 
+const VISIBLE: usize = 360;
+#[cfg(target_os = "macos")]
+const HISTORY: usize = 16_384;
+
 struct Profiler {
     history: History,
-    timeline_ns: u64,
+    view: View,
+    fonts: Fonts,
+    ns: [u64; Scope::ALL.len()],
+    latency: Latency,
+    screenshot: Option<PathBuf>,
+    written: Option<Result<(), String>>,
 }
 
-const VISIBLE: usize = 360;
+impl Profiler {
+    fn new(shaper: Arc<dyn Shaper>, atlas: Atlas, capacity: usize) -> Self {
+        Self {
+            history: History::new(capacity),
+            view: View::new(capacity),
+            fonts: Fonts::new(shaper, atlas),
+            ns: [0; Scope::ALL.len()],
+            latency: Latency::default(),
+            screenshot: None,
+            written: None,
+        }
+    }
+}
 
 impl App for Profiler {
+    fn pre_input(&mut self, cx: &mut EventCx, _target: Option<Id>, event: &Event) {
+        if self.view.input(&self.history, event) {
+            cx.handled();
+            cx.request_frame();
+        }
+    }
+
     fn build(&mut self, ui: &mut Ui) {
-        ui.reserve(Id::new("timeline"), Role::None, Sizing::GROW, Sizing::GROW);
-        ui.request_frame();
+        self.ns.fill(0);
+        timed(&mut self.ns[Scope::Analyze as usize], || {
+            self.view.update(&self.history);
+            self.latency = ui.latency();
+        });
+        ui.reserve(Id::new("profiler"), Role::None, Sizing::GROW, Sizing::GROW);
+        if self.screenshot.is_some() {
+            ui.capture(1);
+        }
+        if self.view.live {
+            ui.request_frame();
+        }
     }
 
     fn paint(&mut self, cx: &mut PaintCx) {
-        let Some(area) = cx.visible_rect(Id::new("timeline")) else {
-            return;
-        };
-        let start = Instant::now();
-        let frame = cx.frame();
-        let slot = frame.slot(Slot::new(Point::default(), area, 1.));
-        let samples = self.history.samples.iter().rev().take(VISIBLE);
-        let peak = samples
-            .clone()
-            .map(record::Sample::elapsed)
-            .max()
-            .unwrap_or(1)
-            .max(1);
-        let width = area.w / VISIBLE as f32;
-        for (i, sample) in samples.enumerate() {
-            let x = area.x + area.w - (i + 1) as f32 * width;
-            let height = area.h * sample.elapsed() as f32 / peak as f32;
-            let bar = Rect::new(x, area.y + area.h - height, width - 0.5, height);
-            frame.mid(
-                Instance::quad(bar, Paint::Literal(Rgba::hex(0x61d5_baff))),
-                slot,
-            );
+        if let Some(area) = cx.visible_rect(Id::new("profiler")) {
+            let mut canvas = Canvas::new(cx, &mut self.fonts, area);
+            self.view
+                .draw(&mut canvas, &self.history, self.latency, &mut self.ns);
         }
-        self.timeline_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
     }
+
+    fn captured(&mut self, _: u64, pixels: &Capture) {
+        if let Some(path) = self.screenshot.take() {
+            self.written =
+                Some(write_png(&path, pixels).map_err(|err| format!("{}: {err}", path.display())));
+        }
+    }
+}
+
+fn write_png(path: &Path, pixels: &Capture) -> std::io::Result<()> {
+    let file = std::fs::File::create_new(path)?;
+    let mut image = png::Encoder::new(std::io::BufWriter::new(file), pixels.width, pixels.height);
+    image.set_color(png::ColorType::Rgba);
+    let mut rgba = pixels.bgra.clone();
+    for p in rgba.as_chunks_mut::<4>().0 {
+        p.swap(0, 2);
+    }
+    let mut writer = image.write_header()?;
+    writer.write_image_data(&rgba)?;
+    writer.finish()?;
+    Ok(())
 }
 
 struct Session<P: Presenter>(Driver<Profiler, P>);
@@ -66,10 +111,18 @@ impl<P: Presenter> Handler for Session<P> {
         self.0.start(host);
     }
     fn event(&mut self, host: &mut dyn Host, window: WindowId, event: Event) {
-        if let Some(mut sample) = record::record(&mut self.0, host, window, event) {
+        if !self.0.app().view.live || self.0.app().screenshot.is_some() {
+            self.0.event(host, window, event);
+        } else if let Some(mut sample) = record::record(&mut self.0, host, window, event) {
             let app = self.0.app_mut();
-            sample.ns[Scope::Timeline as usize] = std::mem::take(&mut app.timeline_ns);
-            app.history.push(sample);
+            if app.view.live {
+                let first = Scope::Analyze as usize;
+                sample.ns[first..].copy_from_slice(&app.ns[first..]);
+                if app.history.full() {
+                    app.view.evict_first();
+                }
+                app.history.push(sample);
+            }
         }
     }
     fn command(&mut self, host: &mut dyn Host, command: Command) {
@@ -91,12 +144,22 @@ fn window_options() -> WindowOptions {
 
 fn main() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
+    #[cfg(target_os = "macos")]
+    if args.len() == 0 {
+        return native::run();
+    }
+    let mut screenshot = None;
     let mut frames = 1000;
     let mut null = !cfg!(target_os = "macos");
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--benchmark" => (),
             "--null" => null = true,
+            "--screenshot" => {
+                screenshot = Some(PathBuf::from(
+                    args.next().ok_or("--screenshot needs a PNG path")?,
+                ));
+            }
             "--frames" => {
                 frames = args
                     .next()
@@ -105,13 +168,13 @@ fn main() -> Result<(), String> {
                     .ok_or("--frames needs a count between 1 and 65536")?;
             }
             "--help" | "-h" => {
-                println!("profiler --benchmark [--frames N] [--null]");
+                println!("profiler [--benchmark [--frames N] [--null | --screenshot FILE.png]]");
                 return Ok(());
             }
             _ => return Err(format!("unknown argument {arg}")),
         }
     }
-    bench::run(frames, null)
+    bench::run(frames, null, screenshot)
 }
 
 #[cfg(test)]
@@ -141,5 +204,28 @@ mod tests {
             );
         }
         assert_eq!(script.handler().0.app().history.samples.len(), 16);
+    }
+
+    #[test]
+    fn pause_stops_recording_and_frame_demand_until_input() {
+        use ev_host::{Key, KeyEvent, KeyState};
+        let mut script = bench::headless(32);
+        let window = script.windows()[0];
+        for _ in 0..8 {
+            assert!(script.frame(window));
+        }
+        let toggle = || Event::Key(KeyEvent::new(KeyState::Down, Key::Space));
+        script.send(window, toggle());
+        assert!(script.frame(window));
+        assert!(!script.frame(window));
+        assert_eq!(script.handler().0.app().history.samples.len(), 8);
+        script.send(window, Event::Key(KeyEvent::new(KeyState::Down, Key::Left)));
+        assert!(script.frame(window));
+        assert!(!script.frame(window));
+        assert_eq!(script.handler().0.app().history.samples.len(), 8);
+        script.send(window, toggle());
+        assert!(script.frame(window));
+        assert!(script.frame(window));
+        assert!(script.handler().0.app().history.samples.len() > 8);
     }
 }

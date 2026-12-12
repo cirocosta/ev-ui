@@ -14,18 +14,30 @@ pub enum Scope {
     Hash,
     Paint,
     Present,
+    Analyze,
+    Header,
     Timeline,
+    Bars,
+    Flame,
+    Table,
+    Footer,
 }
 
 impl Scope {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 13] = [
         Self::Frame,
         Self::Build,
         Self::Layout,
         Self::Hash,
         Self::Paint,
         Self::Present,
+        Self::Analyze,
+        Self::Header,
         Self::Timeline,
+        Self::Bars,
+        Self::Flame,
+        Self::Table,
+        Self::Footer,
     ];
 
     pub fn children(self) -> &'static [Self] {
@@ -37,7 +49,15 @@ impl Scope {
                 Self::Paint,
                 Self::Present,
             ],
-            Self::Paint => &[Self::Timeline],
+            Self::Build => &[Self::Analyze],
+            Self::Paint => &[
+                Self::Header,
+                Self::Timeline,
+                Self::Flame,
+                Self::Table,
+                Self::Footer,
+            ],
+            Self::Timeline => &[Self::Bars],
             _ => &[],
         }
     }
@@ -80,9 +100,12 @@ pub fn record<A: App, P: Presenter>(
     let ((), cost) = ev_gauge::measure(|| driver.event(host, window, event));
     let stats = driver.stats();
     let p = stats.phases;
+    let mut ns = [0; Scope::ALL.len()];
+    ns[..Scope::Analyze as usize]
+        .copy_from_slice(&[cost.nanos, p.build, p.layout, p.hash, p.paint, p.render]);
     (stats.frames != before).then_some(Sample {
         number: stats.frames,
-        ns: [cost.nanos, p.build, p.layout, p.hash, p.paint, p.render, 0],
+        ns,
         allocs: cost.allocs,
         bytes: cost.alloc_bytes,
         skipped: stats.render.skipped,
@@ -111,8 +134,12 @@ impl History {
         }
     }
 
+    pub fn full(&self) -> bool {
+        self.samples.len() == self.capacity
+    }
+
     pub fn push(&mut self, sample: Sample) {
-        if self.samples.len() == self.capacity {
+        if self.full() {
             self.samples.pop_front();
         }
         self.samples.push_back(sample);
