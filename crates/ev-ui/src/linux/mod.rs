@@ -130,7 +130,7 @@ impl WindowConfig {
         // in its loader constructor. Raw handles never leave the worker.
         #[allow(unsafe_code)]
         let mut graphics = unsafe {
-            GraphicsWorker::start_x11_with_title(
+            GraphicsWorker::start_x11_with_options(
                 GraphicsConfig {
                     blocks,
                     arena: arena.clone(),
@@ -139,6 +139,8 @@ impl WindowConfig {
                     images: images.clone(),
                 },
                 &title,
+                min,
+                options.resizable,
                 move || {
                     if let Some(signal) = notify.get() {
                         signal.signal();
@@ -146,7 +148,6 @@ impl WindowConfig {
                 },
             )?
         };
-        graphics.set_window_options(min, options.resizable);
         let wake = graphics.native_events()?;
         let _ = signal.set(wake.clone());
         let pending = Arc::new(AtomicBool::new(false));
