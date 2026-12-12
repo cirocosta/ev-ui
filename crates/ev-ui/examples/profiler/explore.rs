@@ -144,6 +144,10 @@ impl Selection {
     fn new(p: &Profile, t: &Track, range: Range<u64>) -> Self {
         let costs = Analysis::new(p, t, &range);
         let graph = Graph::new(p, &costs);
+        Self::reset(range, costs, graph)
+    }
+
+    fn reset(range: Range<u64>, costs: Analysis, graph: Graph) -> Self {
         let focus = costs.hot().first().and_then(|&s| graph.heaviest(s));
         let axis = Axis::new(0..costs.total().max(1));
         // Keep a few common callers for context and start near the fork,
@@ -289,7 +293,8 @@ impl Explorer {
         if self.active().kind == Kind::Aggregate {
             self.chart = Chart::Flame;
         }
-        self.overview = Overview::new(&self.profile, self.active(), 660);
+        self.overview
+            .rebuild(&self.profile, &self.profile.tracks[index]);
         self.select_range(if shared_clock {
             self.selection.range.clone()
         } else {
@@ -302,10 +307,17 @@ impl Explorer {
         self.history.clear();
         self.hits.clear();
         self.timeline.invalidate();
-        let rows = &self.selection.rows;
-        let (tab, sort, reversed) = (rows.tab, rows.sort, rows.reversed);
-        self.selection = Selection::new(&self.profile, self.active(), range);
         let s = &mut self.selection;
+        let rows = &s.rows;
+        let (tab, sort, reversed) = (rows.tab, rows.sort, rows.reversed);
+        s.costs
+            .rebuild(&self.profile, &self.profile.tracks[self.track], &range);
+        s.graph.rebuild(&self.profile, &s.costs);
+        *s = Selection::reset(
+            range,
+            std::mem::take(&mut s.costs),
+            std::mem::take(&mut s.graph),
+        );
         s.rows.order(sort, reversed, &self.profile, &s.costs);
         self.restore_tab(tab);
     }

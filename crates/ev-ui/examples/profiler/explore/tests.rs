@@ -269,7 +269,10 @@ fn switching_tracks_and_ranges_reuses_timeline_storage_without_stale_hits() {
             Key::Enter,
             Key::Escape,
         ] {
-            rig.send(w, key(k));
+            let (_, input) = ev_gauge::measure(|| rig.send(w, key(k)));
+            if pass == 1 {
+                assert_eq!(input.allocs, 0, "input {k:?}");
+            }
             if k != Key::char('+') {
                 let timeline = &inspect_view(&rig).timeline;
                 assert_eq!(timeline.observation(0), None);

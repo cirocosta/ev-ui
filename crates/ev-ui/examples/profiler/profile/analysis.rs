@@ -100,7 +100,7 @@ pub struct Cost {
 
 /// A single allocation for all child lists. A node's list is ordered by
 /// decreasing inclusive weight, with stable ties for keyboard navigation.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Analysis {
     pub records: Range<usize>,
     pub marks: Range<usize>,
@@ -111,18 +111,32 @@ pub struct Analysis {
     symbols: Vec<Cost>,
     start: Vec<usize>,
     paths: Vec<StackId>,
+    // retained DFS scratch. every exit from a call pops its active count.
+    active: Vec<u16>,
+    stack: Vec<(StackId, usize)>,
 }
 
 impl Analysis {
     pub fn new(p: &Profile, t: &Track, range: &Range<u64>) -> Self {
-        let records = t.inside(range);
+        let mut analysis = Self::default();
+        analysis.rebuild(p, t, range);
+        analysis
+    }
+
+    pub fn rebuild(&mut self, p: &Profile, t: &Track, range: &Range<u64>) {
+        self.records = t.inside(range);
+        self.marks = t.marks_inside(range);
         let n = p.nodes.len() + 1;
-        let mut costs = vec![Cost::default(); n];
-        for &record in &t.records[records.clone()] {
+        let costs = &mut self.costs;
+        costs.clear();
+        costs.resize(n, Cost::default());
+        for &record in &t.records[self.records.clone()] {
             costs[record.stack.index()].direct += t.weight(record, range);
         }
         // Count children by parent. Each child comes after its parent.
-        let mut start = vec![0; n + 1];
+        let start = &mut self.start;
+        start.clear();
+        start.resize(n + 1, 0);
         let mut depth = 0;
         for (i, node) in p.nodes.iter().enumerate().rev() {
             let cost = &mut costs[i + 1];
@@ -138,7 +152,8 @@ impl Analysis {
         for i in 1..=n {
             start[i] += start[i - 1];
         }
-        let mut paths = vec![StackId::ROOT; start[n]];
+        let paths = &mut self.paths;
+        paths.resize(start[n], StackId::ROOT);
         for (i, node) in p.nodes.iter().enumerate() {
             if costs[i + 1].total > 0 {
                 let cursor = &mut start[node.parent.index()];
@@ -154,19 +169,16 @@ impl Analysis {
                     .then(a.cmp(b))
             });
         }
-        let mut analysis = Self {
-            records,
-            marks: t.marks_inside(range),
-            costs,
-            start,
-            paths,
-            depth,
-            symbols: vec![Cost::default(); p.symbols.len()],
-            functions: Vec::new(),
-            hot: 0,
-        };
-        analysis.fold_symbols(p);
-        analysis
+        self.depth = depth;
+        self.symbols.clear();
+        self.symbols.resize(p.symbols.len(), Cost::default());
+        self.functions.clear();
+        self.hot = 0;
+        self.fold_symbols(p);
+    }
+
+    pub(super) fn paths(&self) -> usize {
+        self.paths.len()
     }
 
     pub fn total(&self) -> u64 {
@@ -219,12 +231,12 @@ impl Analysis {
     /// The inclusive cost of a recursive function counts a sample only at
     /// the outermost invocation. Direct cost always belongs to the leaf.
     fn fold_symbols(&mut self, p: &Profile) {
-        let mut active = vec![0_u16; p.symbols.len()];
-        let mut stack = Vec::with_capacity(self.depth + 1);
-        stack.push((StackId::ROOT, 0));
-        while let Some((id, i)) = stack.pop() {
+        self.active.resize(p.symbols.len(), 0);
+        self.stack.reserve(self.depth + 1);
+        self.stack.push((StackId::ROOT, 0));
+        while let Some((id, i)) = self.stack.pop() {
             if let Some(&child) = self.children(id).get(i) {
-                stack.push((id, i + 1));
+                self.stack.push((id, i + 1));
                 let symbol = p.node(child).unwrap().symbol;
                 let index = symbol.0 as usize;
                 let cost = self.cost(child);
@@ -232,17 +244,17 @@ impl Analysis {
                 if aggregate.total == 0 {
                     self.functions.push(symbol);
                 }
-                if active[index] == 0 {
+                if self.active[index] == 0 {
                     aggregate.total += cost.total;
                 }
                 if cost.direct > 0 && aggregate.direct == 0 {
                     self.hot += 1;
                 }
                 aggregate.direct += cost.direct;
-                active[index] += 1;
-                stack.push((child, 0));
+                self.active[index] += 1;
+                self.stack.push((child, 0));
             } else if let Some(node) = p.node(id) {
-                active[node.symbol.0 as usize] -= 1;
+                self.active[node.symbol.0 as usize] -= 1;
             }
         }
         self.functions.sort_unstable_by_key(|&id| {

@@ -17,39 +17,52 @@ impl Bar {
     }
 }
 
+#[derive(Default)]
 pub struct Graph {
-    rows: Vec<Vec<Bar>>,
-    // Use the same tie break as the function list and inverted tree.
-    heaviest: Vec<Option<Bar>>,
+    // One breadth-first array. Slot zero is the synthetic root, so a
+    // zero index in heaviest means the symbol is absent in this range.
+    bars: Vec<Bar>,
+    rows: Vec<usize>,
+    heaviest: Vec<u32>,
 }
 
 impl Graph {
     pub fn new(profile: &Profile, costs: &Analysis) -> Self {
-        let mut graph = Self {
-            rows: Vec::with_capacity(costs.depth),
-            heaviest: vec![None; profile.symbols.len()],
-        };
-        let root = [Bar {
+        let mut graph = Self::default();
+        graph.rebuild(profile, costs);
+        graph
+    }
+
+    pub fn rebuild(&mut self, profile: &Profile, costs: &Analysis) {
+        self.bars.clear();
+        self.bars.reserve(costs.paths() + 1);
+        self.rows.clear();
+        self.rows.reserve(costs.depth + 1);
+        self.heaviest.clear();
+        self.heaviest.resize(profile.symbols.len(), 0);
+        self.bars.push(Bar {
             at: 0,
             stack: StackId::ROOT,
-        }];
+        });
+        let mut parents = 0..1;
+        self.rows.push(parents.end);
         for _ in 0..costs.depth {
-            let mut row = Vec::new();
-            let parents = graph.rows.last().map_or(&root[..], Vec::as_slice);
-            for parent in parents {
+            let start = parents.end;
+            for index in parents {
+                let parent = self.bars[index];
                 let mut at = parent.at;
                 for &stack in costs.children(parent.stack) {
-                    let bar = Bar { at, stack };
-                    row.push(bar);
                     let symbol = profile.node(stack).unwrap().symbol;
-                    let best = &mut graph.heaviest[symbol.0 as usize];
-                    let rank = |bar: Bar| {
-                        let cost = costs.cost(bar.stack);
-                        (cost.direct, cost.total, std::cmp::Reverse(bar.stack))
+                    let best = &mut self.heaviest[symbol.0 as usize];
+                    let rank = |id| {
+                        let cost = costs.cost(id);
+                        (cost.direct, cost.total, std::cmp::Reverse(id))
                     };
-                    if best.is_none_or(|prev| rank(bar) > rank(prev)) {
-                        *best = Some(bar);
+                    if *best == 0 || rank(stack) > rank(self.bars[*best as usize].stack) {
+                        // the builder caps the number of stacks well below u32::MAX.
+                        *best = u32::try_from(self.bars.len()).unwrap();
                     }
+                    self.bars.push(Bar { at, stack });
                     at += costs.cost(stack).total;
                 }
                 debug_assert_eq!(
@@ -57,17 +70,22 @@ impl Graph {
                     costs.cost(parent.stack).total
                 );
             }
-            graph.rows.push(row);
+            parents = start..self.bars.len();
+            self.rows.push(parents.end);
         }
-        graph
     }
 
     pub fn heaviest(&self, symbol: SymbolId) -> Option<Bar> {
-        self.heaviest[symbol.0 as usize]
+        let index = self.heaviest[symbol.0 as usize];
+        (index != 0).then(|| self.bars[index as usize])
     }
 
     pub fn row(&self, index: usize) -> &[Bar] {
-        self.rows.get(index).map_or(&[], Vec::as_slice)
+        if index < self.rows.len().saturating_sub(1) {
+            &self.bars[self.rows[index]..self.rows[index + 1]]
+        } else {
+            &[]
+        }
     }
 
     pub fn visible(&self, costs: &Analysis, index: usize, range: &Range<u64>) -> &[Bar] {
@@ -109,6 +127,61 @@ mod tests {
     use crate::profile::{Builder, Kind, Unit};
 
     #[test]
+    fn reusing_the_graph_keeps_tie_order_and_clears_unselected_sites() {
+        let mut b = Builder::new("test");
+        let t = b.track("samples", Kind::Points, Unit::Samples).unwrap();
+        let caller = b.symbol("parent", "").unwrap();
+        let x = b.symbol("x", "").unwrap();
+        let y = b.symbol("y", "").unwrap();
+        let parent = b.stack(&[caller]).unwrap();
+        let left = b.stack(&[caller, x]).unwrap();
+        let right = b.stack(&[caller, y]).unwrap();
+        b.point(t, 0, 4, right).unwrap();
+        b.point(t, 2, 4, left).unwrap();
+        b.point(t, 3, 3, parent).unwrap();
+        let profile = b.finish().unwrap();
+        let t = &profile.tracks[0];
+        let mut costs = Analysis::new(&profile, t, &(0..4));
+        let mut graph = Graph::new(&profile, &costs);
+        for _ in 0..2 {
+            assert_eq!(costs.cost(parent).direct, 3);
+            assert_eq!(costs.total(), 11);
+            assert_eq!(
+                graph.row(1),
+                [
+                    Bar { at: 0, stack: left },
+                    Bar {
+                        at: 4,
+                        stack: right
+                    }
+                ]
+            );
+            for (end, expected) in [
+                (
+                    2,
+                    Some(Bar {
+                        at: 0,
+                        stack: right,
+                    }),
+                ),
+                (0, None),
+            ] {
+                costs.rebuild(&profile, t, &(0..end));
+                graph.rebuild(&profile, &costs);
+                assert_eq!(graph.heaviest(x), None);
+                assert_eq!(costs.symbol(x).total, 0);
+                assert_eq!(costs.cost(parent).direct, 0);
+                assert_eq!(costs.cost(left).total, 0);
+                assert_eq!(costs.total(), if expected.is_some() { 4 } else { 0 });
+                assert_eq!(graph.row(1), expected.as_slice());
+                assert_eq!(graph.heaviest(y), expected);
+            }
+            costs.rebuild(&profile, t, &(0..4));
+            graph.rebuild(&profile, &costs);
+        }
+    }
+
+    #[test]
     fn parent_self_cost_leaves_a_gap_on_child_rows() {
         let mut b = Builder::new("test");
         let t = b.track("t", Kind::Aggregate, Unit::Samples).unwrap();
@@ -135,8 +208,8 @@ mod tests {
         assert!(graph.visible(&costs, 1, &(2..14)).is_empty());
         assert_eq!(graph.visible(&costs, 1, &(1..15)).len(), 2);
         assert_eq!(graph.visible(&costs, 2, &(0..1))[0].stack, nested);
-        for row in &graph.rows {
-            for &bar in row {
+        for depth in 0..costs.depth {
+            for &bar in graph.row(depth) {
                 assert_eq!(graph.locate(&profile, &costs, bar.stack), Some(bar));
             }
         }

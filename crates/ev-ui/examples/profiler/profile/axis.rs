@@ -80,7 +80,18 @@ pub struct Overview {
 impl Overview {
     pub fn new(profile: &super::Profile, track: &super::Track, columns: usize) -> Self {
         assert!(columns > 0);
-        let mut bins = vec![0; columns];
+        let mut view = Self {
+            bins: vec![0; columns],
+            peak: 0,
+        };
+        view.rebuild(profile, track);
+        view
+    }
+
+    pub fn rebuild(&mut self, profile: &super::Profile, track: &super::Track) {
+        let bins = &mut self.bins;
+        bins.fill(0);
+        let columns = bins.len();
         let range = profile.domain(track);
         let duration = u128::from(range.end - range.start);
         let scaled = |at| u128::from(at - range.start) * columns as u128;
@@ -104,8 +115,7 @@ impl Overview {
                 }
             }
         }
-        let peak = bins.iter().copied().max().unwrap_or(0);
-        Self { bins, peak }
+        self.peak = bins.iter().copied().max().unwrap_or(0);
     }
 }
 
