@@ -566,6 +566,20 @@ fn fractional_scale_scroll_keeps_the_same_field_block() {
 }
 
 #[test]
+fn scrolling_past_a_half_pixel_origin_keeps_the_line_clipped() {
+    let mut style = single_style();
+    style.padding = ev_ui::Edges::all(4.5);
+    let mut f = Field::with(style, 1.0, false);
+    f.set(&"x".repeat(65_536), 0, 0);
+    // rounding +4.5 and -4.5 places the text one pixel farther left.
+    f.send(scroll(50.0, 11.0, -9.0, 0.0));
+    assert_eq!(f.rig.stats().layers_rebuilt, 1);
+    assert!(f.rig.stats().render.instances < 1024);
+    f.send(scroll(50.0, 11.0, -1.0, 0.0));
+    assert_eq!(f.rig.stats().layers_rebuilt, 0);
+}
+
+#[test]
 fn a_single_unwrapped_line_paints_near_the_horizontal_clip() {
     let text = "x".repeat(65536);
     let mut f = Field::single();
@@ -574,6 +588,25 @@ fn a_single_unwrapped_line_paints_near_the_horizontal_clip() {
         f.set(&text, at, at);
         assert!(f.rig.stats().render.instances < 1024, "{:?}", f.rig.stats());
         assert_eq!(f.selection(), (at, at));
+    }
+}
+
+#[test]
+fn dragging_near_the_end_of_an_unwrapped_line_selects_the_exact_bytes() {
+    use common::events::{pointer_down, pointer_move};
+
+    let mut f = Field::single();
+    f.focus();
+    let end = 65_536;
+    f.set(&"a".repeat(end), end, end);
+    let scroll = f.state.borrow().scroll_offset();
+    assert!(scroll > CHAR * (end - 50) as f32);
+    let x = |n: usize| Field::x_of(n) - scroll;
+    f.send(pointer_down(x(end - 30), 11.0));
+    for head in [end - 2, end - 45, end - 30] {
+        f.send(pointer_move(x(head), 11.0));
+        assert_eq!(f.selection(), (end - 30, head));
+        assert_eq!(f.rig.stats().layers_rebuilt, 0);
     }
 }
 

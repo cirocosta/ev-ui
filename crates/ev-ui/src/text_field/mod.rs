@@ -97,8 +97,6 @@ use view::{Layout, Mask};
 
 /// the lines retained together when a field needs more than one chunk.
 pub(crate) const BLOCK_LINES: usize = 8;
-/// glyphs between saved pen positions on a long unwrapped line.
-pub(crate) const GLYPH_STEP: usize = 128;
 
 /// include both partial lines and a neighbor on either side for glyphs
 /// that overhang the line box and for device pixel rounding.
@@ -1233,7 +1231,7 @@ impl Ui<'_> {
         t.decl[at].label = u32::try_from(t.labels.len()).unwrap_or(NONE);
         t.hot[at].flags |= flag::TEXT;
         if p.lines.lines.len() > BLOCK_LINES
-            || (p.lines.lines.len() == 1 && p.shaped.glyphs().len() > GLYPH_STEP)
+            || (p.lines.lines.len() == 1 && p.shaped.index_positions())
         {
             t.units[t.decl[at].unit as usize].kind = UnitKind::Field;
         }

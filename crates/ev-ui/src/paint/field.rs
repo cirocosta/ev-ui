@@ -13,7 +13,7 @@ use ev_draw::text::{Line, Lines, Shaped};
 
 use super::{PaintEnv, Painter};
 use crate::node::{NONE, Table, Unit};
-use crate::text_field::{BLOCK_LINES, GLYPH_STEP, nearby_lines};
+use crate::text_field::{BLOCK_LINES, nearby_lines};
 
 /// the viewport contains only paragraph labels and empty spacers.
 fn labels<'a>(table: &'a Table, unit: &Unit) -> impl Iterator<Item = usize> + 'a {
@@ -52,9 +52,12 @@ impl Painter {
             let retained = self.paragraphs.entry(t.decl[i].id).or_default();
             retained.seen = self.epoch;
             retained.fit(range.clone());
-            let left = unit.clip.x - unit.origin.x;
+            let left = unit.clip.x - x;
             let layout = Layout {
-                fragment: retained.fragment(shaped, lines, origin.x, left..left + unit.clip.w),
+                fragment: match lines.lines.as_slice() {
+                    [line] => line.visible_glyphs(shaped, left..left + unit.clip.w),
+                    _ => None,
+                },
                 origin,
                 scale: env.scale,
                 shaped: Arc::clone(shaped),
@@ -110,84 +113,9 @@ pub(super) struct Paragraph {
     layout: Option<Layout>,
     first: usize,
     blocks: VecDeque<Option<Chunk>>,
-    pens: Vec<Pen>,
-}
-
-/// the horizontal bounds are conservative even with negative advances
-/// or combining marks positioned well to the left of their pen.
-struct Pen {
-    x: f32,
-    left: f32,
-    right: f32,
 }
 
 impl Paragraph {
-    /// a single-line field scrolls sideways. a multiline field also has
-    /// one unwrapped line before its viewport width is known. save pen
-    /// positions once per shaping, with the same sums as `text_lines`.
-    fn fragment(
-        &mut self,
-        shaped: &Arc<Shaped>,
-        lines: &Arc<Lines>,
-        x: f32,
-        clip: Range<f32>,
-    ) -> Option<Line> {
-        let [line] = lines.lines.as_slice() else {
-            return None;
-        };
-        if line.glyphs.len() <= GLYPH_STEP {
-            return None;
-        }
-        if !self.layout.as_ref().is_some_and(|old| {
-            Arc::ptr_eq(shaped, &old.shaped)
-                && Arc::ptr_eq(lines, &old.lines)
-                && old.origin.x.to_bits() == x.to_bits()
-        }) {
-            self.pens.clear();
-            let mut pen = x + line.left;
-            let mut right = pen;
-            for group in shaped.glyphs().chunks(GLYPH_STEP) {
-                let start = pen;
-                let mut left = pen;
-                for glyph in group {
-                    let ink = pen + glyph.x_offset;
-                    pen += glyph.advance;
-                    left = left.min(ink).min(pen);
-                    right = right.max(ink).max(pen);
-                }
-                self.pens.push(Pen {
-                    x: start,
-                    left,
-                    right,
-                });
-            }
-            // prefix maxima and suffix minima keep both searches monotone.
-            for i in (1..self.pens.len()).rev() {
-                self.pens[i - 1].left = self.pens[i - 1].left.min(self.pens[i].left);
-            }
-        }
-        // paint one contiguous span, including one group of overhang
-        // at either end. splitting decorations inside the clip would
-        // introduce seams in fractional backgrounds and strokes.
-        let em = shaped.style(shaped.glyphs()[0].run).size;
-        let first = self
-            .pens
-            .partition_point(|p| p.right < clip.start - em)
-            .saturating_sub(1);
-        let end = self.pens.partition_point(|p| p.left <= clip.end + em) + 1;
-        let left = self.pens[first].x - x;
-        let start = u32::try_from(first * GLYPH_STEP).unwrap();
-        let end = u32::try_from(end * GLYPH_STEP)
-            .unwrap_or(u32::MAX)
-            .min(line.glyphs.end);
-        Some(Line {
-            glyphs: start..end,
-            left,
-            width: (line.left + line.width - left).max(0.0),
-            ..line.clone()
-        })
-    }
-
     /// keep just the overlap. empty slots need a new chunk.
     fn fit(&mut self, range: Range<usize>) {
         if self.first < range.start {

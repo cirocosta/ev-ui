@@ -53,7 +53,7 @@ impl App for Field {
 }
 
 #[cfg(target_os = "macos")]
-fn render(full: bool, single: bool, line_height: f32) -> Vec<Vec<u8>> {
+fn render(full: bool, single: bool, line_height: f32, pad: Option<f32>) -> Vec<Vec<u8>> {
     use crate::MetalPresenter;
     use ev_draw::metal::{MetalBlocks, MetalRenderer};
     use ev_draw::text::CoreTextShaper;
@@ -73,6 +73,10 @@ fn render(full: bool, single: bool, line_height: f32) -> Vec<Vec<u8>> {
     style.max_lines = 4;
     if single {
         style = style.single_line();
+    }
+    if let Some(px) = pad {
+        style.padding = Edges::all(px);
+        style.text.size = 13.7;
     }
     style.text.line_height = line_height;
     style.text.underline = true;
@@ -141,16 +145,22 @@ fn field_blocks_match_full_paint_on_metal() {
         eprintln!("no Metal device");
         return;
     }
-    for (single, height) in [(false, 12.5), (true, 12.5), (false, 3.0)] {
-        let expected = render(true, single, height);
-        let actual = render(false, single, height);
+    for (single, height, pad) in [
+        (false, 12.5, None),
+        (true, 12.5, None),
+        (false, 3.0, None),
+        (true, 12.5, Some(4.5)),
+        (true, 12.5, Some(13.0 / 3.0)),
+    ] {
+        let expected = render(true, single, height, pad);
+        let actual = render(false, single, height, pad);
         assert_eq!(actual.len(), expected.len());
         for (index, (a, b)) in actual.iter().zip(expected).enumerate() {
             assert_eq!(a.len(), b.len());
             let difference = a.iter().zip(&b).position(|(left, right)| left != right);
             assert_eq!(
                 difference, None,
-                "first differing byte on frame {index}, single {single}, height {height}"
+                "first differing byte on frame {index}, single {single}, height {height}, pad {pad:?}"
             );
         }
     }
