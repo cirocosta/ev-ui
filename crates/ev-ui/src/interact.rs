@@ -540,13 +540,15 @@ impl Interaction {
         // a plain vertical wheel also drives a horizontal scroller
         let along = if along == 0.0 { dx + dy } else { along };
         let delta = if along.is_finite() { along * unit } else { 0.0 };
-        let max = table.scroll_of(i).map_or(0.0, |s| f64::from(s.max));
+        let scroll = table.scroll_of(i).expect("scroll container");
         let state = states.get::<ScrollState>(&[], table.id(i));
-        let next = (state.offset - f64::from(delta)).clamp(0.0, max);
+        let next = scroll.clamp(state.offset - f64::from(delta));
         let distance = (next - state.offset).abs();
         state.offset = next;
-        // even movement below the redraw threshold updates retained state.
-        let changed = distance > 1e-3 || before != self.snapshot();
+        // tiny steps can cross a pixel even if no single step would wake a frame.
+        let changed = distance > 1e-3
+            || before != self.snapshot()
+            || (distance > 0.0 && !scroll.same_pixel(next, input.scale.0));
         Routed::Consumed {
             changed,
             stationary: (distance == 0.0 && !changed && !retargeted).then(|| table.id(i)),

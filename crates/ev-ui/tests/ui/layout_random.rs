@@ -490,6 +490,24 @@ fn nested_scroll_containers_scroll_the_one_under_the_pointer() {
     rig.settle();
     assert!((xywh(&rig, row(0))[1] + 120.0).abs() < 1e-3);
     assert!(xywh(&rig, inner)[1].abs() < 1e-3);
+    // even a full pixel of tiny deltas stays with the clamped inner scroller.
+    let tick = |sign: f32| common::events::scroll(10.0, 10.0, 0.0, sign / 1024.0);
+    for _ in 0..1024 {
+        rig.send(tick(-1.0));
+    }
+    assert!(!rig.frame());
+    // 119.5 still rounds to 120. the next tick changes the visible pixel.
+    for _ in 0..512 {
+        rig.send(tick(1.0));
+    }
+    assert!(!rig.frame());
+    rig.send(tick(1.0));
+    assert!(rig.frame());
+    assert_eq!(xywh(&rig, row(0))[1], -119.0);
+    rig.send(tick(-1.0));
+    assert!(rig.frame());
+    assert_eq!(xywh(&rig, row(0))[1], -120.0);
+    assert_eq!(xywh(&rig, inner)[1], 0.0);
     // below the inner one, over the outer one's own content, the outer moves
     rig.send(common::events::scroll(10.0, 100.0, 0.0, -50.0));
     rig.settle();

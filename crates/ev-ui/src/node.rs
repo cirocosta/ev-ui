@@ -119,8 +119,8 @@ pub(crate) struct ScrollNode {
 }
 
 impl ScrollNode {
-    fn clamped(&self, max: f32) -> f64 {
-        self.logical.max(0.0).min(f64::from(max))
+    pub fn clamp(&self, logical: f64) -> f64 {
+        logical.max(0.0).min(f64::from(self.max))
     }
 
     #[allow(clippy::cast_possible_truncation)] // placement uses f32 coordinates
@@ -128,9 +128,14 @@ impl ScrollNode {
         (logical as f32 * scale).round() / scale
     }
 
+    pub fn same_pixel(&self, logical: f64, scale: f32) -> bool {
+        self.logical.to_bits() == logical.to_bits()
+            || Self::snapped(self.clamp(logical), scale).to_bits() == self.offset.to_bits()
+    }
+
     pub fn place(&mut self, max: f32, scale: f32) {
         self.max = max;
-        self.logical = self.clamped(max);
+        self.logical = self.clamp(self.logical);
         self.offset = Self::snapped(self.logical, scale);
     }
 }
@@ -339,10 +344,10 @@ impl Table {
     /// the same tree has the same scrollers in declaration order. a new
     /// fraction can reuse placement while it stays on the same pixel.
     pub fn same_offsets(&self, other: &Table, scale: f32) -> bool {
-        self.scrolls.iter().zip(&other.scrolls).all(|(a, b)| {
-            a.logical.to_bits() == b.logical.to_bits()
-                || ScrollNode::snapped(a.clamped(b.max), scale).to_bits() == b.offset.to_bits()
-        })
+        self.scrolls
+            .iter()
+            .zip(&other.scrolls)
+            .all(|(a, b)| b.same_pixel(a.logical, scale))
     }
 
     /// the tree, styles and anchors must match before comparing individual
@@ -398,7 +403,7 @@ impl Table {
         std::mem::swap(&mut self.clip, &mut other.clip);
         for (a, b) in self.scrolls.iter_mut().zip(&other.scrolls) {
             *a = ScrollNode {
-                logical: a.clamped(b.max),
+                logical: b.clamp(a.logical),
                 ..*b
             };
         }
