@@ -5,6 +5,7 @@ mod bench;
 mod canvas;
 mod capture;
 mod cli;
+pub mod evidence;
 mod explore;
 pub mod import;
 #[cfg(target_os = "macos")]
