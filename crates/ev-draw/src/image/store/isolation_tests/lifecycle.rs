@@ -223,9 +223,7 @@ fn class_mismatch_blocks_capture_metadata_and_success_install() {
         })
         .unwrap(),
     );
-    store
-        .shared()
-        .install(&mut store.shared().table.write(), wrong, &made, None, false);
+    store.shared().install(wrong, &made, None, false);
     assert!(matches!(store.peek(key(1)), ImageState::Pending { .. }));
     assert_eq!(
         (store.stats().texture_bytes, store.stats().decoded_bytes),
@@ -250,6 +248,60 @@ fn waiting(store: &ImageStore, normal: usize, isolated: usize) {
             "workers did not park"
         );
     }
+}
+
+#[test]
+fn a_parked_worker_reclaims_expired_bytes_before_the_next_reservation() {
+    let store = ImageStore::with_threads(
+        Budgets {
+            decoded: 36,
+            ..Budgets::default()
+        },
+        1,
+    );
+    store.advance_frame();
+    let (hold, mut release, entered) = Pause::new();
+    store.request(key(1), move |cx| {
+        hold.wait();
+        pixels(cx)
+    });
+    entered.recv_timeout(WAIT).unwrap();
+
+    // hold back one real admission until the same wake as the expiry
+    let (tx, rx) = mpsc::channel();
+    store.request(key(3), move |cx| {
+        let reserved = cx.reserve_decoded(12);
+        tx.send((reserved, cx.reserve_decoded(1).is_none()))
+            .unwrap();
+        pixels(cx)
+    });
+    let shared = store.shared();
+    let pending = std::mem::take(&mut shared.queue.lock().jobs);
+    store.request(key(2), pixels);
+    release.open();
+    assert!(store.wait_idle(WAIT));
+    assert_eq!(store.stats().decoded_bytes, 48);
+
+    // the first maintenance pass only refreshes the two timestamps
+    store.advance_frame();
+    for k in [key(1), key(2)] {
+        assert!(store.resolve(k).is_some());
+    }
+    store.advance_frame();
+    assert!(store.wait_idle(WAIT));
+    waiting(&store, 1, 0);
+    assert_eq!(shared.maintenance_at.load(Ordering::Relaxed), 4);
+    shared.queue.lock().jobs = pending;
+    store.advance_frame();
+
+    let (reserved, refused_more) = rx.recv_timeout(WAIT).unwrap();
+    let charge = reserved.expect("expired pixels blocked the reservation");
+    assert!(refused_more, "the reservation crossed the decoded budget");
+    assert!(store.wait_idle(WAIT));
+    // the new image stays protected, and the reservation remains charged
+    assert_eq!(store.stats().decoded_bytes, 36);
+    drop(charge);
+    assert_eq!(store.stats().decoded_bytes, 24);
 }
 
 #[test]
