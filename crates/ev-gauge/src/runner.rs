@@ -138,8 +138,6 @@ pub(crate) fn instruction_overhead() -> u64 {
 pub(crate) struct Measured {
     pub stats: Stats,
     pub allocating: u64,
-    /// Timed samples over all rounds.
-    pub timed: u64,
 }
 
 /// Runs one warm-up round, then `rounds` timed ones, and summarizes.
@@ -154,16 +152,14 @@ pub(crate) fn run_case(case: &Case, rounds: usize) -> Result<Measured, String> {
             run.round
         })
         .collect();
-    let all = || timed.iter().flat_map(|r| &r.samples);
-    let allocating = all().filter(|s| s.allocs > 0).count() as u64;
-    let timed_samples = all().count() as u64;
+    let allocating = timed
+        .iter()
+        .flat_map(|r| &r.samples)
+        .filter(|s| s.allocs > 0)
+        .count() as u64;
     let stats =
         summarize(&timed).ok_or_else(|| format!("case {} recorded no samples", case.name))?;
-    Ok(Measured {
-        stats,
-        allocating,
-        timed: timed_samples,
-    })
+    Ok(Measured { stats, allocating })
 }
 
 #[cfg(test)]
@@ -172,7 +168,7 @@ mod tests {
 
     fn fixed(run: &mut Run) {
         run.record(Sample {
-            nanos: 10,
+            nanos: if run.warming() { 20_000_000 } else { 10 },
             ..Sample::default()
         });
         run.note("n", if run.warming() { 1.0 } else { 2.0 });
@@ -183,6 +179,9 @@ mod tests {
         let case = Case::new("c", 100, fixed);
         let stats = run_case(&case, 3).unwrap().stats;
         assert_eq!(stats.samples, 1);
+        assert_eq!(stats.pooled_samples, 3);
+        assert_eq!(stats.over_8ms, 0);
+        assert_eq!(stats.max_ns, 10);
         assert_eq!(stats.notes["n"], 2.0);
     }
 

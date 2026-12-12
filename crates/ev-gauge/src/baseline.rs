@@ -57,6 +57,7 @@ mod tests {
             p99_ns: 3,
             max_ns: 4,
             samples: 5,
+            pooled_samples: 25,
             over_8ms: 0,
             over_16ms: 0,
             allocs: 6,
@@ -105,11 +106,16 @@ mod tests {
     }
 
     #[test]
-    fn old_file_without_allocation_extremes_loads() {
+    fn legacy_baseline_round_trips_with_unknown_pooled_count() {
         let text = r#"{"note":"","cases":{"a":{"p50_ns":1,"p95_ns":2,"p99_ns":3,
             "max_ns":4,"samples":5,"over_8ms":0,"over_16ms":0,"allocs":6,
             "alloc_bytes":7,"instructions":8,"notes":{}}}}"#;
         let b: Baseline = serde_json::from_str(text).unwrap();
+        assert_eq!(b.cases["a"].samples, 5);
+        assert_eq!(b.cases["a"].pooled_samples, 0);
+        let saved = serde_json::to_string(&b).unwrap();
+        let back: Baseline = serde_json::from_str(&saved).unwrap();
+        assert_eq!(back.cases, b.cases);
         assert_eq!(b.cases["a"].allocs, 6);
         assert_eq!((b.cases["a"].allocs_max, b.cases["a"].allocs_total), (0, 0));
     }
