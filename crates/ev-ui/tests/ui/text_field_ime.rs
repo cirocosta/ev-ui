@@ -636,3 +636,116 @@ fn a_swapped_out_mark_cannot_be_republished_under_the_same_id() {
     f.shortcut('z', META);
     assert_eq!(f.text(), "abc");
 }
+
+fn edit_on_key(f: &mut Field, mut edit: impl FnMut(&mut ev_ui::TextFieldState) -> bool + 'static) {
+    let state = f.state.clone();
+    f.rig.app().build = Box::new(move |ui| {
+        ui.text_field_with_key(FIELD, &mut state.borrow_mut(), "", &style(), 0, |s| edit(s));
+    });
+    f.rig.send(common::events::key_down(Key::F(2)));
+}
+
+#[test]
+fn a_key_hook_cannot_transfer_a_queued_commit_to_a_parked_mark() {
+    for handled in [true, false] {
+        let mut f = field("xyz", 0, 1);
+        f.send(compose("q", (1, 1), Some((0, 1))));
+        let mut parked = field("abc", 1, 2);
+        parked.send(compose("k", (1, 1), Some((1, 2))));
+        let before = composition_ends(&f);
+        edit_on_key(&mut f, move |state| {
+            std::mem::swap(state, &mut parked.state.borrow_mut());
+            handled
+        });
+        f.rig.send(common::events::text_commit("か"));
+        f.rig.send(common::events::text_commit("!"));
+        f.rig.settle();
+        assert_eq!(f.text(), "ak!c");
+        assert_eq!(host_mark(&f), None);
+        assert_eq!(composition_ends(&f), before + 1);
+    }
+}
+
+#[test]
+fn a_key_hook_changing_mask_cannot_accept_the_old_continuation() {
+    let mut f = field("abc", 1, 2);
+    f.send(compose("k", (1, 1), Some((1, 2))));
+    let before = composition_ends(&f);
+    edit_on_key(&mut f, |state| {
+        state.set_secret(true);
+        false
+    });
+    f.rig.send(common::events::text_commit("か"));
+    f.rig.send(common::events::text_commit("!"));
+    f.rig.settle();
+    assert_eq!(f.text(), "ak!c");
+    assert_eq!(f.text_input().unwrap().text, "••••");
+    assert_eq!(composition_ends(&f), before + 1);
+}
+
+#[test]
+fn a_whole_text_reset_in_a_key_hook_invalidates_a_queued_composition() {
+    let mut f = field("abc", 1, 2);
+    edit_on_key(&mut f, |state| {
+        state.set_text("new");
+        true
+    });
+    f.rig.send(compose("k", (1, 1), None));
+    f.rig.send(common::events::text_commit("か"));
+    f.rig.send(common::events::text_commit("!"));
+    f.rig.settle();
+    assert_eq!(f.text(), "new!");
+    assert_eq!(host_mark(&f), None);
+}
+
+#[test]
+fn a_disjoint_insert_in_a_key_hook_keeps_the_queued_range_mapped() {
+    let mut f = field("abc", 0, 0);
+    edit_on_key(&mut f, |state| {
+        state.insert("!");
+        true
+    });
+    f.rig.send(commit_replacing("X", (2, 3)));
+    f.rig.settle();
+    assert_eq!(f.text(), "!abX");
+}
+
+#[test]
+fn a_commit_hook_cannot_apply_an_old_mark_to_rewritten_text() {
+    struct Rewrite(bool);
+    impl ev_ui::TextFieldHook for Rewrite {
+        fn event(
+            &mut self,
+            _: usize,
+            event: &ev_host::Event,
+            state: &mut ev_ui::TextFieldState,
+        ) -> bool {
+            if matches!(event, ev_host::Event::Text(ev_host::TextEvent::Commit(s), _) if s == "か")
+            {
+                state.set_text("new");
+                return self.0;
+            }
+            false
+        }
+    }
+    for handled in [false, true] {
+        let mut f = field("abc", 1, 2);
+        f.send(compose("k", (1, 1), Some((1, 2))));
+        let before = composition_ends(&f);
+        let state = f.state.clone();
+        f.rig.app().build = Box::new(move |ui| {
+            ui.text_field_with_hook(
+                FIELD,
+                &mut state.borrow_mut(),
+                "",
+                &style(),
+                &mut Rewrite(handled),
+            );
+        });
+        f.rig.send(common::events::text_commit("か"));
+        f.rig.send(common::events::text_commit("!"));
+        f.rig.settle();
+        assert_eq!(f.text(), "new!");
+        assert_eq!(composition_ends(&f), before + 1);
+    }
+}

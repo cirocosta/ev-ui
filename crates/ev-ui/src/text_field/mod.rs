@@ -360,6 +360,7 @@ impl TextFieldState {
         }
         self.buf.text.clear();
         self.buf.text.push_str(text);
+        self.published = None;
         self.buf.replacements.clear();
         self.buf.comp = None;
         self.composition = None;
@@ -605,7 +606,9 @@ pub struct ClipboardRequest(u64);
 /// Commands of the application inside a field, in the order of the events.
 pub trait TextFieldHook {
     /// A key press or text commit at `at` in [`Ui::events`], before the
-    /// field sees it. True takes it from the field.
+    /// field sees it. True takes it from the field. Replacing the state,
+    /// resetting its text or changing its mask invalidates pending edits
+    /// tied to the old input description, even when returning false.
     fn event(&mut self, at: usize, event: &Event, state: &mut TextFieldState) -> bool;
 
     /// Whether the field takes the next Tab press, asked after the frame's
@@ -851,7 +854,7 @@ impl Ui<'_> {
             .text_snapshot
             .filter(|(owner, _)| *owner == full)
             .map(|(_, snapshot)| snapshot.generation);
-        let owns_snapshot = state.bind_replacements(&events, full, focused, generation);
+        let mut owns_snapshot = state.bind_replacements(&events, full, focused, generation);
         // a state swapped out while focused never saw its blur. keep
         // its text as typed, but never publish its mark over a different
         // native composition, even on a frame without input.
@@ -903,13 +906,29 @@ impl Ui<'_> {
                 && !self.core.input_suppressed
                 && (matches!(&e.event, Event::Key(k) if k.state == KeyState::Down)
                     || matches!(&e.event, Event::Text(TextEvent::Commit(_), _)))
-                && hook.event(at, &e.event, state)
             {
-                e.consume();
-                if let Event::Key(k) = &e.event {
-                    unpress(&mut self.core.input.keys, k);
+                let had_mark = state.composition.is_some();
+                let before_hook = state.published.as_ref().map(|p| p.generation);
+                let handled = hook.event(at, &e.event, state);
+                // a hook can replace the state even when it passes this
+                // event through. an ordinary splice keeps the generation
+                // and has already adjusted any pending named ranges.
+                if state.published.as_ref().map(|p| p.generation) != before_hook {
+                    owns_snapshot = false;
+                    if state.composition.is_some() {
+                        state.end_composition(now);
+                        ended_composition = true;
+                    }
                 }
-                continue;
+                let lost_mark = had_mark && state.composition.is_none();
+                ended_composition |= lost_mark;
+                if handled || (lost_mark && e.ime == Some(ImeBinding::Continuation)) {
+                    e.consume();
+                    if let Event::Key(k) = &e.event {
+                        unpress(&mut self.core.input.keys, k);
+                    }
+                    continue;
+                }
             }
             match &e.event {
                 Event::Key(k) if k.state == KeyState::Down && keyboard => {
