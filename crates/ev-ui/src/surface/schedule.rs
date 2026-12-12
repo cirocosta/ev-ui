@@ -20,6 +20,7 @@
 //! that lock before parking. callbacks run after unlocking.
 
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -359,12 +360,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
     /// the index is the cursor. each adopted height advances the first
     /// missing measurement. a parked pool revisits the same bounded batch
     /// without rotating its jobs or admitting the entire run.
-    fn measure(
-        &mut self,
-        span: &std::ops::Range<usize>,
-        base: u32,
-        waiting: &mut Vec<JobKey>,
-    ) -> bool {
+    fn measure(&mut self, span: &Range<usize>, base: u32, waiting: &mut Vec<JobKey>) -> bool {
         let key = (self.width, self.scale);
         if span.is_empty() || self.wanted >= JOBS {
             return false;
@@ -411,7 +407,14 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
         repaired
     }
 
-    fn overscan(&mut self, view: &View, base: u32, down: bool, lo: f64, hi: f64) {
+    fn overscan(
+        &mut self,
+        view: &View,
+        base: u32,
+        down: bool,
+        reach: Range<f64>,
+        retained: Range<usize>,
+    ) {
         let (Some(first), Some(last)) = (view.rows.first(), view.rows.last()) else {
             return;
         };
@@ -426,14 +429,20 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
                     return;
                 }
                 let at = if favored == down {
-                    dn = dn && bottom < hi && self.index.next_positive(&mut below);
+                    dn = dn
+                        && bottom < reach.end
+                        && self.index.next_positive(&mut below)
+                        && below.index() < retained.end;
                     if !dn {
                         continue;
                     }
                     bottom += f64::from(self.index.row(&below).height);
                     &below
                 } else {
-                    up = up && top > lo && self.index.previous_positive(&mut above);
+                    up = up
+                        && top > reach.start
+                        && self.index.previous_positive(&mut above)
+                        && above.index() >= retained.start;
                     if !up {
                         continue;
                     }
@@ -455,7 +464,7 @@ fn ring(k: u32, favored: bool) -> u32 {
 impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     /// reserve slots for the view, then missing measurements, then
     /// overscan. cancel queued jobs outside the resulting window.
-    pub(super) fn schedule(&mut self, base: u32) {
+    pub(super) fn schedule(&mut self, base: u32, retained: Range<usize>) {
         self.pass = self.pass.wrapping_add(1);
         let (width, scale) = self.keys();
         let epoch = self.atlas_epoch();
@@ -490,8 +499,9 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             };
             let view_h = f64::from(self.viewport.h);
             let (down, reach) = (self.moving_down, &self.reach);
-            let up_px = f64::from(reach.above + if down { 0.0 } else { reach.bonus }) * view_h;
-            let down_px = f64::from(reach.below + if down { reach.bonus } else { 0.0 }) * view_h;
+            let pixels = |views: f32| f64::from(views.clamp(0.0, reach.retain)) * view_h;
+            let up_px = pixels(reach.above + if down { 0.0 } else { reach.bonus });
+            let down_px = pixels(reach.below + if down { reach.bonus } else { 0.0 });
             for pick in &self.view.rows {
                 if planner.wanted >= JOBS {
                     break;
@@ -503,8 +513,8 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
                 &self.view,
                 base,
                 down,
-                self.view.scroll - up_px,
-                self.view.scroll + view_h + down_px,
+                self.view.scroll - up_px..self.view.scroll + view_h + down_px,
+                retained,
             );
             self.replan |= planner.blocked;
         }
@@ -570,8 +580,10 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         }
     }
 
-    /// Plans the retention sweep for the current view.
-    pub(super) fn plan_sweep(&mut self) {
+    /// the row walk can round away tiny heights that the index counts
+    /// in whole chunks. stopping both walks at the same indexed bounds
+    /// prevents evicting and requeuing the same overscan on every pass.
+    pub(super) fn retained_rows(&self) -> Range<usize> {
         let (scroll, view_h) = (self.view.scroll, f64::from(self.viewport.h));
         let reach = f64::from(self.reach.retain) * view_h;
         let lo = self.index.row_at(scroll - reach).unwrap_or(0);
@@ -579,15 +591,24 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             .index
             .row_at(scroll + view_h + reach)
             .map_or(0, |i| i + 1);
-        self.sweep.lo = lo;
-        self.sweep.hi = hi;
-        // a snapped-empty span has no pixel reach. evicting its positive
-        // measurements would restart the same batch on every worker wake.
-        if !self.view.measure.is_empty() {
-            self.sweep.lo = lo.min(self.view.measure.start);
-            self.sweep.hi = hi.max(self.view.measure.end);
+        let mut retained = lo..hi;
+        // even a snapped-empty span can have measurements in progress.
+        for span in [self.view.range(), self.view.measure.clone()] {
+            if !span.is_empty() {
+                retained.start = retained.start.min(span.start);
+                retained.end = retained.end.max(span.end);
+            }
         }
+        retained
+    }
+
+    /// Plans the retention sweep for the current view.
+    pub(super) fn plan_sweep(&mut self) -> Range<usize> {
+        let retained = self.retained_rows();
+        self.sweep.lo = retained.start;
+        self.sweep.hi = retained.end;
         self.sweep.active = self.stats.chunks_retained > 0;
+        retained
     }
 
     /// Drops the retained chunks of a few index chunks outside the

@@ -94,6 +94,81 @@ fn assert_hit(surface: &List, y: f32, id: u64) {
     assert!(surface.hit_is_current(&hit));
 }
 
+fn check_retention(reach: f32, height: u16, margin: u16) {
+    let view = Rect {
+        h: f32::from(height),
+        ..VIEW
+    };
+    for top in [0_u16, 384] {
+        let (pool, mut surface, _) = fixture(768, 1.0, false);
+        surface.set_reach(reach, reach, reach);
+        if top == 0 {
+            surface.scroll_to_top();
+        } else {
+            // first visit the tail to reverse the direction of travel.
+            surface.layout(view, Scale(1.0), BUDGET);
+            surface.scroll_to(Anchor::Row {
+                id: u64::from(top) + 1,
+                offset: 0.0,
+            });
+        }
+        drain(&pool, &mut surface, view);
+        let prepared = height + margin + top.min(margin);
+        assert_eq!(surface.stats().prepares_pool, u64::from(prepared));
+        assert_eq!(surface.stats().chunks_retained, u64::from(prepared));
+        assert_hit(&surface, 0.5, u64::from(top) + 1);
+        assert_hit(&surface, view.h - 0.5, u64::from(top + height));
+    }
+}
+
+#[test]
+fn zero_retention_settles_after_visible_work() {
+    check_retention(0.0, 192, 0);
+}
+
+#[test]
+fn tight_retention_limits_the_directional_bonus() {
+    check_retention(1.0, 170, 170);
+}
+
+#[test]
+fn shrinking_retention_cancels_overscan_but_keeps_visible_measurements() {
+    let mut heights = vec![32.0];
+    heights.resize(769, 0.0);
+    heights.resize(1500, 1.0);
+    let pool = Rig::new().inline_pool();
+    let rows = crate::surface_support::rows(heights.len());
+    let mut surface = Surface::new(Arc::new(Heights(heights)), &pool);
+    surface.set_rows(rows.clone(), &crate::surface_support::everything(&rows));
+    surface.scroll_to_top();
+    surface.layout(VIEW, Scale(1.0), BUDGET);
+    assert_eq!(pool.queued(), 512);
+    surface.set_reach(3.0, 3.0, 0.0);
+    drain(&pool, &mut surface, VIEW);
+    assert_eq!(surface.stats().prepares_pool, 1 + 768 + 64);
+    assert_eq!(surface.stats().chunks_retained, 65);
+    assert_eq!(surface.hit(Point::new(4.0, 95.5)).unwrap().id, 833);
+}
+
+#[test]
+fn overscan_respects_retention_when_a_row_walk_loses_tiny_terms() {
+    // the walk rounds each tiny addition away just below 32, while
+    // summing entire index chunks crosses the retention boundary.
+    let mut heights = vec![32.0_f32.next_down(), 2.0_f32.powi(-19).next_down()];
+    heights.resize(768, 2.0_f32.powi(-49));
+    let pool = Rig::new().inline_pool();
+    let rows = crate::surface_support::rows(heights.len());
+    let mut surface = Surface::new(Arc::new(Heights(heights)), &pool);
+    surface.set_rows(rows.clone(), &crate::surface_support::everything(&rows));
+    surface.set_reach(1.0, 1.0, 1.0);
+    surface.scroll_to_top();
+    let view = Rect { h: 16.0, ..VIEW };
+    surface.layout(view, Scale(1.0), BUDGET);
+    assert!(pool.run_pending(usize::MAX) < 256);
+    assert!(!surface.layout(view, Scale(1.0), BUDGET).needs_frame);
+    assert_eq!(pool.queued(), 0);
+}
+
 #[test]
 fn a_zero_height_run_costs_a_bounded_pass_and_neither_bookend_waits_for_it() {
     for n in [0, 5000, 50_000] {

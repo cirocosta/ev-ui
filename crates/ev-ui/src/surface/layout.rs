@@ -83,11 +83,11 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         // snapshot that moved rows, the window of the last one is off by
         // as many rows as moved. it runs before the scheduler, so the chunks
         // it releases go to the pool in the scheduler's batch
-        self.plan_sweep();
+        let retained = self.plan_sweep();
         self.sweep_step();
         #[cfg(feature = "perf")]
         let started = std::time::Instant::now();
-        self.schedule(0);
+        self.schedule(0, retained);
         #[cfg(feature = "perf")]
         {
             self.schedule_time = started.elapsed();
@@ -163,7 +163,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         self.pick_view(scroll);
         self.view.staged_index = Some(self.external.index_revision());
         self.dirty = true;
-        self.schedule(0);
+        self.schedule(0, self.retained_rows());
         let (_, _, immediate) = self.frame_demand(false);
         let waiting = !self.waiting.is_empty();
         if waiting {
@@ -263,7 +263,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         }
         let scroll = self.settle();
         self.pick_view(scroll);
-        self.schedule(WARM_PRIO);
+        self.schedule(WARM_PRIO, self.retained_rows());
         self.warm_dirty = self.replan;
     }
 

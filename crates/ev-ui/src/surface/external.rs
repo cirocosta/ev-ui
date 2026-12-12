@@ -145,8 +145,8 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             }
             false
         };
-        self.schedule(0);
-        self.plan_sweep();
+        let retained = self.plan_sweep();
+        self.schedule(0, retained);
         self.sweep_step();
         self.warm_dirty = self.replan;
         SurfaceWork {

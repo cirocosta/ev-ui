@@ -372,12 +372,13 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     }
 
     /// How many view heights around the view to prepare ahead, above and
-    /// below, and how many to keep prepared chunks for. The reach is larger
-    /// in the direction of travel.
+    /// below, and how many to keep prepared chunks for. preparation extends
+    /// farther in the direction of travel, up to the retention limit. zero
+    /// retention still prepares visible rows and skipped estimates in view.
     pub fn set_reach(&mut self, above: f32, below: f32, retain: f32) {
         self.reach.above = above;
         self.reach.below = below;
-        self.reach.retain = retain;
+        self.reach.retain = retain.max(0.0);
         self.touch();
     }
 
