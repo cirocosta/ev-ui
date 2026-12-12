@@ -288,7 +288,7 @@ impl Explorer {
         self.brush = None;
         self.history.clear();
         self.hits.clear();
-        self.timeline = Timeline::default();
+        self.timeline.invalidate();
         let tab = self.selection.rows.tab;
         self.selection = Selection::new(&self.profile, self.active(), range);
         self.restore_tab(tab);

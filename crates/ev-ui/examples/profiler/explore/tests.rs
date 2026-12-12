@@ -215,6 +215,45 @@ fn track_switch_preserves_the_clock_window_even_when_no_samples_overlap() {
 }
 
 #[test]
+fn switching_tracks_and_ranges_reuses_timeline_storage_without_stale_hits() {
+    let (mut rig, w) = inspect();
+    rig.send(w, key(Key::char('g')));
+    draw(&mut rig, w);
+    let leaf = |rig: &Rig| inspect_view(rig).timeline.at(0, 1);
+    let original = leaf(&rig).unwrap();
+    for pass in 0..2 {
+        for k in [
+            Key::char(']'),
+            Key::char('['),
+            Key::char('+'),
+            Key::Enter,
+            Key::Escape,
+        ] {
+            rig.send(w, key(k));
+            if k != Key::char('+') {
+                let timeline = &inspect_view(&rig).timeline;
+                assert_eq!(timeline.observation(0), None);
+                assert!(timeline.flags.is_empty());
+                assert_eq!(leaf(&rig), None);
+            }
+            let (_, cost) = ev_gauge::measure(|| draw(&mut rig, w));
+            if pass == 1 {
+                assert_eq!(cost.allocs, 0, "{k:?}");
+            }
+            if k == Key::char(']') {
+                assert_ne!(leaf(&rig).unwrap(), original);
+                assert_eq!(inspect_view(&rig).timeline.flags.len(), 1);
+            } else if k == Key::Enter {
+                assert_eq!(inspect_view(&rig).selection.range, 25..75);
+                assert_eq!(leaf(&rig), None);
+            } else if k != Key::char('+') {
+                assert_eq!(leaf(&rig), Some(original));
+            }
+        }
+    }
+}
+
+#[test]
 fn switch_tracks_and_copy_the_actual_untruncated_symbol() {
     let (mut rig, w) = inspect();
     rig.send(w, key(Key::char(']')));
