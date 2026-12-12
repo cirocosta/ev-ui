@@ -195,6 +195,7 @@ fn key_event(
         0xe2 | 0xe6 | 257 => Key::Alt, // includes SDL_SCANCODE_MODE
         0xe3 | 0xe7 => Key::Meta,
         0x39 => Key::CapsLock,
+        0x3a..=0x45 => Key::F(u8::try_from(scancode - 0x39).expect("bounded function key")),
         _ => key(symbol)
             .unwrap_or_else(|| Key::Other(u16::try_from(scancode).unwrap_or(code::UNKNOWN))),
     };
@@ -379,6 +380,21 @@ mod tests {
             Some(Event::CloseRequested)
         ));
     }
+
+    #[test]
+    fn function_key_scans_name_the_press_and_release() {
+        for n in 1_u8..=12 {
+            let scan = 57 + i32::from(n);
+            for down in [true, false] {
+                let symbol = (1 << 30) | scan;
+                let key = key_event(down, symbol, scan, false, Modifiers::CTRL, Time::default());
+                assert_eq!(key.key, Key::F(n));
+                assert!(key.modifiers.ctrl());
+                assert_eq!(key.state == KeyState::Down, down);
+            }
+        }
+    }
+
     #[test]
     fn physical_codes_and_modifier_releases_survive_the_sdl_mapping() {
         let now = Time::default();
