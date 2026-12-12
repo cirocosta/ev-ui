@@ -1,4 +1,135 @@
-ev-ui 9fd797a546d957f8aba0d6b16be72376e92567f2 | detached AppKit client -> Script -> Driver -> offscreen Metal + CoreText | scripted calls, no live input method
+ev-ui 1c69e0c891c954f12cd832347714c48bdd524af8 | detached AppKit client -> Script -> Driver -> offscreen Metal + CoreText | scripted calls, no live input method
+test fixture | EvHostView created on main thread | no NSWindow, application run loop or OS input
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((0, 0)) | ends 0
+NSTextInputClient | setMarkedText "a" | replacement None | provisional mark Some((0, 1))
+event from detached view | Compose { text: "a", selection: (1, 1), replacement: None }
+NSTextInputClient | publication | markedRange Some((0, 1)) -> Some((0, 1)) | selectedRange Some((1, 1)) | ends 0
+entering after_build with a busy native inbox
+NSTextInputClient | setMarkedText "k" | replacement Some((0, 1)) | provisional mark Some((0, 1))
+event from detached view | Compose { text: "k", selection: (1, 1), replacement: Some((0, 1)) }
+NSTextInputClient | setMarkedText "ka" | replacement Some((0, 1)) | provisional mark Some((0, 2))
+event from detached view | Compose { text: "ka", selection: (2, 2), replacement: None }
+NSTextInputClient | insertText "か" | replacement Some((0, 2)) | mark None
+event from detached view | Commit("か")
+NSTextInputClient | insertText "!" | replacement None | mark None
+event from detached view | Commit("!")
+publishing a new generation with a still-marked a before draining
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((0, 0)) | ends 0
+native terminal dispatched | ordered retirement requested a frame
+inbox delivered Text(Commit("!"), Time(831684064641833))
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((2, 2)) | ends 1
+stale inbox | text "a!", mark None, undo steps 2
+test fixture | EvHostView created on main thread | no NSWindow, application run loop or OS input
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((0, 0)) | ends 0
+NSTextInputClient | setMarkedText "a" | replacement None | provisional mark Some((0, 1))
+event from detached view | Compose { text: "a", selection: (1, 1), replacement: None }
+NSTextInputClient | publication | markedRange Some((0, 1)) -> Some((0, 1)) | selectedRange Some((1, 1)) | ends 0
+entering after_build with a busy native inbox
+NSTextInputClient | setMarkedText "k" | replacement Some((0, 1)) | provisional mark Some((0, 1))
+event from detached view | Compose { text: "k", selection: (1, 1), replacement: Some((0, 1)) }
+NSTextInputClient | setMarkedText "ka" | replacement Some((0, 1)) | provisional mark Some((0, 2))
+event from detached view | Compose { text: "ka", selection: (2, 2), replacement: None }
+NSTextInputClient | unmarkText
+event from detached view | Commit("ka")
+NSTextInputClient | insertText "!" | replacement None | mark None
+event from detached view | Commit("!")
+publishing a new generation with a still-marked a before draining
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((0, 0)) | ends 0
+native terminal dispatched | ordered retirement requested a frame
+inbox delivered Text(Commit("!"), Time(831684068791208))
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((2, 2)) | ends 1
+stale inbox | text "a!", mark None, undo steps 2
+test fixture | EvHostView created on main thread | no NSWindow, application run loop or OS input
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((0, 0)) | ends 0
+NSTextInputClient | setMarkedText "a" | replacement None | provisional mark Some((0, 1))
+event from detached view | Compose { text: "a", selection: (1, 1), replacement: None }
+NSTextInputClient | publication | markedRange Some((0, 1)) -> Some((0, 1)) | selectedRange Some((1, 1)) | ends 0
+entering after_build with a busy native inbox
+NSTextInputClient | setMarkedText "k" | replacement Some((0, 1)) | provisional mark Some((0, 1))
+event from detached view | Compose { text: "k", selection: (1, 1), replacement: Some((0, 1)) }
+NSTextInputClient | setMarkedText "ka" | replacement Some((0, 1)) | provisional mark Some((0, 2))
+event from detached view | Compose { text: "ka", selection: (2, 2), replacement: None }
+NSTextInputClient | insertText "" | replacement None | mark None
+event from detached view | CancelCompose
+NSTextInputClient | insertText "!" | replacement None | mark None
+event from detached view | Commit("!")
+publishing a new generation with a still-marked a before draining
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((0, 0)) | ends 0
+inbox delivered Text(CancelCompose, Time(831684072200333))
+inbox delivered Text(Commit("!"), Time(831684072215375))
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((1, 1)) | ends 0
+stale inbox | text "!", mark None, undo steps 1
+test fixture | EvHostView created on main thread | no NSWindow, application run loop or OS input
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((0, 0)) | ends 0
+NSTextInputClient | setMarkedText "k" | replacement Some((1, 2)) | provisional mark Some((1, 2))
+event from detached view | Compose { text: "k", selection: (1, 1), replacement: Some((1, 2)) }
+NSTextInputClient | insertText "か" | replacement Some((1, 2)) | mark None
+event from detached view | Commit("か")
+NSTextInputClient | insertText "!" | replacement None | mark None
+event from detached view | Commit("!")
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((1, 1)) | ends 1
+interception 1 | got ("!abc", "") | expected ("!abc", "")
+test fixture | EvHostView created on main thread | no NSWindow, application run loop or OS input
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((0, 0)) | ends 0
+NSTextInputClient | setMarkedText "k" | replacement Some((1, 2)) | provisional mark Some((1, 2))
+event from detached view | Compose { text: "k", selection: (1, 1), replacement: Some((1, 2)) }
+NSTextInputClient | insertText "か" | replacement Some((1, 2)) | mark None
+event from detached view | Commit("か")
+NSTextInputClient | insertText "!" | replacement None | mark None
+event from detached view | Commit("!")
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((1, 1)) | ends 1
+interception 2 | got ("abc", "!") | expected ("abc", "!")
+test fixture | EvHostView created on main thread | no NSWindow, application run loop or OS input
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((0, 0)) | ends 0
+NSTextInputClient | setMarkedText "k" | replacement Some((1, 2)) | provisional mark Some((1, 2))
+event from detached view | Compose { text: "k", selection: (1, 1), replacement: Some((1, 2)) }
+NSTextInputClient | publication | markedRange Some((1, 2)) -> Some((1, 2)) | selectedRange Some((2, 2)) | ends 0
+NSTextInputClient | insertText "か" | replacement None | mark None
+event from detached view | Commit("か")
+NSTextInputClient | insertText "!" | replacement None | mark None
+event from detached view | Commit("!")
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((3, 3)) | ends 1
+interception 3 | got ("ak!c", "") | expected ("ak!c", "")
+test fixture | EvHostView created on main thread | no NSWindow, application run loop or OS input
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((0, 0)) | ends 0
+NSTextInputClient | setMarkedText "k" | replacement Some((0, 1)) | provisional mark Some((0, 1))
+event from detached view | Compose { text: "k", selection: (1, 1), replacement: Some((0, 1)) }
+NSTextInputClient | publication | markedRange Some((0, 1)) -> Some((0, 1)) | selectedRange Some((1, 1)) | ends 0
+NSTextInputClient | setMarkedText "n" | replacement Some((1, 2)) | provisional mark Some((1, 2))
+event from detached view | Compose { text: "n", selection: (1, 1), replacement: Some((1, 2)) }
+NSTextInputClient | insertText "な" | replacement Some((1, 2)) | mark None
+event from detached view | Commit("な")
+NSTextInputClient | insertText "!" | replacement None | mark None
+event from detached view | Commit("!")
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((2, 2)) | ends 1
+interception 4 | got ("k!bc", "") | expected ("k!bc", "")
+forwarded | request at before field
+test fixture | EvHostView created on main thread | no NSWindow, application run loop or OS input
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((0, 0)) | ends 0
+NSTextInputClient | setMarkedText "n" | replacement None | provisional mark Some((0, 1))
+event from detached view | Compose { text: "n", selection: (1, 1), replacement: None }
+NSTextInputClient | publication | markedRange Some((0, 1)) -> Some((0, 1)) | selectedRange Some((1, 1)) | ends 0
+forwarded first frame | field mark Some((0, 1)) | native mark Some((0, 1))
+NSTextInputClient | insertText "な" | replacement None | mark None
+event from detached view | Commit("な")
+NSTextInputClient | insertText "!" | replacement None | mark None
+event from detached view | Commit("!")
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((1, 1)) | ends 1
+forwarded outcome | A="!" B="n"
+forwarded | request at after field
+test fixture | EvHostView created on main thread | no NSWindow, application run loop or OS input
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((0, 0)) | ends 0
+NSTextInputClient | setMarkedText "n" | replacement None | provisional mark Some((0, 1))
+event from detached view | Compose { text: "n", selection: (1, 1), replacement: None }
+NSTextInputClient | publication | markedRange Some((0, 1)) -> Some((0, 1)) | selectedRange Some((1, 1)) | ends 0
+forwarded first frame | field mark Some((0, 1)) | native mark Some((0, 1))
+NSTextInputClient | insertText "な" | replacement None | mark None
+event from detached view | Commit("な")
+NSTextInputClient | insertText "!" | replacement None | mark None
+event from detached view | Commit("!")
+NSTextInputClient | publication | markedRange None -> None | selectedRange Some((1, 1)) | ends 1
+forwarded outcome | A="!" B="n"
+forwarded | request at after build
 test fixture | EvHostView created on main thread | no NSWindow, application run loop or OS input
 NSTextInputClient | publication | markedRange None -> None | selectedRange Some((0, 0)) | ends 0
 NSTextInputClient | setMarkedText "n" | replacement None | provisional mark Some((0, 1))
