@@ -287,6 +287,29 @@ fn offset_word(atlas: Atlas) -> Rig {
 }
 
 #[test]
+fn a_distant_scroll_skips_the_glyph_ending_at_the_clip() {
+    for offset in [16.0, 1_048_576.0, 2_097_152.0, 4_194_304.0] {
+        let atlas = Atlas::default();
+        let release = hold(&atlas, 'x', 40);
+        let mut rig = Rig::with_atlas(200.0, 100.0, 1.0, atlas, move |ui| {
+            let id = Id::new("row");
+            ui.set_scroll_offset(id, offset + 6.0);
+            let row = Style::row().size(Sizing::Fixed(12.0), Sizing::Fixed(12.0));
+            ui.scroll(id, &row, |ui| {
+                ui.spacer(Sizing::Fixed(offset), Sizing::Fixed(1.0));
+                ui.label(Id::new("label"), "xyz", &text(), false);
+            });
+        });
+        let visible = drawn(&rig);
+        let hidden = release();
+        assert_eq!(visible.len(), 2, "{offset}");
+        assert!(!visible.contains(&hidden));
+        assert!(!rig.script.wake_pending());
+        assert!(!rig.frame());
+    }
+}
+
+#[test]
 fn a_fractional_scale_keeps_the_snapped_prefix_off_a_two_slot_page() {
     let atlas = Atlas::with_page_limit(20, 1);
     let key = GlyphKey {

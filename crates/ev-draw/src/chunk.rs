@@ -714,23 +714,24 @@ impl ChunkBuilder {
         let clip = clip.map(|device| {
             // the shader rounds the slot and the bitmap separately after a
             // round trip through logical pixels. allow a rounding step per
-            // scale, sum and conversion when distant coordinates can lose
-            // a whole pixel. ordinary clips keep their exact edges.
+            // scale, sum and conversion for the broad test only. padding
+            // the final test can admit hidden glyphs and evict visible ones.
             let slack = |at: f32, end: f32| (4.0 * f32::EPSILON * at.abs().max(end.abs())).round();
             let x = slack(device.x, device.max().x);
             let y = slack(device.y, device.max().y);
-            Rect::new(
+            let broad = Rect::new(
                 device.x - x,
                 device.y - y,
                 device.w + 2.0 * x,
                 device.h + 2.0 * y,
-            )
+            );
+            (device, broad, x > 0.0 || y > 0.0)
         });
         let mut pass = |builder: &mut Self| {
             let mut omitted = None;
             for group in lines.clone() {
                 builder.place_ink(origin, shaped, group, backend, scale, |key, pen| {
-                    if let Some(clip) = clip {
+                    if let Some((clip, broad, resnap)) = clip {
                         let ready = || {
                             atlas.glyph_if_ready(key).map(|r| match r {
                                 ReadyGlyph::Slot(slot, entry) => Some((slot, entry)),
@@ -744,12 +745,12 @@ impl ChunkBuilder {
                             return Ok(slot);
                         }
                         let bounds = backend.glyph_bounds(key.size_q).translate(pen.x, pen.y);
-                        let visible = bounds.intersect(clip);
+                        let visible = bounds.intersect(broad);
                         if visible.is_empty() {
                             omitted.get_or_insert(key);
                             return Ok(None);
                         }
-                        if visible != bounds {
+                        if visible != bounds || resnap {
                             // a narrow glyph at the edge can evict visible
                             // ink. only query its placement on a miss.
                             if omitted.is_some()
@@ -758,10 +759,15 @@ impl ChunkBuilder {
                                 return Ok(slot);
                             }
                             let ink = backend.glyph_ink_bounds(key);
+                            let mut placed = ink.translate(pen.x, pen.y);
+                            if resnap {
+                                // match place_ink and the vertex shader at large offsets.
+                                let snap = |v: f32| (v * scale.0.recip() * scale.0 + 0.5).floor();
+                                placed.x = snap(placed.x);
+                                placed.y = snap(placed.y);
+                            }
                             // keep empty glyphs on the ordinary lookup path.
-                            if !ink.is_empty()
-                                && ink.translate(pen.x, pen.y).intersect(clip).is_empty()
-                            {
+                            if !ink.is_empty() && placed.intersect(clip).is_empty() {
                                 omitted.get_or_insert(key);
                                 return Ok(None);
                             }
