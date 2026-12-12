@@ -85,21 +85,20 @@ impl ImageRegistration {
         }
     }
 
-    /// Hands this owner to the normal image worker without freeing pixels
-    /// on the caller. If the single retirement slot is busy, keep the owner
-    /// and retry after the worker wakes the view.
+    /// hands this owner to a normal worker without freeing pixels on the
+    /// caller. returns the owner if no worker can start or the retirement
+    /// slot is busy. a worker wakes the view when it clears a busy slot.
     pub fn try_retire(self) -> Result<(), Self> {
         let Some(handle) = self.handle.upgrade() else {
             return Ok(());
         };
         let shared = &handle.shared;
         let mut queue = shared.queue.lock();
-        if queue.shutdown || queue.normal_retired.is_some() {
+        if queue.shutdown || queue.normal_retired.is_some() || !shared.ensure_threads(&mut queue) {
             return Err(self);
         }
         queue.normal_retired = Some(self);
         drop(queue);
-        shared.ensure_threads();
         shared.work.notify_one();
         Ok(())
     }
@@ -145,25 +144,13 @@ impl ImageRegistration {
                 return (false, None);
             }
             let notify = entry.scoped_watch != ScopedWatch::None;
-            let loading = entry.kind == Kind::Loading;
+            let retry = handle.shared.cancel(self.key, entry);
             if notify {
                 // A watcher can discard its notes even if a load never
                 // completed with this registration still present.
                 table.changed.push(self.key);
             }
-            // retire queued work with its final owner, not just its pixels. running
-            // loaders retain their own handles and incarnation validation.
-            if loading {
-                let mut queue = handle.shared.queue.lock();
-                #[cfg(test)]
-                {
-                    queue.scoped_retire_visits += queue.jobs.len();
-                }
-                queue
-                    .jobs
-                    .retain(|job| job.key != self.key || job.incarnation != self.incarnation);
-            }
-            (table.remove(self.key), notify)
+            (table.remove(self.key), notify || retry)
         };
         if notify {
             handle.shared.notify();

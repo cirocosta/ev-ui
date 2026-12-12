@@ -5,6 +5,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use super::*;
 
+mod admission;
+
 const WAIT: Duration = Duration::from_secs(10);
 const SIZE: (u32, u32) = (3, 5);
 const BYTES: usize = 3 * 5 * 4;
@@ -30,7 +32,7 @@ fn replacement(_: &LoadCtx<'_>) -> Result<Pixels, String> {
 /// unchanged, and every step returns only after installation was processed.
 fn stepped() -> ImageStore {
     let store = ImageStore::new();
-    store.shared().started.store(true, Ordering::Relaxed);
+    store.shared().queue.lock().jobs.started = true;
     store
 }
 
@@ -270,9 +272,10 @@ fn a_popped_old_job_cannot_capture_a_recreated_loader() {
 }
 
 #[test]
-fn an_old_queued_job_cannot_duplicate_a_running_replacement() {
+fn an_old_popped_job_cannot_duplicate_a_running_replacement() {
     let store = stepped();
     store.request(key(), |_| panic!("the removed loader must not start"));
+    let old_job = store.shared().queue.lock().jobs.pop().unwrap();
     store.remove(key());
     let calls = Arc::new(AtomicUsize::new(0));
     let (held, release, entered) = Pause::new();
@@ -285,9 +288,7 @@ fn an_old_queued_job_cannot_duplicate_a_running_replacement() {
             replacement(cx)
         }
     });
-    // Real LIFO pops the new token first, leaving the removed entry's token.
     let new_job = store.shared().queue.lock().jobs.pop().unwrap();
-    let old_job = store.shared().queue.lock().jobs.pop().unwrap();
     std::thread::scope(|threads| {
         let mut release = release;
         let new = threads.spawn(|| store.shared().run(new_job));
@@ -665,7 +666,7 @@ fn retiring_ready_scoped_owners_skips_an_unrelated_backlog() {
     assert_eq!(store.stats().texture_bytes, 0);
     let queue = store.shared().queue.lock();
     assert_eq!(queue.jobs.len(), 64);
-    assert_eq!(queue.scoped_retire_visits, 0);
+    assert_eq!(queue.jobs.cancel_probes, 0);
 }
 
 #[test]
@@ -682,7 +683,7 @@ fn retiring_scoped_owners_removes_queued_admissions() {
         drop(queue);
         assert!(!store.contains(key));
     }
-    assert_eq!(store.shared().queue.lock().scoped_retire_visits, 1000);
+    assert_eq!(store.shared().queue.lock().jobs.cancel_probes, 1000);
 }
 
 #[test]
@@ -786,7 +787,7 @@ fn report_layout_and_retained_queue_storage() {
         store.request(ImageKey::of(&[n]), replacement);
     }
     let queue = store.shared().queue.lock();
-    let item = std::mem::size_of_val(&queue.jobs[0]);
+    let item = queue.jobs.bytes() / queue.jobs.capacity();
     println!(
         "image store layout: arch={} debug={} Entry={} Table={} Queue={} LoadCtx={} item={} len={} capacity={} retained_bytes={}",
         std::env::consts::ARCH,
@@ -798,6 +799,6 @@ fn report_layout_and_retained_queue_storage() {
         item,
         queue.jobs.len(),
         queue.jobs.capacity(),
-        item * queue.jobs.capacity(),
+        queue.jobs.bytes(),
     );
 }
