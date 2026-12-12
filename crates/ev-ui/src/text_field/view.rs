@@ -22,7 +22,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ev_draw::geom::{Point, Rect};
-use ev_draw::text::{Affinity, Lines, Shaped, Shaper, StyleRun, TextStyle, WrapCursor, shape};
+use ev_draw::text::{
+    Affinity, IndexedLines, IndexedWrapCursor, Shaped, Shaper, StyleRun, TextStyle, shape,
+};
 
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -62,7 +64,7 @@ pub(crate) struct Para {
     /// Bytes, without the newline.
     pub len: usize,
     pub shaped: Arc<Shaped>,
-    pub lines: Arc<Lines>,
+    pub lines: IndexedLines,
     wrapped_to: Option<f32>,
     pub height: f32,
     /// Names these glyphs and lines: a new number whenever either changes.
@@ -149,7 +151,7 @@ struct ResizeAnchor {
 struct LongWrap {
     index: usize,
     generation: u64,
-    cursor: Option<Box<WrapCursor>>,
+    cursor: Option<Box<IndexedWrapCursor>>,
 }
 
 impl LongWrap {
@@ -161,7 +163,7 @@ impl LongWrap {
         }
     }
 
-    fn advance(&mut self, shaped: &Arc<Shaped>, width: Option<f32>) -> Option<Lines> {
+    fn advance(&mut self, shaped: &Arc<Shaped>, width: Option<f32>) -> Option<IndexedLines> {
         // use a short first step while widths may still change on every
         // frame. on a stable width, check the clock between blocks of
         // glyph visits, counting line metrics and replay too.
@@ -170,7 +172,7 @@ impl LongWrap {
         let fresh = self.cursor.is_none();
         let cursor = self
             .cursor
-            .get_or_insert_with(|| Box::new(WrapCursor::new(Arc::clone(shaped), width)));
+            .get_or_insert_with(|| Box::new(IndexedWrapCursor::new(Arc::clone(shaped), width)));
         for _ in 0..16 {
             if let Some(lines) = cursor.advance(STEP) {
                 return Some(lines);
@@ -420,15 +422,14 @@ impl Layout {
                     (lo < hi).then(|| (lo - start, hi - start))
                 });
                 let (glyphs, map, shown) = Self::shape_body(shaper, body, rel, style, mask);
-                let mut lines = Lines::default();
-                glyphs.wrap(width, &mut lines);
+                let lines = IndexedLines::new(&glyphs, width);
                 let generation = self.generation();
                 self.fresh.push(Para {
                     offset: 0,
                     len,
                     shaped: Arc::new(glyphs),
                     height: lines.size.h,
-                    lines: Arc::new(lines),
+                    lines,
                     wrapped_to: width,
                     y: 0.0,
                     generation,
@@ -497,18 +498,7 @@ impl Layout {
                     .get_or_insert_with(|| LongWrap::new(k, p.generation));
                 return false;
             }
-            // a retained chunk can still own the lines drawn last frame
-            if Arc::get_mut(&mut p.lines).is_none() {
-                p.lines = Arc::default();
-            }
-            let lines = Arc::get_mut(&mut p.lines).expect("unique lines");
-            p.shaped.wrap(width, lines);
-            // release a narrow window's high-water mark, with enough
-            // slack that nearby widths continue to reuse the buffer.
-            let used = lines.lines.len();
-            if lines.lines.capacity() > used.saturating_mul(8).max(16) {
-                lines.lines.shrink_to((2 * used).max(4));
-            }
+            p.lines.wrap(&p.shaped, width);
             p.wrapped_to = width;
             self.next_generation += 1;
             p.generation = self.next_generation;
@@ -646,14 +636,13 @@ impl Layout {
             self.long = None;
             return false;
         }
-        let Some(lines) = long.advance(&p.shaped, width) else {
+        let Some(mut lines) = long.advance(&p.shaped, width) else {
             return false;
         };
         self.long = None;
         let generation = self.generation();
-        let lines = Arc::new(lines);
         self.paras.update(k..k + 1, |_, p| {
-            p.lines = Arc::clone(&lines);
+            std::mem::swap(&mut p.lines, &mut lines);
             p.wrapped_to = width;
             p.generation = generation;
             true
@@ -855,8 +844,8 @@ impl Layout {
             let hi = p.shaped_at(range.end.min(end) - p.start);
             let lines = &p.lines.lines;
             let nearby = super::nearby_lines(lines, viewport.start - p.top..viewport.end - p.top);
-            for line in &lines[nearby.clone()] {
-                if let Some(mut rect) = line.selection(&p.shaped, lo..hi) {
+            for number in nearby.clone() {
+                if let Some(mut rect) = p.lines.line_selection(&p.shaped, number, lo..hi) {
                     rect.y += p.top;
                     out.push(rect);
                 }
@@ -874,7 +863,7 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use ev_draw::color::Paint;
-    use ev_draw::text::{FixedShaper, FontId};
+    use ev_draw::text::{FixedShaper, FontId, Lines};
 
     use super::*;
 
@@ -1238,6 +1227,33 @@ mod tests {
         assert!(end < start * 4, "{start} vs {end} instructions");
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn hitting_a_wrapped_line_does_not_walk_its_hanging_spaces() {
+        fn instructions(count: usize) -> u64 {
+            let mut text = buf(&format!("{}{}", "x".repeat(143), " ".repeat(count)));
+            let mut layout = Layout::default();
+            resize(&mut layout, &mut text, 1, Some(480.0));
+            assert_eq!(layout.para(0).lines.lines.len(), 2);
+            let end = text.len();
+            let mut rects = Vec::with_capacity(1);
+            let ((), sample) = ev_gauge::measure(|| {
+                let caret = layout.caret(end, Affinity::Downstream);
+                assert_eq!(layout.index_at(Point::new(caret.x, caret.y)).0, end);
+                layout.selection(end - 1..end, 0..1, 0.0..28.0, 3.0, &mut rects);
+                assert_eq!(rects[0].x + rects[0].w, caret.x);
+            });
+            sample.instructions
+        }
+        let short = instructions(4096);
+        let long = instructions(131_072);
+        if short == 0 || long == 0 {
+            eprintln!("per-thread instruction counts unavailable");
+            return;
+        }
+        assert!(long < short * 4, "{short} vs {long} instructions");
+    }
+
     #[test]
     fn a_visible_long_wrap_precedes_an_offscreen_one_and_reverses_cleanly() {
         let line = "a".repeat(EAGER_GLYPHS + 1);
@@ -1253,7 +1269,7 @@ mod tests {
         layout.refine(&mut scroll, 56.0);
         assert!(!layout.pending());
 
-        let old = Arc::clone(&layout.para(1).lines);
+        let old = Arc::clone(layout.para(1).lines.shared());
         for reverse in [true, false] {
             resize(&mut layout, &mut text, 1, Some(560.0));
             assert_eq!(layout.prepare(&text, side, &mut scroll, 56.0, false), 0);
@@ -1264,7 +1280,7 @@ mod tests {
                 assert_eq!(layout.refine(&mut scroll, 56.0), 0);
                 assert!(!layout.pending());
                 assert!(layout.long.is_none());
-                assert!(Arc::ptr_eq(&old, &layout.para(1).lines));
+                assert!(Arc::ptr_eq(&old, layout.para(1).lines.shared()));
             }
         }
         let mut wraps = 0;
@@ -1347,7 +1363,7 @@ mod tests {
             text.anchor = text.head;
             let mut layout = Layout::default();
             resize(&mut layout, &mut text, 1, Some(480.0));
-            let old = Arc::clone(&layout.para(0).lines);
+            let old = Arc::clone(layout.para(0).lines.shared());
             let generation = layout.para(0).generation;
             let mut scroll = layout.caret(text.head, side).y - 28.0;
             resize(&mut layout, &mut text, 1, Some(560.0));
@@ -1357,7 +1373,7 @@ mod tests {
             if len > 65536 {
                 assert!(layout.pending());
                 assert_eq!(wraps, 0);
-                assert!(Arc::ptr_eq(&layout.para(0).lines, &old));
+                assert!(Arc::ptr_eq(layout.para(0).lines.shared(), &old));
                 assert_eq!(layout.para(0).generation, generation);
                 for _ in 0..8 {
                     wraps += layout.refine(&mut scroll, 56.0);

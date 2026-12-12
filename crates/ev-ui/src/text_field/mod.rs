@@ -1250,15 +1250,12 @@ impl Ui<'_> {
             .map(|d| c.prev.labels[d.label as usize].slot);
         let sizes = c
             .texts
-            .external(full, hint, &p.shaped, &p.lines, p.generation);
+            .external(full, hint, &p.shaped, p.lines.shared(), p.generation);
         let t = &mut c.table;
         t.decl[at].label = u32::try_from(t.labels.len()).unwrap_or(NONE);
         t.hot[at].flags |= flag::TEXT;
         let lines = &p.lines.lines;
-        if lines.len() > BLOCK_LINES
-            || (lines.len() == 1 && p.shaped.index_positions())
-            || lines.iter().any(|line| line.glyphs.len() > BLOCK_GLYPHS)
-        {
+        if lines.len() > BLOCK_LINES || lines.iter().any(|line| line.glyphs.len() > BLOCK_GLYPHS) {
             t.units[t.decl[at].unit as usize].kind = UnitKind::Field;
         }
         t.labels.push(Label {
