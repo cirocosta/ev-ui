@@ -217,6 +217,61 @@ fn an_edit_at_the_first_visible_byte_stays_on_that_row() {
 }
 
 #[test]
+fn a_click_after_replacing_the_whole_draft_starts_on_the_new_first_row() {
+    for n in [4096, 32] {
+        let old = PARAGRAPH.repeat(n);
+        let at = 12 * PARAGRAPH.len();
+        for (lines, replace_selection) in [(24, false), (24, true), (512, false)] {
+            let mut f = restore(&old, at);
+            let new = PARAGRAPH.repeat(lines);
+            if replace_selection {
+                f.state.borrow_mut().select(0, old.len());
+                f.rig.send(text_commit(&new));
+            } else {
+                f.state.borrow_mut().set_text(&new);
+                f.state.borrow_mut().select(at, at);
+            }
+            f.rig.send(pointer_down(Field::x_of(1), Field::y_of(0)));
+            assert!(f.rig.frame());
+            assert_eq!(f.selection(), (1, 1), "{n} to {lines} paragraphs");
+            assert_eq!(f.state.borrow().scroll_offset(), 0.0);
+            assert_eq!(f.text_input().unwrap().rect.y, PAD);
+            if replace_selection {
+                f.state.borrow_mut().undo_step();
+                assert_eq!(f.text(), old);
+                assert_eq!(f.selection(), (0, old.len()));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_passive_replacement_still_reveals_the_selection_from_the_previous_page() {
+    let len = PARAGRAPH.len();
+    let mut f = restore(&PARAGRAPH.repeat(32), 12 * len);
+    f.state.borrow_mut().set_text(&PARAGRAPH.repeat(24));
+    f.state.borrow_mut().select(11 * len, 11 * len);
+    f.rig.send(Event::Visibility(true));
+    assert!(f.rig.frame());
+    assert_eq!(f.state.borrow().multiline_caret().unwrap().y, LINE);
+}
+
+#[test]
+fn edits_at_both_ends_preserve_the_row_between_them() {
+    for n in [32, 4096] {
+        let mut f = restore(&PARAGRAPH.repeat(n), 12 * PARAGRAPH.len());
+        f.rig.send(key_down_with(Key::Up, META));
+        f.rig.send(text_commit("A\n"));
+        f.rig.send(key_down_with(Key::Down, META));
+        f.rig.send(text_commit("B"));
+        f.rig.send(pointer_down(Field::x_of(1), Field::y_of(0)));
+        assert!(f.rig.frame());
+        let hit = 10 * PARAGRAPH.len() + 23 + 2 + 1;
+        assert_eq!(f.selection(), (hit, hit));
+    }
+}
+
+#[test]
 fn queued_wheel_steps_move_the_hit_target_before_the_edit_reveals_its_caret() {
     for n in [8, 4096] {
         let text = "a\n".repeat(n);

@@ -1599,6 +1599,17 @@ impl TextFieldState {
     // queued events target the current scroll position. revealing an
     // edit or key motion before a later click would move its target.
     fn ensure_layout(&mut self, cx: &Cx) {
+        // a replacement has no painted row for queued hits. disjoint
+        // edits can touch both ends too, but carry the visible byte.
+        if let Some(edit) = self.buf.unchanged
+            && edit.prefix == 0
+            && edit.suffix == 0
+            && self.buf.visible.is_none()
+            && !cx.style.single_line
+            && !self.secret
+        {
+            self.scroll = 0.0;
+        }
         if let Some(text) = self.layout.input_style(cx, self.mask()) {
             let style = TextFieldStyle { text, ..*cx.style };
             self.ensure_view(
