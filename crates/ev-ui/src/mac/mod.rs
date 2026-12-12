@@ -158,7 +158,9 @@ impl MetalPresenter {
         };
         #[cfg(not(feature = "perf"))]
         let stats = self.renderer.render_to(frame, palette, target, present);
-        if stats.skipped {
+        if stats.atlas_pending {
+            self.disposition = Presentation::Deferred;
+        } else if stats.skipped {
             self.disposition = Presentation::Unavailable;
         } else if self.renderer.submitted_serial() != previous {
             self.disposition = Presentation::Submitted;

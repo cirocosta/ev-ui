@@ -42,6 +42,7 @@ impl Presenter for Tracking {
         if self.last != Presentation::Submitted {
             return RenderStats {
                 skipped: true,
+                atlas_pending: self.last == Presentation::Deferred,
                 ..RenderStats::default()
             };
         }
@@ -355,4 +356,123 @@ fn terminal_failure_abandons_the_receipt() {
     assert!(script.frame(window));
     assert_eq!(script.handler().latency().samples, 0);
     assert_eq!(script.handler().stats().oldest_input, None);
+}
+
+#[test]
+fn atlas_progress_preserves_the_drawable_retry_and_input_receipt() {
+    let mut script = script();
+    let window = script.windows()[0];
+    while script.frame(window) {}
+    let serial = script.handler().presenter().serial();
+    script.send(window, at(right_down(50.0, 20.0), 1_500_000_000));
+    for _ in 0..4 {
+        script.handler_mut().presenter_mut().next = Presentation::Deferred;
+        assert!(script.frame(window));
+        assert_eq!(script.handler().presenter().serial(), serial);
+        assert_eq!(script.handler().latency().samples, 0);
+    }
+    script.handler_mut().presenter_mut().next = Presentation::Unavailable;
+    assert!(script.frame(window));
+    assert_eq!(script.handler().stats().cause.kind, "atlas");
+    assert!(script.frame(window));
+    assert_eq!(script.handler().stats().cause.kind, "retry");
+    assert_eq!(script.handler().presenter().serial(), serial + 1);
+    assert_eq!(script.handler().latency().samples, 1);
+    assert_eq!(script.handler().latency().max, Duration::from_millis(500));
+    assert_eq!(script.handler().app().events.len(), 1);
+    assert!(!script.frame(window));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn atlas_progress_retries_until_the_screen_and_capture_are_complete() {
+    use ev_draw::atlas::GlyphSlot;
+    use ev_draw::frame::Slot;
+    use ev_draw::geom::{Point, Rect};
+    use ev_draw::instance::Instance;
+    use ev_draw::metal::{MetalBlocks, MetalRenderer};
+    use ev_ui::{App, Capture, MetalPresenter, PaintCx};
+
+    struct Picture {
+        glyph: GlyphSlot,
+        request: Option<u64>,
+        received: Vec<u64>,
+    }
+
+    impl App for Picture {
+        fn build(&mut self, ui: &mut Ui) {
+            if let Some(tag) = self.request.take() {
+                ui.capture(tag);
+            }
+        }
+
+        fn paint(&mut self, cx: &mut PaintCx) {
+            let frame = cx.frame();
+            let slot = frame.slot(Slot::new(Point::default(), Rect::default(), 1.0));
+            let rect = Rect::new(0.0, 0.0, 16.0, 16.0);
+            frame.over(
+                Instance::image_glyph(rect, self.glyph, Paint::indexed(1)).color_bitmap(),
+                slot,
+            );
+        }
+
+        fn captured(&mut self, tag: u64, pixels: &Capture) {
+            assert!(
+                pixels
+                    .bgra
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|&p| p == [0, 0, 255, 255])
+            );
+            self.received.push(tag);
+        }
+    }
+
+    let Some(device) = MetalRenderer::system_device() else {
+        eprintln!("skipped, no Metal device");
+        return;
+    };
+    let blocks = Arc::new(MetalBlocks::new(device.clone()));
+    let arena = Arena::new(blocks.clone(), 256);
+    let atlas = Atlas::new(512);
+    let glyph = atlas.image(512, 512, &[255, 0, 0, 255].repeat(512 * 512));
+    let renderer =
+        MetalRenderer::new(device.clone(), arena.clone(), blocks, atlas.clone()).unwrap();
+    let presenter = MetalPresenter::offscreen(device, renderer, 16, 16).unwrap();
+    let app = Picture {
+        glyph,
+        request: Some(7),
+        received: Vec::new(),
+    };
+    let options = WindowOptions {
+        size: (16.0, 16.0),
+        ..WindowOptions::default()
+    };
+    let driver = Driver::new(
+        app,
+        presenter,
+        Arc::new(FixedShaper),
+        atlas,
+        arena,
+        options,
+        Theme::dark(&FixedShaper),
+    );
+    let mut script = Script::new(driver);
+    let window = script.windows()[0];
+    for attempt in 1..=4 {
+        if attempt == 2 {
+            script.handler_mut().app_mut().request = Some(8);
+        }
+        assert!(script.frame(window), "stranded at attempt {attempt}");
+        let driver = script.handler();
+        assert_eq!(driver.stats().render.atlas_bytes, 256 * 1024);
+        assert_eq!(driver.stats().render.atlas_pending, attempt != 4);
+        if attempt != 4 {
+            assert_eq!(driver.presenter().serial(), 0);
+            assert_eq!(driver.app().received, [] as [u64; 0]);
+        }
+    }
+    assert_eq!(script.handler().app().received, [8]);
+    assert!(!script.frame(window));
 }

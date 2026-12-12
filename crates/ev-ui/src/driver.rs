@@ -428,6 +428,7 @@ pub struct FrameStats {
 /// name discarded arena ranges and glyphs from an expired atlas epoch.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PendingSubmission {
+    Uploading,
     Retry,
     Parked,
 }
@@ -1350,6 +1351,8 @@ impl<A: App, P: Presenter> Driver<A, P> {
             })
         } else if moved {
             Some(Cause::of("hover"))
+        } else if self.pending == Some(PendingSubmission::Uploading) {
+            Some(Cause::of("atlas"))
         } else {
             (self.pending == Some(PendingSubmission::Retry)).then_some(Cause::of("retry"))
         };
@@ -1425,7 +1428,12 @@ impl<A: App, P: Presenter> Driver<A, P> {
                 self.oldest_input = None;
                 None
             }
-            Presentation::Unavailable if self.pending.is_none() => Some(PendingSubmission::Retry),
+            Presentation::Deferred => Some(PendingSubmission::Uploading),
+            Presentation::Unavailable
+                if matches!(self.pending, None | Some(PendingSubmission::Uploading)) =>
+            {
+                Some(PendingSubmission::Retry)
+            }
             Presentation::Covered | Presentation::Unavailable => Some(PendingSubmission::Parked),
         };
         let (presenter, latency) = (&self.presenter, &mut self.core.latency);
@@ -1441,6 +1449,11 @@ impl<A: App, P: Presenter> Driver<A, P> {
 
     /// Reads the frame back for a capture the application asked for.
     fn capture_requested(&mut self) {
+        // a second draw would spend another upload budget yet could still
+        // have no complete pixels to read. keep the newest request instead.
+        if self.pending == Some(PendingSubmission::Uploading) {
+            return;
+        }
         let Some(tag) = self.core.capture.take() else {
             return;
         };

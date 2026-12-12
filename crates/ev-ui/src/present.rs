@@ -38,6 +38,9 @@ pub enum Presentation {
     Covered,
     /// The drawable was temporarily unavailable. Allow a paced retry.
     Unavailable,
+    /// required atlas work advanced. the next frame gets a fresh upload
+    /// budget without consuming the retry for a missing drawable.
+    Deferred,
     /// This attempt failed permanently. Drop its input attribution.
     Failed,
 }
@@ -67,11 +70,14 @@ pub trait Presenter {
     }
 
     /// Classifies the result immediately after `present` or `present_measured`.
-    /// By default a skip means a missing drawable. Presenters that can
+    /// a skip with atlas progress defers drawing. otherwise, by default,
+    /// a skip means a missing drawable. presenters that can
     /// detect occlusion or terminal failure must distinguish those cases
     /// here so the driver can park or abandon the pending submission.
     fn disposition(&self, stats: &RenderStats) -> Presentation {
-        if stats.skipped {
+        if stats.atlas_pending {
+            Presentation::Deferred
+        } else if stats.skipped {
             Presentation::Unavailable
         } else {
             Presentation::Submitted

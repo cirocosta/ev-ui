@@ -583,7 +583,8 @@ impl PaintCx<'_> {
 
     /// Asks for the pixels of this frame: after it is presented, the
     /// presenter reads it back and the application gets it in
-    /// `App::captured` with `tag`. For screenshots; it waits for the GPU.
+    /// `App::captured` with `tag`. if atlas uploads defer drawing, the
+    /// latest request follows the next ready scene. waits for the GPU.
     pub fn capture(&mut self, tag: u64) {
         *self.capture = Some(tag);
     }
