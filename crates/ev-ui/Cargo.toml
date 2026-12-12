@@ -9,6 +9,7 @@ description = "toolkit: frames, layout, widgets, surfaces"
 doctest = false
 
 [features]
+# Experimental SDL/X11 window backed by ev-draw’s retained OpenGL worker.
 linux-preview = ["ev-draw/linux-preview"]
 perf = ["dep:ev-gauge", "ev-draw/perf", "ev-host/perf"]
 # the surface counts the tree nodes its queries visit, for the tests that

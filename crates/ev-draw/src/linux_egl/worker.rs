@@ -205,6 +205,21 @@ impl GraphicsWorker {
         self.window.event(wait_ms)
     }
 
+    /// Updates the title of the SDL window on its owner thread.
+    pub fn set_title(&self, title: &str) {
+        self.window.set_title(title);
+    }
+
+    /// Requests a logical size. SDL will report the actual window size.
+    pub fn set_window_size(&self, size: (i32, i32)) {
+        self.window.set_window_size(size);
+    }
+
+    /// Applies launcher settings before the UI starts processing input.
+    pub fn set_window_options(&self, min_size: (i32, i32), resizable: bool) {
+        self.window.set_window_options(min_size, resizable);
+    }
+
     pub fn native_dimensions(&self) -> SdlSize {
         self.window.dimensions()
     }

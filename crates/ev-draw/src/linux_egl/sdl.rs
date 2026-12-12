@@ -52,6 +52,9 @@ unsafe extern "C" {
     fn SDL_SetClipboardText(text: *const c_char) -> i32;
     fn SDL_StopTextInput();
     fn SDL_GetWindowSize(window: Handle, w: *mut i32, h: *mut i32);
+    fn SDL_SetWindowTitle(window: Handle, title: *const c_char);
+    fn SDL_SetWindowSize(window: Handle, w: i32, h: i32);
+    fn SDL_SetWindowResizable(window: Handle, resizable: i32);
     fn SDL_SetWindowMinimumSize(window: Handle, w: i32, h: i32);
     fn SDL_SetWindowMaximumSize(window: Handle, w: i32, h: i32);
     fn SDL_GL_SetSwapInterval(interval: i32) -> i32;
@@ -279,6 +282,30 @@ impl Sdl {
             wake: wake.clone(),
         });
         Ok(wake)
+    }
+
+    pub(super) fn set_title(&self, title: &str) {
+        if let Ok(title) = std::ffi::CString::new(title) {
+            // SAFETY: the UI thread owns the SDL window.
+            unsafe {
+                SDL_SetWindowTitle(self.window, title.as_ptr());
+            }
+        }
+    }
+
+    pub(super) fn set_window_size(&self, size: (i32, i32)) {
+        // SAFETY: the UI thread owns the SDL window. The caller validates dimensions.
+        unsafe {
+            SDL_SetWindowSize(self.window, size.0, size.1);
+        }
+    }
+
+    pub(super) fn set_window_options(&self, min_size: (i32, i32), resizable: bool) {
+        // SAFETY: the UI thread owns the SDL window.
+        unsafe {
+            SDL_SetWindowMinimumSize(self.window, min_size.0, min_size.1);
+            SDL_SetWindowResizable(self.window, i32::from(resizable));
+        }
     }
 
     pub(super) fn dimensions(&self) -> SdlSize {

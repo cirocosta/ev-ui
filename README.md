@@ -49,19 +49,10 @@ The button has the same identity when its label changes. The click changes
 the application state after the label was chosen, so the application asks
 for one more frame. The driver coalesces requests.
 
-For a tiny app with state, run the [to-do list](crates/ev-ui/examples/todo_list.rs)
-on macOS. Type a task and press Enter to add it. Click a row to toggle it.
-
-```sh
-cargo run --release -p ev-ui --example todo_list
-```
-
-The same app can run on the experimental Linux X11 renderer (SDL2 and
-OpenGL 4.3):
-
-```sh
-SDL_VIDEODRIVER=x11 cargo run --release -p ev-ui --features linux-preview --example todo_list
-```
+For a small stateful app, see the [to-do list](crates/ev-ui/examples/todo_list.rs).
+Type a task and press Enter to append it; click a row to toggle it. Use
+`cargo run --release -p ev-ui --example todo_list` on macOS, or select the
+same example with the Linux X11 preview command below.
 
 ## Choose an interface
 
@@ -123,6 +114,23 @@ blocks instead of the default 128 MiB. Large retained chunks span blocks.
 Smaller blocks can require more draw calls. Set `prepare_threads` to a
 `NonZeroUsize` to budget workers across windows. Both settings apply only
 at startup.
+
+### Linux X11 preview
+
+The same single-window app and `WindowConfig::run` work unchanged on Linux
+with the `linux-preview` feature. Run the launcher on the initial thread
+with SDL2, OpenGL 4.3, and a thread-enabled libX11 built with its thread
+safety constructor (the default in modern libX11).
+
+```sh
+SDL_VIDEODRIVER=x11 cargo run --release -p ev-ui --features linux-preview --example toggle
+```
+
+The preview supports committed text, keyboard, pointer, wheel, resize,
+minimize/reveal events and close. It does not offer native IME preedit,
+system clipboard, accessibility, browser, menus or the multi-window
+`WindowConfig::open` API. Its redraw timer is paced independently of
+physical display feedback; do not use it to measure presentation latency.
 
 ## Develop and measure
 

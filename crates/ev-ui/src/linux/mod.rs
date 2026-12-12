@@ -1,0 +1,414 @@
+//! The experimental SDL2/X11 single-window launcher.
+//! Input and redraw deadlines stay on the calling thread. GL stays on
+//! the retained rendering worker and the UI never waits on its queue.
+mod host;
+mod input;
+
+use std::cell::RefCell;
+use std::ffi::CString;
+use std::rc::Rc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
+
+use ev_draw::arena::Arena;
+use ev_draw::atlas::Atlas;
+use ev_draw::color::Palette;
+use ev_draw::frame::Frame;
+use ev_draw::image::ImageStore;
+use ev_draw::linux_egl::{
+    DiscardCause, GraphicsConfig, GraphicsWorker, RetainedBlocks, SdlEvent, SdlStamped,
+};
+use ev_draw::render::RenderStats;
+use ev_draw::text::{DEFAULT_CACHE_BYTES, LinuxShaper, ShapeCache, Shaper};
+use ev_host::{Command, Event, FrameKind, FrameTime, Handler, Host, Time, Waker, Window};
+
+use crate::surface::Pool;
+use crate::window::register_fonts;
+use crate::{App, Context, Driver, Presenter, Theme, WindowConfig};
+use host::{Desktop, Graphics, NativeWindow, WINDOW};
+use input::Input;
+
+const FRAME_NS: u64 = 1_000_000_000 / 60;
+const FRAME_INTERVAL: Duration = Duration::from_nanos(FRAME_NS);
+
+struct OpenGl {
+    graphics: Graphics,
+    serial: u64,
+    stalled: bool,
+    error: Option<String>,
+}
+
+impl Presenter for OpenGl {
+    fn present(
+        &mut self,
+        frame: &Frame,
+        palette: &Palette,
+        _: &mut dyn Window,
+        _: &FrameTime,
+    ) -> RenderStats {
+        let submitted = self.graphics.borrow_mut().try_submit(frame, palette);
+        self.stalled = matches!(submitted, Ok(None));
+        match submitted {
+            Ok(Some(serial)) => {
+                self.serial = serial;
+                RenderStats::default()
+            }
+            Ok(None) => RenderStats {
+                skipped: true,
+                ..RenderStats::default()
+            },
+            Err(error) => {
+                self.error = Some(error);
+                RenderStats {
+                    skipped: true,
+                    ..RenderStats::default()
+                }
+            }
+        }
+    }
+
+    fn serial(&self) -> u64 {
+        self.serial
+    }
+    fn images_need_retry(&self) -> bool {
+        self.graphics.borrow().images_need_retry()
+    }
+}
+
+pub(super) fn pixel_size((w, h): (f32, f32)) -> Option<(i32, i32)> {
+    fn axis(v: f32) -> Option<i32> {
+        #[allow(clippy::cast_possible_truncation)] // bounded SDL window dimensions
+        ((1.0..=4096.0).contains(&v)).then_some(v.round() as i32)
+    }
+    Some((axis(w)?, axis(h)?))
+}
+
+impl WindowConfig {
+    /// Run one experimental SDL2/X11 window on Linux. Use the same app
+    /// and theme factories as macOS. Requires `SDL_VIDEODRIVER=x11` and
+    /// a modern thread-enabled libX11 with its thread initializer enabled.
+    ///
+    /// Call on the initial thread as the process's only window system.
+    /// Committed text, pointer, keyboard, scroll, resize and close are
+    /// supported. The preview does not implement native IME preedit,
+    /// system clipboard, accessibility, browser, menus or multi-window.
+    /// It uses a software redraw cadence, not a display presentation clock.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "keep native startup and its ownership handoff together"
+    )]
+    pub fn run<A: App + 'static>(
+        self,
+        app: impl FnOnce(&Context) -> A + 'static,
+        theme: impl FnOnce(&Context) -> Theme + 'static,
+    ) -> Result<(), String> {
+        check_initial_thread()?;
+        let Self {
+            options,
+            fonts,
+            arena_block_instances,
+            prepare_threads,
+        } = self;
+        let size =
+            pixel_size(options.size).ok_or("X11 window dimensions must be within 1..=4096")?;
+        let min =
+            pixel_size(options.min_size).ok_or("X11 minimum dimensions must be within 1..=4096")?;
+        let title = CString::new(options.title.as_str()).map_err(|_| "invalid SDL title")?;
+        let blocks = Arc::new(RetainedBlocks::default());
+        let arena = Arena::new(blocks.clone(), arena_block_instances.get());
+        let atlas = Atlas::default();
+        let images = ImageStore::process();
+        let signal = Arc::new(std::sync::OnceLock::<ev_draw::linux_egl::SdlWake>::new());
+        let notify = signal.clone();
+        // SAFETY: the initial-thread check above precedes window creation.
+        // This preview owns its SDL video lifetime and is the only window
+        // system in the process. The supported libX11 initializes threading
+        // in its loader constructor. Raw handles never leave the worker.
+        #[allow(unsafe_code)]
+        let mut graphics = unsafe {
+            GraphicsWorker::start_x11_with_title(
+                GraphicsConfig {
+                    blocks,
+                    arena: arena.clone(),
+                    atlas: atlas.clone(),
+                    pixel_size: size,
+                    images: images.clone(),
+                },
+                &title,
+                move || {
+                    if let Some(signal) = notify.get() {
+                        signal.signal();
+                    }
+                },
+            )?
+        };
+        graphics.set_window_options(min, options.resizable);
+        let wake = graphics.native_events()?;
+        let _ = signal.set(wake.clone());
+        let pending = Arc::new(AtomicBool::new(false));
+        let waker = Waker::new(pending.clone(), Arc::new(move || wake.signal()));
+        let image_wake = waker.clone();
+        let graphics = Rc::new(RefCell::new(graphics));
+        let shaper: Arc<dyn Shaper> = Arc::new(LinuxShaper::new());
+        register_fonts(&*shaper, &fonts);
+        let pool = Arc::new(
+            Pool::try_for_window(
+                prepare_threads.get(),
+                shaper.clone(),
+                atlas.clone(),
+                arena.clone(),
+                waker.clone(),
+            )
+            .map_err(|e| format!("unable to start surface preparation workers ({e})"))?,
+        );
+        let mut host = Desktop {
+            window: NativeWindow {
+                graphics: graphics.clone(),
+                size: options.size,
+                scale: 1.0,
+                visible: true,
+                focused: false,
+                requested: false,
+            },
+            quit: false,
+            timers: Vec::new(),
+            started: Instant::now(),
+            waker,
+        };
+        let actual = graphics.borrow().native_dimensions();
+        if !host.window.resized(actual)? {
+            return Err("X11 has no initial drawable".into());
+        }
+        let context = Context {
+            shaper: shaper.clone(),
+            shapes: Arc::new(ShapeCache::new(DEFAULT_CACHE_BYTES)),
+            atlas: atlas.clone(),
+            arena: arena.clone(),
+            pool,
+            scale: host.window.scale,
+            waker: host.waker(),
+            appearance: host.appearance(),
+        };
+        let mut driver = Driver::new(
+            app(&context),
+            OpenGl {
+                graphics: graphics.clone(),
+                serial: 0,
+                stalled: false,
+                error: None,
+            },
+            shaper,
+            atlas,
+            arena,
+            options,
+            theme(&context),
+        );
+        driver.adopt_window(WINDOW);
+        sized(&mut driver, &mut host);
+        images.set_waker(Arc::new(move || image_wake.wake()));
+        let result = desktop_loop(&mut driver, &mut host, &graphics, &pending);
+        images.set_waker(Arc::new(|| {}));
+        result
+    }
+}
+
+fn check_initial_thread() -> Result<(), String> {
+    // Linux procfs follows the calling thread here, not the thread group.
+    let thread = std::fs::read_link("/proc/thread-self")
+        .map_err(|_| "X11 preview needs /proc/thread-self for its initial-thread check")?;
+    if thread
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|tid| tid.parse::<u32>().ok())
+        != Some(std::process::id())
+    {
+        return Err("WindowConfig::run must be called on the initial thread".into());
+    }
+    Ok(())
+}
+
+fn sized<A: App>(driver: &mut Driver<A, OpenGl>, host: &mut Desktop) {
+    let size = host.window.size;
+    let scale = host.window.scale;
+    driver.event(host, WINDOW, Event::Resized { size, scale });
+}
+
+fn desktop_loop<A: App>(
+    driver: &mut Driver<A, OpenGl>,
+    host: &mut Desktop,
+    graphics: &Graphics,
+    pending: &AtomicBool,
+) -> Result<(), String> {
+    let mut input = Input::default();
+    let mut next_frame = None;
+    let mut event = None;
+    while !host.quit {
+        // Drain at most one bounded group so a busy pointer cannot starve frames.
+        for _ in 0..64 {
+            let Some(sdl) = event.take() else {
+                break;
+            };
+            dispatch(sdl, &mut input, driver, host, graphics)?;
+            if host.quit {
+                return Ok(());
+            }
+            event = graphics.borrow().window_event(0)?;
+        }
+        reap(driver, host, graphics)?;
+        if pending.swap(false, Ordering::AcqRel) {
+            driver.wake(host);
+        }
+        for _ in 0..64 {
+            let now = host.now();
+            let Some(i) = host
+                .timers
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.0 <= now)
+                .min_by_key(|(_, t)| t.0)
+                .map(|(i, _)| i)
+            else {
+                break;
+            };
+            let (_, token) = host.timers.remove(i);
+            driver.command(host, Command::Timer(token));
+            if host.quit {
+                return Ok(());
+            }
+        }
+        if host.quit {
+            return Ok(());
+        }
+
+        let now = host.now();
+        let ready = host.window.visible && host.window.requested && !driver.presenter().stalled;
+        if ready && next_frame.is_none_or(|deadline| now >= deadline) {
+            host.window.requested = false;
+            let kind = if next_frame.is_none() {
+                FrameKind::Immediate
+            } else {
+                FrameKind::Clock
+            };
+            driver.event(
+                host,
+                WINDOW,
+                Event::Frame(FrameTime {
+                    now,
+                    target: now + FRAME_INTERVAL,
+                    interval: FRAME_NS,
+                    kind,
+                }),
+            );
+            if let Some(error) = driver.presenter_mut().error.take() {
+                return Err(error);
+            }
+            next_frame = host.window.requested.then_some(now + FRAME_INTERVAL);
+        } else if !host.window.requested || !host.window.visible {
+            next_frame = None;
+        }
+
+        if event.is_none() && !host.quit {
+            let deadline =
+                if host.window.visible && host.window.requested && !driver.presenter().stalled {
+                    next_frame.or(Some(host.now()))
+                } else {
+                    None
+                };
+            let timeout = wait_ms(host.now(), deadline, host.timers.iter().map(|t| t.0).min());
+            event = graphics.borrow().window_event(timeout)?;
+        }
+    }
+    Ok(())
+}
+
+fn reap<A: App>(
+    driver: &mut Driver<A, OpenGl>,
+    host: &mut Desktop,
+    graphics: &Graphics,
+) -> Result<(), String> {
+    let mut returned = false;
+    while let Some(report) = graphics.borrow_mut().try_reap()? {
+        returned = true;
+        if report.discarded == Some(DiscardCause::Atlas) || report.image_upload_pending {
+            host.window.requested = true;
+        }
+    }
+    if returned && driver.presenter().stalled {
+        driver.presenter_mut().stalled = false;
+        host.window.requested = true;
+    }
+    Ok(())
+}
+
+fn dispatch<A: App>(
+    sdl: SdlStamped,
+    input: &mut Input,
+    driver: &mut Driver<A, OpenGl>,
+    host: &mut Desktop,
+    graphics: &Graphics,
+) -> Result<(), String> {
+    let size = match sdl.event {
+        SdlEvent::Hide => {
+            host.window.visible = false;
+            host.window.focused = false;
+            graphics.borrow_mut().native_configure(None)?;
+            driver.event(host, WINDOW, Event::Focus(false));
+            None
+        }
+        SdlEvent::Reveal => {
+            host.window.visible = true;
+            Some(graphics.borrow().native_dimensions())
+        }
+        SdlEvent::Resize(size) => Some(size),
+        SdlEvent::Focus(focused) => {
+            host.window.focused = focused;
+            None
+        }
+        _ => None,
+    };
+    if let Some(size) = size {
+        if host.window.resized(size)? {
+            sized(driver, host);
+        }
+        // A new drawable makes an earlier admission miss obsolete, even
+        // if there is no in-flight worker packet left to wake the host.
+        driver.presenter_mut().stalled = false;
+    }
+    if let Some(event) = input.event(sdl, host.now()) {
+        driver.event(host, WINDOW, event);
+    }
+    Ok(())
+}
+
+fn wait_ms(now: Time, frame: Option<Time>, timer: Option<Time>) -> i32 {
+    frame
+        .into_iter()
+        .chain(timer)
+        .min()
+        .map_or(i32::MAX, |deadline| {
+            i32::try_from((deadline - now).as_nanos().div_ceil(1_000_000)).unwrap_or(i32::MAX)
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn wait_is_idle_without_timers_or_frames_and_rounds_short_waits_up() {
+        let now = Time::from_nanos(9);
+        assert_eq!(wait_ms(now, None, None), i32::MAX);
+        assert_eq!(
+            wait_ms(now, Some(now + FRAME_INTERVAL), Some(Time::from_nanos(10))),
+            1
+        );
+        assert_eq!(wait_ms(now, Some(Time::from_nanos(8)), None), 0);
+    }
+    #[test]
+    fn startup_off_the_initial_thread_is_rejected_before_any_native_calls() {
+        let result = std::thread::spawn(check_initial_thread).join().unwrap();
+        assert!(result.is_err());
+    }
+}

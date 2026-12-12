@@ -101,7 +101,13 @@ mod app {
     }
 }
 
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(all(
+    not(test),
+    any(
+        target_os = "macos",
+        all(target_os = "linux", feature = "linux-preview")
+    )
+))]
 fn main() -> Result<(), String> {
     use ev_ui::{Context, WindowConfig};
     let mut window = WindowConfig::default();
@@ -110,20 +116,13 @@ fn main() -> Result<(), String> {
     window.run(|_| app::Todo::default(), Context::system_theme)
 }
 
-#[cfg(all(target_os = "linux", feature = "linux-preview", not(test)))]
-#[path = "todo_list/linux.rs"]
-mod linux;
-
-#[cfg(all(target_os = "linux", feature = "linux-preview", not(test)))]
-fn main() -> Result<(), String> {
-    linux::run()
-}
-
 #[cfg(all(
-    not(target_os = "macos"),
-    not(all(target_os = "linux", feature = "linux-preview")),
-    not(test)
+    not(test),
+    not(any(
+        target_os = "macos",
+        all(target_os = "linux", feature = "linux-preview")
+    ))
 ))]
 fn main() {
-    eprintln!("run on macOS, or build with --features linux-preview on X11 Linux");
+    eprintln!("run on macOS, or enable linux-preview on X11");
 }
