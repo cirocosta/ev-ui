@@ -3,6 +3,7 @@
 //! Call paths are interned. Recursion keeps each distinct caller edge.
 
 pub mod analysis;
+pub mod axis;
 mod builder;
 pub mod graph;
 mod report;
