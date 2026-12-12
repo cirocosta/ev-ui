@@ -6,12 +6,13 @@ use crate::trace;
 pub const HELP: &str = "\
 profiler [--live [--save FILE]]
 profiler --benchmark [--frames N | --stress] [--null | --screenshot FILE.png] [--save FILE] [--compare BASE]
-profiler --open FILE [--compare BASE] [--summary | --screenshot FILE.png]
+profiler --open FILE [--track N] [--compare BASE] [--summary | --screenshot FILE.png]
 
 With no arguments, open the live inspector on macOS or run the CPU benchmark elsewhere.
 --live saves up to the last 16384 frames on close. Use new paths for all outputs.
 --stress collects 81920 measured callbacks. --frames accepts 1 through 131072.
 --open shows a read-only recording on macOS. --summary prints it without a window.
+--track selects a thread or event lane by its 1-based number in the stack report.
 Stack reports accept Instruments .trace or Time Profiler XML, macOS sample,
 perf script, folded stacks, V8 .cpuprofile and Chrome Trace Event JSON, including gzip.
 Screenshots require Metal. Comparisons require the same backend, size and scale.";
@@ -32,6 +33,7 @@ pub enum Task {
     },
     Open {
         path: PathBuf,
+        track: Option<usize>,
         baseline: Option<PathBuf>,
         screenshot: Option<PathBuf>,
         summary: bool,
@@ -50,6 +52,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Task, String> {
     let mut output = Output::default();
     let mut frames = None;
     let mut source = None;
+    let mut track = None;
     let mut null = false;
     let mut summary = false;
     while let Some(arg) = args.next() {
@@ -69,6 +72,17 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Task, String> {
                     "--open" => Source::Open(file()?),
                     _ => Source::Benchmark,
                 });
+            }
+            "--track" => {
+                if track.is_some() {
+                    return Err("choose --track once".into());
+                }
+                track = Some(
+                    args.next()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .and_then(|n| n.checked_sub(1))
+                        .ok_or("--track needs a positive index")?,
+                );
             }
             "--null" => null = true,
             "--summary" => summary = true,
@@ -99,6 +113,17 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Task, String> {
             _ => return Err(format!("unknown argument {arg}")),
         }
     }
+    task(source, output, frames, track, null, summary)
+}
+
+fn task(
+    source: Option<Source>,
+    output: Output,
+    frames: Option<usize>,
+    track: Option<usize>,
+    null: bool,
+    summary: bool,
+) -> Result<Task, String> {
     if summary && (!matches!(source, Some(Source::Open(_))) || output.screenshot.is_some()) {
         return Err("--summary requires --open without --screenshot".into());
     }
@@ -108,10 +133,14 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Task, String> {
         }
         return Ok(Task::Open {
             path,
+            track,
             baseline: output.compare,
             screenshot: output.screenshot,
             summary,
         });
+    }
+    if track.is_some() {
+        return Err("--track requires --open".into());
     }
     let measuring =
         null || frames.is_some() || output.screenshot.is_some() || output.compare.is_some();
@@ -164,7 +193,14 @@ mod tests {
                 ..
             })
         ));
+        assert!(matches!(
+            args("--track 1 --open a"),
+            Ok(Task::Open { track: Some(0), .. })
+        ));
         for invalid in [
+            "--track 1",
+            "--open a --track 0",
+            "--open a --track 1 --track 2",
             "--open a --save b",
             "--open a --live",
             "--open a --benchmark",

@@ -167,17 +167,25 @@ fn main() -> Result<(), String> {
         Task::Live(save) => live(save),
         Task::Open {
             path,
+            track,
             baseline,
             screenshot,
             summary,
         } => {
             let trace = match import::Recording::open(&path)? {
+                import::Recording::Frames(_) if track.is_some() => {
+                    return Err("--track needs a stack profile".into());
+                }
                 import::Recording::Frames(trace) => trace,
                 import::Recording::Stacks(profile) => {
                     if baseline.is_some() {
                         return Err("--compare needs two ev-ui frame recordings".into());
                     }
-                    print!("{}", profile.summary(profile.primary()));
+                    let current = track.unwrap_or_else(|| profile.primary());
+                    if current >= profile.tracks.len() {
+                        return Err(format!("--track must be in 1..={}", profile.tracks.len()));
+                    }
+                    print!("{}", profile.summary(current));
                     return if summary {
                         Ok(())
                     } else {
