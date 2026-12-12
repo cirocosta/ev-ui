@@ -65,7 +65,7 @@ use crate::geometry::Geometry;
 use crate::id::Id;
 use crate::input::UiEvent;
 use crate::interact::{Interaction, Routed};
-use crate::latency::Latency;
+use crate::latency::{Latency, LatencyCounts};
 use crate::layout::{self, Env};
 use crate::node::flag;
 use crate::paint::{PaintCx, PaintEnv, Painter, Scope};
@@ -426,7 +426,8 @@ pub struct FrameStats {
     /// When the eight frames before this one reached the screen (newest
     /// first), for those whose time is known yet; they lag the draw by a
     /// refresh or two, more with a deeper drawable queue. Only a presenter
-    /// that tracks presentation fills them.
+    /// that tracks presentation fills them. [`Driver::reset_latency`]
+    /// clears this history.
     pub presented: [Option<Time>; 8],
 }
 
@@ -612,25 +613,53 @@ impl<A: App, P: Presenter> Driver<A, P> {
         &self.presenter
     }
 
-    /// The presenter, mutably. Renderer settings may change, so the
-    /// next frame always goes through the presenter.
+    /// mutable access forces the next frame through the presenter.
+    /// if a replacement reuses submission serials, call [`Self::reset_latency`]
+    /// before the next frame or [`Self::poll_latency`].
+    ///
+    /// keep the same arena, atlas and output retention contract. when
+    /// [`Presenter::has_pointer_scene`] is enabled, scene serials must stay
+    /// unique across the handoff. resetting latency preserves pointer history.
     pub fn presenter_mut(&mut self) -> &mut P {
         self.force_present();
         &mut self.presenter
     }
 
-    /// Input-to-present latency over the last 256 frames that showed an
-    /// input event, from the event's OS timestamp to the frame reaching
-    /// the screen. It stays empty with a presenter that does not track
-    /// presentation.
+    /// input-to-present latency over the last 256 collected display times,
+    /// measured from the oldest event's OS timestamp in each submission.
+    /// use [`Self::latency_counts`] to see how many reports are missing.
+    /// this stays empty when the presenter does not track presentation.
     pub fn latency(&self) -> Latency {
         self.core.latency.summary()
     }
 
-    /// Forgets the latency samples, to measure a new span.
+    /// input submission counts since [`Self::reset_latency`], through the
+    /// last frame or explicit poll. [`Self::latency`] covers only the most
+    /// recent 256 samples with a reported display time.
+    pub fn latency_counts(&self) -> LatencyCounts {
+        self.core.latency.counts
+    }
+
+    /// collect available reports once, including those received while
+    /// idle. updates [`Self::latency`] without waiting or scheduling a
+    /// frame. [`Self::stats`] still describes the last frame.
+    /// a pending report may never arrive.
+    pub fn poll_latency(&mut self) -> LatencyCounts {
+        self.core.latency.poll(
+            None,
+            |s| self.presenter.presented_at(s),
+            |s| self.presenter.was_dropped(s),
+        );
+        self.latency_counts()
+    }
+
+    /// clear samples, submission counts, pending input and [`FrameStats::presented`]
+    /// for a new span. this leaves the current frame eligible for reuse.
     pub fn reset_latency(&mut self) {
         self.core.latency.reset();
         self.oldest_input = None;
+        self.submissions.fill(None);
+        self.stats.presented.fill(None);
     }
 
     /// Uses a window that the host already opened, instead of opening one
@@ -1612,12 +1641,24 @@ impl<A: App, P: Presenter> Driver<A, P> {
             }
         };
         let (presenter, latency) = (&self.presenter, &mut self.core.latency);
-        if let Some(serial) = submitted {
-            latency.submit(serial, self.stats.oldest_input);
-        }
-        latency.poll(|s| presenter.presented_at(s));
         self.stats.gpu_time = presenter.gpu_time();
         self.stats.presented = self.submissions.map(|s| presenter.presented_at(s?.get()));
+        latency.poll(
+            submitted.zip(self.stats.oldest_input),
+            |serial| {
+                // use the same report for the frame history and its sample.
+                if Some(serial) != submitted
+                    && let Some(i) = self
+                        .submissions
+                        .iter()
+                        .position(|s| *s == NonZeroU64::new(serial))
+                {
+                    return self.stats.presented[i];
+                }
+                presenter.presented_at(serial)
+            },
+            |serial| presenter.was_dropped(serial),
+        );
         self.submissions.rotate_right(1);
         self.submissions[0] = submitted.and_then(NonZeroU64::new);
         let Some(update) = &mut self.core.semantics else {

@@ -50,6 +50,8 @@ struct Entry {
     seq: AtomicU64,
     serial: AtomicU64,
     bits: AtomicU64,
+    // independent of the pair, so a drop never evicts a positive time.
+    dropped: AtomicU64,
 }
 
 /// Reads that retry while a writer holds an entry, before giving up: a
@@ -59,7 +61,6 @@ const READ_ATTEMPTS: usize = 4;
 #[derive(Default)]
 pub(super) struct Presented {
     entries: [Entry; RING],
-    last_drop: AtomicU64,
 }
 
 impl Presented {
@@ -69,10 +70,9 @@ impl Presented {
         self.publish_with(serial, seconds, |_| {});
     }
 
-    /// Has the last submission been reported dropped? Pending feedback
-    /// and offscreen submissions leave the last draw eligible for reuse.
-    pub(super) fn last_was_dropped(&self, submitted: u64) -> bool {
-        submitted != 0 && self.last_drop.load(Ordering::Acquire) == submitted
+    /// only a callback for this exact serial can establish a drop.
+    pub(super) fn was_dropped(&self, serial: u64) -> bool {
+        serial != 0 && self.entries[index(serial)].dropped.load(Ordering::Acquire) == serial
     }
 
     /// [`Presented::publish`], calling `pause` between its stores.
@@ -80,13 +80,11 @@ impl Presented {
         if seconds < 0.0 || serial == 0 {
             return;
         }
+        let entry = &self.entries[index(serial)];
         if seconds == 0.0 {
-            // an older callback may arrive late. keep the latest drop
-            // without evicting a latency sample from the same entry.
-            self.last_drop.fetch_max(serial, Ordering::Release);
+            entry.dropped.fetch_max(serial, Ordering::Release);
             return;
         }
-        let entry = &self.entries[index(serial)];
         // two presented handlers of frames 16 apart may meet here: the
         // second waits for the first to unlock
         let sequence = loop {
@@ -106,12 +104,15 @@ impl Presented {
             }
             std::hint::spin_loop();
         };
-        fence(Ordering::Release);
-        pause(Step::Locked);
-        entry.serial.store(serial, Ordering::Relaxed);
-        pause(Step::SerialStored);
-        entry.bits.store(seconds.to_bits(), Ordering::Relaxed);
-        pause(Step::TimeStored);
+        // callbacks can arrive out of order, even a full ring apart.
+        if serial > entry.serial.load(Ordering::Relaxed) {
+            fence(Ordering::Release);
+            pause(Step::Locked);
+            entry.serial.store(serial, Ordering::Relaxed);
+            pause(Step::SerialStored);
+            entry.bits.store(seconds.to_bits(), Ordering::Relaxed);
+            pause(Step::TimeStored);
+        }
         entry.seq.store(sequence + 2, Ordering::Release);
     }
 
@@ -177,50 +178,64 @@ mod tests {
     /// that serial.
     #[test]
     fn readers_only_see_published_pairs_under_a_cycling_writer() {
-        use std::sync::atomic::AtomicBool;
+        const LAST: u64 = 200_000;
 
         // the time the writer publishes for a frame: unique per serial
         let time_of = |serial: u64| 1000.0 + f64::from(u32::try_from(serial).unwrap_or(0)) * 0.25;
         let ring = Presented::default();
-        let done = AtomicBool::new(false);
-        let found = AtomicU64::new(0);
+        let newest = AtomicU64::new(0);
         std::thread::scope(|scope| {
             for _ in 0..3 {
                 scope.spawn(|| {
-                    while !done.load(Ordering::Relaxed) {
-                        for serial in 1..=64u64 {
+                    loop {
+                        let last = newest.load(Ordering::Acquire);
+                        for serial in last.saturating_sub(63)..=last {
                             if let Some(seconds) = ring.get(serial) {
                                 assert_eq!(seconds, time_of(serial), "frame {serial}");
-                                found.fetch_add(1, Ordering::Relaxed);
                             }
+                        }
+                        if last == LAST {
+                            assert_eq!(ring.get(last), Some(time_of(last)));
+                            break;
                         }
                     }
                 });
             }
-            for serial in 1..=200_000u64 {
-                ring.publish(serial % 64 + 1, time_of(serial % 64 + 1));
+            for serial in 1..=LAST {
+                ring.publish(serial, time_of(serial));
+                newest.store(serial, Ordering::Release);
             }
-            done.store(true, Ordering::Relaxed);
         });
-        assert!(found.load(Ordering::Relaxed) > 0, "no reader ever hit");
+    }
+
+    #[test]
+    fn a_late_callback_cannot_displace_a_newer_time_in_the_same_slot() {
+        let ring = Presented::default();
+        ring.publish(17, 17.5);
+        ring.publish(1, 1.5);
+        assert_eq!(ring.get(17), Some(17.5));
+        assert_eq!(ring.get(1), None);
     }
 
     #[test]
     fn a_dropped_drawable_is_distinct_from_missing_feedback() {
         let ring = Presented::default();
-        assert!(!ring.last_was_dropped(0));
+        assert!(!ring.was_dropped(0));
         ring.publish(1, 2.5);
-        assert!(!ring.last_was_dropped(17));
+        assert!(!ring.was_dropped(17));
         ring.publish(17, 0.0);
-        assert!(ring.last_was_dropped(17));
+        assert!(ring.was_dropped(17));
         assert_eq!(ring.get(17), None);
         assert_eq!(ring.get(1), Some(2.5));
         ring.publish(2, 0.0);
-        assert!(ring.last_was_dropped(17));
-        assert!(!ring.last_was_dropped(18));
+        ring.publish(1, 0.0);
+        assert!(ring.was_dropped(2));
+        assert!(ring.was_dropped(17));
+        assert!(!ring.was_dropped(1));
+        assert!(!ring.was_dropped(18));
         ring.publish(18, 3.0);
         ring.publish(3, 0.0);
-        assert!(!ring.last_was_dropped(18));
+        assert!(!ring.was_dropped(18));
     }
 
     #[test]

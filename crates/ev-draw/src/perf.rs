@@ -68,6 +68,8 @@ pub const CASES: &[Case] = &[
     #[cfg(target_os = "macos")]
     Case::new("draw.metal.layers", 150, crate::perf_metal::layers).zero_alloc(),
     #[cfg(target_os = "macos")]
+    Case::new("draw.metal.transients", 150, crate::perf_metal::transients).zero_alloc(),
+    #[cfg(target_os = "macos")]
     Case::new("draw.metal.scroll", 250, crate::perf_metal::scroll).zero_alloc(),
     #[cfg(target_os = "macos")]
     Case::new(

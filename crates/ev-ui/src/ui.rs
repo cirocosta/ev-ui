@@ -907,6 +907,12 @@ impl Ui<'_> {
         self.core.latency.summary()
     }
 
+    /// input submission counts through the last poll. see
+    /// [`Driver::latency_counts`](crate::Driver::latency_counts).
+    pub fn latency_counts(&self) -> crate::LatencyCounts {
+        self.core.latency.counts
+    }
+
     /// The timing of this frame: when it began, the refresh it aims for,
     /// the display's interval, and why it comes.
     pub fn frame_time(&self) -> &ev_host::FrameTime {

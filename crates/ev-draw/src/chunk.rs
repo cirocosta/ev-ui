@@ -20,7 +20,6 @@
 
 use std::any::Any;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arena::{Arena, Lease, Range};
 use crate::atlas::{Atlas, GlyphKey};
@@ -131,6 +130,14 @@ impl Runs {
         leases.iter().map(Lease::range)
     }
 
+    fn leases_mut(&mut self) -> &mut [Lease] {
+        match self {
+            Self::Single(lease) if lease.range().is_empty() => &mut [],
+            Self::Single(lease) => std::slice::from_mut(lease),
+            Self::Split(leases) => leases,
+        }
+    }
+
     fn single(&self) -> Option<Range> {
         match self {
             Self::Single(lease) => Some(lease.range()),
@@ -187,6 +194,13 @@ pub struct Chunk {
 }
 
 impl Chunk {
+    pub(crate) fn arena(&self) -> &Arena {
+        match &self.back {
+            Runs::Single(lease) => lease.arena(),
+            Runs::Split(leases) => leases[0].arena(),
+        }
+    }
+
     /// nonempty background ranges in paint order.
     pub fn back_ranges(&self) -> impl ExactSizeIterator<Item = Range> {
         self.back.ranges()
@@ -757,18 +771,9 @@ impl ChunkBuilder {
                 .fold((u32::MAX, 0), |(lo, hi), id| (lo.min(id), hi.max(id)));
             (if hi == 0 { 0 } else { lo }, hi)
         };
-        let back = Runs::upload(arena, &self.back);
-        let fore = Runs::upload(arena, &self.fore);
-        let instance_id = if self.back.is_empty() && self.fore.is_empty() {
-            0
-        } else {
-            // the low bits say which lists the first pair contributes to.
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let base = NEXT
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(4))
-                .expect("chunk identities exhausted");
-            base | u64::from(!self.back.is_empty()) | (u64::from(!self.fore.is_empty()) << 1)
-        };
+        let mut back = Runs::upload(arena, &self.back);
+        let mut fore = Runs::upload(arena, &self.fore);
+        let instance_id = arena.own_chunk(back.leases_mut(), fore.leases_mut());
         self.back.clear();
         self.fore.clear();
         let hits = Box::from(self.hits.as_slice());
