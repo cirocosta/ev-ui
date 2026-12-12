@@ -1,0 +1,5 @@
+variant,gesture,depth,appkit_live,tx,n,requests,created,positive,zero,absent,worst_callback_id,worst_callback_ns,drawable_ns,creation_ns,worst_gpu_id,worst_gpu_ns,largest_positive_gap_ns,first_request_to_positive_ns,release_to_first_settled_positive_ns
+E,1,0,0,0,126,68,0,40,86,0,610,1590959,14333,0,615,728875,850060166,847438833,49036251
+E,2,1,0,0,126,68,68,40,86,0,756,1254333,15125,0,804,1790750,850060083,847518333,49200626
+E,3,1,0,0,126,68,68,40,86,0,815,2290458,1774417,3542,871,1997208,850060208,847407292,49047792
+E,4,0,0,0,126,68,0,40,86,0,1012,1369500,17625,0,968,1512125,850060333,847358792,49055126
