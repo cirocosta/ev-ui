@@ -33,7 +33,7 @@ fn queued_reuse(old_class: Class, new_class: Class) {
     // Hold the old token at pop -> lookup, while the replacement uses its
     // actual worker. No test queue reorder and no shared per-job owner.
     match old_class {
-        Class::Normal => store.shared().started.store(true, Ordering::Relaxed),
+        Class::Normal => store.shared().queue.lock().jobs.started = true,
         Class::Isolated => store.shared().queue.lock().isolated_started = true,
     }
     request(&store, old_class, |_| panic!("removed loader ran"));
@@ -268,8 +268,10 @@ fn a_normal_worker_rejects_an_isolated_job_token() {
     let job = pop(&store, Class::Isolated);
     // Corrupt only queue routing, retaining the real isolated job identity.
     // The independent worker-class guard must reject it before capture.
-    store.shared().queue.lock().jobs.push(job);
-    store.shared().ensure_threads();
+    let mut queue = store.shared().queue.lock();
+    queue.jobs.push(job).unwrap();
+    assert!(store.shared().ensure_threads(&mut queue));
+    drop(queue);
     store.shared().work.notify_one();
     waiting(&store, 2, 0);
     assert_eq!(

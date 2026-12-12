@@ -27,7 +27,9 @@
 use std::any::Any;
 use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -37,6 +39,7 @@ use rustc_hash::FxHashMap;
 use super::{Image, ImageKey, ImageState, Live, Pixels};
 
 mod isolated;
+mod normal;
 mod scoped;
 use isolated::Class;
 pub use scoped::{ImageRegistration, RetiredImage};
@@ -177,11 +180,20 @@ pub struct ImageStats {
 enum Kind {
     /// Registered; no load started.
     Idle,
+    /// normal job awaiting capture by a worker
+    Queued(u16),
+    /// a running normal load or an admitted isolated load
     Loading,
     Ready,
     Failed,
     /// Nothing resident: the loader runs again, or the kept pixels upload.
     Evicted,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    Request,
+    Demand,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -308,18 +320,20 @@ struct Job {
 }
 
 impl Job {
+    fn owns(self, entry: &Entry) -> bool {
+        entry.incarnation == self.incarnation && entry.class == self.class
+    }
+
     fn matches(self, entry: &Entry) -> bool {
-        entry.incarnation == self.incarnation
-            && entry.class == self.class
-            && entry.kind == Kind::Loading
+        self.owns(entry) && entry.kind == Kind::Loading
     }
 }
 
 #[derive(Default)]
 struct Queue {
-    jobs: Vec<Job>,
+    jobs: normal::Jobs,
     #[cfg(test)]
-    scoped_retire_visits: usize,
+    fail_normal_spawn: Option<usize>,
     isolated: VecDeque<Job>,
     normal_retired: Option<ImageRegistration>,
     isolated_retired: Option<Entry>,
@@ -344,7 +358,6 @@ struct Shared {
     waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     live: Arc<Live>,
     threads: usize,
-    started: AtomicBool,
     loads: AtomicU64,
     load_failures: AtomicU64,
     load_nanos: AtomicU64,
@@ -498,30 +511,52 @@ impl Shared {
 
     /// Starts the load of an `Idle` or `Evicted` entry. The table lock is
     /// held by the caller.
-    fn start(self: &Arc<Self>, entry: &mut Entry, key: ImageKey) -> Result<(), &'static str> {
+    fn start(
+        self: &Arc<Self>,
+        entry: &mut Entry,
+        key: ImageKey,
+        admission: Admission,
+    ) -> Result<(), &'static str> {
         if entry.class == Class::Isolated {
             return self.start_isolated(entry, key);
         }
-        entry.kind = Kind::Loading;
-        self.queue.lock().jobs.push(Job {
+        let mut queue = self.queue.lock();
+        let reason = if queue.shutdown || !self.ensure_threads(&mut queue) {
+            isolated::UNAVAILABLE
+        } else if let Some(slot) = queue.jobs.push(Job {
             key,
             class: entry.class,
             incarnation: entry.incarnation,
-        });
-        self.ensure_threads();
-        self.work.notify_one();
-        Ok(())
+        }) {
+            entry.kind = Kind::Queued(slot);
+            drop(queue);
+            self.work.notify_one();
+            return Ok(());
+        } else if admission == Admission::Demand {
+            // keep the registration retryable. wake once when space opens,
+            // even if the worker taking that slot then blocks in a loader.
+            queue.jobs.retry_demand = true;
+            return Ok(());
+        } else {
+            isolated::BUSY
+        };
+        drop(queue);
+        entry.kind = Kind::Failed;
+        entry.failed = Some(reason.into());
+        Err(reason)
     }
 
-    fn ensure_threads(self: &Arc<Self>) {
-        if self
-            .started
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return;
+    // startup shares the admission lock. a partial pool can make progress,
+    // but a failed first spawn must leave startup available for a later key.
+    fn ensure_threads(self: &Arc<Self>, queue: &mut Queue) -> bool {
+        if queue.jobs.started {
+            return true;
         }
         for n in 0..self.threads {
+            #[cfg(test)]
+            if queue.fail_normal_spawn == Some(n) {
+                break;
+            }
             let shared = Arc::clone(self);
             let spawned = std::thread::Builder::new()
                 .name(format!("ev-image-{n}"))
@@ -529,7 +564,46 @@ impl Shared {
             if spawned.is_err() {
                 break;
             }
+            queue.jobs.started = true;
         }
+        queue.jobs.started
+    }
+
+    // failed one-shot loaders can own large inputs or call back into the
+    // store on drop. only the isolated lane supports explicit busy retries.
+    fn reject(&self, mut table: parking_lot::RwLockWriteGuard<'_, Table>, key: ImageKey) {
+        table.changed_watched(key);
+        let discarded = table
+            .map
+            .get_mut(&key)
+            .filter(|entry| entry.class == Class::Normal)
+            .and_then(|entry| entry.loader.take());
+        drop(table);
+        drop(discarded);
+        self.notify();
+    }
+
+    // the table lock serializes removal with admission. return a deferred
+    // wake to the caller so it can run application code outside both locks.
+    fn cancel(&self, key: ImageKey, entry: &Entry) -> bool {
+        let mut queue;
+        let retry = match (entry.class, entry.kind) {
+            (Class::Normal, Kind::Queued(slot)) => {
+                queue = self.queue.lock();
+                queue.jobs.cancel(slot, entry.incarnation)
+                    && std::mem::take(&mut queue.jobs.retry_demand)
+            }
+            (Class::Isolated, Kind::Loading) => {
+                queue = self.queue.lock();
+                queue.isolated.retain(|job| job.key != key);
+                false
+            }
+            _ => return false,
+        };
+        if queue.running == 0 && queue.jobs.is_empty() && queue.isolated.is_empty() {
+            self.idle.notify_all();
+        }
+        retry
     }
 
     fn work_loop(self: &Arc<Self>, class: Class) {
@@ -563,6 +637,10 @@ impl Shared {
                     };
                     if let Some(job) = next {
                         queue.running += 1;
+                        if class == Class::Normal && std::mem::take(&mut queue.jobs.retry_demand) {
+                            drop(queue);
+                            self.notify();
+                        }
                         break job;
                     }
                     #[cfg(test)]
@@ -593,11 +671,16 @@ impl Shared {
     fn run(self: &Arc<Self>, job: Job) {
         let key = job.key;
         let (loader, kept) = {
-            let table = self.table.read();
-            match table.map.get(&key) {
-                Some(e) if job.matches(e) => (e.loader.clone(), e.decoded.clone()),
+            let mut table = self.table.write();
+            let Some(entry) = table.map.get_mut(&key).filter(|entry| job.owns(entry)) else {
+                return;
+            };
+            match (job.class, entry.kind) {
+                (Class::Normal, Kind::Queued(_)) => entry.kind = Kind::Loading,
+                (Class::Isolated, Kind::Loading) => {}
                 _ => return,
             }
+            (entry.loader.clone(), entry.decoded.clone())
         };
         let started = Instant::now();
         // keep the loader alive through upload and publication, even if its
@@ -763,7 +846,6 @@ impl ImageStore {
             waker: Mutex::new(None),
             live: Arc::new(Live::default()),
             threads: threads.max(1),
-            started: AtomicBool::new(false),
             loads: AtomicU64::new(0),
             load_failures: AtomicU64::new(0),
             load_nanos: AtomicU64::new(0),
@@ -797,9 +879,9 @@ impl ImageStore {
         PROCESS.get_or_init(Self::new).clone()
     }
 
-    /// Sets what the store calls, from a worker thread, when an image
-    /// becomes ready or fails or its size becomes known. Give it the
-    /// host's waker; the host coalesces wakes.
+    /// sets the host waker for image changes and deferred demand. workers
+    /// call it on progress. callers can also trigger it synchronously, for
+    /// example by cancelling a load that frees a needed queue slot.
     pub fn set_waker(&self, waker: Arc<dyn Fn() + Send + Sync>) {
         *self.shared().waker.lock() = Some(waker);
     }
@@ -841,11 +923,13 @@ impl ImageStore {
         let pixels = Arc::new(Pixels::from_straight(width, height, rgba)?);
         let gpu = s.texture(&pixels)?;
         let image = s.make_image(key, &pixels, gpu);
-        {
+        let removed = {
             let mut table = s.table.write();
             let incarnation = table.incarnation();
-            table.drop_image(key);
-            table.drop_decoded(key);
+            let removed = table.remove(key);
+            if let Some(entry) = &removed {
+                s.cancel(key, entry);
+            }
             table.rearm();
             table.texture_bytes += image.bytes();
             let mut entry = Entry::new(Kind::Ready, None, s.now(), incarnation, Class::Normal);
@@ -855,13 +939,20 @@ impl ImageStore {
             table.map.insert(key, entry);
             table.changed_watched(key);
             s.evict(&mut table);
-        }
+            removed
+        };
+        drop(removed);
         s.notify();
         Ok(image)
     }
 
-    /// Declares `key` and starts loading it on a worker. Does nothing for
-    /// a key already known (same content, same image), whatever its state.
+    /// declares `key` and starts a normal load, using the registered loader
+    /// if the key is idle. other existing keys stay unchanged.
+    ///
+    /// up to 1024 normal jobs can wait per store, newest first. a full
+    /// queue or unavailable worker records [`ImageState::Failed`] and wakes
+    /// the application. remove the key before requesting it again. for
+    /// retryable frame demand, use [`Self::register`] and [`Self::demand`].
     pub fn request(
         &self,
         key: ImageKey,
@@ -905,7 +996,7 @@ impl ImageStore {
                 entry.size = size;
             }
             result = if now && entry.kind == Kind::Idle {
-                s.start(entry, key)
+                s.start(entry, key, Admission::Request)
             } else {
                 Ok(())
             };
@@ -914,24 +1005,21 @@ impl ImageStore {
             let mut entry = Entry::new(Kind::Idle, Some(loader), used, incarnation, class);
             entry.size = size;
             result = if now {
-                s.start(&mut entry, key)
+                s.start(&mut entry, key, Admission::Request)
             } else {
                 Ok(())
             };
             table.map.insert(key, entry);
         }
         if result.is_err() {
-            table.changed_watched(key);
-        }
-        drop(table);
-        if result.is_err() {
-            s.notify();
+            s.reject(table, key);
         }
         result
     }
 
-    /// Where `key` stands. A key evicted or registered but not started
-    /// starts loading here; the answer is `Pending` until it is ready.
+    /// where `key` stands. starts a registered or evicted key. when the
+    /// normal queue is full it stays pending for the next `get` or
+    /// [`Self::demand`]. the store wakes the application when a slot opens.
     pub fn get(&self, key: ImageKey) -> ImageState {
         let s = self.shared();
         {
@@ -940,7 +1028,9 @@ impl ImageStore {
                 entry.used.store(s.now(), Ordering::Relaxed);
                 match (&entry.kind, &entry.image) {
                     (Kind::Ready, Some(image)) => return ImageState::Ready(image.clone()),
-                    (Kind::Loading, _) => return ImageState::Pending { size: entry.size },
+                    (Kind::Queued(_) | Kind::Loading, _) => {
+                        return ImageState::Pending { size: entry.size };
+                    }
                     (Kind::Failed, _) => {
                         return ImageState::Failed(
                             entry.failed.clone().unwrap_or_else(|| "".into()),
@@ -956,8 +1046,8 @@ impl ImageStore {
         let Some(entry) = table.map.get_mut(&key) else {
             return ImageState::Failed("the image was not requested".into());
         };
-        let rejected =
-            matches!(entry.kind, Kind::Idle | Kind::Evicted) && s.start(entry, key).is_err();
+        let rejected = matches!(entry.kind, Kind::Idle | Kind::Evicted)
+            && s.start(entry, key, Admission::Demand).is_err();
         let state = match (&entry.kind, &entry.image) {
             (Kind::Ready, Some(image)) => ImageState::Ready(image.clone()),
             (Kind::Failed, _) => {
@@ -966,11 +1056,7 @@ impl ImageStore {
             _ => ImageState::Pending { size: entry.size },
         };
         if rejected {
-            table.changed_watched(key);
-        }
-        drop(table);
-        if rejected {
-            s.notify();
+            s.reject(table, key);
         }
         state
     }
@@ -1018,8 +1104,9 @@ impl ImageStore {
         entry.image.clone()
     }
 
-    /// Starts loading `key` when it is registered or evicted and not
-    /// loading; marks it as wanted. Cheap when there is nothing to start.
+    /// marks `key` as wanted and starts a registered or evicted key when
+    /// possible. if the normal queue is full, the next draw can retry.
+    /// the store wakes the application once when a slot opens.
     pub fn demand(&self, key: ImageKey) {
         let s = self.shared();
         {
@@ -1036,42 +1123,33 @@ impl ImageStore {
         }
         let mut table = s.table.write();
         let rejected = table.map.get_mut(&key).is_some_and(|entry| {
-            matches!(entry.kind, Kind::Idle | Kind::Evicted) && s.start(entry, key).is_err()
+            matches!(entry.kind, Kind::Idle | Kind::Evicted)
+                && s.start(entry, key, Admission::Demand).is_err()
         });
         if rejected {
-            table.changed_watched(key);
-        }
-        drop(table);
-        if rejected {
-            s.notify();
+            s.reject(table, key);
         }
     }
 
-    /// Forgets `key`, freeing what it holds (frames in flight keep their
-    /// handles). Pending isolated work relinquishes its queue slot. A key
-    /// that failed can be requested again after this.
+    /// forgets `key` and frees any queue slot immediately. running loaders
+    /// and frames in flight keep their handles. a failed key can be
+    /// requested again after removal.
     pub fn remove(&self, key: ImageKey) {
         let shared = self.shared();
         let mut table = shared.table.write();
         let removed = table.remove(key);
-        if let Some(entry) = &removed
-            && entry.class == Class::Isolated
-            && entry.kind == Kind::Loading
-        {
-            // Serialize removal with admission; a popped job is still
-            // fenced by its incarnation when it runs or publishes.
-            let mut queue = shared.queue.lock();
-            queue.isolated.retain(|job| job.key != key);
-            if queue.running == 0 && queue.jobs.is_empty() && queue.isolated.is_empty() {
-                shared.idle.notify_all();
-            }
-        }
+        let retry = removed
+            .as_ref()
+            .is_some_and(|entry| shared.cancel(key, entry));
         drop(table);
         drop(removed);
+        if retry {
+            shared.notify();
+        }
     }
 
-    /// Rises each time any image becomes ready, fails, or learns its
-    /// size. An application that does not track keys compares it with the
+    /// rises when any image becomes ready, fails or learns its size, and
+    /// when a deferred demand can retry. an application compares it with the
     /// value it last saw in `App::wake`.
     pub fn generation(&self) -> u64 {
         self.shared().generation.load(Ordering::Acquire)
@@ -1138,7 +1216,7 @@ impl ImageStore {
             match entry.kind {
                 Kind::Ready => stats.ready += 1,
                 Kind::Failed => stats.failed += 1,
-                Kind::Loading => stats.pending += 1,
+                Kind::Queued(_) | Kind::Loading => stats.pending += 1,
                 Kind::Idle | Kind::Evicted => {}
             }
         }
