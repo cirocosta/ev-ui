@@ -10,7 +10,7 @@ doctest = false
 
 [features]
 linux-preview = ["dep:glow", "dep:ev-fonts", "dep:rustybuzz", "dep:tiny-skia"]
-perf = ["dep:ev-gauge", "objc2-quartz-core/CABase"]
+perf = ["dep:ev-gauge"]
 
 [dependencies]
 ev-gauge = { workspace = true, optional = true }
@@ -69,6 +69,7 @@ objc2-quartz-core = { version = "0.3", default-features = false, features = [
     "std",
     "objc2-core-foundation",
     "objc2-metal",
+    "CABase",
     "CALayer",
     "CAMetalLayer",
 ] }

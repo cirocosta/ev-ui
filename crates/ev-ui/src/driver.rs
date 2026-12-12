@@ -1554,7 +1554,13 @@ impl<A: App, P: Presenter> Driver<A, P> {
         self.after_frame(host, again, paint_at);
         #[cfg(feature = "perf")]
         if let Some(placement) = placement {
-            crate::selection_measure::frame_finished(window, now, placement, nanos(frame_start));
+            crate::selection_measure::frame_finished(
+                window,
+                now,
+                phases.render,
+                placement,
+                nanos(frame_start),
+            );
         }
     }
 
@@ -1659,6 +1665,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
                     render_timing,
                     highlight: None,
                     presented: None,
+                    dropped: false,
                     browser_placement_ns: None,
                     driver_ns: None,
                 },
