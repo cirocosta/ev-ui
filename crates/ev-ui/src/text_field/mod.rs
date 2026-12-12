@@ -658,38 +658,50 @@ impl Ui<'_> {
         }
     }
 
-    /// The clipboard's image, encoded, when the newest paste
-    /// shortcut found an image and no text. It is taken once and is gone
-    /// after the frame that saw the shortcut: a widget that wants it
-    /// takes it only while it holds focus. Copying its bytes and decoding
-    /// them are for a worker.
+    /// takes the first available image for the focused field. use
+    /// [`Ui::drain_pasted_images_for`] to handle a burst in one build.
     pub fn take_pasted_image(&mut self) -> Option<ev_host::ClipboardImage> {
         let focus = self.core.inter.focus?;
         self.take_pasted_image_for(focus)
     }
 
-    /// Takes the image for its focused field, or for the field whose accepted
-    /// paste is being replayed on an overlay's opening frame.
+    /// takes one image from [`Ui::drain_pasted_images_for`] in input order.
     pub fn take_pasted_image_for(&mut self, field: Id) -> Option<ev_host::ClipboardImage> {
-        let owns_paste = if self.core.input_suppressed {
-            self.core.clipboard.pastes.back().is_some_and(|(order, _)| {
-                self.core.events.iter().any(|event| {
-                    event.order == *order && event.forwarded && event.target == Some(field)
-                })
-            })
-        } else {
-            self.core.inter.focus == Some(field)
-        };
-        // the image is the field's that read it, and only while it still
-        // takes images this frame: it is not passed on to another
+        self.drain_pasted_images_for(field).next()
+    }
+
+    /// yields each encoded image for `field` once, in paste order. register
+    /// its scoped id with [`Ui::accept_pasted_image`] before draining. the
+    /// field must still have focus, except for its own edits replayed by
+    /// [`Ui::without_input_replaying_edits`] when an overlay opens.
+    ///
+    /// text takes precedence for each shortcut. a window holds up to 16
+    /// images and 128 MiB of encoded bytes. an image that would exceed
+    /// either limit is skipped. stopping early leaves later images available
+    /// until their event is evicted or the frame ends. send the handles to
+    /// a worker to copy and decode the bytes.
+    pub fn drain_pasted_images_for(
+        &mut self,
+        field: Id,
+    ) -> impl Iterator<Item = ev_host::ClipboardImage> + '_ {
         let clipboard = &mut self.core.clipboard;
-        let held = clipboard
-            .image
-            .as_ref()
-            .is_some_and(|(owner, _)| *owner == field && clipboard.accepting.contains(&field));
-        (owns_paste && held)
-            .then(|| clipboard.image.take().map(|(_, image)| image))
-            .flatten()
+        let replay = self.core.input_suppressed;
+        let eligible = !clipboard.images.is_empty()
+            && (replay || self.core.inter.focus == Some(field))
+            && clipboard.accepting.contains(&field);
+        let events = &self.core.events;
+        clipboard
+            .images
+            .extract_if(.., move |paste| {
+                eligible
+                    && paste.owner == field
+                    && events
+                        .binary_search_by_key(&paste.order, |event| event.order)
+                        .is_ok_and(|i| {
+                            events[i].target == Some(field) && (!replay || events[i].forwarded)
+                        })
+            })
+            .map(|paste| paste.image)
     }
 
     /// Puts `text` on the system clipboard. The driver hands it to the
