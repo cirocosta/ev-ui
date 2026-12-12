@@ -39,17 +39,26 @@ pub struct Timeline {
 }
 
 impl Timeline {
-    /// Cache only the visible rectangle. The owner discards this cache when
+    /// discard old hits immediately, but retain the buffers for the next paint.
+    pub(crate) fn invalidate(&mut self) {
+        self.view = None;
+        self.columns.clear();
+        self.grouped = 0;
+        self.flags.clear();
+        for row in &mut self.rows {
+            row.clear();
+        }
+    }
+
+    /// Cache only the visible rectangle. The owner invalidates this cache when
     /// the recording or active track changes.
     pub fn update(&mut self, profile: &Profile, track: &Track, view: Viewport) {
         if self.view.as_ref() == Some(&view) {
             return;
         }
         assert!(track.kind != Kind::Aggregate && !view.range.is_empty());
-        self.columns.clear();
+        self.invalidate();
         self.columns.resize(view.width, Column::default());
-        self.grouped = 0;
-        self.flags.clear();
         let marks = track.marks_inside(&view.range);
         let scale = view.range.end - view.range.start;
         let mut i = marks.start;
@@ -60,9 +69,6 @@ impl Timeline {
             let edge = u128::from(scale) * (x + 8).min(view.width) as u128;
             let next = view.range.start + u64::try_from(edge.div_ceil(view.width as u128)).unwrap();
             i += track.marks[i..marks.end].partition_point(|m| m.at < next);
-        }
-        for row in &mut self.rows {
-            row.clear();
         }
         if view.depth > self.rows.len() {
             self.rows.resize_with(view.depth, Vec::new);

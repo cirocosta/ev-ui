@@ -38,6 +38,7 @@ const HISTORY: usize = 16_384;
 struct Profiler {
     history: History,
     explorer: Option<Box<Explorer>>,
+    interaction: Option<record::Interaction>,
     view: View,
     fonts: Fonts,
     viewport: [f32; 3],
@@ -52,6 +53,7 @@ impl Profiler {
         Self {
             history: History::new(capacity),
             explorer: None,
+            interaction: None,
             view: View::new(capacity),
             fonts: Fonts::new(shaper, atlas),
             viewport: [0.; 3],
@@ -137,16 +139,23 @@ impl<P: Presenter> Handler for Session<P> {
         self.0.start(host);
     }
     fn event(&mut self, host: &mut dyn Host, window: WindowId, event: Event) {
-        let app = self.0.app();
-        if !app.view.live() || app.explorer.is_some() || app.screenshot.is_some() {
+        let recording = |app: &Profiler| {
+            app.view.live()
+                && app.screenshot.is_none()
+                && (app.explorer.is_none() || app.interaction.is_some())
+        };
+        if !recording(self.0.app()) {
             self.0.event(host, window, event);
         } else if let Some(mut sample) = record::record(&mut self.0, host, window, event) {
             let app = self.0.app_mut();
-            if app.explorer.is_none() && app.view.live() {
-                let first = Scope::Analyze as usize;
-                sample.ns[first..].copy_from_slice(&app.ns[first..]);
-                if app.history.full() {
-                    app.view.evict_first();
+            if recording(app) {
+                sample.interaction = app.interaction.take();
+                if sample.interaction.is_none() {
+                    let first = Scope::Analyze as usize;
+                    sample.ns[first..].copy_from_slice(&app.ns[first..]);
+                    if app.history.full() {
+                        app.view.evict_first();
+                    }
                 }
                 sample.viewport = app.viewport;
                 app.history.push(sample);
@@ -180,7 +189,7 @@ fn main() -> Result<(), String> {
             frames,
             null,
             output,
-        } => bench::run(frames, null || !cfg!(target_os = "macos"), &output),
+        } => bench::run(frames, null || !cfg!(target_os = "macos"), &output, None),
         Task::Live(save) => live(save),
         Task::Open {
             input,

@@ -1,5 +1,5 @@
-//! One driver and one workload. The scripted clock controls frame demand.
-//! Only the wall clock around the callback contributes to the profile.
+//! The scripted clock controls frame demand. Driver input routing and frame
+//! callbacks are measured separately, both using the real clock.
 
 use ev_draw::arena::{Arena, HeapBlocks};
 use ev_draw::atlas::Atlas;
@@ -9,9 +9,10 @@ use ev_host::Script;
 use ev_ui::{Driver, NullPresenter, Presenter, Theme};
 use std::sync::Arc;
 
+use crate::explore::workload::Workload;
 use crate::stats::Summary;
 use crate::trace::{self, Backend};
-use crate::{History, Output, Profiler, Scope, Session, VISIBLE, window_options};
+use crate::{Explorer, History, Output, Profiler, Scope, Session, VISIBLE, window_options};
 
 fn start<P: Presenter>(
     presenter: P,
@@ -74,19 +75,41 @@ fn metal(capacity: usize) -> Result<Script<Session<ev_ui::MetalPresenter>>, Stri
     ))
 }
 
-pub fn run(frames: usize, null: bool, output: &Output) -> Result<(), String> {
+pub fn run(
+    frames: usize,
+    null: bool,
+    output: &Output,
+    explorer: Option<Box<Explorer>>,
+) -> Result<(), String> {
+    if explorer.is_some() && (output.compare.is_some() || output.screenshot.is_some()) {
+        return Err("explorer benchmarks do not support --compare or --screenshot".into());
+    }
     let capacity = frames.max(VISIBLE);
+    let backend = match (null, explorer.is_some()) {
+        (true, false) => Backend::Null,
+        (true, true) => Backend::ExplorerNull,
+        (false, false) => Backend::Metal,
+        (false, true) => Backend::ExplorerMetal,
+    };
     if null {
         if output.screenshot.is_some() {
             return Err("--screenshot requires Metal".into());
         }
-        return measure(headless(capacity), frames, Backend::Null, |_| true, output);
+        return measure(
+            headless(capacity),
+            explorer,
+            frames,
+            backend,
+            |_| true,
+            output,
+        );
     }
     #[cfg(target_os = "macos")]
     return measure(
         metal(capacity)?,
+        explorer,
         frames,
-        Backend::Metal,
+        backend,
         ev_ui::MetalPresenter::wait_idle,
         output,
     );
@@ -96,6 +119,7 @@ pub fn run(frames: usize, null: bool, output: &Output) -> Result<(), String> {
 
 fn measure<P: Presenter>(
     mut script: Script<Session<P>>,
+    explorer: Option<Box<Explorer>>,
     frames: usize,
     backend: Backend,
     idle: impl Fn(&P) -> bool,
@@ -105,7 +129,15 @@ fn measure<P: Presenter>(
         .windows()
         .first()
         .ok_or("script failed to open a window")?;
+    let workload = explorer.as_deref().map(Workload::new);
+    script.handler_mut().0.app_mut().explorer = explorer;
     for step in 1..=VISIBLE + frames {
+        if let Some(workload) = &workload {
+            let view = script.handler().0.app().explorer.as_deref().unwrap();
+            let (interaction, event) = workload.event(view, step - 1);
+            script.send(window, event);
+            script.handler_mut().0.app_mut().interaction = Some(interaction);
+        }
         if !script.frame(window) {
             return Err("profiler stopped requesting frames".into());
         }
@@ -133,6 +165,14 @@ fn measure<P: Presenter>(
         // Native callbacks only have the latest *prior* result available.
         let driver = &mut script.handler_mut().0;
         let gpu = driver.presenter().gpu_time();
+        if backend == Backend::ExplorerMetal {
+            if gpu.is_none_or(|d| d.is_zero()) {
+                return Err(format!("missing GPU time for frame {step}"));
+            }
+            if driver.presenter().serial() != step as u64 {
+                return Err(format!("stale GPU submission for frame {step}"));
+            }
+        }
         driver.app_mut().history.samples.back_mut().unwrap().gpu_ns =
             gpu.map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
     }
@@ -227,10 +267,11 @@ pub fn report(
     } else {
         VISIBLE
     };
+    let scopes = &Scope::ALL[..history.scope_count()];
     println!(
         "{backend:?}  |  {frames} {}  |  {} scopes  |  {warmup} warm-up  |  {} skipped  |  {} failed  |  {} over interval",
         if frames == 1 { "callback" } else { "callbacks" },
-        frames * Scope::ALL.len(),
+        frames * scopes.len(),
         stats.skipped,
         stats.failed,
         stats.over
@@ -256,7 +297,7 @@ pub fn report(
     } else {
         println!("mean (us)      total       self");
     }
-    for scope in Scope::ALL {
+    for &scope in scopes {
         print!(
             "{:<11} {:>9.2} {:>10.2}",
             format!("{scope:?}"),
@@ -283,18 +324,35 @@ pub fn report(
             stats.mean(stats.instructions)
         );
     }
-    if backend == Backend::Metal {
+    if backend.explorer() {
+        interactions(history);
+    }
+    gpu_times(backend, history, &mut scratch);
+    println!(
+        "Rust heap      {} requests, {} bytes across all callbacks",
+        stats.allocs, stats.bytes
+    );
+    Ok(baseline)
+}
+
+fn rank_us(sorted: &[u64], pct: usize) -> f64 {
+    sorted[(sorted.len() * pct).div_ceil(100) - 1] as f64 / 1000.
+}
+
+fn gpu_times(backend: Backend, history: &History, scratch: &mut Vec<u64>) {
+    let samples = &history.samples;
+    if matches!(backend, Backend::Metal | Backend::ExplorerMetal) {
         scratch.clear();
         scratch.extend(samples.iter().filter_map(|s| s.gpu_ns));
         if !scratch.is_empty() {
             scratch.sort_unstable();
-            let n = scratch.len();
-            let rank = |pct: usize| scratch[(n * pct).div_ceil(100) - 1] as f64 / 1000.;
             println!(
-                "GPU (us)       p50 {:.2}  p95 {:.2}  p99 {:.2}  ({n}/{frames} completed samples)",
-                rank(50),
-                rank(95),
-                rank(99)
+                "GPU (us)       p50 {:.2}  p95 {:.2}  p99 {:.2}  ({}/{} completed samples)",
+                rank_us(scratch, 50),
+                rank_us(scratch, 95),
+                rank_us(scratch, 99),
+                scratch.len(),
+                samples.len()
             );
         }
     } else if let Some(gpu) = samples.back().unwrap().gpu_ns {
@@ -303,11 +361,31 @@ pub fn report(
             gpu as f64 / 1000.
         );
     }
-    println!(
-        "Rust heap      {} requests, {} bytes across all samples",
-        stats.allocs, stats.bytes
-    );
-    Ok(baseline)
+}
+
+fn interactions(history: &History) {
+    use std::collections::BTreeMap;
+    let mut groups = BTreeMap::<_, (Vec<u64>, Vec<u64>)>::new();
+    for sample in &history.samples {
+        let (input, frame) = groups.entry(sample.interaction.unwrap()).or_default();
+        input.push(sample.input_ns);
+        frame.push(sample.elapsed());
+    }
+    println!("input includes selection and track rebuilds outside the frame callback");
+    println!("action (us)   count   input p50   input p95   frame p50   frame p95");
+    for (action, (mut input, mut frame)) in groups {
+        let n = input.len();
+        input.sort_unstable();
+        frame.sort_unstable();
+        println!(
+            "{:<11} {n:>7} {:>11.2} {:>11.2} {:>11.2} {:>11.2}",
+            format!("{action:?}"),
+            rank_us(&input, 50),
+            rank_us(&input, 95),
+            rank_us(&frame, 50),
+            rank_us(&frame, 95)
+        );
+    }
 }
 
 fn delta(new: u64, old: u64) -> f64 {
@@ -317,11 +395,74 @@ fn delta(new: u64, old: u64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::record::Interaction;
     use ev_draw::color::Palette;
     use ev_draw::frame::Frame;
     use ev_draw::render::RenderStats;
     use ev_host::{FrameTime, Window};
     use ev_ui::Presentation;
+
+    fn folded() -> Box<Explorer> {
+        let profile = crate::import::stacks::folded("main;paint 60\nmain;input 40\n").unwrap();
+        Box::new(Explorer::new(profile, "sample".into(), 0, 0..100))
+    }
+
+    #[test]
+    fn explorer_log_replays_only_the_measured_frames_and_applicable_inputs() {
+        let path =
+            std::env::temp_dir().join(format!("ev-ui-explorer-{}.jsonl", std::process::id()));
+        let output = Output {
+            save: Some(path.clone()),
+            ..Output::default()
+        };
+        run(21, true, &output, Some(folded())).unwrap();
+        let log = trace::Trace::open(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(log.backend, Backend::ExplorerNull);
+        assert!(log.baseline(Backend::Null, &log.history).is_err());
+        assert!(log.baseline(log.backend, &log.history).is_err());
+        let samples = &log.history.samples;
+        assert_eq!(log.history.scope_count(), 6);
+        assert_eq!(samples.len(), 21);
+        for (i, frame) in samples.iter().enumerate() {
+            assert_eq!(frame.number, (VISIBLE + i + 1) as u64);
+            assert!(frame.submitted());
+            assert_eq!(frame.gpu_ns, None);
+            assert_eq!(
+                frame.interaction,
+                Some(match i {
+                    4 | 11 => Interaction::Zoom,
+                    5 | 12 => Interaction::Pan,
+                    8 | 15 => Interaction::Fit,
+                    _ => Interaction::Hover,
+                })
+            );
+        }
+        report(log.backend, &log.history, None).unwrap();
+        let mut script = headless(1);
+        let window = script.windows()[0];
+        let app = script.handler_mut().0.app_mut();
+        app.view = crate::View::replay(&log.history, None);
+        app.history = log.history;
+        assert!(script.frame(window));
+        assert_eq!(script.handler().0.app().history.samples.len(), 21);
+    }
+
+    #[test]
+    fn missing_gpu_completion_or_duration_is_an_error() {
+        for (idle, reason) in [(false, "failed to finish"), (true, "missing GPU time")] {
+            let err = measure(
+                headless(1),
+                Some(folded()),
+                1,
+                Backend::ExplorerMetal,
+                |_| idle,
+                &Output::default(),
+            )
+            .unwrap_err();
+            assert!(err.contains(reason), "{err}");
+        }
+    }
 
     struct Failed {
         finished: bool,
@@ -359,7 +500,8 @@ mod tests {
             arena,
             VISIBLE,
         );
-        let err = measure(script, 1, Backend::Null, |_| true, &Output::default()).unwrap_err();
+        let err =
+            measure(script, None, 1, Backend::Null, |_| true, &Output::default()).unwrap_err();
         assert!(err.contains("Failed"), "{err}");
     }
 }
