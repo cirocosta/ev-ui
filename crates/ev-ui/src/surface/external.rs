@@ -25,6 +25,8 @@ pub(super) struct External {
     work: u64,
     index: u64,
     placed: Option<Stamp>,
+    // declaration and resolved exposure when sibling work moved the span.
+    exposed: Option<(SurfaceWorkArea, SurfaceWorkArea)>,
 }
 
 impl External {
@@ -36,11 +38,13 @@ impl External {
             work: 0,
             index: 0,
             placed: None,
+            exposed: None,
         }
     }
     pub fn invalidate_work(&mut self) {
         self.work = self.work.checked_add(1).expect("surface work exhausted");
         self.placed = None;
+        self.exposed = None;
     }
     pub fn index_revision(&self) -> u64 {
         self.index
@@ -54,7 +58,8 @@ impl External {
 /// A second work pass, indexed mutation or ordinary layout invalidates it.
 pub struct SurfaceWork {
     stamp: Stamp,
-    had_budget: bool,
+    claimed: bool,
+    declared: SurfaceWorkArea,
 }
 
 /// Work no longer matches this surface, atlas or final shaping geometry.
@@ -64,9 +69,11 @@ pub struct ExternalStale;
 /// A bounded prepare window chosen before final page resolution.
 /// No rectangle or paint/hit capability is exposed. Placement may expose
 /// different rows after prepares update the index's exact heights.
+#[derive(Clone, Copy, PartialEq)]
 pub struct SurfaceWorkArea {
     pub(crate) width: f32,
     pub(crate) scale: Scale,
+    pub(crate) y: f32,
     pub(crate) height: f32,
     pub(crate) offset: f64,
     pub(crate) visible: bool,
@@ -89,7 +96,8 @@ impl SurfaceWorkArea {
     pub fn content_offset(&self) -> f64 {
         self.offset
     }
-    /// Whether this work window intersects the page, before height updates.
+    /// whether the span intersects the page before height updates. a
+    /// zero-height origin inside the page qualifies for measurement.
     pub fn is_visible(&self) -> bool {
         self.visible
     }
@@ -112,26 +120,38 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     /// Read live `content_extent` after all surfaces finish work, then freeze
     /// indexed mutations through final page resolution and placement.
     pub fn work_external(&mut self, area: &SurfaceWorkArea, budget: Duration) -> SurfaceWork {
+        // a sibling can repeat the same provisional estimate every frame.
+        // consume the last exposure once so a retry actually admits work.
+        let declared = *area;
+        let area = self
+            .external
+            .exposed
+            .filter(|(previous, _)| *previous == declared)
+            .map_or(declared, |(_, resolved)| resolved);
         self.external.invalidate_work();
-        self.viewport = Rect::new(0.0, 0.0, area.width, area.height);
+        self.viewport = Rect::new(0.0, area.y, area.width, area.height);
         self.scale = area.scale;
         self.epoch = self.atlas_epoch();
         self.absorb();
         self.set_external_offset(area.offset);
         let scroll = self.settle();
-        if area.visible {
-            self.prepare_visible(scroll, budget);
+        let claimed = if area.visible && area.height > 0.0 {
+            self.prepare_visible(scroll, budget).1
         } else {
-            self.view.cursor = None;
-            self.view.end = 0;
-        }
-        self.schedule(0);
-        self.plan_sweep();
+            self.view.clear();
+            self.view.scroll = scroll;
+            if area.visible {
+                self.measure_line(area.offset);
+            }
+            false
+        };
+        let retained = self.plan_sweep();
+        self.schedule(0, retained);
         self.sweep_step();
-        self.warm_dirty = false;
         SurfaceWork {
             stamp: self.external_stamp(),
-            had_budget: !budget.is_zero(),
+            claimed,
+            declared,
         }
     }
 
@@ -157,14 +177,32 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         self.viewport = Rect::new(span.origin_x, span.clip.y, span.full_width, span.clip.h);
         self.set_external_offset(span.content_offset);
         let scroll = self.settle();
-        if span.clip.is_empty() {
+        let immediate = if span.clip.w <= 0.0 {
             self.collapse();
+            false
         } else {
             self.pick_view(scroll);
+            if span.clip.is_empty() {
+                self.measure_line(span.content_offset);
+            }
+            let (_, _, immediate) = self.frame_demand(work.claimed);
+            // placement can expose a skipped estimate beyond the work
+            // interval. it has no placeholder to report the missing job.
+            let measure = &self.view.measure;
+            let immediate = immediate
+                || (self.waiting.is_empty()
+                    && !measure.is_empty()
+                    // zero budget only checks the new edges for expired
+                    // attempts. retry work belongs to the next work pass.
+                    && (self.index.enter_measurements(&mut self.measurement_window, measure, 0, |_| false)
+                        || self
+                            .index
+                            .unmeasured(measure.start, self.keys())
+                            .is_some_and(|at| at.index() < measure.end)));
             self.present_external();
             self.shown_view = span.clip;
-        }
-        let (visible, _, immediate) = self.frame_demand(work.had_budget);
+            immediate
+        };
         let awaiting_worker = !self.waiting.is_empty();
         #[allow(clippy::cast_possible_truncation)] // SurfaceLayout's floats are diagnostic
         let layout = SurfaceLayout {
@@ -172,13 +210,24 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             awaiting_worker,
             content_height: self.content_extent() as f32,
             scroll: scroll as f32,
-            rows_in_view: self.view.cursor.map_or(0..0, |c| c.index()..self.view.end),
-            visible_rows: visible,
+            rows_in_view: self.view.range(),
+            visible_rows: u32::try_from(self.shown.len()).expect("visible row count"),
             placeholders: self.shown_placeholders(),
         };
         self.dirty = true; // normal layout must not reuse external geometry
         self.last = layout.clone();
         self.external.placed = Some(work.stamp);
+        let resolved = SurfaceWorkArea {
+            width: span.full_width,
+            scale,
+            y: span.clip.y,
+            height: span.clip.h,
+            visible: span.clip.w > 0.0,
+            offset: span.content_offset,
+        };
+        if resolved.visible && work.declared != resolved {
+            self.external.exposed = Some((work.declared, resolved));
+        }
         self.pool.apply(&mut self.batch);
         Ok(layout)
     }
@@ -198,6 +247,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
 
     pub(crate) fn clear_external(&mut self) {
         self.external.placed = None;
+        self.external.exposed = None;
         self.collapse();
         self.pool.apply(&mut self.batch);
     }

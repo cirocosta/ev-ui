@@ -80,7 +80,7 @@ fn setup() -> (Vec<Chunk>, NullRenderer, Frame) {
     (chunks(&arena), renderer, Frame::new())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn the_first_callers_do_not_initialize_arena_locks() {
     let arena = Arena::new(Arc::new(HeapBlocks::new()), 1024);
@@ -304,6 +304,20 @@ fn chunk_builder_reuse_allocates_only_the_boxed_slices() {
     let (count, chunk) = allocations(|| build(&mut builder, false));
     assert_eq!(count, 0, "a chunk without hits or texts allocates nothing");
     drop(chunk);
+}
+
+#[test]
+fn a_wrap_of_short_lines_keeps_no_position_table() {
+    use ev_draw::text::IndexedLines;
+
+    let (shaped, _) = sample_text();
+    let mut lines = IndexedLines::new(&shaped, Some(120.0));
+    let (count, ()) = allocations(|| {
+        for width in [150.0, 180.0, 300.0, 120.0] {
+            lines.wrap(&shaped, Some(width));
+        }
+    });
+    assert_eq!(count, 0);
 }
 
 #[test]

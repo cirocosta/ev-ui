@@ -6,7 +6,9 @@
 //! row's current revision and the current width and scale; otherwise the
 //! chunk (if any) is still drawn until a ready one replaces it.
 
+use std::collections::VecDeque;
 use std::num::NonZeroU64;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -16,7 +18,7 @@ use ev_draw::geom::{Rect, Scale};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::index::{Cursor, HeightIndex, NewRow, Removed};
-use super::pool::{Batch, Handle, Lifeline, Pool, Shared};
+use super::pool::{BATCH_OPS, Batch, Handle, Lifeline, Pool, Shared};
 use super::schedule::{Done, Exchange};
 use super::{Anchor, Change, Prepare, RowList, SurfaceLayout, SurfaceStats};
 use super::{Row, schedule::Sweep};
@@ -45,6 +47,14 @@ impl Held {
             scale,
             preparation: AtomicU64::new(0),
         })
+    }
+
+    pub fn measurement(&self, rev: u32) -> (u32, u32) {
+        if self.rev == rev {
+            (self.width, self.scale)
+        } else {
+            (0, 0)
+        }
     }
 
     pub fn preparation(&self) -> Option<NonZeroU64> {
@@ -140,14 +150,50 @@ pub(super) struct Planned {
     pub replaces: Option<u32>,
 }
 
-/// The rows in view after the last layout.
+#[derive(Clone, Copy)]
+pub(super) struct Pick {
+    pub cursor: Cursor,
+    pub top: f64,
+}
+
+/// one selection shared by inline work, readiness, scheduling and paint.
 #[derive(Default)]
 pub(super) struct View {
     pub scroll: f64,
-    /// The top of the first row in view, in content coordinates.
-    pub top: f64,
-    pub end: usize,
-    pub cursor: Option<Cursor>,
+    pub rows: Vec<Pick>,
+    /// only a staged reflow can survey these cursors across calls.
+    pub staged_index: Option<u64>,
+    pub sampled: bool,
+    /// the interval where skipped estimates may still grow into view.
+    pub measure: Range<usize>,
+}
+
+impl View {
+    pub fn clear(&mut self) {
+        self.rows.clear();
+        self.staged_index = None;
+        self.sampled = false;
+        self.measure = 0..0;
+    }
+
+    pub fn range(&self) -> Range<usize> {
+        match (self.rows.first(), self.rows.last()) {
+            (Some(first), Some(last)) => first.cursor.index()..last.cursor.index() + 1,
+            _ => 0..0,
+        }
+    }
+}
+
+/// a sampled presentation may answer subpixel queries through its exact
+/// height index while the geometry is unchanged, regardless of preparation.
+#[derive(Clone, Copy)]
+pub(super) struct Sampled {
+    pub revision: u64,
+    pub scroll: f64,
+    /// the published chunk key stays fixed across moves to another grid.
+    pub scale: Scale,
+    pub grid: Scale,
+    pub fill_gaps: bool,
 }
 
 /// A row as the last layout presented it: where it was drawn and the chunk
@@ -158,6 +204,8 @@ pub(super) struct Shown {
     pub index: usize,
     /// The row's rectangle in window coordinates, not clipped.
     pub rect: Rect,
+    /// before adding the window origin, for moves of a held layout.
+    pub local_y: f32,
     pub held: Option<HeldBox>,
 }
 
@@ -200,11 +248,17 @@ pub struct Surface<L: RowList, P: Prepare<Row = L::Row>> {
     pub(super) outstanding: FxHashMap<JobKey, Out>,
     /// failed keys and the last scheduling pass that still wanted each one
     pub(super) failed: FxHashMap<JobKey, u32>,
+    pub(super) measurement_window: Range<usize>,
+    pub(super) measurement_key: (u32, u32),
+    /// a batch of current failures is waiting for the window to catch up
+    pub(super) limit_to_window: bool,
     pub(super) view: View,
     /// The rows the last layout presented, top to bottom, and the
     /// viewport they were laid out in.
     pub(super) shown: Vec<Shown>,
     pub(super) shown_view: Rect,
+    pub(super) sampled: Option<Sampled>,
+    pub(super) replan: bool,
     /// The table of the layout before, while a new one is built.
     pub(super) shown_spare: Vec<Shown>,
     /// How long the last layout spent in the scheduler phase, for the
@@ -212,7 +266,7 @@ pub struct Surface<L: RowList, P: Prepare<Row = L::Row>> {
     #[cfg(feature = "perf")]
     pub(super) schedule_time: Duration,
     pub(super) last: SurfaceLayout,
-    /// current jobs whose completion would change visible rows
+    /// jobs that could change the view or free a needed slot
     pub(super) waiting: Vec<JobKey>,
     /// a nonzero budget could make an inline pass useful again
     pub(super) reconsider_inline: bool,
@@ -270,9 +324,14 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             clock: Arc::new(move || origin.elapsed()),
             outstanding: FxHashMap::default(),
             failed: FxHashMap::default(),
+            measurement_window: 0..0,
+            measurement_key: (0, 0),
+            limit_to_window: false,
             view: View::default(),
             shown: Vec::new(),
             shown_view: Rect::default(),
+            sampled: None,
+            replan: false,
             shown_spare: Vec::new(),
             #[cfg(feature = "perf")]
             schedule_time: Duration::ZERO,
@@ -322,17 +381,19 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     }
 
     /// How many view heights around the view to prepare ahead, above and
-    /// below, and how many to keep prepared chunks for. The reach is larger
-    /// in the direction of travel.
+    /// below, and how many to keep prepared chunks for. preparation extends
+    /// farther in the direction of travel, up to the retention limit. zero
+    /// retention still prepares visible rows and skipped estimates in view.
     pub fn set_reach(&mut self, above: f32, below: f32, retain: f32) {
         self.reach.above = above;
         self.reach.below = below;
-        self.reach.retain = retain;
+        self.reach.retain = retain.max(0.0);
         self.touch();
     }
 
     /// Marks what the last layout and the planned jobs saw as out of date.
     pub(super) fn touch(&mut self) {
+        self.view.staged_index = None;
         self.dirty = true;
         self.warm_dirty = true;
     }
@@ -417,14 +478,32 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         stats.bytes_retained += u64::from(held.chunk.instance_count()) * 32;
     }
 
-    /// Installs a new snapshot. `changes` lists what differs from the
-    /// previous one in ascending order; the first call passes one change
-    /// covering everything. Heights and chunks of unchanged rows are kept;
-    /// a changed row whose id survives keeps showing its previous chunk
-    /// until the new revision is prepared.
+    /// keep the external work and reflow guards strict. only geometry
+    /// queries can follow an update that leaves the current sample valid.
+    pub(super) fn advance_index_revision(&mut self, same_geometry: bool) {
+        let previous = self.external.index_revision();
+        self.external.index_changed();
+        if same_geometry
+            && let Some(sample) = &mut self.sampled
+            && sample.revision == previous
+        {
+            sample.revision = self.external.index_revision();
+        }
+    }
+
+    /// installs a new snapshot. `changes` lists every difference from the
+    /// previous one in ascending order. the first call passes one change
+    /// covering everything. an empty list declares the same rows in the
+    /// same order with unchanged ids, depths and revisions.
+    ///
+    /// heights and chunks of unchanged rows are kept. a changed row whose
+    /// id survives keeps showing its previous chunk until the new revision
+    /// is prepared.
     pub fn set_rows(&mut self, rows: L, changes: &[Change]) {
         self.reconcile_selection(changes);
-        self.external.index_changed();
+        self.advance_index_revision(
+            changes.is_empty() && self.rows.is_some() && rows.len() == self.index.len(),
+        );
         let before = match self.anchor {
             Anchor::Row { id, .. } => self.index.find(id).map(|i| (id, i)),
             Anchor::Tail => None,
@@ -458,12 +537,20 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             }
         }
         self.bounds = bounds;
-        // `view.cursor` is of the old shape now, and only a layout reads
-        // it after picking it again; input and paint use the presented
-        // table, which holds what the reader saw
+        // staged cursors belong to the old index revision. input and
+        // paint still use the presented table until the next layout.
         self.resume_sweep(sweep_row, changes);
         self.fix_anchor(before, changes, scroll_before);
+        self.retire_bulk();
         self.touch();
+    }
+
+    /// charge a bulk removal to the edit that caused it. small edits
+    /// can still share the next layout's queue acquisition.
+    pub(super) fn retire_bulk(&mut self) {
+        if self.batch.spent.len() > BATCH_OPS {
+            self.pool.apply(&mut self.batch);
+        }
     }
 
     /// Keeps the retention sweep at the row it had reached, moved by the
@@ -545,6 +632,13 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         let mut none = Vec::new();
         self.index.splice(at..at, fresh, &mut none);
         let inserted = change.new.end.saturating_sub(at);
+        // keep a failed row in the overlap when earlier rows move it.
+        let window = &mut self.measurement_window;
+        for edge in [&mut window.start, &mut window.end] {
+            if *edge > at {
+                *edge = at + inserted + edge.saturating_sub(at + cut);
+            }
+        }
         if carried {
             self.mark_held(at, inserted);
         }
@@ -578,15 +672,23 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             if current.id != row.id() || current.depth != row.depth() {
                 break;
             }
-            if current.data.rev != row.rev() {
-                self.index.edit(&cursor, None, None).rev = row.rev();
-            }
+            self.set_revision(&cursor, row.rev());
             done += 1;
             if done < range.len() {
                 self.index.step(&mut cursor);
             }
         }
         done
+    }
+
+    /// a second change before layout can restore the retained revision.
+    /// restore its measurement too so the index and scheduler agree.
+    pub(super) fn set_revision(&mut self, cursor: &Cursor, rev: u32) {
+        let entry = self.index.row(cursor).data;
+        if entry.rev != rev {
+            let measured = entry.held.as_ref().map_or((0, 0), |h| h.measurement(rev));
+            self.index.edit_measured(cursor, None, None, measured).rev = rev;
+        }
     }
 
     /// Sets the held flag of the rows that carried a chunk over.
@@ -597,8 +699,11 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         }
         let mut cursor = self.index.cursor(start);
         for k in 0..count {
-            if self.index.row(&cursor).data.held.is_some() {
-                self.index.edit(&cursor, None, Some(true));
+            let entry = self.index.row(&cursor).data;
+            if let Some(held) = &entry.held {
+                let measured = held.measurement(entry.rev);
+                self.index
+                    .edit_measured(&cursor, None, Some(true), measured);
             }
             if k + 1 < count {
                 self.index.step(&mut cursor);
@@ -609,7 +714,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
 
 // keep the closing surface's chunks together, including rows removed
 // since the last layout and results that never reached the index.
-pub(super) type Retired = (HeightIndex<Entry>, Vec<Shown>, Vec<HeldBox>, Vec<Done>);
+pub(super) type Retired = (HeightIndex<Entry>, Vec<Shown>, Vec<HeldBox>, VecDeque<Done>);
 
 impl<L: RowList, P: Prepare<Row = L::Row>> Drop for Surface<L, P> {
     /// Jobs that wait for a surface that is gone are not worth running.

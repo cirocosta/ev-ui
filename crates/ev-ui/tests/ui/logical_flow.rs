@@ -140,6 +140,65 @@ fn cached_keep_retains_composition_and_updates_final_host_geometry() {
 }
 
 #[test]
+fn a_claimed_terminal_cannot_leave_a_cached_mark_live() {
+    for suppress in [false, true] {
+        let mut w = Window::new(16_777_216.5, 2.0);
+        w.focus();
+        w.send(events::compose("k", (1, 1), None));
+        let app = w.script.handler_mut().app_mut();
+        app.cache = true;
+        app.suppress_field = suppress;
+        w.frame();
+        w.frame();
+        assert!(w.script.handler().stats().nodes_cached > 0);
+        assert_eq!(w.script.handler().app().input.composition(), Some((0, 1)));
+        let key = w.script.handler().app().cache_key;
+        let ends = w.script.window(w.id).unwrap().composition_ends();
+        w.script.handler_mut().app_mut().intercept_commit = true;
+        w.script.send(w.id, events::text_commit("か"));
+        w.frame();
+        assert_eq!(w.script.handler().app().cache_key, key);
+        let mark = w.script.window(w.id).unwrap().marked_range();
+        assert_eq!(w.script.window(w.id).unwrap().composition_ends(), ends + 1);
+        w.frame();
+        assert!(w.script.handler().stats().nodes_cached > 0);
+        w.script.handler_mut().app_mut().suppress_field = false;
+        w.send(events::text_commit("!"));
+        assert_eq!(
+            w.script.handler().app().input.text(),
+            "k!",
+            "suppress={suppress} previous mark={mark:?}"
+        );
+        assert_eq!(mark, None);
+    }
+}
+
+#[test]
+fn a_crossed_terminal_retires_the_cached_mark_on_a_focus_round_trip() {
+    use ev_host::{Key, Modifiers};
+
+    let mut w = Window::new(16_777_216.5, 2.0);
+    w.focus();
+    w.send(events::compose("k", (1, 1), None));
+    w.script.handler_mut().app_mut().cache = true;
+    w.frame();
+    w.frame();
+    assert!(w.script.handler().stats().nodes_cached > 0);
+    let key = w.script.handler().app().cache_key;
+    let ends = w.script.window(w.id).unwrap().composition_ends();
+    w.script.send(w.id, events::key_down(Key::Tab));
+    w.script.send(w.id, events::text_commit("か"));
+    w.send(events::key_down_with(Key::Tab, Modifiers::SHIFT));
+    assert_eq!(w.script.handler().app().cache_key, key);
+    assert_eq!(w.script.handler().app().other.text(), "");
+    let mark = w.script.window(w.id).unwrap().marked_range();
+    w.send(events::text_commit("!"));
+    assert_eq!(w.script.handler().app().input.text(), "k!", "mark={mark:?}");
+    assert_eq!(mark, None);
+    assert_eq!(w.script.window(w.id).unwrap().composition_ends(), ends + 1);
+}
+
+#[test]
 fn clipped_cached_secret_keeps_actual_focus_and_secure_input_until_removed() {
     let mut w = Window::new(16_777_216.5, 2.0);
     w.script.handler_mut().app_mut().input.set_secret(true);

@@ -181,10 +181,13 @@ impl TextFieldState {
             return;
         }
         let before = (self.buf.anchor, self.buf.head);
+        // the mark already changed the bytes underneath older undo steps.
+        // record it before this splice, keeping the selection the edit saw.
+        if self.composition.is_some() {
+            self.end_composition(now);
+        }
         let removed = self.buf.text[range.clone()].to_owned();
         self.buf.splice(range.clone(), with);
-        self.buf.comp = None;
-        self.composition = None;
         let caret = range.start + with.len();
         self.buf.anchor = caret;
         self.buf.head = caret;
@@ -211,6 +214,7 @@ impl TextFieldState {
         now: Time,
         keep_x: bool,
     ) {
+        self.layout.forget_anchor();
         self.buf.anchor = anchor;
         self.buf.head = head;
         self.buf.snap_selection();
@@ -348,8 +352,16 @@ impl TextFieldState {
                 let lines = if motion == Motion::Line {
                     1
                 } else {
-                    page_lines(cx)
+                    self.page_lines.max(1)
                 };
+                self.work.wrapped += self.layout.prepare_motion(
+                    head,
+                    side,
+                    forward,
+                    lines,
+                    &mut self.scroll,
+                    cx.page,
+                );
                 for _ in 0..lines {
                     if let Some((h, s)) = self.layout.vertical(head, side, forward, x) {
                         (head, side) = (h, s);
@@ -435,15 +447,6 @@ impl TextFieldState {
         let text = clean(text, cx.style.single_line);
         self.replace(range, &text, Kind::Typing, cx.now);
     }
-}
-
-/// How many visual lines a page is.
-fn page_lines(cx: &Cx) -> usize {
-    let lh = cx.style.text.line_height.max(1.0);
-    // a page is the whole lines in view, at least one
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let n = (cx.page / lh).floor() as usize;
-    n.max(1)
 }
 
 #[cfg(test)]

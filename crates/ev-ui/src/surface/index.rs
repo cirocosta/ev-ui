@@ -60,6 +60,27 @@ struct Core {
     cover: u16,
     depth: u8,
     held: bool,
+    measured: (u32, u32),
+}
+
+// a scheduled width is positive. its unused sign bit distinguishes an
+// attempted measurement from a success without enlarging every row.
+const FAILED: u32 = 1 << 31;
+
+impl Core {
+    fn failed(self) -> bool {
+        self.measured.0 & FAILED != 0
+    }
+
+    fn measurement(self) -> (u32, u32) {
+        (self.measured.0 & !FAILED, self.measured.1)
+    }
+
+    fn retry(&mut self) {
+        if self.failed() {
+            self.measured = (0, 0);
+        }
+    }
 }
 
 struct Chunk<T> {
@@ -69,20 +90,51 @@ struct Chunk<T> {
     tag: u16,
     /// Height of the rows whose own cover is zero.
     sum0: f64,
+    tallest: f32,
+    min_exponent: u8,
+    failed: bool,
+    // a whole-chunk fold can expire failed marks without touching rows.
+    retry: bool,
     vis0: u32,
     mind: u8,
     held: u32,
+    measured: (u32, u32),
     uid: u32,
 }
 
 impl<T> Chunk<T> {
+    fn expire_failures(&mut self) {
+        if self.retry {
+            self.core.iter_mut().for_each(Core::retry);
+            self.retry = false;
+        }
+    }
+
     fn refresh(&mut self) {
+        self.expire_failures();
         let (mut sum, mut vis, mut mind, mut held) = (0.0, 0, u8::MAX, 0);
+        self.measured = (0, 0);
+        self.tallest = 0.0;
+        self.min_exponent = u8::MAX;
+        self.failed = false;
         for r in &self.core {
             mind = mind.min(r.depth);
             held += u32::from(r.held);
             if r.cover == 0 {
                 sum += f64::from(r.h);
+                self.tallest = self.tallest.max(r.h);
+                if r.h > 0.0 {
+                    #[allow(clippy::cast_possible_truncation)]
+                    // positive heights have a zero sign bit
+                    let exponent = (r.h.to_bits() >> 23) as u8;
+                    self.min_exponent = self.min_exponent.min(exponent);
+                }
+                self.failed |= r.failed();
+                if vis == 0 {
+                    self.measured = r.measurement();
+                } else if r.measurement() != self.measured {
+                    self.measured = (0, 0);
+                }
                 vis += 1;
             }
         }
@@ -94,15 +146,19 @@ impl<T> Chunk<T> {
         let hidden = self.tag > 0;
         Node {
             sum: if hidden { 0.0 } else { self.sum0 },
+            tallest: if hidden { 0.0 } else { self.tallest },
+            min_exponent: if hidden { u8::MAX } else { self.min_exponent },
+            failed: !hidden && self.failed,
             vis: if hidden { 0 } else { self.vis0 },
             cnt: self.core.len() as u32,
             mind: self.mind,
+            measured: if self.retry { (0, 0) } else { self.measured },
         }
     }
 
     /// Moves the tag into the rows, so rows can be edited or moved.
     fn push_down(&mut self) {
-        if self.tag > 0 {
+        if self.tag > 0 || self.retry {
             for r in &mut self.core {
                 r.cover += self.tag;
             }
@@ -113,6 +169,41 @@ impl<T> Chunk<T> {
 
     fn visible(&self, at: usize) -> bool {
         self.tag == 0 && self.core[at].cover == 0
+    }
+}
+
+/// public navigation includes zero-height rows. layout walks positive
+/// spans and the scheduler separately seeks estimates that still need
+/// measurement. both walks use the same chunk and subtree predicates.
+#[derive(Clone, Copy)]
+enum Walk {
+    Visible,
+    Positive,
+    Reaches { start: f32, y: f32 },
+    Failed,
+    Unmeasured((u32, u32)),
+}
+
+impl Walk {
+    fn accepts(self, row: &Core, retry: bool) -> bool {
+        row.cover == 0
+            && match self {
+                Self::Visible => true,
+                Self::Positive => row.h > 0.0,
+                Self::Reaches { start, y } => start + row.h > y,
+                Self::Failed => row.failed(),
+                Self::Unmeasured(key) => row.measurement() != key || (retry && row.failed()),
+            }
+    }
+
+    fn contains(self, node: &Node) -> bool {
+        match self {
+            Self::Visible => node.vis > 0,
+            Self::Positive => node.sum > 0.0,
+            Self::Reaches { start, y } => start + node.tallest > y,
+            Self::Failed => node.failed,
+            Self::Unmeasured(key) => node.vis > 0 && node.measured != key,
+        }
     }
 }
 
@@ -250,8 +341,14 @@ impl<T> HeightIndex<T> {
     /// The top of the row at `cursor`: the height of the visible rows
     /// before it.
     pub fn top_of(&self, cursor: &Cursor) -> f64 {
+        let mut top = self.within(cursor);
+        self.tree.visit_prefix(cursor.chunk, |h| top += h);
+        top
+    }
+
+    fn within(&self, cursor: &Cursor) -> f64 {
         let chunk = &self.chunks[cursor.chunk];
-        let before: f64 = if chunk.tag > 0 {
+        if chunk.tag > 0 {
             0.0
         } else {
             chunk.core[..cursor.at]
@@ -259,8 +356,38 @@ impl<T> HeightIndex<T> {
                 .filter(|r| r.cover == 0)
                 .map(|r| f64::from(r.h))
                 .sum()
-        };
-        self.tree.prefix(cursor.chunk).0 + before
+        }
+    }
+
+    pub(super) fn top_parts(&self, cursor: &Cursor) -> (f64, f64) {
+        (self.tree.prefix(cursor.chunk).0, self.within(cursor))
+    }
+
+    /// an f64 has 29 more significant bits than an f32. if even the
+    /// smallest positive height fits exactly at the total height, all
+    /// partial sums are exact and the walk can reuse the chunk prefix.
+    pub(super) fn row_tops(&self) -> impl FnMut(&Cursor, f64, f64) -> f64 {
+        let root = self.tree.root();
+        let unit = f32::from_bits(u32::from(root.min_exponent) << 23);
+        let exact = root.sum <= f64::from(unit) * f64::from(1_u32 << 29);
+        // at a wider range of heights reuse the left siblings instead.
+        let (mut chunk, mut len) = (usize::MAX, 0);
+        let mut path = [0.0; usize::BITS as usize];
+        move |cursor, prefix, within| {
+            // each set bit is one left sibling on the path.
+            if exact || cursor.chunk.count_ones() <= 1 {
+                return prefix + within;
+            }
+            if chunk != cursor.chunk {
+                chunk = cursor.chunk;
+                len = 0;
+                self.tree.visit_prefix(chunk, |h| {
+                    path[len] = h;
+                    len += 1;
+                });
+            }
+            path[..len].iter().fold(within, |sum, h| sum + h)
+        }
     }
 
     /// The top of row `index`; `len` gives the total.
@@ -295,19 +422,18 @@ impl<T> HeightIndex<T> {
             let chunk = &self.chunks[leaf];
             let mut last = None;
             for (k, r) in chunk.core.iter().enumerate() {
-                if !chunk.visible(k) {
+                if !chunk.visible(k) || r.h <= 0.0 {
                     continue;
                 }
+                // subtracting the prefix can round to the end of the
+                // last positive row. trailing zeroes contain no offset.
                 last = Some(k);
                 if rest < f64::from(r.h) {
                     break;
                 }
                 rest -= f64::from(r.h);
-                last = None;
             }
-            // rounding can leave `rest` at the chunk's end: take its last row
-            let at = last.or_else(|| (0..chunk.core.len()).rev().find(|&k| chunk.visible(k)))?;
-            (leaf, at)
+            (leaf, last?)
         };
         let start = self.tree.prefix(chunk).1;
         Some(Cursor {
@@ -316,6 +442,32 @@ impl<T> HeightIndex<T> {
             at,
             start,
         })
+    }
+
+    /// last positive row starting at or before a projected boundary.
+    /// use the same prefix and local sum as `top_of` for the returned top.
+    pub(super) fn last_start(&self, includes: impl Fn(f64) -> bool) -> Option<(Cursor, f64)> {
+        let (chunk, prefix, start) = self.tree.last_start(&includes)?;
+        let mut row_top = self.row_tops();
+        let mut before = 0.0;
+        let mut last = None;
+        for (at, row) in self.chunks[chunk].core.iter().enumerate() {
+            if Walk::Positive.accepts(row, false) {
+                let cursor = Cursor {
+                    index: start + at,
+                    chunk,
+                    at,
+                    start,
+                };
+                let top = row_top(&cursor, prefix, before);
+                if !includes(top) {
+                    break;
+                }
+                last = Some((cursor, top));
+                before += f64::from(row.h);
+            }
+        }
+        last
     }
 
     /// The index of the row with `id`.
@@ -408,21 +560,141 @@ impl<T> HeightIndex<T> {
     /// The next visible row. Hidden rows between are skipped whole chunks
     /// at a time, so a folded region of any size costs O(log m + MAX).
     pub fn skip(&self, cursor: &mut Cursor) -> bool {
+        self.next(cursor, Walk::Visible)
+    }
+
+    pub(super) fn next_positive(&self, cursor: &mut Cursor) -> bool {
+        self.next(cursor, Walk::Positive)
+    }
+
+    /// match `top_of` even when adding tiny heights to a large prefix
+    /// would round them away. a chunk skip already computed the new prefix.
+    pub(super) fn next_positive_top(
+        &self,
+        cursor: &mut Cursor,
+        prefix: &mut f64,
+        within: &mut f64,
+    ) -> bool {
+        *within += f64::from(self.row(cursor).height);
+        self.next_with_prefix(cursor, Walk::Positive, |base| {
+            *prefix = base;
+            *within = 0.0;
+        })
+    }
+
+    /// seek the first unmeasured, unfolded row at or after `from`.
+    /// a settled run costs one leaf search even if none of it has height.
+    pub(super) fn unmeasured(&self, from: usize, key: (u32, u32)) -> Option<Cursor> {
+        if from >= self.len {
+            return None;
+        }
+        let mut cursor = self.cursor(from);
         let chunk = &self.chunks[cursor.chunk];
-        if let Some(k) = (cursor.at + 1..chunk.core.len()).find(|&k| chunk.visible(k)) {
+        let walk = Walk::Unmeasured(key);
+        (chunk.tag == 0 && walk.accepts(&chunk.core[cursor.at], chunk.retry)
+            || self.next(&mut cursor, walk))
+        .then_some(cursor)
+    }
+
+    pub(super) fn next_unmeasured(&self, cursor: &mut Cursor, key: (u32, u32)) -> bool {
+        self.next(cursor, Walk::Unmeasured(key))
+    }
+
+    pub(super) fn has_failed_measurements(&self) -> bool {
+        self.tree.root().failed
+    }
+
+    /// a failed measurement can outlive its turn in the bounded job map.
+    /// leaving the window or folding a chunk expires the attempt.
+    pub(super) fn failed_in(
+        &self,
+        at: &Cursor,
+        active: &Range<usize>,
+        (width, scale): (u32, u32),
+    ) -> bool {
+        if !active.contains(&at.index) {
+            return false;
+        }
+        let chunk = &self.chunks[at.chunk];
+        !chunk.retry && chunk.core[at.at].measured == (width | FAILED, scale)
+    }
+
+    /// expand the overlap across newly eligible rows, skipping subtrees
+    /// without failures. only expire old attempts. a row can have just
+    /// failed inline or moved here from the bounded overscan walk.
+    pub(super) fn enter_measurements(
+        &mut self,
+        active: &mut Range<usize>,
+        span: &Range<usize>,
+        mut budget: usize,
+        current: impl Fn(RowRef<'_, T>) -> bool,
+    ) -> bool {
+        if !self.has_failed_measurements() || span.is_empty() {
+            *active = span.clone();
+            return false;
+        }
+        active.start = active.start.clamp(span.start, span.end);
+        active.end = active.end.clamp(span.start, span.end);
+        while *active != *span {
+            let before = active.start > span.start;
+            let edge = if before { active.start - 1 } else { active.end };
+            let mut at = self.cursor(edge);
+            let chunk = &self.chunks[at.chunk];
+            let found = chunk.visible(at.at) && chunk.core[at.at].failed()
+                || if before {
+                    self.previous(&mut at, Walk::Failed)
+                } else {
+                    self.next(&mut at, Walk::Failed)
+                };
+            if !found || !span.contains(&at.index) {
+                if before {
+                    active.start = span.start;
+                } else {
+                    active.end = span.end;
+                }
+                continue;
+            }
+            if !current(self.row(&at)) {
+                if budget == 0 {
+                    return true;
+                }
+                budget -= 1;
+                self.edit(&at, None, None);
+            }
+            if before {
+                active.start = at.index;
+            } else {
+                active.end = at.index + 1;
+            }
+        }
+        false
+    }
+
+    fn next(&self, cursor: &mut Cursor, walk: Walk) -> bool {
+        self.next_with_prefix(cursor, walk, |_| {})
+    }
+
+    fn next_with_prefix(&self, cursor: &mut Cursor, walk: Walk, enter: impl FnOnce(f64)) -> bool {
+        let chunk = &self.chunks[cursor.chunk];
+        if chunk.tag == 0
+            && let Some(k) = (cursor.at + 1..chunk.core.len())
+                .find(|&k| walk.accepts(&chunk.core[k], chunk.retry))
+        {
             cursor.index += k - cursor.at;
             cursor.at = k;
             return true;
         }
-        let Some(next) = self.tree.first_leaf(cursor.chunk + 1, |n| n.vis > 0) else {
+        let Some(next) = self.tree.first_leaf(cursor.chunk + 1, |n| walk.contains(n)) else {
             return false;
         };
-        let start = self.tree.prefix(next).1;
+        let (prefix, start) = self.tree.prefix(next);
+        enter(prefix);
         let target = &self.chunks[next];
-        let Some(k) = (0..target.core.len()).find(|&k| target.visible(k)) else {
-            debug_assert!(false, "a chunk with visible rows has one");
-            return false;
-        };
+        let k = target
+            .core
+            .iter()
+            .position(|r| walk.accepts(r, target.retry))
+            .expect("matching leaf");
         *cursor = Cursor {
             index: start + k,
             chunk: next,
@@ -434,8 +706,25 @@ impl<T> HeightIndex<T> {
 
     /// The previous visible row.
     pub fn skip_back(&self, cursor: &mut Cursor) -> bool {
+        self.previous(cursor, Walk::Visible)
+    }
+
+    pub(super) fn previous_positive(&self, cursor: &mut Cursor) -> bool {
+        self.previous(cursor, Walk::Positive)
+    }
+
+    /// skip rows that cannot cover `y` even at the latest possible start.
+    pub(super) fn previous_reaching(&self, cursor: &mut Cursor, start: f32, y: f32) -> bool {
+        self.previous(cursor, Walk::Reaches { start, y })
+    }
+
+    fn previous(&self, cursor: &mut Cursor, walk: Walk) -> bool {
         let chunk = &self.chunks[cursor.chunk];
-        if let Some(k) = (0..cursor.at).rev().find(|&k| chunk.visible(k)) {
+        if chunk.tag == 0
+            && let Some(k) = (0..cursor.at)
+                .rev()
+                .find(|&k| walk.accepts(&chunk.core[k], chunk.retry))
+        {
             cursor.index -= cursor.at - k;
             cursor.at = k;
             return true;
@@ -443,16 +732,17 @@ impl<T> HeightIndex<T> {
         let Some(prev) = cursor
             .chunk
             .checked_sub(1)
-            .and_then(|c| self.tree.last_leaf(c, |n| n.vis > 0))
+            .and_then(|c| self.tree.last_leaf(c, |n| walk.contains(n)))
         else {
             return false;
         };
         let start = self.tree.prefix(prev).1;
         let target = &self.chunks[prev];
-        let Some(k) = (0..target.core.len()).rev().find(|&k| target.visible(k)) else {
-            debug_assert!(false, "a chunk with visible rows has one");
-            return false;
-        };
+        let k = target
+            .core
+            .iter()
+            .rposition(|r| walk.accepts(r, target.retry))
+            .expect("matching leaf");
         *cursor = Cursor {
             index: start + k,
             chunk: prev,
@@ -559,10 +849,35 @@ impl<T> HeightIndex<T> {
     /// Sets the height and the held flag of the row at `cursor` (when
     /// given) and returns its payload.
     pub fn edit(&mut self, cursor: &Cursor, height: Option<f32>, held: Option<bool>) -> &mut T {
+        self.edit_measured(cursor, height, held, (0, 0))
+    }
+
+    pub(super) fn mark_failed(&mut self, at: &Cursor, (width, scale): (u32, u32)) {
+        assert!(f32::from_bits(width) > 0.0);
+        // a result that arrived under a fold has already left the window.
+        if self.cover_of(at) == 0 {
+            self.edit_measured(at, None, None, (width | FAILED, scale));
+        }
+    }
+
+    /// plain edits (including revision changes) invalidate the measurement.
+    /// a measured zero keeps its key even after its empty chunk is freed.
+    pub(super) fn edit_measured(
+        &mut self,
+        cursor: &Cursor,
+        height: Option<f32>,
+        held: Option<bool>,
+        measured: (u32, u32),
+    ) -> &mut T {
         let chunk = &mut self.chunks[cursor.chunk];
+        let retry = chunk.retry;
+        chunk.expire_failures();
         let core = &mut chunk.core[cursor.at];
-        let changed = height.is_some_and(|h| h.to_bits() != core.h.to_bits())
-            || held.is_some_and(|h| h != core.held);
+        let changed = retry
+            || height.is_some_and(|h| h.to_bits() != core.h.to_bits())
+            || held.is_some_and(|h| h != core.held)
+            || core.measured != measured;
+        core.measured = measured;
         if let Some(h) = height {
             core.h = h;
         }
@@ -594,12 +909,16 @@ impl<T> HeightIndex<T> {
                 chunk.core.len()
             };
             if lo == 0 && hi == chunk.core.len() && (delta > 0 || chunk.tag > 0) {
+                chunk.retry |= delta > 0 && chunk.failed;
                 chunk.tag = chunk.tag.saturating_add_signed(i16::from(delta));
             } else {
                 // rows covered only by the tag need their own count to lose it
                 chunk.push_down();
                 for r in &mut chunk.core[lo..hi] {
                     r.cover = r.cover.saturating_add_signed(i16::from(delta));
+                    if r.cover > 0 {
+                        r.retry();
+                    }
                 }
                 chunk.refresh();
             }
@@ -634,6 +953,9 @@ impl<T> HeightIndex<T> {
             };
             for (k, r) in chunk.core.iter_mut().enumerate().take(hi).skip(lo) {
                 r.cover = cover(start + k, r.id, r.depth, r.cover);
+                if r.cover > 0 {
+                    r.retry();
+                }
             }
             start += chunk.core.len();
             chunk.refresh();
@@ -678,9 +1000,11 @@ impl<T> HeightIndex<T> {
         for (k, (core, data)) in chunk.core.iter_mut().zip(&mut chunk.data).enumerate() {
             if core.held && release(start + k, data) {
                 core.held = false;
+                core.measured = (0, 0);
             }
         }
         chunk.refresh();
+        self.tree.set_leaf(c, chunk.leaf());
     }
 }
 

@@ -23,9 +23,8 @@ use super::{Anchor, Change, Prepare, RowList};
 /// The most visible rows an adoption visits to carry their chunks over,
 /// with a chunk or not: about twice what the retention window holds at
 /// the feed's smallest rows (21 views of 800 points over rows of 16
-/// points is about 1,050), so the bound matters only for rows of no
-/// height or a very tall window, which then lose the chunks farthest
-/// from the view.
+/// points is about 1,050). zero-height runs cost one index seek.
+/// dense positive rows and very tall windows can still reach the cap.
 pub const CARRY: usize = 2048;
 
 /// A row the swap carries from the old index into the new one.
@@ -101,7 +100,10 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             Self::retain(&mut self.stats, &row.held);
             // a row whose revision moved keeps drawing its chunk until it
             // prepares again, as after `set_rows`
-            self.index.edit(&cursor, Some(row.height), Some(true)).held = Some(row.held);
+            let measured = row.held.measurement(self.index.row(&cursor).data.rev);
+            self.index
+                .edit_measured(&cursor, Some(row.height), Some(true), measured)
+                .held = Some(row.held);
         }
         if let Some((id, old_top)) = reference
             && let Some(at) = self.index.find(id)
@@ -111,6 +113,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         self.bounds.clear();
         self.sweep.restart();
         self.fix_anchor(before, changes, scroll_before);
+        self.retire_bulk();
         self.touch();
     }
 
@@ -141,7 +144,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         // a chunk or not
         for _ in 0..CARRY {
             take_one(index, &cursor, &mut carried);
-            if cursor.index() >= hi || !index.skip(&mut cursor) {
+            if cursor.index() >= hi || !index.next_positive(&mut cursor) {
                 break;
             }
         }
