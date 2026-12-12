@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
 
-use ev_draw::chunk::{Chunk, ChunkBuilder};
+use ev_draw::chunk::{Chunk, ChunkBuilder, LineFragment};
 use ev_draw::frame::{Frame, SlotId};
 use ev_draw::geom::{Point, Rect, Scale, Size};
 use ev_draw::text::{Line, Lines, Shaped, ShapedGlyph};
@@ -185,7 +185,7 @@ pub(super) struct Paragraph {
 #[derive(Default)]
 struct Fragments {
     pens: Pens,
-    parts: Vec<Line>,
+    parts: Vec<LineFragment>,
 }
 
 /// a group whose ink can reach the clip from outside its usual span.
@@ -218,6 +218,10 @@ fn groups(
 struct Pens {
     x: Vec<f32>,
     displaced: Vec<Displaced>,
+    // a field has one style unless composition introduces run edges.
+    // keep the exact pen at each change, relative to the line's glyphs.
+    changes: Vec<(usize, f32)>,
+    end: f32,
 }
 
 impl Pens {
@@ -230,6 +234,8 @@ impl Pens {
         }
         let mut pen = start;
         let mut extra = 0;
+        let mut run = glyphs[0].run;
+        let mut changes = 0;
         for (i, group) in glyphs.chunks(BLOCK_GLYPHS).enumerate() {
             let x = pen;
             if let Some(old) = self.x.get_mut(i) {
@@ -241,7 +247,16 @@ impl Pens {
                 self.x.push(pen);
             }
             let (mut min, mut max) = (f32::INFINITY, f32::NEG_INFINITY);
-            for glyph in group {
+            for (j, glyph) in group.iter().enumerate() {
+                if glyph.run != run {
+                    run = glyph.run;
+                    if let Some(edge) = self.changes.get_mut(changes) {
+                        edge.1 = pen;
+                    } else {
+                        self.changes.push((i * BLOCK_GLYPHS + j, pen));
+                    }
+                    changes += 1;
+                }
                 if glyph.x_offset != 0.0 {
                     let ink = pen + glyph.x_offset;
                     min = min.min(ink);
@@ -274,6 +289,7 @@ impl Pens {
                 self.displaced.remove(extra);
             }
         }
+        self.end = pen;
         self.x.len()
     }
 }
@@ -286,6 +302,7 @@ impl Fragments {
         if !reuse {
             self.pens.x.clear();
             self.pens.displaced.clear();
+            self.pens.changes.clear();
         }
         let ordered = shaped.left_overhang().is_finite();
         let glyphs = &shaped.glyphs()[line.glyphs.start as usize..line.glyphs.end as usize];
@@ -310,17 +327,23 @@ impl Fragments {
             let hi = lo
                 .saturating_add(u32::try_from(BLOCK_GLYPHS).unwrap())
                 .min(line.glyphs.end);
+            let changes = &self.pens.changes;
+            let after = changes.partition_point(|&(at, _)| at < (hi - line.glyphs.start) as usize);
+            let run_end = changes.get(after).map_or(self.pens.end, |edge| edge.1);
             if let Some(previous) = self.parts.last_mut()
                 && previous.glyphs.end == lo
             {
-                // keep decorations continuous inside the clip.
                 previous.glyphs.end = hi;
+                previous.run_end = run_end;
                 continue;
             }
-            self.parts.push(Line {
+            let first = changes.partition_point(|&(at, _)| at <= number * BLOCK_GLYPHS);
+            let run_start = changes[..first].last().map_or(pens[0], |edge| edge.1);
+            self.parts.push(LineFragment {
                 glyphs: lo..hi,
-                left: pens[number],
-                ..line.clone()
+                pen: pens[number],
+                run_start,
+                run_end,
             });
         }
     }
@@ -333,7 +356,7 @@ impl Paragraph {
         lines: &Lines,
         x: f32,
         clip: Range<f32>,
-    ) -> Option<Vec<Line>> {
+    ) -> Option<Vec<LineFragment>> {
         let [line] = lines.lines.as_slice() else {
             return None;
         };
@@ -411,7 +434,7 @@ impl Paragraph {
 }
 
 struct Layout {
-    fragment: Option<Vec<Line>>,
+    fragment: Option<Vec<LineFragment>>,
     clip: Range<f32>,
     origin: Point,
     scale: f32,
@@ -448,9 +471,6 @@ impl Layout {
     }
 
     fn block(&self, number: usize) -> &[Line] {
-        if let Some(fragment) = &self.fragment {
-            return fragment;
-        }
         let start = number * BLOCK_LINES;
         let lines = &self.lines.lines;
         &lines[start..(start + BLOCK_LINES).min(lines.len())]
@@ -461,9 +481,6 @@ impl Layout {
         if self.scale.to_bits() != old.scale.to_bits()
             || self.origin.x != old.origin.x
             || self.fragment != old.fragment
-            // a fragment's left is its pen. the source line's left
-            // still determines the end of its decorations.
-            || (self.fragment.is_some() && self.lines.lines[0].left != old.lines.lines[0].left)
         {
             return false;
         }
@@ -492,14 +509,8 @@ impl Layout {
             return false;
         }
         let mut run = None;
-        for line in block {
-            let Some(end) = self.paint_end(line) else {
-                return false;
-            };
-            if Some(end) != old.paint_end(line) {
-                return false;
-            }
-            let range = line.glyphs.start as usize..end as usize;
+        let mut same = |glyphs: Range<u32>| {
+            let range = glyphs.start as usize..glyphs.end as usize;
             let glyphs = &self.shaped.glyphs()[range.clone()];
             if glyphs != &old.shaped.glyphs()[range] {
                 return false;
@@ -512,8 +523,15 @@ impl Layout {
                     }
                 }
             }
+            true
+        };
+        if let Some(parts) = &self.fragment {
+            return parts.iter().all(|part| same(part.glyphs.clone()));
         }
-        true
+        block.iter().all(|line| {
+            self.paint_end(line)
+                .is_some_and(|end| Some(end) == old.paint_end(line) && same(line.glyphs.start..end))
+        })
     }
 
     fn build(
@@ -525,44 +543,42 @@ impl Layout {
         scratch: &mut Fragments,
     ) -> Chunk {
         let scale = Scale(self.scale);
-        let mut paint = |lines: &[Line], source: Option<&Line>| {
-            if let Some(line) = source {
+        let paint = |builder: &mut ChunkBuilder, lines: &[Line]| {
+            builder.text_lines(
+                self.origin,
+                &self.shaped,
+                lines,
+                env.shaper,
+                env.atlas,
+                scale,
+            );
+        };
+        let block = self.block(number);
+        if block.iter().all(|line| line.glyphs.len() <= BLOCK_GLYPHS) {
+            paint(builder, block);
+        } else {
+            for line in block {
+                let parts = if let Some(parts) = &self.fragment {
+                    parts
+                } else if let Some(end) = self.paint_end(line) {
+                    let mut prefix = line.clone();
+                    prefix.glyphs.end = end;
+                    paint(builder, std::slice::from_ref(&prefix));
+                    continue;
+                } else {
+                    scratch.split(&self.shaped, line, self.origin.x, self.clip.clone(), false);
+                    &scratch.parts
+                };
                 builder.text_fragments(
                     self.origin,
                     &self.shaped,
                     line,
-                    lines,
-                    env.shaper,
-                    env.atlas,
-                    scale,
-                );
-            } else {
-                builder.text_lines(
-                    self.origin,
-                    &self.shaped,
-                    lines,
+                    parts,
                     env.shaper,
                     env.atlas,
                     scale,
                 );
             }
-        };
-        let block = self.block(number);
-        if self.fragment.is_some() {
-            paint(block, Some(&self.lines.lines[0]));
-        } else if block.iter().any(|line| line.glyphs.len() > BLOCK_GLYPHS) {
-            for line in block {
-                if let Some(end) = self.paint_end(line) {
-                    let mut prefix = line.clone();
-                    prefix.glyphs.end = end;
-                    paint(std::slice::from_ref(&prefix), None);
-                } else {
-                    scratch.split(&self.shaped, line, self.origin.x, self.clip.clone(), false);
-                    paint(&scratch.parts, Some(line));
-                }
-            }
-        } else {
-            paint(block, None);
         }
         builder.finish(size, env.arena)
     }
@@ -587,6 +603,10 @@ mod tests {
         };
         for len in [65_536, 1_048_576] {
             let mut glyphs = vec![glyph; len];
+            // run edges before and after convergence must keep their
+            // original pens, just like displaced glyphs.
+            glyphs[0].run = 1;
+            glyphs[len - 1].run = 2;
             glyphs[len - 1].x_offset = -10_000_000.0;
             let mut pens = Pens::default();
             pens.refresh(&glyphs, 0.0, true);

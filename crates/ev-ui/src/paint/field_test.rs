@@ -621,6 +621,53 @@ fn a_displaced_emoji_can_enter_the_clip_after_slot_snapping() {
 }
 
 #[test]
+fn a_deep_clip_preserves_the_original_decoration_extents() {
+    use ev_draw::color::Paint;
+
+    let text = "x".repeat(65_535) + " ";
+    let quads = |full| {
+        let (script, _) = painted_field(
+            full,
+            Arc::new(FixedShaper),
+            &text,
+            |style| {
+                style.single_line = true;
+                style.padding = Edges::default();
+                style.text.size = 14.0;
+                style.text.line_height = 18.0;
+                style.text.paint = Paint::indexed(99);
+                style.text.background = Some(Paint::indexed(98));
+                style.text.underline = true;
+                style.text.strike = true;
+            },
+            300.0,
+            1.5,
+            -1e9,
+        );
+        if !full {
+            assert!(script.handler().stats().render.instances < 1024);
+        }
+        script
+            .handler()
+            .presenter()
+            .0
+            .resolved()
+            .filter_map(|(instance, _)| {
+                let paint = instance.fill_paint();
+                (instance.glyph_slot().is_none()
+                    && (paint == Paint::indexed(99) || paint == Paint::indexed(98)))
+                .then_some(instance.rect())
+            })
+            .collect::<Vec<_>>()
+    };
+    // at 1.5x scaling a cropped origin and width separately used to
+    // change the right edge from 434.5 to 434.4375 device pixels.
+    let expected = quads(true);
+    assert_eq!(expected.len(), 3);
+    assert_eq!(quads(false), expected);
+}
+
+#[test]
 fn a_shifted_color_glyph_stays_below_the_underline_and_strike() {
     let text = "a".repeat(8192) + "\u{1f642}";
     let order = |full| {
