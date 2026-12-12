@@ -113,7 +113,7 @@ impl Layout {
     }
 
     fn schedule(&mut self, source: Source<'_>, pool: &Pool, wake: &FrameWake, start: usize) {
-        pool.schedule_draft(wake, || {
+        self.waited = pool.schedule_draft(wake, self.waited, || {
             let first = self.paras.entry(start);
             let mut bytes = first.start..first.start + first.len;
             let mut end = start + 1;
@@ -189,6 +189,7 @@ impl Layout {
         worker: Option<(&Pool, &FrameWake)>,
     ) -> (Work, bool) {
         let Some((pool, wake)) = worker else {
+            self.waited = 0;
             self.cancel_batch();
             let work = self.inline(source, scroll, page, false);
             return (work, self.pending());
@@ -197,6 +198,7 @@ impl Layout {
         let width = self.built.as_ref().expect("built layout").width;
         self.next_wrap = self.next_wrap.and_then(|k| self.paras.next_wrap(k, width));
         let Some(start) = self.next_wrap else {
+            self.waited = 0;
             self.cancel_batch();
             return (work, false);
         };

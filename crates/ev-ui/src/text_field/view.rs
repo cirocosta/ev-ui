@@ -248,6 +248,7 @@ pub(crate) struct Layout {
     paras: Paragraphs,
     pool: Option<Weak<Pool>>,
     batch: Option<worker::Batch>,
+    waited: u32,
     failed: bool,
     built: Option<Built>,
     next_generation: u64,

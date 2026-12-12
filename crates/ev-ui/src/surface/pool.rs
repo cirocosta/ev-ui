@@ -173,8 +173,10 @@ struct Queue {
     release: Option<Box<dyn FnMut() -> bool + Send>>,
     drafts: VecDeque<DraftStep>,
     active_drafts: usize,
-    // all fields waiting for capacity share one frame ticket.
-    draft_wait: Option<FrameWake>,
+    // all fields waiting for capacity share one frame ticket. remember
+    // how long the oldest has waited, without holding any field alive.
+    draft_wait: Option<(FrameWake, u32)>,
+    draft_turn: u32,
 }
 
 impl Queue {
@@ -194,6 +196,7 @@ impl Queue {
             drafts: VecDeque::new(),
             active_drafts: 0,
             draft_wait: None,
+            draft_turn: 0,
         }
     }
 
@@ -455,7 +458,10 @@ impl Shared {
         let wake = {
             let mut q = locked(&self.queue);
             q.active_drafts -= 1;
-            q.draft_wait.take()
+            q.draft_wait.take().map(|(wake, waited)| {
+                q.draft_turn = waited;
+                wake
+            })
         };
         if let Some(wake) = wake {
             wake.wake();
@@ -610,17 +616,34 @@ pub struct Pool {
 impl Pool {
     /// build a snapshot only after reserving room. a full window pool
     /// requests a single frame on completion, without polling for a slot.
-    pub(crate) fn schedule_draft(&self, wake: &FrameWake, make: impl FnOnce() -> DraftStep) {
+    /// returns the number of consecutive builds this field has waited.
+    pub(crate) fn schedule_draft(
+        &self,
+        wake: &FrameWake,
+        waited: u32,
+        make: impl FnOnce() -> DraftStep,
+    ) -> u32 {
         let mut q = self.shared.ui_locked();
-        if q.active_drafts >= DRAFT_LIMIT {
-            q.draft_wait = Some(wake.clone());
-            return;
+        // save the last slot for an older waiter when earlier fields
+        // keep resubmitting. if it disappeared, the other slots keep
+        // moving and the next completion picks a new oldest waiter.
+        if q.active_drafts >= DRAFT_LIMIT
+            || (q.active_drafts + 1 == DRAFT_LIMIT && waited < q.draft_turn)
+        {
+            let age = waited.saturating_add(1);
+            let oldest = q.draft_wait.as_ref().map_or(age, |(_, n)| age.max(*n));
+            q.draft_wait = Some((wake.clone(), oldest));
+            return age;
+        }
+        if waited >= q.draft_turn {
+            q.draft_turn = 0;
         }
         q.active_drafts += 1;
         drop(q);
         let step = make();
         self.shared.ui_locked().drafts.push_back(step);
         self.shared.wake_workers.notify_one();
+        0
     }
 
     /// hand one large table to an idle worker. like a closed surface,
@@ -841,6 +864,61 @@ mod tests {
     }
 
     #[test]
+    fn later_fields_get_a_turn_while_earlier_drafts_keep_resubmitting() {
+        let (s, a, r) = parts();
+        let pool = Pool::inline(s, a, r);
+        let frames = crate::frame_wake::FrameWakes::default();
+        let mut admitted = [0; 3 * DRAFT_LIMIT];
+        let mut waited = [0; 3 * DRAFT_LIMIT];
+        // all batches complete before the next build. the fields are
+        // declared in the same order in every build.
+        for _ in 0..admitted.len() {
+            let wake = frames.begin(ev_host::Waker::new(Arc::default(), Arc::new(|| {})));
+            for (count, age) in admitted.iter_mut().zip(&mut waited) {
+                *age = pool.schedule_draft(&wake, *age, || {
+                    *count += 1;
+                    Box::new(|_| false)
+                });
+            }
+            assert_eq!(pool.run_pending(100), DRAFT_LIMIT);
+            assert!(frames.take());
+        }
+        assert!(admitted.iter().all(|&n| n > 0), "{admitted:?}");
+    }
+
+    #[test]
+    fn an_absent_waiter_cannot_hold_up_the_next_turn() {
+        let (s, a, r) = parts();
+        let pool = Pool::inline(s, a, r);
+        let frames = crate::frame_wake::FrameWakes::default();
+        let begin = || frames.begin(ev_host::Waker::new(Arc::default(), Arc::new(|| {})));
+        let wake = begin();
+        for _ in 0..DRAFT_LIMIT {
+            assert_eq!(pool.schedule_draft(&wake, 0, || Box::new(|_| false)), 0);
+        }
+        assert_eq!(pool.schedule_draft(&wake, 99, || unreachable!()), 100);
+        assert_eq!(pool.run_pending(100), DRAFT_LIMIT);
+        assert!(frames.take());
+
+        // the previous waiter is gone. leave the last slot idle for
+        // just this turn, then accept the real waiter.
+        let wake = begin();
+        for _ in 1..DRAFT_LIMIT {
+            assert_eq!(pool.schedule_draft(&wake, 0, || Box::new(|_| false)), 0);
+        }
+        let age = pool.schedule_draft(&wake, 0, || unreachable!());
+        assert_eq!(age, 1);
+        assert!(!frames.take());
+        assert_eq!(pool.run_pending(1), 1);
+        assert!(frames.take());
+        let wake = begin();
+        assert_eq!(pool.schedule_draft(&wake, 0, || Box::new(|_| false)), 0);
+        assert_eq!(pool.schedule_draft(&wake, age, || Box::new(|_| false)), 0);
+        assert_eq!(pool.run_pending(100), DRAFT_LIMIT);
+        assert!(!frames.take());
+    }
+
+    #[test]
     fn draft_steps_share_capacity_and_yield_to_all_surface_priorities() {
         let (s, a, r) = parts();
         let pool = Pool::inline(s, a, r);
@@ -849,7 +927,7 @@ mod tests {
         let wake = frames.begin(ev_host::Waker::new(Arc::default(), Arc::new(|| {})));
         for number in 0..DRAFT_LIMIT {
             let records = Arc::clone(&log);
-            pool.schedule_draft(&wake, || {
+            pool.schedule_draft(&wake, 0, || {
                 let mut left = 2;
                 Box::new(move |_| {
                     locked(&records.0).push(u32::try_from(number).unwrap());
@@ -861,7 +939,7 @@ mod tests {
         assert_eq!(pool.run_pending(1), 1);
         assert_eq!(pool.queued(), DRAFT_LIMIT);
         submit(&pool, vec![job(u32::MAX, &log, 42)]);
-        pool.schedule_draft(&wake, || panic!("no snapshot without capacity"));
+        pool.schedule_draft(&wake, 0, || panic!("no snapshot without capacity"));
         assert_eq!(pool.run_pending(DRAFT_LIMIT), DRAFT_LIMIT);
         assert!(!frames.take());
         assert_eq!(pool.run_pending(1), 1);
