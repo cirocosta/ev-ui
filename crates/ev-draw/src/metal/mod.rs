@@ -70,10 +70,10 @@ use block2::RcBlock;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
-    MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
-    MTLCreateSystemDefaultDevice, MTLDevice, MTLDrawable, MTLLoadAction, MTLPixelFormat,
-    MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassColorAttachmentDescriptor,
-    MTLRenderPassDescriptor, MTLStoreAction, MTLTexture,
+    MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
+    MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice, MTLDrawable, MTLLoadAction,
+    MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder,
+    MTLRenderPassColorAttachmentDescriptor, MTLRenderPassDescriptor, MTLStoreAction, MTLTexture,
 };
 #[cfg(feature = "perf")]
 use objc2_quartz_core::CACurrentMediaTime;
@@ -89,7 +89,7 @@ use self::frame_buffers::{
 use self::images::{MetalTexture, MetalTextures, Params};
 pub use self::offscreen::OffscreenTarget;
 use self::pipeline::{Pipeline, Pipelines};
-use self::presented::Presented;
+use self::presented::{Presented, Stamp};
 use crate::arena::{Arena, RendererClaim};
 use crate::atlas::{Atlas, BatchLimits, UploadBatch};
 use crate::color::{Palette, Rgba};
@@ -197,11 +197,27 @@ struct Completion {
     // command handlers retain this even after the renderer is gone.
     claim: Arc<RendererClaim>,
     serial: AtomicU64,
-    gpu_nanos: AtomicU64,
+    gpu_nanos: Stamp,
     /// The last presented time, as `f64` seconds bits; zero until one.
     presented: AtomicU64,
     /// The presented times of the latest frames.
     ring: Presented,
+}
+
+impl Completion {
+    fn finish(&self, serial: u64, status: MTLCommandBufferStatus, start: f64, end: f64) {
+        let nanos = if status == MTLCommandBufferStatus::Completed && start > 0.0 {
+            Duration::try_from_secs_f64(end - start)
+                .ok()
+                .and_then(|time| u64::try_from(time.as_nanos()).ok())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        self.gpu_nanos.store(serial, nanos, |_| {});
+        // A terminal error retires its resources even when timing failed.
+        self.serial.fetch_max(serial, Ordering::Release);
+    }
 }
 
 /// The full shelf run quota beyond what a frame draws, unless
@@ -413,7 +429,7 @@ impl MetalRenderer {
             completion: Arc::new(Completion {
                 claim,
                 serial: AtomicU64::new(0),
-                gpu_nanos: AtomicU64::new(0),
+                gpu_nanos: Stamp::default(),
                 presented: AtomicU64::new(0),
                 ring: Presented::default(),
             }),
@@ -508,10 +524,14 @@ impl MetalRenderer {
         self.text_contrast
     }
 
-    /// GPU time of the most recent completed frame.
+    /// GPU time of the latest completed submission. Returns `None` for
+    /// a failed command or a missing or nonpositive GPU interval.
     pub fn last_gpu_time(&self) -> Option<Duration> {
-        (self.completion.serial.load(Ordering::Acquire) > 0)
-            .then(|| Duration::from_nanos(self.completion.gpu_nanos.load(Ordering::Relaxed)))
+        self.completion
+            .gpu_nanos
+            .get(self.completed_serial())
+            .filter(|&nanos| nanos != 0)
+            .map(Duration::from_nanos)
     }
 
     /// the newest completed frame on this queue, or zero until its first
@@ -1005,14 +1025,12 @@ impl MetalRenderer {
             // SAFETY: Metal passes the finished command buffer, alive for
             // the duration of the handler.
             let done = unsafe { done.as_ref() };
-            let seconds = done.GPUEndTime() - done.GPUStartTime();
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            // a frame is far below 2^64 ns
-            completion
-                .gpu_nanos
-                .store((seconds.max(0.0) * 1e9) as u64, Ordering::Relaxed);
-            // after the time, so a reader of the serial sees its time
-            completion.serial.fetch_max(serial, Ordering::Release);
+            completion.finish(
+                serial,
+                done.status(),
+                done.GPUStartTime(),
+                done.GPUEndTime(),
+            );
         });
         // SAFETY: the block lives until Metal copies it; the handler only
         // touches the `Arc` it owns.
