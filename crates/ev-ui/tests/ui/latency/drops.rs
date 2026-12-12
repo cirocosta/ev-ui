@@ -216,6 +216,77 @@ fn row_completion(arrival: Arrival, stale_first: bool) {
 }
 
 #[test]
+fn a_staged_row_completed_during_a_retry_only_arms_when_published() {
+    use crate::surface_support::{Rig, everything, rows};
+    use ev_draw::geom::Rect;
+    use ev_draw::instance::Instance;
+    use ev_ui::SurfaceView;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    for publish in [true, false] {
+        let mut script = script();
+        let window = after_startup(&mut script);
+        let rig = Rig::new();
+        let pool = rig.inline_pool();
+        let mut surface = rig.surface(&pool);
+        let list = rows(1);
+        surface.set_rows(list.clone(), &everything(&list));
+        let view = Rc::new(RefCell::new(SurfaceView::new(Id::new("rows"), surface)));
+        let build = view.clone();
+        let app = script.handler_mut().app_mut();
+        app.build = Box::new(move |ui| {
+            build.borrow_mut().declare(ui);
+        });
+        let mut paints = 0;
+        app.paint = Some(Box::new(move |cx| {
+            paints += 1;
+            let mut view = view.borrow_mut();
+            let rect = view.visible_rect(cx).unwrap();
+            if paints == 1 {
+                view.surface_mut().layout(rect, cx.scale(), Duration::MAX);
+            } else if paints == 2 {
+                assert_eq!(pool.run_pending(1), 1);
+            }
+            let narrow = Rect {
+                w: rect.w / 2.0,
+                ..rect
+            };
+            view.stage_reflow(cx, narrow);
+            assert_eq!(view.reflow_ready(), paints > 1);
+            let expected = if publish && paints > 1 {
+                view.commit_reflow();
+                narrow.w
+            } else {
+                rect.w
+            };
+            let mut drawn = None;
+            view.paint_with_layout_width(cx, None, true, |_, _, chunk, frame, slot| {
+                let size = chunk.size();
+                drawn = Some(size.w);
+                let row = Rect::new(0.0, 0.0, size.w, size.h);
+                frame.mid(Instance::quad(row, Paint::indexed(1)), slot);
+            });
+            assert_eq!(drawn, Some(expected));
+        }));
+        assert!(script.frame(window));
+        script.handler().presenter().report_drop(2);
+        assert!(script.wake_pending());
+        assert!(script.frame(window));
+        assert!(!script.wake_pending());
+        assert!(!script.frame(window));
+        script.handler().presenter().report_drop(3);
+        assert_eq!(script.wake_pending(), publish);
+        assert_eq!(script.frame(window), publish);
+        if publish {
+            script.handler().presenter().report_drop(4);
+        }
+        assert!(!script.wake_pending());
+        assert!(!script.frame(window));
+    }
+}
+
+#[test]
 fn a_coalesced_image_retry_arms_the_new_submission() {
     image_retry(Arrival::BeforeWake);
 }

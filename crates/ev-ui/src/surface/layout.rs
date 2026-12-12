@@ -135,17 +135,21 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     /// run the inline pool manually before laying out again.
     #[track_caller]
     pub fn request_progress(&self, cx: &mut crate::PaintCx<'_>) {
-        if self
-            .adopted
-            .as_ref()
-            .is_some_and(|wait| cx.frame_wake.follows(wait))
-        {
-            *cx.worker_progress = true;
-        }
+        self.note_worker_progress(cx);
         if self.last.awaiting_worker {
             self.exchange.results.watch(&self.waiting, cx.frame_wake);
         } else if self.last.needs_frame {
             cx.request_frame();
+        }
+    }
+
+    pub(crate) fn note_worker_progress(&self, cx: &mut crate::PaintCx<'_>) {
+        // a staged reflow still draws the old rows until commit picks the new ones.
+        if let Some(wait) = &self.adopted
+            && self.view.staged_index.is_none()
+            && cx.frame_wake.follows(wait)
+        {
+            *cx.worker_progress = true;
         }
     }
 
