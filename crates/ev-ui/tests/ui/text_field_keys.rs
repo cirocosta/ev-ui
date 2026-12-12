@@ -203,6 +203,24 @@ fn page_keys_move_by_the_visible_lines() {
 }
 
 #[test]
+fn page_keys_count_whole_lines_at_fractional_heights() {
+    let text = "a\n".repeat(20);
+    for scale in [1.0, 1.5, 2.0] {
+        let mut style = style();
+        style.text.line_height = 10.9;
+        style.max_lines = 3;
+        let mut f = Field::with(style, scale, false);
+        f.focus();
+        f.set(&text, 0, 0);
+        f.key(Key::PageDown);
+        let down = f.selection();
+        f.set(&text, 12, 12);
+        f.key(Key::PageUp);
+        assert_eq!((down, f.selection()), ((6, 6), (6, 6)), "{scale}x");
+    }
+}
+
+#[test]
 fn backspace_and_delete_take_a_whole_cluster() {
     let mut f = field(MIXED, 32, 32);
     f.key(Key::Backspace);

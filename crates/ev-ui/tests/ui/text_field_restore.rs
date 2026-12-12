@@ -109,7 +109,8 @@ fn an_uncapped_or_secret_field_measures_every_hard_line_at_once() {
         }
         let mut f = Field::with(style, 1.0, false);
         f.state.borrow_mut().set_secret(secret);
-        f.state.borrow_mut().set_text(&"a\n".repeat(300));
+        // a trailing newline could reuse the initial blank paragraph.
+        f.state.borrow_mut().set_text(&("a\n".repeat(300) + "z"));
         f.rig.send(Event::Visibility(true));
         assert!(f.rig.frame());
         assert_eq!(f.rig.stats().texts_shaped, 301);

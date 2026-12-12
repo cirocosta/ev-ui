@@ -72,11 +72,6 @@ fn clamp(v: f32, lo: f32, hi: f32) -> f32 {
     v.max(lo).min(hi)
 }
 
-/// Rounds a length to a device pixel.
-fn px(v: f32, scale: f32) -> f32 {
-    (v * scale).round() / scale
-}
-
 /// Walks the non-floating children of a node without borrowing the table
 /// between steps, so the caller can write to the children it visits.
 struct Kids {
@@ -563,13 +558,10 @@ fn position_children(t: &mut Table, i: usize, scale: f32) {
         0.0
     };
     let start = if scrolls {
-        let requested = t.scroll_of(i).map_or(0.0, |s| s.offset);
-        let offset = px(clamp(requested, 0.0, (total - avail_m).max(0.0)), scale);
-        if let Some(s) = t.scroll_of_mut(i) {
-            s.offset = offset;
-            s.content = total + pms + pme;
-        }
-        pms - offset
+        let s = t.scroll_of_mut(i).expect("scroll container");
+        s.place((total - avail_m).max(0.0), scale);
+        s.content = total + pms + pme;
+        pms - s.offset
     } else {
         pms + align(align_m, avail_m - total)
     };
@@ -752,7 +744,7 @@ pub(crate) fn layout(
             .iter()
             .zip(&prev.labels)
             .position(|(a, b)| a != b);
-        if table.same_offsets(prev) {
+        if table.same_offsets(prev, env.scale) {
             if changed.is_none_or(|first| reuse_labels(table, prev, first, texts)) {
                 table.take_layout(prev);
                 place_units(table);
@@ -832,7 +824,7 @@ pub(crate) fn measure_flow(
         && !prev.flows.active().is_empty()
         && table.same_tree(prev)
         && table.labels == prev.labels
-        && table.same_offsets(prev)
+        && table.same_offsets(prev, env.scale)
     {
         table.intrinsic.clone_from(&prev.intrinsic);
         table.min.clone_from(&prev.min);

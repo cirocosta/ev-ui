@@ -150,6 +150,54 @@ fn the_first_resize_frame_keeps_a_short_scrolling_draft_at_its_caret() {
 }
 
 #[test]
+fn a_width_change_preserves_a_partly_visible_caret_row() {
+    for (line, scale) in [(LINE, 1.0), (13.6875, 1.0), (13.6875, 1.5), (13.6875, 2.0)] {
+        for len in [1000, 70_000] {
+            let mut style = style();
+            style.text.line_height = line;
+            let mut f = Field::with(style, scale, false);
+            f.focus();
+            f.set(&"x".repeat(len), 192, 192);
+            assert_eq!(f.state.borrow().scroll_offset(), line);
+            f.send(scroll(50.0, 20.0, 0.0, 11.0));
+            let offset = line - 11.0;
+            assert_eq!(f.state.borrow().scroll_offset(), offset);
+            // both widths fit 48 glyphs. snapping the page edges must
+            // leave the same part of the caret row in view.
+            for width in [301.0, 300.0] {
+                f.send(resized(width, 400.0, scale));
+                assert_eq!(
+                    f.state.borrow().scroll_offset(),
+                    offset,
+                    "{line} at {scale}x"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_shorter_page_keeps_the_caret_in_view_until_the_resize_reverses() {
+    let state = Rc::new(RefCell::new(TextFieldState::new()));
+    state.borrow_mut().set_text(&"x".repeat(1000));
+    state.borrow_mut().select(192, 192);
+    let draft = state.clone();
+    let mut rig = Rig::new(300.0, 400.0, 1.0, move |ui| {
+        let mut style = style();
+        style.max_lines = if ui.input().size.w > 300.0 { 2 } else { 4 };
+        ui.text_field(FIELD, &mut draft.borrow_mut(), "", &style);
+    });
+    rig.send(scroll(50.0, 20.0, 0.0, 11.0));
+    rig.settle();
+    assert_eq!(state.borrow().scroll_offset(), 3.0);
+    for (width, offset) in [(301.0, 3.0 * LINE), (300.0, 3.0)] {
+        rig.send(resized(width, 400.0, 1.0));
+        rig.settle();
+        assert_eq!(state.borrow().scroll_offset(), offset);
+    }
+}
+
+#[test]
 fn the_first_resize_frame_wraps_newly_visible_rows_when_a_field_grows() {
     let paragraph = "abcdefghijklmnopqrstuvwxyz0123456789\n";
     let mut state = TextFieldState::new();
@@ -1126,6 +1174,100 @@ fn paging_into_unseen_paragraphs_uses_the_new_wraps() {
     f.rig.send(common::events::key_down(Key::PageUp));
     assert!(f.rig.frame());
     assert_eq!(f.selection(), (at, at));
+}
+
+#[test]
+fn a_cached_row_waits_for_the_measured_field_width() {
+    use ev_ui::{Sizing, Style};
+
+    let mut state = TextFieldState::new();
+    state.set_text(&"x".repeat(100));
+    state.select(0, 0);
+    let row = Style::row().size(Sizing::GROW, Sizing::GROW);
+    let mut rig = Rig::new(300.0, 400.0, 1.0, move |ui| {
+        ui.cached(Id::new("outer"), 0, |ui| {
+            ui.container(Id::new("row"), &row, |ui| {
+                ui.cached(Id::new("inner"), 0, |ui| {
+                    ui.text_field(FIELD, &mut state, "", &style());
+                });
+            });
+        });
+        ui.cached(Id::new("sibling"), 0, |ui| {
+            ui.spacer(Sizing::Fixed(1.0), Sizing::Fixed(1.0));
+        });
+    });
+    let para = Id::new("p").with(0);
+    assert_eq!(rig.rect(para).unwrap().h, 3.0 * LINE);
+    rig.send(resized(150.0, 400.0, 1.0));
+    rig.settle();
+    assert_eq!(rig.rect(para).unwrap().h, 5.0 * LINE);
+    assert_eq!(rig.stats().nodes_cached, 1);
+    rig.send(Event::Visibility(true));
+    assert!(rig.frame());
+    assert!(rig.stats().nodes_cached > 1);
+    assert!(!rig.wants_frame());
+}
+
+#[test]
+fn a_cached_field_finishes_a_deferred_resize_before_reuse() {
+    use ev_ui::{Sizing, Style};
+
+    let mut state = TextFieldState::new();
+    state.set_text(&"x".repeat(70_000));
+    state.select(33, 33);
+    let row = Id::new("row");
+    let para = Id::new("p").with(0);
+    let mut rig = Rig::new(300.0, 400.0, 1.0, move |ui| {
+        let key = ui
+            .geometry()
+            .rect(row)
+            .map_or(0, |r| u64::from(r.w.to_bits()));
+        ui.cached(Id::new("outer"), key, |ui| {
+            ui.container(row, &Style::row().size(Sizing::GROW, Sizing::GROW), |ui| {
+                ui.cached(Id::new("inner"), key, |ui| {
+                    ui.text_field(FIELD, &mut state, "", &style());
+                });
+            });
+        });
+    });
+    let height = |columns| 70_000_usize.div_ceil(columns) as f32 * LINE;
+    assert_eq!(rig.rect(para).unwrap().h, height(48));
+    rig.send(resized(150.0, 400.0, 1.0));
+    rig.settle();
+    assert_eq!(rig.rect(para).unwrap().h, height(23));
+    rig.send(Event::Visibility(true));
+    assert!(rig.frame());
+    assert!(rig.stats().nodes_cached > 0, "reuse the completed range");
+    assert!(!rig.wants_frame());
+}
+
+#[test]
+fn a_hidden_cached_field_resumes_its_wrap_without_rebuilding_siblings() {
+    use ev_ui::Sizing;
+
+    let mut state = TextFieldState::new();
+    state.set_text(&"x".repeat(70_000));
+    state.select(0, 0);
+    let mut rig = Rig::new(300.0, 400.0, 1.0, move |ui| {
+        ui.cached(Id::new("draft"), 0, |ui| {
+            ui.text_field(FIELD, &mut state, "", &style());
+        });
+        ui.cached(Id::new("sibling"), 0, |ui| {
+            ui.spacer(Sizing::Fixed(1.0), Sizing::Fixed(1.0));
+        });
+    });
+    rig.send(resized(150.0, 400.0, 1.0));
+    assert!(rig.frame());
+    rig.send(Event::Visibility(false));
+    assert!(rig.frame());
+    assert!(!rig.wants_frame());
+    rig.send(Event::Visibility(true));
+    rig.settle();
+    assert_eq!(
+        rig.rect(Id::new("p").with(0)).unwrap().h,
+        70_000_usize.div_ceil(23) as f32 * LINE
+    );
+    assert_eq!(rig.stats().nodes_cached, 1, "only the sibling was copied");
 }
 
 #[test]

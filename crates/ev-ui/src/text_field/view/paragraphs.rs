@@ -128,6 +128,18 @@ impl Paragraphs {
             .saturating_sub(1)
     }
 
+    // a whole-line insertion preserves both neighbors, even at the
+    // start of a block. split only the block at the insertion point.
+    fn splice_blocks(&self, old: &Range<usize>) -> (usize, usize) {
+        let first = self.block(old.start);
+        let last = if old.is_empty() {
+            first
+        } else {
+            self.block(old.end - 1)
+        };
+        (first, last)
+    }
+
     fn lookup(&self, index: usize) -> Option<Placed<Option<&Para>>> {
         let b = self.blocks.get(self.block(index))?;
         Some(b.place(b.paras.get(index - b.base.index)?))
@@ -197,7 +209,7 @@ impl Paragraphs {
             self.replace_blocks(old, fresh.drain(..).chain(incoming));
             return self.len() - survivors;
         }
-        let mut first = self.block(old.start);
+        let (mut first, last) = self.splice_blocks(&old);
         if self.blocks.is_empty() || (old.len() == self.len() && self.blocks.len() > 1) {
             self.blocks.clear();
             self.blocks.push(Block {
@@ -206,7 +218,6 @@ impl Paragraphs {
                 paras: std::mem::take(fresh),
             });
         } else {
-            let last = self.block(old.end - 1);
             let lo = old.start - self.blocks[first].base.index;
             let hi = old.end - self.blocks[last].base.index;
             if first == last {
@@ -250,11 +261,10 @@ impl Paragraphs {
     // stream long drafts into their destination blocks. only the two
     // boundary blocks can contribute survivors to the replacement.
     fn replace_blocks(&mut self, old: Range<usize>, incoming: impl Iterator<Item = Entry>) {
-        let first = self.block(old.start);
+        let (first, last) = self.splice_blocks(&old);
         let (end, head, tail) = if self.blocks.is_empty() {
             (0, Vec::new(), Vec::new())
         } else {
-            let last = self.block(old.end - 1);
             let lo = old.start - self.blocks[first].base.index;
             let hi = old.end - self.blocks[last].base.index;
             let tail = self.blocks[last].paras.split_off(hi);

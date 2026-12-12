@@ -327,8 +327,8 @@ pub fn select_drag(run: &mut Run) {
     }
 }
 
-/// consecutive live-resize frames. each frame lays out at the viewport
-/// width from the previous frame, so prime the first width before timing.
+/// alternate the viewport between 560 and 480 points, one scripted frame
+/// per change. start at 480 so the first sample also changes the width.
 pub fn resize<const PARAGRAPHS: usize>(run: &mut Run) {
     let text = if PARAGRAPHS == 1 {
         draft(64 * 1024, 128 * 1024)
