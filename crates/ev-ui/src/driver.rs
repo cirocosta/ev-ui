@@ -183,8 +183,8 @@ pub trait App {
     }
 
     /// The pixels of a frame that `Ui::capture` or `PaintCx::capture`
-    /// asked for, with the tag given there. Called after the frame was
-    /// presented; only a presenter that can read pixels back delivers it.
+    /// asked for, with the tag given there. Only a presenter that can
+    /// read pixels back delivers it, even when the window is covered.
     fn captured(&mut self, _tag: u64, _capture: &Capture) {}
 }
 
@@ -1319,7 +1319,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         phases.paint = nanos(t);
 
         let t = Instant::now();
-        self.present(
+        let disposition = self.present(
             host,
             window,
             time,
@@ -1356,7 +1356,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         } else {
             (self.pending == Some(PendingSubmission::Retry)).then_some(Cause::of("retry"))
         };
-        self.capture_requested();
+        self.capture_requested(disposition);
         self.presenter.finish_frame(&mut self.frame);
         self.after_frame(host, again, paint_at);
         #[cfg(feature = "perf")]
@@ -1372,7 +1372,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         window: WindowId,
         time: &FrameTime,
         #[cfg(feature = "perf")] phases: PhaseTimes,
-    ) {
+    ) -> Presentation {
         #[cfg(feature = "perf")]
         let measure_begin = crate::selection_measure::observing(window, None).then(|| {
             crate::selection_measure::poll(window, &self.presenter);
@@ -1445,13 +1445,14 @@ impl<A: App, P: Presenter> Driver<A, P> {
         self.stats.presented = self.submissions.map(|s| presenter.presented_at(s?.get()));
         self.submissions.rotate_right(1);
         self.submissions[0] = submitted.and_then(NonZeroU64::new);
+        disposition
     }
 
     /// Reads the frame back for a capture the application asked for.
-    fn capture_requested(&mut self) {
-        // a second draw would spend another upload budget yet could still
-        // have no complete pixels to read. keep the newest request instead.
-        if self.pending == Some(PendingSubmission::Uploading) {
+    fn capture_requested(&mut self, disposition: Presentation) {
+        // even a failed attempt may have spent its upload allowance.
+        // keep the newest request without starting a second draw.
+        if matches!(disposition, Presentation::Deferred | Presentation::Failed) {
             return;
         }
         let Some(tag) = self.core.capture.take() else {
@@ -1462,6 +1463,10 @@ impl<A: App, P: Presenter> Driver<A, P> {
             .capture(&self.frame, &self.core.theme.palette)
         {
             self.app.captured(tag, &pixels);
+        } else if disposition == Presentation::Covered {
+            // only the capture tried to upload. let reveal or another
+            // independent request finish it without waking a hidden window.
+            self.core.capture = Some(tag);
         }
     }
 

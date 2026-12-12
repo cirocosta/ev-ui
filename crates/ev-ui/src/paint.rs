@@ -581,10 +581,9 @@ impl PaintCx<'_> {
         }
     }
 
-    /// Asks for the pixels of this frame: after it is presented, the
-    /// presenter reads it back and the application gets it in
-    /// `App::captured` with `tag`. if atlas uploads defer drawing, the
-    /// latest request follows the next ready scene. waits for the GPU.
+    /// Asks for the pixels of this frame, delivered to `App::captured`
+    /// with `tag`. As with [`crate::Ui::capture`], the latest request
+    /// follows the next ready scene. Readback waits for the GPU.
     pub fn capture(&mut self, tag: u64) {
         *self.capture = Some(tag);
     }

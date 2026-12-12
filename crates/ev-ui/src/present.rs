@@ -112,9 +112,11 @@ pub trait Presenter {
         None
     }
 
-    /// Renders `frame` again into an offscreen target of the window's
-    /// size and reads the pixels back; waits for the GPU. `None` when the
-    /// presenter cannot.
+    /// Draws into a window-sized offscreen target and waits for readback.
+    /// Return `None` if unsupported or no pixels are ready. After a
+    /// covered attempt the driver may try again on the next requested
+    /// frame, without scheduling one just for capture. A presenter that
+    /// never supports capture delivers no callback.
     fn capture(&mut self, _frame: &Frame, _palette: &Palette) -> Option<Capture> {
         None
     }

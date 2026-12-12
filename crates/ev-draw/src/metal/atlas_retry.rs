@@ -246,6 +246,31 @@ fn failure_after_one_page_preserves_page_ids() {
 }
 
 #[test]
+fn a_failed_draw_can_spend_most_of_its_upload_allowance_before_retry() {
+    let Some(mut scene) = Scene::new(8) else {
+        return;
+    };
+    let image = [255, 0, 0, 255].repeat(128 * 128);
+    let slots = std::array::from_fn::<_, 5, _>(|_| scene.atlas.image(128, 128, &image));
+    scene.set_glyphs(&slots);
+    scene.fail(AtlasAllocation::Page(3));
+    assert_eq!(
+        scene.renderer.last_atlas_cost().uploaded_bytes,
+        3 * image.len()
+    );
+    assert_eq!(scene.renderer.batches.len(), 1);
+
+    // the next attempt must belong to a fresh opportunity. even with no
+    // background quota these two visible pages take another 128 KiB.
+    scene.renderer.set_atlas_quota(0);
+    scene.render().unwrap();
+    assert_eq!(
+        scene.renderer.last_atlas_cost().uploaded_bytes,
+        2 * image.len()
+    );
+}
+
+#[test]
 fn entry_growth_failure_preserves_pending_work() {
     let Some(mut scene) = Scene::new(8) else {
         return;
