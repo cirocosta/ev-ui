@@ -357,6 +357,48 @@ fn an_unchanged_frame_rearms_the_wait_and_hiding_retires_it() {
 }
 
 #[test]
+fn a_completion_requests_a_frame_for_an_unfocused_visible_window() {
+    check_completion(completed_unfocused(), true);
+}
+
+#[test]
+fn hiding_after_completion_before_wake_delivery_parks_the_result() {
+    let mut env = completed_unfocused();
+    let window = env.rig.window;
+    env.rig.script.host_mut().window(window).unwrap().hide();
+    check_completion(env, false);
+}
+
+#[test]
+fn hiding_in_host_wake_parks_the_completed_result() {
+    let mut env = completed_unfocused();
+    let window = env.rig.window;
+    env.rig.app().on_wake = Some(Box::new(move |host| host.window(window).unwrap().hide()));
+    check_completion(env, false);
+}
+
+fn completed_unfocused() -> Env {
+    let mut env = queued();
+    env.rig.send(Event::Focus(false));
+    env.rig.settle();
+    assert_eq!(env.pool.run_pending(1), 1);
+    env
+}
+
+fn check_completion(mut env: Env, visible: bool) {
+    assert!(env.rig.script.wake_pending());
+    assert_eq!(env.rig.app().wakes, 1);
+    assert_eq!(env.rig.wants_frame(), visible);
+    if !visible {
+        env.rig.send(Event::Visibility(true));
+    }
+    assert_eq!(env.rig.settle(), 1);
+    assert_eq!(env.view.borrow().layout().unwrap().placeholders, 0);
+    assert_eq!(env.view.borrow().surface().stats().prepares_pool, 1);
+    assert_eq!(env.pool.queued(), 0);
+}
+
+#[test]
 fn a_frame_delivered_after_hiding_does_not_rearm_the_wait() {
     let mut env = queued();
     env.rig.send(Event::Focus(false));

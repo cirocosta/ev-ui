@@ -28,7 +28,9 @@ fn quit_wake_observes_queued_text_before_checking_receipt() {
     let field = fixture.a.clone();
     let app = fixture.rig.app();
     app.drain_before_wake = true;
-    app.on_wake = Some(Box::new(move || assert_eq!(Two::text(&field), "last edit")));
+    app.on_wake = Some(Box::new(move |_| {
+        assert_eq!(Two::text(&field), "last edit");
+    }));
     fixture.rig.script.host().waker().wake();
     assert!(fixture.rig.script.wake_pending());
 }
