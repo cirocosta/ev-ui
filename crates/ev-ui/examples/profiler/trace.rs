@@ -127,6 +127,7 @@ fn read_one<T: DeserializeOwned>(input: &mut impl BufRead, bytes: &mut Vec<u8>) 
 
 fn validate(sample: &Sample, prev: Option<&Sample>, backend: Backend) -> io::Result<()> {
     if backend.explorer() != sample.interaction.is_some()
+        || (!backend.explorer() && sample.input_heap.is_some())
         || (backend == Backend::ExplorerMetal && sample.gpu_ns.unwrap_or(0) == 0)
         || (backend == Backend::ExplorerNull && sample.gpu_ns.is_some())
         || (backend.explorer() && sample.ns[Scope::Analyze as usize..].iter().any(|&n| n != 0))
@@ -151,6 +152,8 @@ fn validate(sample: &Sample, prev: Option<&Sample>, backend: Backend) -> io::Res
         sample.bytes,
         sample.instructions,
         sample.input_ns,
+        sample.input_heap.unwrap_or_default().requests,
+        sample.input_heap.unwrap_or_default().bytes,
     ]
     .iter()
     .any(|&n| n > limit)
@@ -292,6 +295,23 @@ mod tests {
         sample.bytes = 0;
         sample.viewport[0] = f32::NAN;
         assert!(validate(&sample, None, Backend::AppKit).is_err());
+    }
+
+    #[test]
+    fn optional_input_costs_only_belong_to_scripted_interactions() {
+        use crate::record::{Heap, Interaction};
+        let mut sample = fixture().samples[0];
+        sample.input_heap = Some(Heap::default());
+        assert!(validate(&sample, None, Backend::Metal).is_err());
+        sample.interaction = Some(Interaction::Pan);
+        assert!(validate(&sample, None, Backend::ExplorerMetal).is_ok());
+        sample.input_heap.as_mut().unwrap().requests = u64::MAX;
+        assert!(validate(&sample, None, Backend::ExplorerMetal).is_err());
+        sample.input_heap = Some(Heap {
+            requests: 1,
+            bytes: u64::MAX,
+        });
+        assert!(validate(&sample, None, Backend::ExplorerMetal).is_err());
     }
 
     #[test]

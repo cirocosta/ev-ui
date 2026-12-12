@@ -132,12 +132,13 @@ fn measure<P: Presenter>(
     let workload = explorer.as_deref().map(Workload::new);
     script.handler_mut().0.app_mut().explorer = explorer;
     for step in 1..=VISIBLE + frames {
-        if let Some(workload) = &workload {
+        let input_heap = workload.as_ref().map(|workload| {
             let view = script.handler().0.app().explorer.as_deref().unwrap();
             let (interaction, event) = workload.event(view, step - 1);
-            script.send(window, event);
+            let heap = crate::record::Heap::during(|| script.send(window, event));
             script.handler_mut().0.app_mut().interaction = Some(interaction);
-        }
+            heap
+        });
         if !script.frame(window) {
             return Err("profiler stopped requesting frames".into());
         }
@@ -173,8 +174,9 @@ fn measure<P: Presenter>(
                 return Err(format!("stale GPU submission for frame {step}"));
             }
         }
-        driver.app_mut().history.samples.back_mut().unwrap().gpu_ns =
-            gpu.map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+        let sample = driver.app_mut().history.samples.back_mut().unwrap();
+        sample.input_heap = input_heap;
+        sample.gpu_ns = gpu.map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
     }
     let app = script.handler_mut().0.app_mut();
     let first = app
@@ -368,26 +370,18 @@ fn gpu_times(backend: Backend, history: &History, scratch: &mut Vec<u64>) {
 }
 
 fn interactions(history: &History) {
-    use std::collections::BTreeMap;
-    let mut groups = BTreeMap::<_, (Vec<u64>, Vec<u64>)>::new();
-    for sample in &history.samples {
-        let (input, frame) = groups.entry(sample.interaction.unwrap()).or_default();
-        input.push(sample.input_ns);
-        frame.push(sample.elapsed());
-    }
     println!("input includes selection and track rebuilds outside the frame callback");
-    println!("action (us)   count   input p50   input p95   frame p50   frame p95");
-    for (action, (mut input, mut frame)) in groups {
-        let n = input.len();
-        input.sort_unstable();
-        frame.sort_unstable();
+    println!(
+        "action (us)   count   input p50   input p95   frame p50   frame p95   input requests   input bytes"
+    );
+    for group in crate::stats::actions(history) {
+        let [i50, i95] = group.input_us;
+        let [f50, f95] = group.callback_us;
+        let [requests, bytes] = group.heap_columns();
         println!(
-            "{:<11} {n:>7} {:>11.2} {:>11.2} {:>11.2} {:>11.2}",
-            format!("{action:?}"),
-            rank_us(&input, 50),
-            rank_us(&input, 95),
-            rank_us(&frame, 50),
-            rank_us(&frame, 95)
+            "{:<11} {:>7} {i50:>11.2} {i95:>11.2} {f50:>11.2} {f95:>11.2} {requests:>16} {bytes:>13}",
+            format!("{:?}", group.kind),
+            group.count
         );
     }
 }

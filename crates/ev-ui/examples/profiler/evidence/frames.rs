@@ -71,6 +71,31 @@ impl Callbacks {
     }
 }
 
+fn interactions(out: &mut String, trace: &Trace) {
+    let groups: Vec<_> = crate::stats::actions(&trace.history).collect();
+    let Some(slowest) = groups
+        .iter()
+        .max_by(|a, b| a.input_us[1].total_cmp(&b.input_us[1]))
+    else {
+        return;
+    };
+    out.push_str("\n## Explorer interactions (us)\n\n");
+    writeln!(out, "**{:?}** had the highest input p95 at {:.2} us across {} events. Input runs before the frame callback. Heap columns total Rust requests and bytes while dispatching each action. A dash means coverage is incomplete.\n", slowest.kind,slowest.input_us[1],slowest.count).unwrap();
+    out.push_str("| Action | Events | Input p50 | Input p95 | Frame p50 | Frame p95 | Input requests | Input bytes |\n");
+    out.push_str("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
+    for action in groups {
+        let [i50, i95] = action.input_us;
+        let [f50, f95] = action.callback_us;
+        let [requests, bytes] = action.heap_columns();
+        writeln!(
+            out,
+            "| {:?} | {} | {i50:.2} | {i95:.2} | {f50:.2} | {f95:.2} | {requests} | {bytes} |",
+            action.kind, action.count
+        )
+        .unwrap();
+    }
+}
+
 /// the caller checks any baseline with `Trace::baseline` before rendering.
 pub fn frames(after: &Trace, before: Option<&Trace>, image: Option<&str>) -> String {
     let mut out = format!("# Frame profile · {:?}\n\n", after.backend);
@@ -109,6 +134,9 @@ pub fn frames(after: &Trace, before: Option<&Trace>, image: Option<&str>) -> Str
         Threshold columns count callbacks strictly over each duration. \
         Callback time alone cannot establish display FPS or GPU time.\n");
 
+    if after.backend.explorer() {
+        interactions(&mut out, after);
+    }
     out.push_str("\n## Self time per callback (us)\n\n");
     writeln!(out, "Each run uses its slowest 5% of callbacks, rounded up. Ties favor the earlier frame number. \
         The current slow group includes **{} of {}** callbacks. Self time excludes measured children.\n",
@@ -122,6 +150,9 @@ pub fn frames(after: &Trace, before: Option<&Trace>, image: Option<&str>) -> Str
         out.push_str("| Scope | All | Slow | Slow minus all |\n| --- | ---: | ---: | ---: |\n");
     }
     for scope in scopes {
+        if after.backend.explorer() && scope as usize >= Scope::Analyze as usize {
+            continue;
+        }
         let all = current.all.mean_us(scope);
         let slow = current.slow.mean_us(scope);
         if let Some(old) = &prior {
@@ -164,6 +195,34 @@ mod tests {
     use super::*;
     use crate::record::{History, Outcome};
     use crate::trace::Backend;
+
+    #[test]
+    fn explorer_reports_input_separately_and_keeps_unknown_heap_cost() {
+        use crate::record::Interaction;
+        let mut history = History::new(3);
+        for (action, input_ns) in [
+            (Interaction::Range, 217_000),
+            (Interaction::Hover, 0),
+            (Interaction::Range, 39_000),
+        ] {
+            let mut sample = Sample {
+                interaction: Some(action),
+                input_ns,
+                ..Sample::default()
+            };
+            sample.ns[Scope::Frame as usize] = 7_000;
+            history.push(sample);
+        }
+        let after = Trace {
+            backend: Backend::ExplorerNull,
+            history,
+        };
+        let md = frames(&after, None, None);
+        assert!(md.contains("| Range | 2 | 39.00 | 217.00 | 7.00 | 7.00 | — | — |"));
+        assert!(md.contains("| Hover | 1 | 0.00 | 0.00 | 7.00 | 7.00 | — | — |"));
+        assert!(md.contains("**Range**"));
+        assert!(!md.contains("| Analyze |"));
+    }
 
     #[test]
     fn frame_thresholds_use_all_callbacks_and_ties_choose_earlier_frames() {
