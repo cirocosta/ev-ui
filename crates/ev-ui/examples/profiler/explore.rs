@@ -21,7 +21,7 @@ mod time;
 
 use crate::canvas::{
     Canvas,
-    Face::{Bold, Normal, Small, Title},
+    Face::{Bold, Normal, Small},
     Label,
 };
 use crate::profile::{

@@ -446,24 +446,14 @@ impl View {
     fn header(&mut self, canvas: &mut Canvas, history: &History, latency: Latency) {
         let area = canvas.area;
         let (x, y) = (area.x + 22., area.y);
-        for (i, height) in [8., 17., 26., 13., 20., 7.].into_iter().enumerate() {
-            let px = x + 4. * i as f32;
-            canvas.line(
-                (px, y + 29. - height * 0.5),
-                (px, y + 29. + height * 0.5),
-                2.5,
-                ORANGE,
-            );
-        }
-        let pen = canvas.text(x + 36., y + 35., Title, TEXT, "Profiler");
-        let pen = canvas.text(pen + 17., y + 34., Normal, MUTED, "ev-ui  /  self");
         let (name, color) = match self.mode {
             Mode::Live => ("LIVE", GREEN),
             Mode::Paused => ("PAUSED", ORANGE),
             Mode::Replay => ("REPLAY", ORANGE),
         };
-        canvas.fill(Rect::new(pen + 20., y + 26., 7., 7.), color, 4.);
-        canvas.text(pen + 33., y + 34., Small, color, name);
+        canvas.fill(Rect::new(x, y + 26., 7., 7.), color, 4.);
+        let pen = canvas.text(x + 13., y + 34., Small, color, name);
+        canvas.text(pen + 17., y + 34., Normal, MUTED, "ev-ui  /  self");
 
         let mut end = area.max().x - 20.;
         for (action, label, width) in [

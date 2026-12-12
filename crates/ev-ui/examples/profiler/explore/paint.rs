@@ -1,6 +1,6 @@
 use super::{
     ACCENT, Action, BG, BLUE, Bold, Brush, Canvas, DIM, Explorer, FOCUS, Kind, LINE, Label, Layout,
-    MINT, MUTED, Normal, PAD, PANEL, RAISED, Rect, Small, TEXT, Title, Unit, amount, fraction,
+    MINT, MUTED, Normal, PAD, PANEL, RAISED, Rect, Small, TEXT, Unit, amount, fraction,
 };
 
 impl Explorer {
@@ -40,17 +40,8 @@ impl Explorer {
         let w = canvas.area.w;
         canvas.fill(Rect::new(0., 0., w, 52.), PANEL, 0.);
         canvas.fill(Rect::new(0., 51., w, 1.), LINE, 0.);
-        for (i, height) in [9., 20., 14., 25., 8.].into_iter().enumerate() {
-            canvas.fill(
-                Rect::new(PAD + 5. * i as f32, 26. - height * 0.5, 3., height),
-                ACCENT,
-                1.5,
-            );
-        }
-        canvas.text(PAD + 36., 32., Title, TEXT, "Profiler");
-        canvas.fill(Rect::new(141., 16., 1., 21.), LINE, 0.);
         let source = self.profile.source;
-        let badge = Rect::new(159., 15., canvas.width(Small, source) + 18., 22.);
+        let badge = Rect::new(PAD, 15., canvas.width(Small, source) + 18., 22.);
         canvas.fill(badge, 0x18332f, 5.);
         canvas.text(badge.x + 9., 30., Small, MINT, source);
         let rect = Rect::new(
