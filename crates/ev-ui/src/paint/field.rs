@@ -94,24 +94,28 @@ impl Painter {
             retained.fit(shaped, lines, visible, top - ink.max().y..bottom - ink.y);
             let left = unit.clip.x - unit.origin.x;
             let clip = left - ink.max().x..left + unit.clip.w - ink.x;
-            // only a horizontally scrolling field needs to update its
-            // fragments before deciding whether a cached block fits.
-            let fragment = if horizontal {
-                retained.fragment(shaped, lines, origin.x, clip.clone())
-            } else {
-                None
-            };
-            let layout = Layout {
-                fragment,
+            // an ancestor can scroll across a wrapped field too. a
+            // direct prefix suffices when the start is visible and no
+            // offset can pull in ink from over a viewport away.
+            let cropped = horizontal
+                || width > unit.clip.w
+                || left > 0.0
+                || shaped.left_overhang() > unit.clip.w;
+            let mut layout = Layout {
+                cropped,
+                parts: std::mem::take(&mut retained.spare),
                 clip,
                 origin,
                 scale: env.scale,
                 shaped: Arc::clone(shaped),
                 lines: Arc::clone(lines),
             };
-            for (number, slot) in &mut retained.blocks {
+            layout.parts.clear();
+            for (number, block) in &mut retained.blocks {
                 let number = *number;
-                if slot
+                layout.split(number, block, retained.layout.as_ref());
+                if block
+                    .chunk
                     .as_ref()
                     .is_some_and(|chunk| !chunk.is_stale(env.atlas))
                     && retained
@@ -121,26 +125,23 @@ impl Painter {
                 {
                     continue;
                 }
-                let chunk =
-                    layout.build(number, &mut self.builder, env, size, &mut retained.scratch);
+                let chunk = layout.build(number, &mut self.builder, env, size);
                 self.rebuilt += 1;
                 self.emitted += chunk.instance_count();
-                *slot = Some(chunk);
+                block.chunk = Some(chunk);
             }
             // one snapshot per visible paragraph, even when blocks have
             // survived edits to many different versions of the draft.
-            if let Some(old) = retained.layout.replace(layout)
-                && let Some(fragments) = old.fragment
-            {
-                retained.scratch.parts = fragments;
+            if let Some(old) = retained.layout.replace(layout) {
+                retained.spare = old.parts;
             }
         }
     }
 
     pub(super) fn draw_field(&self, t: &Table, unit: &Unit, frame: &mut Frame, slot: SlotId) {
         for i in labels(t, unit) {
-            for (_, chunk) in &self.paragraphs[&t.decl[i].id].blocks {
-                if let Some(chunk) = chunk {
+            for (_, block) in &self.paragraphs[&t.decl[i].id].blocks {
+                if let Some(chunk) = &block.chunk {
                     frame.draw(chunk, slot);
                 }
             }
@@ -177,15 +178,23 @@ fn horizontal_origin(shaped: &Shaped, lines: &Lines, x: f32, scale: f32) -> f32 
 pub(super) struct Paragraph {
     pub(super) seen: u64,
     layout: Option<Layout>,
-    blocks: VecDeque<(usize, Option<Chunk>)>,
+    blocks: VecDeque<(usize, Block)>,
     vertical: Vec<Displaced>,
-    scratch: Fragments,
+    spare: Vec<LineFragment>,
+}
+
+#[derive(Default)]
+struct Block {
+    chunk: Option<Chunk>,
+    // only long rows clipped horizontally need a pen table. retire
+    // their positions with the corresponding visible block.
+    rows: Vec<Fragments>,
 }
 
 #[derive(Default)]
 struct Fragments {
+    glyphs: Range<u32>,
     pens: Pens,
-    parts: Vec<LineFragment>,
 }
 
 /// a group whose ink can reach the clip from outside its usual span.
@@ -298,8 +307,17 @@ impl Fragments {
     /// paint and hit testing have different starting pens. preserve the
     /// exact sum from the chunk's origin so resuming the glyph loop does
     /// not change its rounding or subpixel phase far along a line.
-    fn split(&mut self, shaped: &Shaped, line: &Line, x: f32, clip: Range<f32>, reuse: bool) {
-        if !reuse {
+    fn split(
+        &mut self,
+        shaped: &Shaped,
+        line: &Line,
+        x: f32,
+        clip: Range<f32>,
+        reuse: bool,
+        parts: &mut Vec<LineFragment>,
+    ) {
+        if !reuse || self.glyphs != line.glyphs {
+            self.glyphs = line.glyphs.clone();
             self.pens.x.clear();
             self.pens.displaced.clear();
             self.pens.changes.clear();
@@ -321,7 +339,7 @@ impl Fragments {
             let first = hits.next().unwrap_or(0);
             first..hits.last().unwrap_or(first) + 1
         };
-        self.parts.clear();
+        let first_part = parts.len();
         for number in groups(range, &self.pens.displaced, clip) {
             let lo = line.glyphs.start + u32::try_from(number * BLOCK_GLYPHS).unwrap();
             let hi = lo
@@ -330,7 +348,7 @@ impl Fragments {
             let changes = &self.pens.changes;
             let after = changes.partition_point(|&(at, _)| at < (hi - line.glyphs.start) as usize);
             let run_end = changes.get(after).map_or(self.pens.end, |edge| edge.1);
-            if let Some(previous) = self.parts.last_mut()
+            if let Some(previous) = parts[first_part..].last_mut()
                 && previous.glyphs.end == lo
             {
                 previous.glyphs.end = hi;
@@ -339,7 +357,7 @@ impl Fragments {
             }
             let first = changes.partition_point(|&(at, _)| at <= number * BLOCK_GLYPHS);
             let run_start = changes[..first].last().map_or(pens[0], |edge| edge.1);
-            self.parts.push(LineFragment {
+            parts.push(LineFragment {
                 glyphs: lo..hi,
                 pen: pens[number],
                 run_start,
@@ -350,28 +368,6 @@ impl Fragments {
 }
 
 impl Paragraph {
-    fn fragment(
-        &mut self,
-        shaped: &Arc<Shaped>,
-        lines: &Lines,
-        x: f32,
-        clip: Range<f32>,
-    ) -> Option<Vec<LineFragment>> {
-        let [line] = lines.lines.as_slice() else {
-            return None;
-        };
-        if line.glyphs.len() <= BLOCK_GLYPHS {
-            return None;
-        }
-        let reuse = self.layout.as_ref().is_some_and(|old| {
-            old.fragment.is_some()
-                && Arc::ptr_eq(shaped, &old.shaped)
-                && old.lines.lines[0].glyphs == line.glyphs
-        });
-        self.scratch.split(shaped, line, x, clip, reuse);
-        Some(std::mem::take(&mut self.scratch.parts))
-    }
-
     /// keep overlapping blocks. build a sparse list of displaced ink
     /// only if the global offset bound crosses a whole intervening block.
     fn fit(
@@ -425,7 +421,7 @@ impl Paragraph {
                 self.blocks.remove(kept);
             }
             if self.blocks.get(kept).is_none_or(|b| b.0 != number) {
-                self.blocks.insert(kept, (number, None));
+                self.blocks.insert(kept, (number, Block::default()));
             }
             kept += 1;
         }
@@ -434,7 +430,8 @@ impl Paragraph {
 }
 
 struct Layout {
-    fragment: Option<Vec<LineFragment>>,
+    cropped: bool,
+    parts: Vec<LineFragment>,
     clip: Range<f32>,
     origin: Point,
     scale: f32,
@@ -443,44 +440,73 @@ struct Layout {
 }
 
 impl Layout {
-    /// a prefix suffices if the overhang clears the clip within one
-    /// more group. a distant offset needs sparse fragments instead.
-    fn paint_end(&self, line: &Line) -> Option<u32> {
-        if self.fragment.is_some() || line.glyphs.len() <= BLOCK_GLYPHS {
-            return Some(line.glyphs.end);
+    fn split(&mut self, number: usize, block: &mut Block, old: Option<&Self>) {
+        if !self.cropped {
+            block.rows.clear();
+            return;
+        }
+        let reuse = old.is_some_and(|old| Arc::ptr_eq(&self.shaped, &old.shaped));
+        let mut count = 0;
+        for line in &self.lines.lines[self.range(number)] {
+            if line.glyphs.len() <= BLOCK_GLYPHS {
+                continue;
+            }
+            if count == block.rows.len() {
+                block.rows.push(Fragments::default());
+            }
+            block.rows[count].split(
+                &self.shaped,
+                line,
+                self.origin.x,
+                self.clip.clone(),
+                reuse,
+                &mut self.parts,
+            );
+            count += 1;
+        }
+        block.rows.truncate(count);
+    }
+
+    /// fragments are ordered by global glyph index, even across rows.
+    fn parts(&self, lines: &[Line]) -> &[LineFragment] {
+        let first = lines[0].glyphs.start;
+        let end = lines[lines.len() - 1].glyphs.end;
+        let start = self.parts.partition_point(|part| part.glyphs.start < first);
+        let end = self.parts.partition_point(|part| part.glyphs.start < end);
+        &self.parts[start..end]
+    }
+
+    fn paint_end(&self, line: &Line) -> u32 {
+        if line.glyphs.len() <= BLOCK_GLYPHS {
+            return line.glyphs.end;
         }
         let mut pen = self.origin.x + line.left;
-        let mut past = false;
         let start = line.glyphs.start as usize;
         let glyphs = &self.shaped.glyphs()[start..line.glyphs.end as usize];
         for (i, group) in glyphs.chunks(BLOCK_GLYPHS).enumerate() {
             if pen - self.shaped.left_overhang() > self.clip.end {
-                return Some(u32::try_from(start + i * BLOCK_GLYPHS).unwrap());
-            }
-            if pen > self.clip.end {
-                if past {
-                    return None;
-                }
-                past = true;
+                return u32::try_from(start + i * BLOCK_GLYPHS).unwrap();
             }
             for g in group {
                 pen += g.advance;
             }
         }
-        Some(line.glyphs.end)
+        line.glyphs.end
     }
 
-    fn block(&self, number: usize) -> &[Line] {
+    fn range(&self, number: usize) -> Range<usize> {
         let start = number * BLOCK_LINES;
-        let lines = &self.lines.lines;
-        &lines[start..(start + BLOCK_LINES).min(lines.len())]
+        start..(start + BLOCK_LINES).min(self.lines.lines.len())
     }
 
     #[allow(clippy::float_cmp)] // compare actual placement inputs exactly
     fn matches(&self, old: &Self, number: usize) -> bool {
+        let block = &self.lines.lines[self.range(number)];
+        let previous = &old.lines.lines[old.range(number)];
         if self.scale.to_bits() != old.scale.to_bits()
             || self.origin.x != old.origin.x
-            || self.fragment != old.fragment
+            || self.cropped != old.cropped
+            || (self.cropped && self.parts(block) != old.parts(previous))
         {
             return false;
         }
@@ -489,23 +515,21 @@ impl Layout {
         if self.origin.y != old.origin.y {
             let background = self.shaped.style(0).background.is_some();
             let same = |y: f32| self.origin.y + y == old.origin.y + y;
-            if self
-                .block(number)
+            if block
                 .iter()
                 .any(|line| !same(line.baseline) || (background && !same(line.top)))
             {
                 return false;
             }
         }
-        if (self.fragment.is_some() || self.clip == old.clip)
+        if (self.cropped || self.clip == old.clip)
             && Arc::ptr_eq(&self.lines, &old.lines)
             && Arc::ptr_eq(&self.shaped, &old.shaped)
         {
             return true;
         }
         // after a rewrap or edit compare just the inputs to text_lines.
-        let block = self.block(number);
-        if block != old.block(number) {
+        if block != previous {
             return false;
         }
         let mut run = None;
@@ -525,12 +549,15 @@ impl Layout {
             }
             true
         };
-        if let Some(parts) = &self.fragment {
-            return parts.iter().all(|part| same(part.glyphs.clone()));
-        }
         block.iter().all(|line| {
-            self.paint_end(line)
-                .is_some_and(|end| Some(end) == old.paint_end(line) && same(line.glyphs.start..end))
+            if self.cropped && line.glyphs.len() > BLOCK_GLYPHS {
+                self.parts(std::slice::from_ref(line))
+                    .iter()
+                    .all(|part| same(part.glyphs.clone()))
+            } else {
+                let end = self.paint_end(line);
+                end == old.paint_end(line) && same(line.glyphs.start..end)
+            }
         })
     }
 
@@ -540,7 +567,6 @@ impl Layout {
         builder: &mut ChunkBuilder,
         env: &PaintEnv,
         size: Size,
-        scratch: &mut Fragments,
     ) -> Chunk {
         let scale = Scale(self.scale);
         let paint = |builder: &mut ChunkBuilder, lines: &[Line]| {
@@ -553,27 +579,22 @@ impl Layout {
                 scale,
             );
         };
-        let block = self.block(number);
+        let block = &self.lines.lines[self.range(number)];
         if block.iter().all(|line| line.glyphs.len() <= BLOCK_GLYPHS) {
             paint(builder, block);
         } else {
             for line in block {
-                let parts = if let Some(parts) = &self.fragment {
-                    parts
-                } else if let Some(end) = self.paint_end(line) {
+                if !self.cropped || line.glyphs.len() <= BLOCK_GLYPHS {
                     let mut prefix = line.clone();
-                    prefix.glyphs.end = end;
+                    prefix.glyphs.end = self.paint_end(line);
                     paint(builder, std::slice::from_ref(&prefix));
                     continue;
-                } else {
-                    scratch.split(&self.shaped, line, self.origin.x, self.clip.clone(), false);
-                    &scratch.parts
-                };
+                }
                 builder.text_fragments(
                     self.origin,
                     &self.shaped,
                     line,
-                    parts,
+                    self.parts(std::slice::from_ref(line)),
                     env.shaper,
                     env.atlas,
                     scale,
