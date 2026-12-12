@@ -1,6 +1,7 @@
 //! The presented times of the latest frames, written by a drawable's
 //! presented handler (a Metal thread) and read by the UI thread.
 
+use std::sync::Weak;
 use std::sync::atomic::{AtomicU64, Ordering, fence};
 
 /// How many frames' presented times the renderer remembers.
@@ -61,9 +62,37 @@ const READ_ATTEMPTS: usize = 4;
 #[derive(Default)]
 pub(super) struct Presented {
     entries: [Entry; RING],
+    watch: AtomicU64,
 }
 
 impl Presented {
+    /// arm before registering the drawable handler. zero cancels a watch.
+    pub(super) fn watch(&self, serial: u64) {
+        self.watch.store(serial, Ordering::Release);
+    }
+
+    pub(super) fn report(
+        &self,
+        serial: u64,
+        seconds: f64,
+        signal: Option<&Weak<dyn Fn() + Send + Sync>>,
+    ) {
+        self.publish(serial, seconds);
+        // publish before waking. an older callback cannot consume a
+        // newer watch, and an abandoned driver owns no live signal.
+        if serial != 0
+            && let Some(signal) = signal
+            && self
+                .watch
+                .compare_exchange(serial, 0, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            && seconds == 0.0
+            && let Some(wake) = signal.upgrade()
+        {
+            wake();
+        }
+    }
+
     /// Record a drawable's presented callback. A zero time in this
     /// callback reports a skipped drawable and supplies no latency sample.
     pub(super) fn publish(&self, serial: u64, seconds: f64) {
@@ -145,6 +174,41 @@ impl Presented {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_watched_drop_wakes_once_after_publication() {
+        use std::sync::Arc;
+
+        let ring = Arc::new(Presented::default());
+        let calls = Arc::new(AtomicU64::new(0));
+        let seen = calls.clone();
+        let observed = ring.clone();
+        let signal: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            assert!(observed.was_dropped(2));
+            seen.fetch_add(1, Ordering::Relaxed);
+        });
+        let weak = Arc::downgrade(&signal);
+        let report = |serial, seconds| ring.report(serial, seconds, Some(&weak));
+        ring.watch(1);
+        ring.watch(2);
+        report(1, 0.0);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        report(2, 0.0);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        report(2, 0.0);
+        ring.watch(3);
+        report(3, 4.0);
+        ring.watch(4);
+        ring.watch(0);
+        report(4, 0.0);
+        report(0, 0.0);
+        ring.watch(5);
+        drop(signal);
+        report(5, 0.0);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(ring.get(3), Some(4.0));
+        assert!(ring.was_dropped(1) && ring.was_dropped(4) && ring.was_dropped(5));
+    }
 
     /// The writer of frame 17 reuses the slot of frame 1 and stops between
     /// its stores: a reader asking for frame 1 must not get frame 17's
