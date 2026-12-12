@@ -12,14 +12,13 @@ use crate::{
 use std::{fs, io::Write, ops::Range, path::Path};
 
 pub fn run(input: Input, view: Inspection) -> Result<(), String> {
-    // Don't launch a workload just to discover an existing report.
-    if let Mode::Report(report) = &view.mode {
-        match report.dir.symlink_metadata() {
-            Ok(_) => return Err(format!("{} already exists", report.dir.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("{}: {e}", report.dir.display())),
-        }
-    }
+    let destination = match &view.mode {
+        Mode::Report(report) => Some(capture::fresh_path(&report.dir)?),
+        Mode::Screenshot(path) => Some(capture::fresh_path(path)?),
+        _ => None,
+    };
+    // read the baseline before a workload can create or replace it.
+    let prior = view.baseline.as_deref().map(Recording::open).transpose()?;
     let path = match input {
         Input::File(path) => path,
         Input::Record {
@@ -27,21 +26,31 @@ pub fn run(input: Input, view: Inspection) -> Result<(), String> {
             output,
             seconds,
         } => {
-            if let (Some(output), Mode::Report(report)) = (&output, &view.mode)
-                && *output == report.dir
+            if matches!(prior, Some(Recording::Frames(_))) {
+                return Err("cannot compare a stack profile with a frame log".into());
+            }
+            if let (Some(output), Some(dest)) = (&output, destination)
+                && capture::fresh_path(output)? == dest
             {
-                return Err("use different paths for --output and --report".into());
+                return Err("choose separate recording and report or screenshot paths".into());
             }
             capture::record(&command, output.as_deref(), seconds)?
         }
     };
-    match Recording::open(&path)? {
-        Recording::Frames(trace) => frames(trace, view),
-        Recording::Stacks(profile) => stacks(&path, profile, view),
+    match (Recording::open(&path)?, prior) {
+        (Recording::Frames(trace), None) => frames(trace, view, None),
+        (Recording::Frames(trace), Some(Recording::Frames(base))) => {
+            frames(trace, view, Some(base))
+        }
+        (Recording::Stacks(profile), None) => stacks(&path, profile, view, None),
+        (Recording::Stacks(profile), Some(Recording::Stacks(base))) => {
+            stacks(&path, profile, view, Some(base))
+        }
+        _ => Err("cannot compare a stack profile with a frame log".into()),
     }
 }
 
-fn frames(trace: Trace, view: Inspection) -> Result<(), String> {
+fn frames(trace: Trace, view: Inspection, prior: Option<Trace>) -> Result<(), String> {
     if view.timeline
         || view.track.is_some()
         || view.range.is_some()
@@ -51,7 +60,6 @@ fn frames(trace: Trace, view: Inspection) -> Result<(), String> {
             "--timeline, --track, --range-ms and viewer benchmarks need a stack profile".into(),
         );
     }
-    let prior = view.baseline.as_deref().map(Trace::open).transpose()?;
     let baseline = bench::report(trace.backend, &trace.history, prior.as_ref())?;
     match view.mode {
         Mode::Summary => Ok(()),
@@ -92,7 +100,12 @@ fn viewer(
     Ok(view)
 }
 
-fn stacks(path: &Path, profile: Profile, view: Inspection) -> Result<(), String> {
+fn stacks(
+    path: &Path,
+    profile: Profile,
+    view: Inspection,
+    prior: Option<Profile>,
+) -> Result<(), String> {
     if view.baseline.is_some() && !matches!(view.mode, Mode::Report(_)) {
         return Err("compare stack profiles with --report DIR --compare BEFORE".into());
     }
@@ -130,10 +143,7 @@ fn stacks(path: &Path, profile: Profile, view: Inspection) -> Result<(), String>
         }
         Mode::Report(report) => {
             let selection = after.evidence("profile.png");
-            let before = if let Some(path) = view.baseline.as_deref() {
-                let Recording::Stacks(profile) = Recording::open(path)? else {
-                    return Err("cannot compare a stack profile with a frame log".into());
-                };
+            let before = if let Some((path, profile)) = view.baseline.as_deref().zip(prior) {
                 let (id, range) = evidence::baseline(
                     &selection.profile.tracks[track],
                     selection.range,
@@ -248,6 +258,29 @@ mod tests {
         );
         assert!(!r.dir.join("README.md").exists());
         fs::remove_dir(r.dir).unwrap();
+    }
+
+    #[test]
+    fn capture_requires_an_existing_baseline_and_fresh_destinations() {
+        let r = report("same-file");
+        let input = || Input::Record {
+            command: vec!["not-a-command".into()],
+            output: Some(r.dir.with_extension("invalid")),
+            seconds: None,
+        };
+        // the invalid recording extension prevents launching any recorder even
+        // if preflight regresses.
+        let view = Inspection {
+            mode: Mode::Report(report("separate")),
+            baseline: Some(r.dir.with_extension("invalid")),
+            ..Inspection::default()
+        };
+        assert!(run(input(), view).unwrap_err().contains("same-file"));
+        let view = Inspection {
+            mode: Mode::Screenshot(std::env::current_dir().unwrap()),
+            ..Inspection::default()
+        };
+        assert!(run(input(), view).unwrap_err().contains("already exists"));
     }
 
     #[test]

@@ -377,6 +377,12 @@ impl Options {
             if self.benchmark {
                 return Err("--benchmark needs an existing recording".into());
             }
+            if self.output.compare.is_some() && self.report.is_none() {
+                return Err("compare stack profiles with --report DIR --compare BEFORE".into());
+            }
+            if self.view.timeline && !cfg!(target_os = "macos") && self.report.is_none() {
+                return Err("--timeline requires a viewer or report".into());
+            }
         }
         if !self.benchmark && (self.frames.is_some() || self.null || self.output.save.is_some()) {
             return Err("use --frames, --null and --save with --benchmark".into());
@@ -439,6 +445,8 @@ mod tests {
             "record --duration 2 --duration 1 x",
             "record --output a --output b x",
             "record --benchmark x",
+            "record --compare before x",
+            "record --compare before --summary x",
             "record --live x",
             "record --open x",
             "record --save file x",
@@ -449,6 +457,12 @@ mod tests {
             assert!(args(bad).is_err(), "{bad}");
         }
         assert!(args("record echo --open --help --").is_ok());
+        assert!(args("record --report run --compare before x").is_ok());
+        assert_eq!(
+            args("record --timeline x").is_ok(),
+            cfg!(target_os = "macos")
+        );
+        assert!(args("record --timeline --report run x").is_ok());
         let tokens = [
             "record",
             "--summary",

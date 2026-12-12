@@ -63,14 +63,17 @@ impl Recording {
 }
 
 fn frame_header(prefix: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Format<'a> {
+        format: &'a str,
+    }
     let line = prefix[..prefix.len().min(2048)]
         .split(|&b| b == b'\n')
         .next()
         .unwrap_or_default();
-    line.starts_with(b"{")
-        && line
-            .windows(b"ev-ui/self-profiler/".len())
-            .any(|w| w == b"ev-ui/self-profiler/")
+    line.trim_ascii_start().starts_with(b"{")
+        && serde_json::from_slice::<Format<'_>>(line)
+            .is_ok_and(|header| header.format.starts_with("ev-ui/self-profiler/"))
 }
 
 fn external(name: &str, bytes: &[u8]) -> Result<Profile, String> {
@@ -81,12 +84,14 @@ fn external(name: &str, bytes: &[u8]) -> Result<Profile, String> {
     if bytes.is_empty() {
         return Err("empty recording".into());
     }
-    // Rust trait implementations in folded stacks often start with '<'.
+    // both Rust trait names and perf commands can start with '<' or '['.
     let extension = Path::new(name).extension().and_then(|s| s.to_str());
     let text =
         || std::str::from_utf8(bytes).map_err(|_| "expected a UTF-8 recording or gzip export");
-    if matches!(extension, Some("folded" | "collapsed")) {
-        return stacks::folded(text()?);
+    match extension {
+        Some("folded" | "collapsed") => return stacks::folded(text()?),
+        Some("perf" | "perf-script") => return stacks::perf(text()?),
+        _ => {}
     }
     if bytes.starts_with(b"<") {
         return instruments::xml(bytes);
@@ -98,7 +103,7 @@ fn external(name: &str, bytes: &[u8]) -> Result<Profile, String> {
     if stacks::looks_like_sample(text) {
         return stacks::sample(text);
     }
-    if matches!(extension, Some("perf" | "perf-script")) || stacks::looks_like_perf(text) {
+    if stacks::looks_like_perf(text) {
         return stacks::perf(text);
     }
     if text
@@ -147,6 +152,25 @@ fn limited(input: impl Read, limit: usize) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn perf_commands_can_begin_with_markup_or_brackets() {
+        for (name, command) in [("run.perf", "[worker]"), ("run.perf-script.gz", "<app>")] {
+            let input = format!("{command} 7/7 [000] 1.100: cpu-clock:u: 10 run (worker)\n");
+            let Recording::Stacks(p) = Recording::decode(name, input.as_bytes()).unwrap() else {
+                panic!()
+            };
+            assert_eq!(p.tracks[0].total, 1);
+        }
+    }
+
+    #[test]
+    fn only_the_format_field_identifies_an_ev_frame_log() {
+        assert!(!frame_header(br#"{"name":"ev-ui/self-profiler/v1"}"#));
+        assert!(frame_header(
+            b"{ \"format\": \"ev-ui/self-profiler/v1\" }\n{}"
+        ));
+    }
 
     #[test]
     fn dispatch_keeps_measurement_kinds_and_rejects_binary_input() {

@@ -3,7 +3,7 @@
 //! No file access occurs while a frame is being measured.
 
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufWriter, Read, Write};
 use std::path::Path;
 
 use crate::VISIBLE;
@@ -66,8 +66,12 @@ pub struct Trace {
 
 impl Trace {
     pub fn open(path: &Path) -> Result<Self, String> {
-        let read = || Self::read(BufReader::new(File::open(path)?));
-        read().map_err(|e| format!("{}: {e}", path.display()))
+        match crate::import::Recording::open(path)? {
+            crate::import::Recording::Frames(trace) => Ok(trace),
+            crate::import::Recording::Stacks(_) => {
+                Err("cannot compare a frame log with a stack profile".into())
+            }
+        }
     }
 
     pub fn baseline(&self, backend: Backend, recording: &History) -> Result<(), String> {

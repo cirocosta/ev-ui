@@ -67,12 +67,25 @@ fn destination(output: Option<&Path>, extension: &str, id: &str) -> Result<PathB
     if path.extension().is_none_or(|ext| ext != extension) {
         return Err(format!("--output needs a new .{extension} path"));
     }
+    fresh_path(&path)
+}
+
+pub fn fresh_path(path: &Path) -> Result<PathBuf, String> {
     let path = std::path::absolute(path).map_err(|e| e.to_string())?;
     // an existing directory makes xctrace choose a nested filename. reject
     // dangling links too, so the recorder cannot follow one to a new file.
     match path.symlink_metadata() {
         Ok(_) => Err(format!("{} already exists", path.display())),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(path),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let parent = path.parent().ok_or("missing output directory")?;
+            let dir = parent
+                .canonicalize()
+                .map_err(|e| format!("{}: {e}", parent.display()))?;
+            if !dir.is_dir() {
+                return Err(format!("{} is not a directory", dir.display()));
+            }
+            Ok(dir.join(path.file_name().ok_or("missing output name")?))
+        }
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
 }
