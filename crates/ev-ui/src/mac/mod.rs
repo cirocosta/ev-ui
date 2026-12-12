@@ -171,6 +171,15 @@ impl MetalPresenter {
 }
 
 impl Presenter for MetalPresenter {
+    fn images_need_retry(&self) -> bool {
+        // image resolution precedes drawable acquisition. a missed
+        // drawable can leave a visible scene parked with a deferred key.
+        matches!(
+            self.disposition,
+            Presentation::Submitted | Presentation::Unavailable
+        ) && self.renderer.images_need_retry()
+    }
+
     fn disposition(&self, _stats: &RenderStats) -> Presentation {
         self.disposition
     }
@@ -387,14 +396,13 @@ impl WindowConfig {
         register_fonts(&*shaper, &fonts);
         let cache = Arc::new(ShapeCache::new(DEFAULT_CACHE_BYTES));
         let waker = host.waker();
-        let wake = waker.clone();
         let pool = Arc::new(
-            Pool::try_new(
+            Pool::try_for_window(
                 prepare_threads.get(),
                 Arc::clone(&shaper),
                 atlas.clone(),
                 arena.clone(),
-                Arc::new(move || wake.wake()),
+                waker.clone(),
             )
             .map_err(|e| format!("unable to start surface preparation workers ({e})"))?,
         );

@@ -104,26 +104,42 @@ fn measure<P: Presenter>(
         .windows()
         .first()
         .ok_or("script failed to open a window")?;
-    for _ in 0..VISIBLE + frames {
+    for step in 1..=VISIBLE + frames {
         if !script.frame(window) {
             return Err("profiler stopped requesting frames".into());
+        }
+        let sample = script
+            .handler()
+            .0
+            .app()
+            .history
+            .samples
+            .back()
+            .filter(|s| s.number == step as u64)
+            .ok_or("missing driver frame")?;
+        if !sample.submitted() {
+            return Err(format!(
+                "frame {step} was not submitted ({:?})",
+                sample.presentation
+            ));
         }
         // Finish each submission outside the measured callback. This is
         // serialized offscreen work, so it cannot predict display FPS.
         if !idle(script.handler().0.presenter()) {
             return Err("GPU failed to finish the frame".into());
         }
+        // With one frame in flight the latest completion is this frame.
+        // Native callbacks only have the latest *prior* result available.
+        let driver = &mut script.handler_mut().0;
+        let gpu = driver.presenter().gpu_time();
+        driver.app_mut().history.samples.back_mut().unwrap().gpu_ns =
+            gpu.map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
     }
     let samples = &script.handler().0.app().history.samples;
     let first = samples
         .len()
         .checked_sub(frames)
         .ok_or("incomplete recording")?;
-    if samples[first].number != VISIBLE as u64 + 1
-        || samples.back().unwrap().number != (VISIBLE + frames) as u64
-    {
-        return Err("missing driver frame".into());
-    }
     let stats = Summary::of(samples.range(first..), &mut Vec::with_capacity(frames));
     println!(
         "{backend}  |  {frames} callbacks  |  {} warm-up  |  {} skipped  |  {} over interval",
@@ -182,4 +198,46 @@ fn measure<P: Presenter>(
             .ok_or("no capture returned")?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ev_draw::color::Palette;
+    use ev_draw::frame::Frame;
+    use ev_draw::render::RenderStats;
+    use ev_host::{FrameTime, Window};
+    use ev_ui::Presentation;
+
+    struct Failed;
+
+    impl Presenter for Failed {
+        fn present(
+            &mut self,
+            _: &Frame,
+            _: &Palette,
+            _: &mut dyn Window,
+            _: &FrameTime,
+        ) -> RenderStats {
+            RenderStats::default()
+        }
+
+        fn disposition(&self, _: &RenderStats) -> Presentation {
+            Presentation::Failed
+        }
+    }
+
+    #[test]
+    fn a_failed_submission_cannot_be_a_fast_sample() {
+        let arena = Arena::new(Arc::new(HeapBlocks::new()), 1 << 16);
+        let script = start(
+            Failed,
+            Arc::new(FixedShaper),
+            Atlas::default(),
+            arena,
+            VISIBLE,
+        );
+        let err = measure(script, 1, "fake", |_| true, None).unwrap_err();
+        assert!(err.contains("Failed"), "{err}");
+    }
 }

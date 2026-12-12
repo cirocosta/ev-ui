@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 
 use ev_host::{Event, Handler, Host, WindowId};
-use ev_ui::{App, Driver, Presenter};
+use ev_ui::{App, Driver, Presentation, Presenter};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
@@ -69,7 +69,7 @@ pub struct Sample {
     pub ns: [u64; Scope::ALL.len()],
     pub allocs: u64,
     pub bytes: u64,
-    pub skipped: bool,
+    pub presentation: Option<Presentation>,
     pub interval_ns: u64,
     pub instructions: u64,
     pub instances: u32,
@@ -79,6 +79,10 @@ pub struct Sample {
 }
 
 impl Sample {
+    pub fn submitted(&self) -> bool {
+        self.presentation == Some(Presentation::Submitted)
+    }
+
     pub fn elapsed(&self) -> u64 {
         self.ns[Scope::Frame as usize]
     }
@@ -108,7 +112,7 @@ pub fn record<A: App, P: Presenter>(
         ns,
         allocs: cost.allocs,
         bytes: cost.alloc_bytes,
-        skipped: stats.render.skipped,
+        presentation: Some(driver.presenter().disposition(&stats.render)),
         interval_ns: time.interval,
         instructions: cost.instructions,
         instances: stats.render.instances,

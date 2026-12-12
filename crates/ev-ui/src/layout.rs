@@ -617,15 +617,15 @@ pub(crate) fn flow_span_rect(root: Rect, clip: Rect, top: f64, extent: f64) -> R
 /// carry (content only, so they hold whatever the constraints).
 fn copied_ranges(t: &mut Table, prev: &Table, spans: &mut Vec<Span>) {
     spans.clear();
-    for r in t.cached.iter().filter(|r| r.copied) {
-        let (start, end, from) = (r.start as usize, r.end as usize, r.from as usize);
+    for r in t.cached.records.iter().filter(|r| r.copied) {
+        let (start, end, from) = (r.start.node as usize, r.end.node as usize, r.from as usize);
         for j in 0..end - start {
             t.intrinsic[start + j][0] = prev.intrinsic[from + j][0];
             t.min[start + j][0] = prev.min[from + j][0];
         }
         spans.push(Span {
-            start: r.start,
-            end: r.end,
+            start: r.start.node,
+            end: r.end.node,
             from: r.from,
             w_same: false,
             same: false,
@@ -638,15 +638,13 @@ fn copied_ranges(t: &mut Table, prev: &Table, spans: &mut Vec<Span>) {
 /// every edge inside rounds the same way relative to the range.
 fn keep_hashes(t: &mut Table, spans: &[Span], scale: f32) {
     let whole = |v: f32| ((v * scale) - (v * scale).round()).abs() < 1e-3;
-    let copied = t.cached.iter().filter(|r| r.copied);
+    let copied = t.cached.records.iter().filter(|r| r.copied);
     for (r, s) in copied.zip(spans) {
         let moved = [r.exact[0] - r.from_exact[0], r.exact[1] - r.from_exact[1]];
         if s.same && whole(moved[0]) && whole(moved[1]) {
             continue;
         }
-        let first = t.units.partition_point(|u| u.root < r.start);
-        let last = t.units.partition_point(|u| u.root < r.end);
-        for u in &mut t.units[first..last] {
+        for u in &mut t.units[r.start.unit as usize..r.end.unit as usize] {
             u.reuse = NONE;
         }
     }
@@ -1017,8 +1015,8 @@ fn finish(table: &mut Table, prev: &Table, env: Env) -> bool {
         };
         position_tree(table, at, env.scale);
     }
-    for r in &mut table.cached {
-        r.exact = table.pos[r.start as usize];
+    for r in &mut table.cached.records {
+        r.exact = table.pos[r.start.node as usize];
     }
     snap(table, env.scale);
     let spans = std::mem::take(&mut table.spans);

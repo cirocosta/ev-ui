@@ -78,6 +78,12 @@ pub trait Presenter {
         }
     }
 
+    /// whether a visible image turned away by the queue can now retry.
+    /// the driver checks this on a host wake, without polling the store.
+    fn images_need_retry(&self) -> bool {
+        false
+    }
+
     /// The most recent submission serial. Advance only for submitted
     /// frames, counting from 1. Return zero without submission tracking.
     fn serial(&self) -> u64 {
@@ -121,6 +127,10 @@ pub trait Presenter {
 pub struct NullPresenter(pub NullRenderer);
 
 impl Presenter for NullPresenter {
+    fn images_need_retry(&self) -> bool {
+        self.0.images_need_retry()
+    }
+
     fn present(
         &mut self,
         frame: &Frame,

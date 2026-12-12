@@ -46,7 +46,7 @@ impl Frames {
             core.finish_build();
             let mut fresh = Laid::default();
             if full {
-                for range in &mut core.table.cached {
+                for range in &mut core.table.cached.records {
                     range.copied = false;
                 }
             }

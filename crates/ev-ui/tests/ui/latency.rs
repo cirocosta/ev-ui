@@ -279,6 +279,54 @@ fn repeated_misses_park_until_new_demand() {
 }
 
 #[test]
+fn a_parked_submission_keeps_its_surface_wait_until_hidden() {
+    use crate::surface_support::{Rig, VIEW, everything, rows};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    for hide in [false, true] {
+        let mut script = script();
+        let window = script.windows()[0];
+        while script.frame(window) {}
+        let serial = script.handler().presenter().serial();
+        let rig = Rig::new();
+        let pool = rig.inline_pool();
+        let mut surface = rig.surface(&pool);
+        let list = rows(1);
+        surface.set_rows(list.clone(), &everything(&list));
+        let waiting = Rc::new(Cell::new(false));
+        let seen = waiting.clone();
+        script.handler_mut().app_mut().paint = Some(Box::new(move |cx| {
+            seen.set(surface.layout_in(cx, VIEW, Duration::ZERO).awaiting_worker);
+        }));
+
+        script.handler_mut().presenter_mut().next = Presentation::Unavailable;
+        script.send(window, at(pointer_move(50.0, 20.0), 1_500_000_000));
+        assert!(script.frame(window));
+        if hide {
+            script.send(window, Event::Visibility(false));
+        } else {
+            script.handler_mut().presenter_mut().next = Presentation::Unavailable;
+        }
+        assert!(script.frame(window));
+        assert!(!script.frame(window));
+        assert!(waiting.get());
+        assert_eq!(script.handler().presenter().serial(), serial);
+        assert_eq!(pool.run_pending(1), 1);
+        assert_eq!(script.wake_pending(), !hide);
+        if hide {
+            assert!(!script.frame(window));
+            script.send(window, Event::Visibility(true));
+        }
+        assert!(script.frame(window));
+        assert!(!waiting.get());
+        assert!(!script.frame(window));
+        assert_eq!(script.handler().presenter().serial(), serial + 1);
+        assert_eq!(script.handler().latency().samples, 1);
+    }
+}
+
+#[test]
 fn covered_updates_park_until_reveal_without_losing_pending_input() {
     let mut script = script();
     let window = script.windows()[0];
