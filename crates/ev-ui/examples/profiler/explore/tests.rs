@@ -89,6 +89,38 @@ fn brush_selects_time_and_graph_zoom_preserves_the_denominator() {
 }
 
 #[test]
+fn thumb_drag_previews_then_applies_or_cancels() {
+    let (mut rig, w) = inspect();
+    let area = inspect_view(&rig).layout.overview;
+    let send = |rig: &mut Rig, k, at| {
+        let at = (area.x + area.w * at, area.y + 12.);
+        rig.send(
+            w,
+            Event::Pointer(Pointer::new(k, at).with_button(Button::Left)),
+        );
+    };
+    let range = |rig: &Rig| inspect_view(rig).selection.range.clone();
+    send(&mut rig, PointerKind::Down, 0.25);
+    send(&mut rig, PointerKind::Up, 0.75);
+    draw(&mut rig, w);
+    assert_eq!(range(&rig), 25..75);
+    send(&mut rig, PointerKind::Down, 0.25);
+    send(&mut rig, PointerKind::Moved, 0.5);
+    draw(&mut rig, w);
+    assert_eq!(range(&rig), 25..75);
+    assert_eq!(inspect_view(&rig).brush.as_ref().unwrap().range(), 50..75);
+    rig.send(w, key(Key::Escape));
+    send(&mut rig, PointerKind::Up, 0.5);
+    draw(&mut rig, w);
+    assert_eq!(range(&rig), 25..75);
+    send(&mut rig, PointerKind::Down, 0.5);
+    send(&mut rig, PointerKind::Up, 1.5);
+    draw(&mut rig, w);
+    assert_eq!(range(&rig), 50..100);
+    assert_eq!(inspect_view(&rig).selection.costs.total(), 4);
+}
+
+#[test]
 fn track_switch_preserves_the_clock_window_even_when_no_samples_overlap() {
     let (mut rig, w) = inspect();
     let explorer = rig.handler_mut().0.app_mut().explorer.as_mut().unwrap();

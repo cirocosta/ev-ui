@@ -1,4 +1,4 @@
-use super::{Action, BAND, Brush, Explorer, Graph, Point, ROW, ratio, tick};
+use super::{Action, BAND, Brush, Explorer, Graph, Point, ROW, ratio};
 use ev_host::{Button, Event, Key, KeyEvent, KeyState, PointerKind, Scroll, ScrollUnit};
 use ev_ui::EventCx;
 
@@ -13,21 +13,20 @@ impl Explorer {
                     if let Some(action) = self.hit(p) {
                         self.action(cx, action, e.clicks > 1);
                     } else if self.tracks.take().is_none() && self.layout.overview.contains(p) {
-                        let origin = self.tick_at(p.x);
-                        self.brush = Some(Brush {
-                            origin,
-                            current: origin,
-                        });
+                        self.brush = Some(Brush::new(
+                            self.domain(),
+                            self.selection.range.clone(),
+                            self.layout.overview,
+                            p.x,
+                        ));
                     }
                 }
-                if self.brush.is_some() {
-                    let tick = self.tick_at(p.x);
-                    let brush = self.brush.as_mut().unwrap();
-                    brush.current = tick;
-                    if e.kind == PointerKind::Up {
+                if let Some(brush) = &mut self.brush {
+                    brush.update(p.x);
+                    if e.kind == PointerKind::Up && e.button == Some(Button::Left) {
                         let range = brush.range();
                         self.brush = None;
-                        if !range.is_empty() {
+                        if !range.is_empty() && range != self.selection.range {
                             self.select_range(range);
                         }
                     }
@@ -56,10 +55,6 @@ impl Explorer {
             _ => return false,
         }
         true
-    }
-
-    fn tick_at(&self, x: f32) -> u64 {
-        tick(&self.domain(), ratio(x, self.layout.overview))
     }
 
     fn scroll(&mut self, e: &Scroll) {
@@ -138,6 +133,9 @@ impl Explorer {
 
     fn action(&mut self, cx: &mut EventCx, action: Action, zoom: bool) {
         match action {
+            Action::All if self.selection.range == self.domain() => {
+                self.action(cx, Action::Fit, false);
+            }
             Action::All => self.select_range(self.domain()),
             Action::Fit => {
                 self.history.clear();
@@ -147,9 +145,13 @@ impl Explorer {
             }
             Action::Back => {
                 let s = &mut self.selection;
-                let range = self.history.pop().unwrap_or_else(|| s.axis.full.clone());
-                s.axis.show(range);
-                s.depth = 0.;
+                if let Some(camera) = self.history.pop() {
+                    s.axis = camera.axis;
+                    s.depth = camera.depth;
+                    s.focus = camera.focus;
+                } else {
+                    s.axis.show(s.axis.full.clone());
+                }
             }
             Action::In => self.selection.axis.move_by(0.5, 0.5, 0.),
             Action::Out => self.selection.axis.move_by(0.5, 2., 0.),
@@ -159,9 +161,10 @@ impl Explorer {
                 }
             }
             Action::Select(bar) => {
-                self.selection.focus = Some(bar);
                 if zoom {
                     self.zoom_into(bar);
+                } else {
+                    self.selection.focus = Some(bar);
                 }
             }
             Action::Caller(id) => {

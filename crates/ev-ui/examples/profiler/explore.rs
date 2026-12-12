@@ -8,6 +8,7 @@
     clippy::unreadable_literal
 )]
 
+mod brush;
 mod chart;
 mod input;
 mod paint;
@@ -26,6 +27,7 @@ use crate::profile::{
     axis::{Axis, Overview, fraction, tick},
     graph::{Bar, Graph},
 };
+use brush::Brush;
 use ev_draw::geom::{Point, Rect};
 use std::{ops::Range, sync::Arc};
 
@@ -140,15 +142,10 @@ impl Selection {
     }
 }
 
-struct Brush {
-    origin: u64,
-    current: u64,
-}
-
-impl Brush {
-    fn range(&self) -> Range<u64> {
-        self.origin.min(self.current)..self.origin.max(self.current)
-    }
+struct Camera {
+    axis: Axis,
+    depth: f32,
+    focus: Option<Bar>,
 }
 
 pub struct Explorer {
@@ -157,7 +154,7 @@ pub struct Explorer {
     track: usize,
     selection: Selection,
     overview: Overview,
-    history: Vec<Range<u64>>,
+    history: Vec<Camera>,
     layout: Layout,
     hits: Vec<(Rect, Action)>,
     pointer: Option<Point>,
@@ -223,7 +220,11 @@ impl Explorer {
             if self.history.len() == 64 {
                 self.history.remove(0);
             }
-            self.history.push(s.axis.shown.clone());
+            self.history.push(Camera {
+                axis: s.axis.clone(),
+                depth: s.depth,
+                focus: s.focus,
+            });
             s.axis.show(bounds);
         }
         s.focus = Some(bar);

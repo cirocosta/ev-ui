@@ -100,6 +100,16 @@ impl Explorer {
         let x = canvas.text(PAD, 134., Small, BLUE, start);
         let x = canvas.text(x + 6., 134., Small, DIM, "-");
         let x = canvas.text(x + 6., 134., Small, BLUE, amount(&mut buf, unit, range.end));
+        if self.brush.is_some() {
+            canvas.text(
+                x + 16.,
+                134.,
+                Small,
+                DIM,
+                "Release to apply     Esc to cancel",
+            );
+            return;
+        }
         let x = canvas.text(
             x + 16.,
             134.,
@@ -140,7 +150,7 @@ impl Explorer {
             if self.selection.range == full {
                 "Drag to select a range"
             } else {
-                "Range selected"
+                "Drag center or edges"
             },
         );
     }
