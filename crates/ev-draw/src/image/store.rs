@@ -355,6 +355,7 @@ struct Shared {
     clock: AtomicU64,
     maintenance_at: AtomicU64,
     generation: AtomicU64,
+    capacity_epoch: AtomicU64,
     scoped_ready: AtomicU64,
     decoded_budget: AtomicUsize,
     texture_budget: AtomicUsize,
@@ -488,6 +489,16 @@ impl Shared {
         self.notify();
     }
 
+    // publish before releasing the queue lock. another caller may take
+    // the slot before the wake arrives and arm a new generation of waiters.
+    fn capacity_opened(&self, queue: &mut Queue) -> bool {
+        if !std::mem::take(&mut queue.jobs.retry_demand) {
+            return false;
+        }
+        self.capacity_epoch.fetch_add(1, Ordering::Release);
+        true
+    }
+
     // the table lock serializes removal with admission. return a deferred
     // wake to the caller so it can run application code outside both locks.
     fn cancel(&self, key: ImageKey, entry: &Entry) -> bool {
@@ -495,8 +506,7 @@ impl Shared {
         let retry = match (entry.class, entry.kind) {
             (Class::Normal, Kind::Queued(slot)) => {
                 queue = self.queue.lock();
-                queue.jobs.cancel(slot, entry.incarnation)
-                    && std::mem::take(&mut queue.jobs.retry_demand)
+                queue.jobs.cancel(slot, entry.incarnation) && self.capacity_opened(&mut queue)
             }
             (Class::Isolated, Kind::Loading) => {
                 queue = self.queue.lock();
@@ -556,7 +566,7 @@ impl Shared {
                     };
                     if let Some(job) = next {
                         queue.running += 1;
-                        if class == Class::Normal && std::mem::take(&mut queue.jobs.retry_demand) {
+                        if class == Class::Normal && self.capacity_opened(&mut queue) {
                             drop(queue);
                             self.notify();
                         }
@@ -767,6 +777,7 @@ impl ImageStore {
             clock: AtomicU64::new(0),
             maintenance_at: AtomicU64::new(eviction::NEVER),
             generation: AtomicU64::new(0),
+            capacity_epoch: AtomicU64::new(0),
             scoped_ready: AtomicU64::new(0),
             decoded_budget: AtomicUsize::new(budgets.decoded),
             texture_budget: AtomicUsize::new(budgets.textures),
@@ -1078,6 +1089,10 @@ impl ImageStore {
             Kind::Queued(_) | Kind::Loading | Kind::Ready => Demand::Active,
             Kind::Idle | Kind::Evicted => Demand::Deferred,
         }
+    }
+
+    pub(crate) fn capacity_epoch(&self) -> u64 {
+        self.shared().capacity_epoch.load(Ordering::Acquire)
     }
 
     /// forgets `key` and frees any queue slot immediately. running loaders

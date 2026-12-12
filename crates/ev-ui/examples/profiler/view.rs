@@ -71,6 +71,7 @@ pub struct View {
     window: Range<usize>,
     selection: Option<Range<usize>>,
     drag: Option<usize>,
+    gesture: Option<(f64, f64)>,
     pointer: Option<Point>,
     focus: Scope,
     baseline: Option<Summary>,
@@ -96,6 +97,7 @@ impl View {
             window: 0..0,
             selection: None,
             drag: None,
+            gesture: None,
             pointer: None,
             focus: Scope::Frame,
             baseline: None,
@@ -121,6 +123,7 @@ impl View {
 
     fn action(&mut self, history: &History, action: Action) {
         self.drag = None;
+        self.gesture = None;
         match action {
             Action::Pause => {
                 self.live = !self.live;
@@ -132,7 +135,10 @@ impl View {
                 self.baseline = if self.baseline.is_some() {
                     None
                 } else {
-                    Some(self.stats)
+                    Some(Summary::of(
+                        history.samples.range(self.selected()),
+                        &mut self.scratch,
+                    ))
                 }
             }
             Action::Reset => {
@@ -204,12 +210,20 @@ impl View {
         if total == 0 {
             return;
         }
-        let ratio = self.fraction(x);
-        let old = self.window.len() as f32;
-        let len = ((old * factor).round() as usize).clamp(1, total);
-        let start =
-            self.window.start as f32 + ratio * (old - len as f32) - dx * old / self.plot.w.max(1.);
-        let start = (start.round() as usize).min(total - len);
+        // keep fractional movement between events. rounding each tick
+        // traps a fine zoom on a single sample and loses slow pans.
+        let (left, old) = self
+            .gesture
+            .unwrap_or((self.window.start as f64, self.window.len() as f64));
+        let span = (old * f64::from(factor)).clamp(1., total as f64);
+        let len = span.round() as usize;
+        // pan against the bars actually displayed, including at either edge.
+        let bars = self.window.len() as f64;
+        let shift = f64::from(self.fraction(x)) * (bars - len as f64)
+            - f64::from(dx) * bars / f64::from(self.plot.w.max(1.));
+        let left = (left + shift).clamp(0., (total - len) as f64);
+        self.gesture = Some((left, span));
+        let start = (left.round() as usize).min(total - len);
         self.window = start..start + len;
         self.selection = None;
         self.drag = None;
@@ -220,6 +234,8 @@ impl View {
         if len == 0 {
             return;
         }
+        self.drag = None;
+        self.gesture = None;
         let source = self.selected();
         let i = if right {
             source.end.min(len - 1)
@@ -254,6 +270,7 @@ impl View {
                         self.action(history, action);
                     } else if self.plot.contains(point) && !self.window.is_empty() {
                         self.live = false;
+                        self.gesture = None;
                         self.drag = Some(self.index(history, point.x));
                     }
                 }
@@ -546,7 +563,7 @@ impl View {
                 Scope::Frame.color(),
                 0.,
             );
-            if sample.skipped {
+            if !sample.submitted() {
                 canvas.fill(Rect::new(x, top - 3., width, 3.), 0xff657d, 0.);
             }
         }
@@ -762,8 +779,16 @@ impl View {
         let area = canvas.area;
         let y = area.max().y - 19.;
         let summary = &self.stats;
-        let text=buffer.format(format_args!("{} stored    {:.0} inst    {:.1} draws    {:.0} B/frame    {} over budget    {} skipped",
-           history.samples.len(),summary.mean(summary.instances),summary.mean(summary.draws),summary.mean(summary.bytes),summary.over,summary.skipped));
+        let text = buffer.format(format_args!(
+            "{} stored    {:.0} inst    {:.1} draws    {:.0} B/frame    {} over budget    {} skipped    {} failed",
+            history.samples.len(),
+            summary.mean(summary.instances),
+            summary.mean(summary.draws),
+            summary.mean(summary.bytes),
+            summary.over,
+            summary.skipped,
+            summary.failed,
+        ));
         let end = canvas.text(area.x + 22., y, Small, MUTED, text);
         let help = "Drag to select    Scroll to zoom    Arrows to step";
         if end + 20. + canvas.width(Small, help) < area.max().x - 22. {
@@ -835,6 +860,48 @@ mod tests {
         assert!(view.live);
         view.update(&history);
         assert_eq!(view.selected(), 0..8);
+    }
+
+    #[test]
+    fn stepping_during_a_drag_releases_the_old_anchor() {
+        let (mut view, history) = fixture();
+        view.window = 2..4;
+        view.live = false;
+        let pointer =
+            |kind| Event::Pointer(Pointer::new(kind, (10., 5.)).with_button(Button::Left));
+        assert!(view.input(&history, &pointer(PointerKind::Down)));
+        view.step(8, true);
+        view.step(8, true);
+        assert_eq!(view.selected(), 4..5);
+        assert!(view.input(&history, &pointer(PointerKind::Up)));
+        assert_eq!(view.selected(), 4..5);
+    }
+
+    #[test]
+    fn small_gestures_accumulate_and_stop_at_the_boundary() {
+        let (mut view, _) = fixture();
+        view.plot.w = 100.;
+        view.window = 2..3;
+        for _ in 0..5 {
+            view.viewport(8, view.plot.x, 1.1, 0.);
+        }
+        assert_eq!(view.selected(), 2..4);
+        for _ in 0..32 {
+            view.viewport(8, view.plot.x, 1., -1.);
+        }
+        assert_eq!(view.selected(), 3..5);
+        view.viewport(8, view.plot.x, 1., -10_000.);
+        view.viewport(8, view.plot.x, 1., 50.);
+        assert_eq!(view.selected(), 5..7);
+    }
+
+    #[test]
+    fn pin_uses_the_selection_even_before_the_next_paint() {
+        let (mut view, history) = fixture();
+        view.step(history.samples.len(), true);
+        view.action(&history, Action::Pin);
+        let baseline = view.baseline.unwrap();
+        assert_eq!((baseline.count, baseline.worst), (1, 8));
     }
 
     #[test]
