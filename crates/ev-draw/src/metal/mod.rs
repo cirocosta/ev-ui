@@ -19,7 +19,10 @@
 //!   pixel-aligned fills and their depths. The blended draws then keep
 //!   paint order and skip covered fragments. Without depth storage or
 //!   above 2^24 retained entries the blended draws alone paint everything.
-//! - `render_to` never waits for the GPU. A completion handler on each
+//! - Only a completed, owned offscreen target can support partial redraw.
+//!   In debug builds set `EV_DRAW_VERIFY_DAMAGE=1` to render a second full
+//!   pass and synchronously compare every pixel of each partial frame.
+//! - Normal rendering never waits for the GPU. A completion handler on each
 //!   command buffer records the finished serial; the next call hands it to
 //!   `Arena::collect`, and picks per-frame buffers whose last frame is done.
 //! - `Target::Layer` asks for the drawable last, just before the render pass
@@ -52,6 +55,7 @@ mod atlas_pages;
 #[cfg(test)]
 mod atlas_retry;
 mod blocks;
+mod damage;
 mod depth;
 mod frame_buffers;
 mod images;
@@ -71,7 +75,7 @@ use objc2_metal::{
     MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
     MTLCreateSystemDefaultDevice, MTLDevice, MTLDrawable, MTLLoadAction, MTLPixelFormat,
     MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassColorAttachmentDescriptor,
-    MTLRenderPassDescriptor, MTLStoreAction, MTLTexture,
+    MTLRenderPassDescriptor, MTLScissorRect, MTLStoreAction, MTLTexture,
 };
 #[cfg(feature = "perf")]
 use objc2_quartz_core::CACurrentMediaTime;
@@ -237,6 +241,7 @@ pub struct MetalRenderer {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     pipelines: Pipelines,
     depth: DepthTarget,
+    history: Option<Box<damage::History>>,
     store: Option<ImageStore>,
     images: FrameImages,
     pass: Retained<MTLRenderPassDescriptor>,
@@ -386,6 +391,7 @@ impl MetalRenderer {
             queue,
             pipelines,
             depth: DepthTarget::new(&pass),
+            history: None,
             store: None,
             images: FrameImages::new(),
             pass,
@@ -613,6 +619,7 @@ impl MetalRenderer {
                     stats
                 }
                 Err(error) => {
+                    self.history = None;
                     self.error = Some(error);
                     RenderStats::default()
                 }
@@ -705,6 +712,25 @@ impl MetalRenderer {
         self.lists.update(&self.device, frame, completed, bounds)
     }
 
+    fn prepare_atlas(
+        &mut self,
+        frame: &Frame,
+        #[cfg(feature = "perf")] timing: &mut Option<&mut RenderTiming>,
+    ) -> Result<usize, MetalError> {
+        #[cfg(feature = "perf")]
+        let atlas = mark(timing);
+        let uploaded = self.upload_atlas(frame);
+        #[cfg(feature = "perf")]
+        {
+            record(timing, |t| &mut t.atlas, atlas);
+            if let Some(timing) = timing.as_deref_mut() {
+                timing.atlas_lock_wait = self.atlas_cost.lock_wait;
+                timing.atlas_uploaded_bytes = self.atlas_cost.uploaded_bytes;
+            }
+        }
+        uploaded
+    }
+
     fn encode(
         &mut self,
         frame: &Frame,
@@ -720,18 +746,11 @@ impl MetalRenderer {
         self.sync_blocks();
 
         self.images.collect(completed);
-        #[cfg(feature = "perf")]
-        let atlas = mark(&timing);
-        let uploaded = self.upload_atlas(frame);
-        #[cfg(feature = "perf")]
-        {
-            record(&mut timing, |t| &mut t.atlas, atlas);
-            if let Some(timing) = timing.as_deref_mut() {
-                timing.atlas_lock_wait = self.atlas_cost.lock_wait;
-                timing.atlas_uploaded_bytes = self.atlas_cost.uploaded_bytes;
-            }
-        }
-        let uploaded_bytes = uploaded?;
+        let uploaded_bytes = self.prepare_atlas(
+            frame,
+            #[cfg(feature = "perf")]
+            &mut timing,
+        )?;
         let (reused, index_written) = self.update_lists(frame, completed)?;
 
         // the per-frame buffer: palette, uniforms, slots, transient entries
@@ -753,6 +772,7 @@ impl MetalRenderer {
             #[cfg(feature = "perf")]
             record(&mut timing, |t| &mut t.drawable, acquire);
             let Some(drawable) = drawable else {
+                self.history = None;
                 let skipped = RenderStats {
                     skipped: true,
                     ..RenderStats::default()
@@ -787,23 +807,20 @@ impl MetalRenderer {
         record(&mut timing, |t| &mut t.command_buffer, buffer_start);
         let command_buffer =
             command_buffer.ok_or_else(|| MetalError::new("creating a command buffer"))?;
+        let damage = self.damage(target, present, frame, palette, &command_buffer);
+        let input = (&frame_buffer, &layout);
         let (draw_calls, instances, images_drawn) = self.encode_pass(
             &command_buffer,
             frame,
-            (&frame_buffer, &layout),
+            input,
             size,
+            damage,
             #[cfg(feature = "perf")]
             &mut timing,
         )?;
+        #[cfg(debug_assertions)]
+        let reference = self.reference(damage, &command_buffer, frame, input, size)?;
 
-        // the frame is certain now: only a submitted frame gets a serial,
-        // and with it the buffers it reads. A skipped or failed one took
-        // none, so it leaves nothing that waits for a completion that
-        // never comes (`submitted_serial` stays at the last real frame).
-        self.serial = self.arena.begin_frame();
-        self.images.retain(self.serial);
-        self.ring.mark_taken(self.serial);
-        self.lists.mark_current(self.serial);
         self.finish(
             &command_buffer,
             drawable,
@@ -811,6 +828,10 @@ impl MetalRenderer {
             #[cfg(feature = "perf")]
             timing,
         );
+        #[cfg(debug_assertions)]
+        if let (Some(reference), Target::Offscreen(target)) = (reference, target) {
+            damage::compare(target, reference, &command_buffer);
+        }
         let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
         let (_, missing) = self.images.counts();
         let stats = RenderStats {
@@ -834,6 +855,7 @@ impl MetalRenderer {
         frame: &Frame,
         (buffer, layout): (&Buffer, &Layout),
         size: (usize, usize),
+        damage: Option<MTLScissorRect>,
         #[cfg(feature = "perf")] timing: &mut Option<&mut RenderTiming>,
     ) -> Result<(u32, u32, u32), MetalError> {
         let instances = self.lists.entries_before(self.lists.runs.len());
@@ -844,9 +866,16 @@ impl MetalRenderer {
         };
         let attached = self.depth.attach(&self.device, size, entries);
         let depth = self.pipelines.depth.as_ref().filter(|_| attached);
-        let encoder = command_buffer
-            .renderCommandEncoderWithDescriptor(&self.pass)
-            .ok_or_else(|| MetalError::new("creating a render encoder"))?;
+        let blended = depth.map_or(&self.pipelines.color, |depth| &depth.blended);
+        let clear = damage.zip(blended.clear.as_ref());
+        if clear.is_some() {
+            self.attachment.setLoadAction(MTLLoadAction::Load);
+        }
+        let encoder = command_buffer.renderCommandEncoderWithDescriptor(&self.pass);
+        if clear.is_some() {
+            self.attachment.setLoadAction(MTLLoadAction::Clear);
+        }
+        let encoder = encoder.ok_or_else(|| MetalError::new("creating a render encoder"))?;
         #[cfg(feature = "perf")]
         let encode = mark(timing);
         // SAFETY: the frame buffer holds the slot table, palette, and
@@ -861,7 +890,21 @@ impl MetalRenderer {
         }
         self.pages.bind(&encoder);
 
-        let blended = depth.map_or(&self.pipelines.color, |depth| &depth.blended);
+        if let Some((rect, pipeline)) = clear {
+            let rgba = frame.clear().pack();
+            encoder.setScissorRect(rect);
+            encoder.setRenderPipelineState(pipeline);
+            // SAFETY: clear_vertex reads one copied uint at binding zero
+            // and generates a fullscreen triangle using three vertex ids.
+            unsafe {
+                encoder.setVertexBytes_length_atIndex(
+                    NonNull::from(&rgba).cast(),
+                    size_of::<u32>(),
+                    0,
+                );
+                encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+            }
+        }
         let mut draws = Draws {
             encoder: &encoder,
             quads: &blended.quad,
@@ -869,7 +912,7 @@ impl MetalRenderer {
             imaging: false,
             instances: None,
             index: None,
-            calls: 0,
+            calls: u32::from(clear.is_some()),
             images_drawn: 0,
         };
         let list = self.lists.current();
@@ -945,14 +988,22 @@ impl MetalRenderer {
         }
     }
 
-    /// Registers the completion handler, presents, and commits.
+    /// Assigns the serial, registers completion, presents and commits.
     fn finish(
-        &self,
+        &mut self,
         command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
         drawable: Option<&ProtocolObject<dyn CAMetalDrawable>>,
         present: Present,
         #[cfg(feature = "perf")] mut timing: Option<&mut RenderTiming>,
     ) {
+        // the frame is certain now: only a submitted frame gets a serial,
+        // and with it the buffers it reads. A skipped or failed one took
+        // none, so it leaves nothing that waits for a completion that
+        // never comes (`submitted_serial` stays at the last real frame).
+        self.serial = self.arena.begin_frame();
+        self.images.retain(self.serial);
+        self.ring.mark_taken(self.serial);
+        self.lists.mark_current(self.serial);
         let completion = Arc::clone(&self.completion);
         let serial = self.serial;
         let handler = RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {

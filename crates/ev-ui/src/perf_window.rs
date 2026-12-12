@@ -8,7 +8,8 @@
 //! encodes it unless the last submission still applies. Waiting for the GPU
 //! after each submission keeps the buffer ring at its steady size and
 //! the wait outside the timing. Notes carry the
-//! average of each phase, the GPU time, the draw calls and the instances.
+//! average of each phase, the median and p95 GPU times of submitted frames,
+//! the draw calls and the instances.
 //! Prepared rows come from an inline pool that runs between samples, so
 //! a sample never waits for a worker.
 //!
@@ -58,6 +59,7 @@ pub const CASES: &[Case] = &[
     Case::new("ui.window.tab_switch", 3000, tab_switch),
     Case::new("ui.window.resize", 4000, resize),
     Case::new("ui.window.hover", 80, hover).zero_alloc(),
+    Case::new("ui.window.caret_blink", 80, caret_blink).zero_alloc(),
     Case::new("ui.window.surface_move", 30, surface_move).zero_alloc(),
     Case::new("ui.row.prepare_cold", 800, prepare_cold),
     Case::new("ui.row.prepare_warm", 400, prepare_warm),
@@ -152,18 +154,14 @@ impl World {
         self.nudge();
         let window = self.window;
         run.sample(|| self.script.frame(window));
-        sums.add(self.script.handler().stats());
-        self.script.handler().presenter().wait_idle();
+        sums.completed(self);
     }
 
-    fn finish(&self, run: &mut Run, sums: &Sums) {
+    fn finish(&self, run: &mut Run, sums: Sums) {
         sums.note(run);
         let stats = self.script.handler().stats();
         run.note("draw_calls", f64::from(stats.render.draw_calls));
         run.note("instances", f64::from(stats.render.instances));
-        if let Some(gpu) = stats.gpu_time {
-            run.note("gpu_us", gpu.as_secs_f64() * 1e6);
-        }
     }
 }
 
@@ -172,9 +170,21 @@ impl World {
 struct Sums {
     frames: f64,
     phases: [f64; 6],
+    gpu: Vec<u64>,
 }
 
 impl Sums {
+    fn completed(&mut self, world: &World) {
+        let driver = world.script.handler();
+        self.add(driver.stats());
+        if driver.last_presentation() == Some(crate::Presentation::Submitted) {
+            let presenter = driver.presenter();
+            assert!(presenter.wait_idle());
+            let gpu = presenter.renderer().last_gpu_time().unwrap();
+            self.gpu.push(gpu.as_nanos() as u64);
+        }
+    }
+
     fn add(&mut self, stats: &crate::FrameStats) {
         let p = &stats.phases;
         let all = [p.input, p.build, p.layout, p.hash, p.paint, p.render];
@@ -184,7 +194,17 @@ impl Sums {
         self.frames += 1.0;
     }
 
-    fn note(&self, run: &mut Run) {
+    fn note(self, run: &mut Run) {
+        if !self.gpu.is_empty() {
+            let mut gpu = self.gpu;
+            gpu.sort_unstable();
+            run.note("gpu_us", gpu[(gpu.len() - 1) / 2] as f64 / 1000.0);
+            run.note(
+                "gpu_p95_us",
+                gpu[(gpu.len() * 95).div_ceil(100) - 1] as f64 / 1000.0,
+            );
+            run.note("gpu_frames", gpu.len() as f64);
+        }
         let names = [
             "input_us",
             "build_us",
@@ -216,7 +236,7 @@ fn steady(run: &mut Run) {
                 Some(crate::Presentation::Submitted)
             );
         }
-        w.finish(run, &sums);
+        w.finish(run, sums);
     });
 }
 
@@ -252,7 +272,7 @@ fn scroll(run: &mut Run) {
                 w.app().feed().surface_mut().scroll_by(40.0);
             });
         }
-        w.finish(run, &sums);
+        w.finish(run, sums);
     });
 }
 
@@ -271,7 +291,7 @@ fn stream(run: &mut Run) {
                 w.pool.run_pending(usize::MAX);
             });
         }
-        w.finish(run, &sums);
+        w.finish(run, sums);
     });
 }
 
@@ -288,7 +308,7 @@ fn tab_switch(run: &mut Run) {
             tab = 1 - tab;
             w.frame(run, &mut sums, |w| w.app().switch_tab(tab));
         }
-        w.finish(run, &sums);
+        w.finish(run, sums);
     });
 }
 
@@ -301,10 +321,9 @@ fn resize(run: &mut Run) {
             let width = 1400.0 + 4.0 * (n % 50) as f32;
             w.pool.run_pending(usize::MAX);
             run.sample(|| w.script.resize(window, (width, HEIGHT), 2.0));
-            sums.add(w.script.handler().stats());
-            w.script.handler().presenter().wait_idle();
+            sums.completed(w);
         }
-        w.finish(run, &sums);
+        w.finish(run, sums);
         // back to the size the other cases expect
         w.script.resize(window, (WIDTH, HEIGHT), 2.0);
         w.settle();
@@ -325,12 +344,50 @@ fn hover(run: &mut Run) {
             };
             let event = Event::Pointer(ev_host::Pointer::new(ev_host::PointerKind::Moved, (x, y)));
             w.script.send(window, event);
-            run.sample(|| w.script.frame(window));
-            sums.add(w.script.handler().stats());
-            w.script.handler().presenter().wait_idle();
+            if run.sample(|| w.script.frame(window)) {
+                sums.completed(w);
+            }
         }
-        w.finish(run, &sums);
+        w.finish(run, sums);
     });
+}
+
+fn caret_blink(run: &mut Run) {
+    struct Composer(crate::TextFieldState);
+    impl app::Script for Composer {
+        fn frame(&mut self, _: &mut Gallery, ui: &mut crate::Ui, _: Option<&app::FrameSample>) {
+            let style = crate::TextFieldStyle::from_theme(ui.theme()).single_line();
+            ui.text_field(crate::Id::new("search"), &mut self.0, "Search", &style);
+        }
+    }
+    let Some(mut w) = build() else {
+        eprintln!("no Metal device: this case recorded nothing");
+        return;
+    };
+    w.app()
+        .set_script(Box::new(Composer(crate::TextFieldState::new())));
+    w.nudge();
+    w.settle();
+    for kind in [ev_host::PointerKind::Down, ev_host::PointerKind::Up] {
+        let mut click = ev_host::Pointer::new(kind, (20.0, 12.0));
+        click.button = Some(ev_host::Button::Left);
+        click.clicks = 1;
+        w.script.send(w.window, Event::Pointer(click));
+    }
+    w.settle();
+    let mut sums = Sums::default();
+    for n in 0..SAMPLES + 4 {
+        w.script.advance(crate::text_field::BLINK);
+        if n < 4 {
+            assert!(w.script.frame_now(w.window));
+            assert!(w.script.handler().presenter().wait_idle());
+        } else {
+            assert!(run.sample(|| w.script.frame_now(w.window)));
+            sums.completed(&w);
+        }
+    }
+    assert_eq!(sums.gpu.len(), SAMPLES);
+    w.finish(run, sums);
 }
 
 fn surface_move(run: &mut Run) {

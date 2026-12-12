@@ -124,8 +124,8 @@ impl MetalPresenter {
             Present::Now
         };
         let layer;
-        let (target, present) = if let Some(target) = &mut self.offscreen {
-            (Target::Offscreen(target), Present::Now)
+        let target = if let Some(target) = &mut self.offscreen {
+            Target::Offscreen(target)
         } else {
             if time.kind != FrameKind::Resize && is_confirmed_occluded(window) {
                 self.disposition = Presentation::Covered;
@@ -143,7 +143,7 @@ impl MetalPresenter {
                 self.renderer.configure_layer(&layer);
                 self.layer = Some(key);
             }
-            (Target::Layer(&layer), present)
+            Target::Layer(&layer)
         };
         let previous = self.renderer.submitted_serial();
         #[cfg(feature = "perf")]

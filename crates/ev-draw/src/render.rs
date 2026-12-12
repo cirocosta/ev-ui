@@ -27,7 +27,8 @@ const TRANSIENT: u32 = 1 << 31;
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct RenderStats {
     /// Draws issued, including images and arena block switches. Metal
-    /// issues one extra draw per back run when depth testing is enabled.
+    /// issues one extra draw per back run when depth testing is enabled
+    /// and one scissored clear when updating part of an offscreen target.
     pub draw_calls: u32,
     /// Logical instances, counted once across rendering passes.
     pub instances: u32,

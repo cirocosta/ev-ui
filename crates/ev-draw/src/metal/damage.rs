@@ -1,0 +1,234 @@
+//! Only an owned target has a provable starting image. Core Animation
+//! pools drawable textures but gives no content guarantee on reacquisition.
+
+use std::ptr;
+
+use objc2_metal::{MTLCommandBuffer, MTLCommandBufferStatus, MTLScissorRect};
+
+#[cfg(debug_assertions)]
+use super::{Buffer, Layout, MetalError, OffscreenTarget};
+use super::{CommandBuffer, MetalRenderer, Present, Target};
+use crate::color::Palette;
+use crate::frame::{Frame, Layer, Slot};
+use crate::instance::{SEGMENT, SOFT};
+
+#[derive(Default)]
+pub(super) struct History {
+    fence: Option<CommandBuffer>,
+    frame: Frame,
+    palette: Palette,
+    uploads: u64,
+    atlas: (u32, u32),
+    contrast: u32,
+}
+
+impl MetalRenderer {
+    pub(super) fn damage(
+        &mut self,
+        target: &Target<'_>,
+        present: Present,
+        frame: &Frame,
+        palette: &Palette,
+        command: &CommandBuffer,
+    ) -> Option<MTLScissorRect> {
+        let (Target::Offscreen(target), Present::Now, true) =
+            (target, present, frame.image_draws().is_empty())
+        else {
+            self.history = None;
+            return None;
+        };
+        let last = self.history.get_or_insert_with(Box::default);
+        let uploads = self.arena.uploads();
+        // check the installed table. Workers can already be assembling
+        // a later epoch than the renderer took for this frame.
+        let atlas = (self.pages.slot_base(), self.pages.slot_count());
+        let contrast = self.text_contrast.to_bits();
+        // both fences are retained, so identity proves the previous
+        // successful submission went to this exact target. Never wait.
+        let same = last
+            .fence
+            .as_deref()
+            .zip(target.latest.as_deref())
+            .is_some_and(|(a, b)| ptr::eq(a, b) && a.status() == MTLCommandBufferStatus::Completed);
+        let rect = if same
+            && last.uploads == uploads
+            && last.atlas == atlas
+            && self.atlas_cost.uploaded_bytes == 0
+            && last.contrast == contrast
+            && last.palette == *palette
+        {
+            changed(&last.frame, frame, target.width(), target.height())
+        } else {
+            None
+        };
+        last.frame.copy_submission_from(frame);
+        last.palette.clone_from(palette);
+        last.uploads = uploads;
+        last.atlas = atlas;
+        last.contrast = contrast;
+        last.fence = Some(command.clone());
+        rect
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn reference(
+        &mut self,
+        damage: Option<MTLScissorRect>,
+        command: &CommandBuffer,
+        frame: &Frame,
+        input: (&Buffer, &Layout),
+        size: (usize, usize),
+    ) -> Result<Option<OffscreenTarget>, MetalError> {
+        static VERIFY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if damage.is_none()
+            || !VERIFY.get_or_init(|| std::env::var("EV_DRAW_VERIFY_DAMAGE").as_deref() == Ok("1"))
+        {
+            return Ok(None);
+        }
+        let reference = self.create_offscreen(size.0, size.1)?;
+        self.attachment.setTexture(Some(&reference.texture));
+        self.encode_pass(
+            command,
+            frame,
+            input,
+            size,
+            None,
+            #[cfg(feature = "perf")]
+            &mut None,
+        )?;
+        Ok(Some(reference))
+    }
+}
+
+fn changed(old: &Frame, new: &Frame, width: usize, height: usize) -> Option<MTLScissorRect> {
+    if old.size() != new.size() || old.scale() != new.scale() || old.clear() != new.clear() {
+        return None;
+    }
+    let scale = old.scale().0;
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let mut area = Area {
+        left: width,
+        top: height,
+        right: 0,
+        bottom: 0,
+        scale,
+    };
+    area.include_changes(old, new)?;
+    area.include_changes(new, old)?;
+    let w = area.right.min(width).saturating_sub(area.left);
+    let h = area.bottom.min(height).saturating_sub(area.top);
+    // on M6 the gallery costs 63% of a full pass at half area and 99%
+    // at 90% area. Leave margin for scenes with less overdraw.
+    (w > 0 && h > 0 && w * h <= width * height / 2).then_some(MTLScissorRect {
+        x: area.left,
+        y: area.top,
+        width: w,
+        height: h,
+    })
+}
+
+struct Area {
+    left: usize,
+    top: usize,
+    right: usize,
+    bottom: usize,
+    scale: f32,
+}
+
+impl Area {
+    // compare corresponding paint positions in each layer and segment.
+    // adding a transient can renumber every later slot without moving it.
+    fn include_changes(&mut self, frame: &Frame, other: &Frame) -> Option<()> {
+        let mut layers = other.layers();
+        for layer in frame.layers() {
+            let prior = layers.next().unwrap_or(Layer {
+                back: &[],
+                images: &[],
+                mid: &[],
+                fore: &[],
+                over: &[],
+            });
+            for (spans, before) in [(layer.back, prior.back), (layer.fore, prior.fore)] {
+                for (index, span) in spans.iter().enumerate() {
+                    let slot = frame.slots().get(span.slot.0 as usize)?;
+                    if before.get(index).is_some_and(|old| {
+                        old.range == span.range
+                            && other.slots().get(old.slot.0 as usize) == Some(slot)
+                    }) {
+                        continue;
+                    }
+                    self.clip(slot)?;
+                }
+            }
+            for (draws, before) in [(layer.mid, prior.mid), (layer.over, prior.over)] {
+                // the caret precedes the stationary focus ring. Match
+                // from the end so blinking changes only the caret.
+                let mut prior = before.iter().rev();
+                for (instance, id) in draws.iter().rev() {
+                    let slot = frame.slots().get(id.0 as usize)?;
+                    if prior.next().is_some_and(|(old, id)| {
+                        old == instance && other.slots().get(id.0 as usize) == Some(slot)
+                    }) {
+                        continue;
+                    }
+                    if instance.shape & (SEGMENT | SOFT) != 0 {
+                        self.clip(slot)?;
+                    } else {
+                        self.include(instance.rect, slot.offset)?;
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+
+    fn clip(&mut self, slot: &Slot) -> Option<()> {
+        // nonpositive clip dimensions mean no clipping at all.
+        if slot.clip[2] <= 0.0 || slot.clip[3] <= 0.0 {
+            return None;
+        }
+        self.include(slot.clip, [0.0; 2])
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn include(&mut self, rect: [f32; 4], offset: [f32; 2]) -> Option<()> {
+        let [x, y, w, h] = rect.map(|v| v * self.scale);
+        let [dx, dy] = offset.map(|v| (v * self.scale + 0.5).floor());
+        // reserve two pixels for an antialiased edge, glyph snapping and
+        // float rounding. Reject coordinates too large for subpixel math.
+        if ![x, y, w, h, dx, dy].iter().all(|v| v.abs() <= 1_048_576.0) || w < 0.0 || h < 0.0 {
+            return None;
+        }
+        self.left = self.left.min((x + dx - 2.0).floor() as usize);
+        self.top = self.top.min((y + dy - 2.0).floor() as usize);
+        self.right = self.right.max((x + dx + w + 2.0).ceil() as usize);
+        self.bottom = self.bottom.max((y + dy + h + 2.0).ceil() as usize);
+        Some(())
+    }
+}
+
+// both passes used the same immutable frame buffers, resolved images and
+// atlas. A second submission could take newer uploads and skew the check.
+#[cfg(debug_assertions)]
+pub(super) fn compare(
+    target: &mut OffscreenTarget,
+    mut reference: OffscreenTarget,
+    command: &CommandBuffer,
+) {
+    target.latest = Some(command.clone());
+    reference.latest = Some(command.clone());
+    let actual = target.read().expect("reading partial frame");
+    let expected = reference.read().expect("reading full frame");
+    if let Some(i) = actual.iter().zip(&expected).position(|(a, b)| a != b) {
+        let pixel = i / 4;
+        panic!(
+            "partial frame differs at ({}, {}) byte {i}, got {} instead of {}",
+            pixel % target.width(),
+            pixel / target.width(),
+            actual[i],
+            expected[i]
+        );
+    }
+}
