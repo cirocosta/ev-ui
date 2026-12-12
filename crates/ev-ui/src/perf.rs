@@ -18,7 +18,10 @@ use ev_draw::geom::{Scale, Size};
 use ev_draw::render::NullRenderer;
 use ev_draw::text::{FixedShaper, FontId, TextStyle};
 use ev_gauge::{Case, Run};
-use ev_host::{Event, Modifiers, Pointer, PointerKind, Script, Time, WindowId, WindowOptions};
+use ev_host::{
+    Event, Modifiers, Pointer, PointerKind, Script, Scroll, ScrollUnit, Time, WindowId,
+    WindowOptions,
+};
 
 use crate::core::Core;
 use crate::layout::{self, Env};
@@ -30,6 +33,7 @@ use crate::{Align, Anchor, App, Driver, Id, NullPresenter, Role, Sizing, Style, 
 pub const CASES: &[Case] = &[
     Case::new("ui.frame.steady", 40, frame_steady).zero_alloc(),
     Case::new("ui.frame.hover", 50, frame_hover).zero_alloc(),
+    Case::new("ui.frame.scroll", 50, frame_scroll).zero_alloc(),
     Case::new("ui.frame.cached", 10, frame_cached).zero_alloc(),
     Case::new("ui.frame.text", 80, frame_text),
     Case::new("ui.frame.resize", 150, frame_resize),
@@ -87,6 +91,8 @@ struct Chrome {
     cache: Cache,
     /// The key of the status bar: bumped when its text changes.
     status_rev: u64,
+    #[cfg(test)]
+    activated: Option<Id>,
 }
 
 impl Chrome {
@@ -94,6 +100,8 @@ impl Chrome {
         Self {
             cache,
             status_rev: 0,
+            #[cfg(test)]
+            activated: None,
             tabs: (0..12).map(|i| format!("Session {i}")).collect(),
             titles: (0..items).map(|i| format!("Refactor module {i}")).collect(),
             subtitles: (0..items).map(|i| format!("claude  {i}m ago")).collect(),
@@ -188,6 +196,12 @@ impl Chrome {
 
 impl App for Chrome {
     fn build(&mut self, ui: &mut Ui) {
+        #[cfg(test)]
+        if let Some(id) = ui.focused()
+            && ui.last_click_order(id).is_some()
+        {
+            self.activated = Some(id);
+        }
         // with caching, the stable panels are copied while their key (a
         // revision number the owner bumps when their data changes) holds
         if self.cache == Cache::Off {
@@ -382,6 +396,28 @@ fn frame_hover(run: &mut Run) {
     phases.note(run);
 }
 
+fn scroll_step(script: &mut Bench, window: WindowId, n: usize) {
+    // reverse before reaching the end so every sample moves the sidebar
+    let dy = if n % 40 < 20 { -6.0 } else { 6.0 };
+    let wheel = Scroll::new((0.0, dy), ScrollUnit::Pixels).with_position((120.0, 350.0));
+    script.send(window, Event::Scroll(wheel));
+    assert!(script.frame(window));
+}
+
+fn frame_scroll(run: &mut Run) {
+    let (mut script, window) = bench(40, Cache::Off);
+    warm(&mut script, window, scroll_step);
+    let mut phases = Phases::default();
+    let mut rebuilt = 0;
+    for n in 0..SAMPLES {
+        run.sample(|| scroll_step(&mut script, window, n));
+        phases.add(&script);
+        rebuilt += script.handler().stats().layers_rebuilt;
+    }
+    phases.note(run);
+    run.note("layers_rebuilt", f64::from(rebuilt));
+}
+
 fn text_step(script: &mut Bench, window: WindowId, n: usize) {
     script.handler_mut().app_mut().set_status(n);
     nudge(script, window);
@@ -453,4 +489,62 @@ fn layout_only(run: &mut Run) {
         run.sample(|| layout::run(&mut core.table, &mut frozen, &mut core.texts, env, &prev));
     }
     run.note("nodes", core.table.len() as f64);
+}
+
+#[test]
+fn large_sidebar_scrolls_to_the_last_item() {
+    use ev_draw::geom::Rect;
+    use ev_host::{Button, Scroll, ScrollUnit};
+
+    let (mut script, window) = bench(3000, Cache::Off);
+    let last = script
+        .handler()
+        .geometry()
+        .iter()
+        .find(|n| n.role() == Role::ListItem && n.label() == "Refactor module 2999")
+        .unwrap();
+    assert!(last.rect().intersect(last.clip()).is_empty());
+    let id = last.id();
+    let scroll =
+        Scroll::new((0.0, -last.rect().y), ScrollUnit::Pixels).with_position((100.0, 100.0));
+    script.send(window, Event::Scroll(scroll));
+    assert!(script.frame(window));
+    let driver = script.handler();
+    assert_eq!(driver.stats().layers_rebuilt, 0);
+    assert!(driver.stats().render.index_list_reused);
+
+    // geometry alone would miss a truncated foreground list. check every
+    // non-space glyph from the last title and subtitle in the clipped slot.
+    let row = driver.geometry().get(id).unwrap();
+    assert_eq!(row.rect().intersect(row.clip()), row.rect());
+    let glyphs = driver
+        .presenter()
+        .0
+        .resolved()
+        .filter(|(instance, slot)| {
+            let [x, y, w, h] = slot.clip;
+            let rect = instance.rect().translate(slot.offset[0], slot.offset[1]);
+            instance.glyph_slot().is_some()
+                && !rect
+                    .intersect(row.rect())
+                    .intersect(Rect::new(x, y, w, h))
+                    .is_empty()
+        })
+        .count();
+    let expected = [row.label(), driver.app().subtitles.last().unwrap()]
+        .into_iter()
+        .flat_map(str::chars)
+        .filter(|c| !c.is_whitespace())
+        .count();
+    assert_eq!(glyphs, expected);
+
+    let point = (100.0, row.rect().y + 20.0);
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        let p = Pointer::new(kind, point)
+            .with_button(Button::Left)
+            .with_clicks(1);
+        script.send(window, Event::Pointer(p));
+    }
+    assert!(script.frame(window));
+    assert_eq!(script.handler().app().activated, Some(id));
 }

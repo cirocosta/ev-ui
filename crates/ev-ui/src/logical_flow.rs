@@ -237,6 +237,7 @@ impl FrameFlows {
                 offset,
                 blocks: Vec::new(),
                 resolved: false,
+                discarded: false,
             });
         } else {
             let flow = &mut self.pages[self.count];
@@ -244,6 +245,7 @@ impl FrameFlows {
             flow.offset = offset;
             flow.blocks.clear();
             flow.resolved = false;
+            flow.discarded = false;
         }
         self.count += 1;
     }
@@ -272,6 +274,7 @@ pub(crate) struct FrameFlow {
     pub blocks: Vec<FrameBlock>,
     pub offset: f64,
     pub resolved: bool,
+    pub discarded: bool,
 }
 
 /// Measured bounded chrome, before final paint or host input publication.
@@ -490,6 +493,7 @@ impl LogicalLayoutCx<'_> {
 
     /// Finishes a page whose owner was removed after it was declared.
     /// Its measured nodes stay in the tree for this frame with empty clips.
+    /// Cached ranges inside the page rebuild if declared next frame.
     ///
     /// # Panics
     /// Panics if the page has already been resolved or discarded.
@@ -507,6 +511,7 @@ impl LogicalLayoutCx<'_> {
         let frame = self.flow_mut();
         frame.blocks.clear();
         frame.resolved = true;
+        frame.discarded = true;
     }
 
     /// Final snapped span intersection. None before resolution or for a block.

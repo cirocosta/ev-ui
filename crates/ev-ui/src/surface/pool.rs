@@ -635,7 +635,7 @@ impl Pool {
                 // including when a prepare panics
                 let _slot = slot;
                 let shared = state;
-                shared.work();
+                shared.arena.with_worker_uploads(|| shared.work());
             })?;
             drop(worker);
         }

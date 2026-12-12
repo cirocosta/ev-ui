@@ -66,8 +66,15 @@ impl Scope {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Live,
+    Paused,
+    Replay,
+}
+
 pub struct View {
-    pub live: bool,
+    mode: Mode,
     window: Range<usize>,
     selection: Option<Range<usize>>,
     drag: Option<usize>,
@@ -76,9 +83,21 @@ pub struct View {
     focus: Scope,
     baseline: Option<Summary>,
     stats: Summary,
+    summarized: Option<Range<usize>>,
+    last: Option<u64>,
+    peaks: Peaks,
     scratch: Vec<u64>,
     plot: Rect,
     targets: Vec<(Rect, Action)>,
+}
+
+// A paused plot needs only the index of the slowest frame per column.
+// Keep its vertical scale independent of a smaller selection.
+#[derive(Default)]
+struct Peaks {
+    window: Range<usize>,
+    indices: Vec<usize>,
+    max: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -93,7 +112,7 @@ enum Action {
 impl View {
     pub fn new(capacity: usize) -> Self {
         Self {
-            live: true,
+            mode: Mode::Live,
             window: 0..0,
             selection: None,
             drag: None,
@@ -102,11 +121,34 @@ impl View {
             focus: Scope::Frame,
             baseline: None,
             stats: Summary::default(),
+            summarized: None,
+            last: None,
+            peaks: Peaks::default(),
             scratch: Vec::with_capacity(capacity),
             plot: Rect::default(),
             targets: Vec::with_capacity(48),
         }
     }
+    pub fn replay(history: &History, baseline: Option<Summary>) -> Self {
+        let len = history.samples.len();
+        Self {
+            mode: Mode::Replay,
+            window: 0..len,
+            baseline,
+            ..Self::new(len)
+        }
+    }
+
+    pub fn live(&self) -> bool {
+        self.mode == Mode::Live
+    }
+
+    fn pause(&mut self) {
+        if self.live() {
+            self.mode = Mode::Paused;
+        }
+    }
+
     fn selected(&self) -> Range<usize> {
         self.selection
             .clone()
@@ -115,10 +157,20 @@ impl View {
 
     pub fn update(&mut self, history: &History) {
         let len = history.samples.len();
-        if self.live {
+        if self.live() {
             self.window = len.saturating_sub(VISIBLE)..len;
         }
-        self.stats = Summary::of(history.samples.range(self.selected()), &mut self.scratch);
+        let last = history.samples.back().map(|s| s.number);
+        if self.live() || self.last != last {
+            self.peaks.indices.clear();
+            self.summarized = None;
+            self.last = last;
+        }
+        let selected = self.selected();
+        if self.summarized.as_ref() != Some(&selected) {
+            self.stats = Summary::of(history.samples.range(selected.clone()), &mut self.scratch);
+            self.summarized = Some(selected);
+        }
     }
 
     fn action(&mut self, history: &History, action: Action) {
@@ -126,9 +178,11 @@ impl View {
         self.gesture = None;
         match action {
             Action::Pause => {
-                self.live = !self.live;
-                if self.live {
+                if self.mode == Mode::Paused {
+                    self.mode = Mode::Live;
                     self.selection = None;
+                } else {
+                    self.pause();
                 }
             }
             Action::Pin => {
@@ -152,7 +206,7 @@ impl View {
                     .clone()
                     .max_by_key(|&idx| history.samples[idx].elapsed())
                 {
-                    self.live = false;
+                    self.pause();
                     self.selection = Some(idx..idx + 1);
                 }
             }
@@ -187,12 +241,49 @@ impl View {
         self.window.len().min(self.plot.w.max(1.) as usize)
     }
 
-    // the hover, click and bar use the same peak when zoomed out.
+    // Recompute only when the visible range, history or plot width changes.
+    // A live view has at most VISIBLE samples and typically one per bar.
+    fn prepare_plot(&mut self, history: &History) -> u64 {
+        let count = self.columns();
+        if !self.live() && count < self.window.len() {
+            if self.peaks.window != self.window || self.peaks.indices.len() != count {
+                self.peaks.window = self.window.clone();
+                self.peaks.indices.clear();
+                self.peaks.max = 0;
+                for column in 0..count {
+                    let index = self.column_peak(history, column, count);
+                    self.peaks.max = self.peaks.max.max(history.samples[index].elapsed());
+                    self.peaks.indices.push(index);
+                }
+            }
+            return self.peaks.max;
+        }
+        if self.selection.is_none() {
+            self.stats.peak
+        } else {
+            history
+                .samples
+                .range(self.window.clone())
+                .map(crate::record::Sample::elapsed)
+                .max()
+                .unwrap_or(0)
+        }
+    }
+
+    // The hover, click and bar use the same peak when zoomed out. An
+    // input event can change the viewport before the next paint.
     fn peak_at(&self, history: &History, column: usize) -> usize {
         let count = self.columns();
         if count == self.window.len() {
             return self.window.start + column;
         }
+        if self.peaks.window == self.window && self.peaks.indices.len() == count {
+            return self.peaks.indices[column];
+        }
+        self.column_peak(history, column, count)
+    }
+
+    fn column_peak(&self, history: &History, column: usize, count: usize) -> usize {
         let start = self.window.start + column * self.window.len() / count;
         let end = self.window.start + (column + 1) * self.window.len() / count;
         (start..end)
@@ -227,7 +318,7 @@ impl View {
         self.window = start..start + len;
         self.selection = None;
         self.drag = None;
-        self.live = false;
+        self.pause();
     }
 
     fn step(&mut self, len: usize, right: bool) {
@@ -246,7 +337,7 @@ impl View {
         let start = self.window.start.clamp((i + 1).saturating_sub(width), i);
         self.window = start..(start + width).min(len);
         self.selection = Some(i..i + 1);
-        self.live = false;
+        self.pause();
     }
 
     pub fn input(&mut self, history: &History, event: &Event) -> bool {
@@ -269,7 +360,7 @@ impl View {
                     if let Some(action) = self.hit(point) {
                         self.action(history, action);
                     } else if self.plot.contains(point) && !self.window.is_empty() {
-                        self.live = false;
+                        self.pause();
                         self.gesture = None;
                         self.drag = Some(self.index(history, point.x));
                     }
@@ -366,10 +457,10 @@ impl View {
         }
         let pen = canvas.text(x + 36., y + 35., Title, TEXT, "Profiler");
         let pen = canvas.text(pen + 17., y + 34., Normal, MUTED, "ev-ui  /  self");
-        let (name, color) = if self.live {
-            ("LIVE", GREEN)
-        } else {
-            ("PAUSED", ORANGE)
+        let (name, color) = match self.mode {
+            Mode::Live => ("LIVE", GREEN),
+            Mode::Paused => ("PAUSED", ORANGE),
+            Mode::Replay => ("REPLAY", ORANGE),
         };
         canvas.fill(Rect::new(pen + 20., y + 26., 7., 7.), color, 4.);
         canvas.text(pen + 33., y + 34., Small, color, name);
@@ -378,7 +469,7 @@ impl View {
         for (action, label, width) in [
             (
                 Action::Pause,
-                if self.live {
+                if self.live() {
                     "Pause   Space"
                 } else {
                     "Resume   Space"
@@ -397,6 +488,9 @@ impl View {
             (Action::Worst, "Worst  W", 94.),
             (Action::Reset, "Reset  Esc", 103.),
         ] {
+            if action == Action::Pause && self.mode == Mode::Replay {
+                continue;
+            }
             let rect = Rect::new(end - width, y + 13., width, 33.);
             let hover = self.pointer.is_some_and(|plot| rect.contains(plot));
             let (bg, fg) = if action == Action::Pause {
@@ -424,7 +518,11 @@ impl View {
         let area = canvas.area;
         let (x, y) = (area.x + 22., area.y);
         let summary = &self.stats;
-        let gpu = history.samples.back().and_then(|summary| summary.gpu_ns);
+        let gpu = history
+            .samples
+            .range(self.selected())
+            .next_back()
+            .and_then(|s| s.gpu_ns);
         let values = [
             ("P50  FRAME", Some(us(summary.p50)), "us"),
             ("P95", Some(us(summary.p95)), "us"),
@@ -432,11 +530,19 @@ impl View {
             ("PEAK", Some(us(summary.peak)), "us"),
             ("ALLOCATIONS", Some(summary.mean(summary.allocs)), "/ frame"),
             ("GPU  LATEST", gpu.map(us), "us"),
-            (
-                "INPUT TO SCREEN",
-                (latency.samples > 0).then_some(latency.p95.as_secs_f64() * 1e3),
-                "ms p95",
-            ),
+            if self.live() {
+                (
+                    "INPUT TO SCREEN",
+                    (latency.samples > 0).then_some(latency.p95.as_secs_f64() * 1e3),
+                    "ms p95",
+                )
+            } else {
+                (
+                    "INPUT ROUTING",
+                    Some(summary.mean(summary.input_ns) / 1e3),
+                    "us avg",
+                )
+            },
         ];
         let width = (area.w - 42.) / values.len() as f32;
         for (i, (label, value, unit)) in values.into_iter().enumerate() {
@@ -475,7 +581,15 @@ impl View {
             area.y + 29.,
             Small,
             MUTED,
-            buffer.format(format_args!("{} frames", self.window.len())),
+            buffer.format(format_args!(
+                "{} {}",
+                self.window.len(),
+                if self.window.len() == 1 {
+                    "frame"
+                } else {
+                    "frames"
+                }
+            )),
         );
         let mut pos = area.max().x - 18.;
         for &phase in Scope::Frame.children().iter().rev() {
@@ -495,16 +609,7 @@ impl View {
             return;
         }
         let samples = &history.samples;
-        let peak = if self.selection.is_none() {
-            self.stats.peak
-        } else {
-            samples
-                .range(self.window.clone())
-                .map(crate::record::Sample::elapsed)
-                .max()
-                .unwrap_or(1)
-        }
-        .max(1);
+        let peak = self.prepare_plot(history).max(1);
         let limit = peak as f32 * 1.06;
         for i in 0..=4 {
             let t = i as f32 * 0.25;
@@ -517,7 +622,15 @@ impl View {
                 DIM,
                 buffer.format(format_args!("{:.0}", t * limit / 1000.)),
             );
-            let j = self.window.start + ((self.window.len() - 1) as f32 * t).round() as usize;
+        }
+        let last = self.window.len() - 1;
+        for i in 0..=last.min(4) {
+            let t = if last == 0 {
+                0.5
+            } else {
+                i as f32 / last.min(4) as f32
+            };
+            let j = self.window.start + (last as f32 * t).round() as usize;
             let tick = buffer.format(format_args!("#{}", samples[j].number));
             canvas.text(
                 plot.x + (plot.w - canvas.width(Small, tick)) * t,
@@ -803,6 +916,52 @@ mod tests {
     use crate::record::Sample;
     use ev_host::Pointer;
 
+    #[test]
+    fn paused_hover_scales_with_display_width() {
+        use std::hint::black_box;
+
+        let mut history = History::new(81_920);
+        for number in 1..=81_920 {
+            let mut sample = Sample {
+                number,
+                ..Sample::default()
+            };
+            sample.ns[Scope::Frame as usize] = (number * 2999) % 100_003;
+            history.push(sample);
+        }
+        let mut view = View::new(81_920);
+        view.pause();
+        view.window = 0..history.samples.len();
+        view.plot = Rect::new(20., 0., 1200., 10.);
+        for selection in [None, Some(20_000..60_000)] {
+            view.selection = selection;
+            let mut hover = || {
+                view.update(black_box(&history));
+                black_box(view.stats.p95);
+                black_box(view.prepare_plot(&history));
+                for column in 0..view.columns() {
+                    black_box(view.peak_at(&history, column));
+                }
+            };
+            hover();
+            let (_, cost) = ev_gauge::measure(|| {
+                for _ in 0..32 {
+                    hover();
+                }
+            });
+            eprintln!(
+                "paused timeline ns={} instructions={} allocations={}",
+                cost.nanos / 32,
+                cost.instructions / 32,
+                cost.allocs
+            );
+            assert_eq!(cost.allocs, 0);
+            if !cfg!(debug_assertions) {
+                assert!(cost.instructions < 1_000_000 * 32);
+            }
+        }
+    }
+
     fn fixture() -> (View, History) {
         let mut history = History::new(8);
         for (i, value) in [1, 5, 3, 2, 7, 3, 4, 1].into_iter().enumerate() {
@@ -820,6 +979,34 @@ mod tests {
     }
 
     #[test]
+    fn zoom_resize_and_ring_wrap_refresh_the_reduced_peaks() {
+        let (mut view, mut history) = fixture();
+        view.pause();
+        view.selection = Some(1..2);
+        view.update(&history);
+        assert_eq!(view.stats.peak, 5);
+        assert_eq!(view.prepare_plot(&history), 7);
+        assert_eq!(view.peaks.indices, [1, 4]);
+        view.plot.w = 4.;
+        assert_eq!(view.prepare_plot(&history), 7);
+        assert_eq!(view.peaks.indices, [1, 2, 4, 6]);
+        view.viewport(8, 10., 0.5, 0.);
+        view.update(&history);
+        assert_eq!(view.prepare_plot(&history), 5);
+        view.plot.w = 2.;
+        assert_eq!(view.prepare_plot(&history), 5);
+        assert_eq!(view.peaks.indices, [1, 2]);
+        history.push(Sample {
+            number: 9,
+            ..Sample::default()
+        });
+        view.update(&history);
+        assert_eq!(view.prepare_plot(&history), 7);
+        assert_eq!(view.peaks.indices, [0, 3]);
+        assert_eq!(view.stats.worst, 5);
+    }
+
+    #[test]
     fn selecting_a_reduced_column_inspects_its_displayed_peak() {
         let (mut view, history) = fixture();
         let pointer =
@@ -827,7 +1014,7 @@ mod tests {
         assert_eq!(view.index(&history, 10.), 1);
         assert_eq!(view.index(&history, 12.), 4);
         assert!(view.input(&history, &pointer(PointerKind::Down, 11.5)));
-        assert!(!view.live);
+        assert!(!view.live());
         assert_eq!(view.selected(), 4..5);
         assert!(view.input(&history, &pointer(PointerKind::Up, 9.)));
         assert_eq!(view.selected(), 1..5);
@@ -857,7 +1044,7 @@ mod tests {
         view.step(8, false);
         assert_eq!(view.selected(), 6..7);
         view.action(&history, Action::Pause);
-        assert!(view.live);
+        assert!(view.live());
         view.update(&history);
         assert_eq!(view.selected(), 0..8);
     }
@@ -866,7 +1053,7 @@ mod tests {
     fn stepping_during_a_drag_releases_the_old_anchor() {
         let (mut view, history) = fixture();
         view.window = 2..4;
-        view.live = false;
+        view.pause();
         let pointer =
             |kind| Event::Pointer(Pointer::new(kind, (10., 5.)).with_button(Button::Left));
         assert!(view.input(&history, &pointer(PointerKind::Down)));
