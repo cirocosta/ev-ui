@@ -557,7 +557,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
     /// in `Handler::start`: for an owner that needs the window's scale
     /// before it builds the application.
     pub fn adopt_window(&mut self, window: WindowId) {
-        self.frame_wakes.invalidate();
+        self.frame_wakes.set_visible(true);
         self.window = Some(window);
     }
 
@@ -1636,9 +1636,11 @@ impl<A: App, P: Presenter> Handler for Driver<A, P> {
                 self.queue(&event, None, false);
                 self.want(host, Cause::of("focus"));
             }
-            Event::Visibility(true) => self.want(host, Cause::of("visible")),
-            Event::Visibility(false) => {
-                self.frame_wakes.invalidate();
+            Event::Visibility(visible) => {
+                self.frame_wakes.set_visible(*visible);
+                if *visible {
+                    self.want(host, Cause::of("visible"));
+                }
             }
             Event::Focus(true) => {}
             Event::Browser(_) => {
@@ -1667,7 +1669,7 @@ impl<A: App, P: Presenter> Handler for Driver<A, P> {
             Event::CloseRequested => {
                 self.flush_pending_input(host);
                 if !self.deliver(host, None, &event) {
-                    self.frame_wakes.invalidate();
+                    self.frame_wakes.set_visible(false);
                     host.close_window(window);
                     host.quit();
                 }

@@ -297,6 +297,23 @@ fn an_unchanged_frame_rearms_the_wait_and_hiding_retires_it() {
 }
 
 #[test]
+fn a_frame_delivered_after_hiding_does_not_rearm_the_wait() {
+    let mut env = queued();
+    env.rig.send(Event::Focus(false));
+    env.rig.send(Event::Visibility(false));
+    assert!(env.rig.frame());
+    assert_eq!(env.pool.run_pending(1), 1);
+    assert!(
+        !env.rig.script.wake_pending(),
+        "hidden frame rearmed its wait"
+    );
+    env.rig.send(Event::Visibility(true));
+    assert!(env.rig.frame());
+    assert_eq!(env.view.borrow().layout().unwrap().placeholders, 0);
+    assert!(!env.rig.wants_frame());
+}
+
+#[test]
 fn removing_a_pending_target_cancels_the_wait() {
     let mut env = queued();
     env.view.borrow_mut().surface_mut().set_rows(
@@ -346,4 +363,57 @@ fn staged_reflow_wakes_to_commit_the_new_width() {
         Some(250.0)
     );
     assert!(!env.rig.wants_frame());
+}
+
+#[test]
+fn a_failed_staged_row_publishes_one_terminal_placeholder() {
+    struct Fails;
+    impl Prepare for Fails {
+        type Row = R;
+
+        fn estimate(&self, _: &R, _: f32) -> f32 {
+            ROW
+        }
+
+        fn prepare(&self, _: &R, _: &mut PrepareCx<'_>) -> Prepared {
+            panic!("deliberate staged prepare failure");
+        }
+    }
+
+    let heap = Arc::new(HeapBlocks::new());
+    let arena = Arena::new(heap.clone(), 1 << 14);
+    let atlas = Atlas::default();
+    let pool = Pool::inline(Arc::new(FixedShaper), atlas.clone(), arena.clone());
+    let mut surface = Surface::new(Arc::new(Fails), &pool);
+    surface.set_rows(
+        List(Arc::new(vec![R(1, 0)])),
+        &[Change {
+            old: 0..0,
+            new: 0..1,
+        }],
+    );
+    let view = Rc::new(RefCell::new(SurfaceView::new(VIEW, surface)));
+    let build = view.clone();
+    let mut rig = Rig::with_parts(320., 200., 1., (atlas, arena, heap), move |ui| {
+        build.borrow_mut().declare(ui);
+    });
+    let staged = view.clone();
+    rig.app().paint = Some(Box::new(move |cx| {
+        let mut view = staged.borrow_mut();
+        let rect = view.visible_rect(cx).unwrap();
+        view.stage_reflow(cx, rect);
+        if view.reflow_ready() {
+            view.commit_reflow();
+        }
+    }));
+    rig.send(Event::Visibility(true));
+    assert!(rig.frame());
+    assert_eq!(pool.run_pending(1), 1);
+    assert!(rig.script.wake_pending());
+    assert!(rig.frame());
+    assert!(!rig.wants_frame());
+    let view = view.borrow();
+    assert_eq!(view.surface().stats().failed_prepares, 1);
+    assert!(view.surface().shown_rows().next().unwrap().chunk.is_none());
+    assert_eq!(view.layout().unwrap().placeholders, 1);
 }

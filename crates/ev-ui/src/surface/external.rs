@@ -162,7 +162,6 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             self.shown_view = span.clip;
         }
         let (visible, _, needs_frame) = self.frame_demand(work.had_budget);
-        let placeholders = self.shown.iter().filter(|row| row.held.is_none()).count();
         #[allow(clippy::cast_possible_truncation)] // SurfaceLayout's floats are diagnostic
         let layout = SurfaceLayout {
             needs_frame,
@@ -171,7 +170,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             scroll: scroll as f32,
             rows_in_view: self.view.cursor.map_or(0..0, |c| c.index()..self.view.end),
             visible_rows: visible,
-            placeholders: u32::try_from(placeholders).expect("visible row count"),
+            placeholders: self.shown_placeholders(),
         };
         self.dirty = true; // normal layout must not reuse external geometry
         self.last = layout.clone();

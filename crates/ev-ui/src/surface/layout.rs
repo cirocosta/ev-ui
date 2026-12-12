@@ -154,7 +154,12 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             scroll: scroll as f32,
             rows_in_view: self.view.cursor.map_or(0..0, |c| c.index()..self.view.end),
             visible_rows: u32::try_from(self.shown.len()).expect("visible row count"),
-            placeholders: 0,
+            // a failed worker can leave a staged row without a prior chunk.
+            placeholders: if self.failed.is_empty() {
+                0
+            } else {
+                self.shown_placeholders()
+            },
         };
         self.last.clone()
     }
@@ -519,6 +524,11 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
 
     pub(super) fn present_external(&mut self) {
         self.present_rows(true);
+    }
+
+    pub(super) fn shown_placeholders(&self) -> u32 {
+        let missing = self.shown.iter().filter(|row| row.held.is_none()).count();
+        u32::try_from(missing).expect("visible row count")
     }
 
     #[allow(clippy::cast_possible_truncation)] // row-local positions
