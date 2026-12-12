@@ -554,14 +554,18 @@ impl Shaper for Competing {
     }
 }
 
-#[test]
-fn images_filling_the_color_page_cannot_strand_color_glyphs() {
-    let atlas = Atlas::with_page_limit(256, 1);
+fn cold_color_text(atlas: Atlas) -> Rig {
     let color = Competing {
         before: Box::new(|| {}),
         color: true,
     };
-    let mut rig = cold_with(atlas.clone(), Arc::new(color), 0x4e00);
+    cold_with(atlas, Arc::new(color), 0x4e00)
+}
+
+#[test]
+fn images_filling_the_color_page_cannot_strand_color_glyphs() {
+    let atlas = Atlas::with_page_limit(256, 1);
+    let mut rig = cold_color_text(atlas.clone());
     for n in 0..32 {
         assert!(rig.frame(), "stalled after {n} bursts");
         assert_eq!(atlas.epoch(), n);
@@ -763,11 +767,7 @@ fn late_fill(color: bool, worker: bool, mut bursts: Option<usize>) {
     let (atlas, mut rig) = if color {
         let atlas = Atlas::with_page_limit(256, 1);
         atlas.image(256, 256, &vec![0; 256 * 256 * 4]);
-        let shaper = Competing {
-            before: Box::new(|| {}),
-            color,
-        };
-        (atlas.clone(), cold_with(atlas, Arc::new(shaper), 0x4e00))
+        (atlas.clone(), cold_color_text(atlas))
     } else {
         let atlas = full_atlas();
         (atlas.clone(), cold_text(atlas))
@@ -842,11 +842,7 @@ fn an_interrupted_label_gets_a_quiet_attempt_when_uploads_stop() {
 fn progress_buys_more_time_for_an_interrupted_label() {
     let atlas = Atlas::with_page_limit(256, 1);
     atlas.image(256, 256, &vec![0; 256 * 256 * 4]);
-    let color = Competing {
-        before: Box::new(|| {}),
-        color: true,
-    };
-    let mut rig = cold_with(atlas.clone(), Arc::new(color), 0x4e00);
+    let mut rig = cold_color_text(atlas.clone());
     let mut fills = 0;
     let app = atlas.clone();
     rig.app().paint = Some(Box::new(move |_| {
@@ -862,6 +858,31 @@ fn progress_buys_more_time_for_an_interrupted_label() {
     }));
     rig.settle();
     assert_eq!(atlas.epoch(), 25);
+    assert_eq!(drawn(&rig).len(), 321);
+    assert!(!rig.script.wake_pending());
+}
+
+#[test]
+fn a_window_event_can_renew_an_already_requested_retry() {
+    let atlas = Atlas::with_page_limit(256, 1);
+    atlas.image(256, 256, &vec![0; 256 * 256 * 4]);
+    let mut rig = cold_color_text(atlas.clone());
+    rig.app().paint = Some(Box::new(move |_| {
+        for _ in 128..19 * 18 {
+            atlas.image(12, 10, &[255; 480]);
+        }
+    }));
+    for n in 0..32 {
+        if n == 12 {
+            rig.send(resized(3999.0, 100.0, 1.0));
+        }
+        if n == 24 {
+            rig.send(Event::Visibility(true));
+        }
+        assert!(rig.frame(), "gave up after {n} callbacks");
+    }
+    rig.app().paint = None;
+    rig.settle();
     assert_eq!(drawn(&rig).len(), 321);
     assert!(!rig.script.wake_pending());
 }

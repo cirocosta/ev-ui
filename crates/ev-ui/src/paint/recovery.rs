@@ -52,9 +52,14 @@ impl Recovery {
         }
     }
 
+    pub(super) fn renew(&mut self) {
+        self.progress = Progress::default();
+        self.app_resets = 0;
+    }
+
     pub(super) fn begin(&mut self, atlas: &Atlas) {
-        let submitted = atlas.submissions();
         let epoch = atlas.epoch();
+        let submitted = atlas.submissions();
         let changed = epoch != self.epoch;
         let quiet = submitted.0 == self.submitted.0 && !changed;
         if submitted.1 != self.submitted.1 {
@@ -69,8 +74,7 @@ impl Recovery {
         }
         // fresh demand arrived independently of this callback.
         self.order = Order::Unknown;
-        self.progress = Progress::default();
-        self.app_resets = 0;
+        self.renew();
         self.epoch = epoch;
         // after two losses to another window, let it keep packing.
         // the host may deliver several callbacks to one window in a row.
@@ -132,8 +136,8 @@ impl Recovery {
     }
 
     pub(super) fn advance(&mut self, atlas: &Atlas, glyphs: &Glyphs, late: bool) -> bool {
-        let now = atlas.submissions();
         let epoch = atlas.epoch();
+        let now = atlas.submissions();
         let before = std::mem::replace(&mut self.epoch, epoch);
         let rolled = epoch != before;
         let color = rolled && atlas.color_overflow_since(before);

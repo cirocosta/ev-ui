@@ -376,6 +376,12 @@ impl Painter {
         }
     }
 
+    pub fn renew_glyph_retries(&mut self) {
+        if let Some(recovery) = &mut self.recovery {
+            recovery.renew();
+        }
+    }
+
     pub fn begin(&mut self, atlas: &Atlas) {
         if let Some(recovery) = &mut self.recovery {
             recovery.begin(atlas);

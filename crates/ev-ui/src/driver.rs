@@ -752,9 +752,14 @@ impl<A: App, P: Presenter> Driver<A, P> {
         self.core.theme = theme;
     }
 
-    /// Asks the host for a frame; `cause` is kept when it is the first
-    /// since the frame before.
     fn want(&mut self, host: &mut dyn Host, cause: Cause) {
+        // input and wakes can coalesce with an already queued retry.
+        self.painter.renew_glyph_retries();
+        self.queue_frame(host, cause);
+    }
+
+    /// Ask the host for a frame and retain the first cause.
+    fn queue_frame(&mut self, host: &mut dyn Host, cause: Cause) {
         self.cause.get_or_insert(cause);
         if let Some(w) = self.window.and_then(|id| host.window(id)) {
             w.request_frame();
@@ -1915,7 +1920,8 @@ impl<A: App, P: Presenter> Driver<A, P> {
             self.secure = secure;
         }
         if let Some(cause) = again {
-            self.want(host, cause);
+            // the frame's own follow-up cannot renew its retry allowance.
+            self.queue_frame(host, cause);
         }
         if let Some(at) = wake_at {
             self.schedule(host, at);
