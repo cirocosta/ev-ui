@@ -10,6 +10,8 @@
 //! Only the paragraphs in view are given to the toolkit as labels.
 //! Shaping is contextual across a whole paragraph. Text is left to right.
 
+mod paragraphs;
+
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -19,6 +21,7 @@ use ev_draw::text::{Affinity, Lines, Shaped, Shaper, StyleRun, TextStyle, shape}
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::buffer::{Buffer, Unchanged};
+use paragraphs::{Paragraphs, Placed};
 
 /// What a masked field shows for each grapheme cluster.
 pub(crate) const BULLET: char = '\u{2022}';
@@ -39,14 +42,13 @@ pub(crate) enum Mask {
 
 /// One paragraph, shaped and wrapped.
 pub(crate) struct Para {
-    /// Byte offset in the text.
-    pub start: usize,
+    /// offset and height relative to the containing block
+    offset: usize,
+    y: f64,
     /// Bytes, without the newline.
     pub len: usize,
     pub shaped: Arc<Shaped>,
     pub lines: Arc<Lines>,
-    /// Distance from the top of the text.
-    pub top: f32,
     pub height: f32,
     /// Names these glyphs and lines: a new number whenever either changes.
     pub generation: u64,
@@ -116,9 +118,8 @@ struct Built {
 /// The paragraphs of a field's text.
 #[derive(Default)]
 pub(crate) struct Layout {
-    paras: Vec<Para>,
+    paras: Paragraphs,
     built: Option<Built>,
-    total: f32,
     next_generation: u64,
     /// The paragraphs a pass shaped, before they go into `paras`.
     fresh: Vec<Para>,
@@ -154,13 +155,19 @@ fn same_width(a: Option<f32>, b: Option<f32>) -> bool {
 }
 
 impl Layout {
-    pub fn paras(&self) -> &[Para] {
-        &self.paras
+    pub fn len(&self) -> usize {
+        self.paras.len()
+    }
+
+    pub fn para(&self, index: usize) -> Placed<'_> {
+        self.paras
+            .get(index)
+            .expect("paragraph in the current layout")
     }
 
     /// The height of all the text.
     pub fn height(&self) -> f32 {
-        self.total
+        self.paras.height()
     }
 
     /// Whether the paragraphs are those of `rev` at this width and style.
@@ -271,7 +278,7 @@ impl Layout {
         if built.style != *style || built.mask != mask {
             return (0..self.paras.len(), 0..buf.len());
         }
-        let last = self.paras.last().expect("a built layout has a paragraph");
+        let last = self.para(self.len() - 1);
         let old_len = last.start + last.len;
         let mut ends = match edit {
             Some(ends) => ends,
@@ -292,8 +299,9 @@ impl Layout {
         }
         let first = self.para_of(ends.prefix);
         let last = self.para_of(old_len - ends.suffix);
-        let start = self.paras[first].start;
-        let end = self.paras[last].start + self.paras[last].len;
+        let start = self.para(first).start;
+        let para = self.para(last);
+        let end = para.start + para.len;
         (first..last + 1, start..buf.len() - (old_len - end))
     }
 
@@ -337,12 +345,12 @@ impl Layout {
                 glyphs.wrap(width, &mut lines);
                 let generation = self.generation();
                 self.fresh.push(Para {
-                    start,
+                    offset: 0,
                     len,
                     shaped: Arc::new(glyphs),
                     height: lines.size.h,
                     lines: Arc::new(lines),
-                    top: 0.0,
+                    y: 0.0,
                     generation,
                     map,
                     shown,
@@ -353,33 +361,21 @@ impl Layout {
             }
         }
         let changed = old.start..old.start + self.fresh.len();
-        let was_at = self.paras.get(old.end).map(|p| p.top);
         if reshape {
-            self.paras.splice(old, self.fresh.drain(..));
-            if self
-                .paras
-                .get(changed.end)
-                .is_some_and(|p| p.start != start)
-            {
-                for p in &mut self.paras[changed.end..] {
-                    p.start = start;
-                    start += p.len + 1;
-                }
-            }
+            self.paras.splice(old, &mut self.fresh);
         }
         if rewrap {
-            for k in (0..changed.start).chain(changed.end..self.paras.len()) {
-                let p = &mut self.paras[k];
-                let mut lines = Lines::default();
-                p.shaped.wrap(width, &mut lines);
-                p.lines = Arc::new(lines);
-                self.next_generation += 1;
-                p.generation = self.next_generation;
-                work.wrapped += 1;
+            for range in [0..changed.start, changed.end..self.len()] {
+                self.paras.update(range, |p| {
+                    let mut lines = Lines::default();
+                    p.shaped.wrap(width, &mut lines);
+                    p.lines = Arc::new(lines);
+                    self.next_generation += 1;
+                    p.generation = self.next_generation;
+                    work.wrapped += 1;
+                });
             }
         }
-
-        self.place(changed.start, changed.end, was_at, rewrap);
         self.built = Some(Built {
             rev,
             style: *style,
@@ -388,32 +384,6 @@ impl Layout {
             comp: buf.comp.clone(),
         });
         work
-    }
-
-    /// Sets the distances from the top: from the first changed paragraph
-    /// on (all of them after a new width), and past the change only when
-    /// the change moved what follows it. `was_at` is where the paragraph
-    /// after the change sat before.
-    fn place(&mut self, prefix: usize, mid_end: usize, was_at: Option<f32>, rewrap: bool) {
-        let first = if rewrap { 0 } else { prefix };
-        let mut top = first
-            .checked_sub(1)
-            .map_or(0.0, |k| self.paras[k].top + self.paras[k].height);
-        for p in &mut self.paras[first..mid_end] {
-            p.top = top;
-            p.height = p.lines.size.h;
-            top += p.height;
-        }
-        if rewrap || was_at.is_none_or(|t| t.to_bits() != top.to_bits()) {
-            for p in &mut self.paras[mid_end..] {
-                p.top = top;
-                p.height = p.lines.size.h;
-                top += p.height;
-            }
-        } else if let Some(last) = self.paras.last() {
-            top = last.top + last.height;
-        }
-        self.total = top;
     }
 
     /// The paragraph that `at` belongs to: the one it is in or the end of.
@@ -425,9 +395,11 @@ impl Layout {
 
     /// The paragraphs that touch the rows `from..from + height`.
     pub fn visible(&self, from: f32, height: f32) -> Range<usize> {
-        let first = self.paras.partition_point(|p| p.top + p.height <= from);
+        let first = self
+            .paras
+            .partition_point(|p| p.top <= from)
+            .saturating_sub(1);
         let last = self.paras.partition_point(|p| p.top < from + height);
-        let first = first.min(self.paras.len().saturating_sub(1));
         first..last.max(first + 1).min(self.paras.len())
     }
 
@@ -443,14 +415,13 @@ impl Layout {
 
     /// The index nearest to a point in text coordinates.
     pub fn index_at(&self, point: Point) -> (usize, Affinity) {
-        let Some(last) = self.paras.len().checked_sub(1) else {
-            return (0, Affinity::Downstream);
-        };
         let k = self
             .paras
-            .partition_point(|p| p.top + p.height <= point.y)
-            .min(last);
-        let p = &self.paras[k];
+            .partition_point(|p| p.top <= point.y)
+            .saturating_sub(1);
+        let Some(p) = self.paras.get(k) else {
+            return (0, Affinity::Downstream);
+        };
         let (local, affinity) = p
             .lines
             .index_at(&p.shaped, Point::new(point.x, point.y - p.top));
@@ -482,7 +453,7 @@ impl Layout {
         let Some((k, j)) = self.locate(at, affinity) else {
             return (at, affinity);
         };
-        let p = &self.paras[k];
+        let p = self.para(k);
         let line = &p.lines.lines[j];
         if !end {
             return (p.start + p.real_at(line.bytes.start), Affinity::Downstream);
@@ -511,7 +482,7 @@ impl Layout {
     ) -> Option<(usize, Affinity)> {
         let (k, j) = self.locate(at, affinity)?;
         let (k, j) = if down {
-            if j + 1 < self.paras[k].lines.lines.len() {
+            if j + 1 < self.para(k).lines.lines.len() {
                 (k, j + 1)
             } else if k + 1 < self.paras.len() {
                 (k + 1, 0)
@@ -521,11 +492,11 @@ impl Layout {
         } else if j > 0 {
             (k, j - 1)
         } else if k > 0 {
-            (k - 1, self.paras[k - 1].lines.lines.len() - 1)
+            (k - 1, self.para(k - 1).lines.lines.len() - 1)
         } else {
             return None;
         };
-        let p = &self.paras[k];
+        let p = self.para(k);
         let line = &p.lines.lines[j];
         let (local, affinity) = p
             .lines
@@ -548,7 +519,8 @@ impl Layout {
         if range.is_empty() {
             return;
         }
-        for p in &self.paras[visible] {
+        for k in visible {
+            let p = self.para(k);
             let end = p.start + p.len;
             if range.end <= p.start || range.start > end {
                 continue;
@@ -606,11 +578,9 @@ mod tests {
             Mask::Plain,
         );
         assert_eq!(work.shaped, 4);
-        let table = layout.paras().as_ptr();
-        let shaped: Vec<_> = layout
-            .paras()
-            .iter()
-            .map(|p| Arc::as_ptr(&p.shaped))
+        let table = std::ptr::from_ref(&*layout.para(0));
+        let shaped: Vec<_> = (0..layout.len())
+            .map(|k| Arc::as_ptr(&layout.para(k).shaped))
             .collect();
         text.splice(10..10, "!");
         let work = layout.ensure(
@@ -622,15 +592,19 @@ mod tests {
             Mask::Plain,
         );
         assert_eq!(work.shaped, 1);
-        let starts: Vec<usize> = layout.paras().iter().map(|p| p.start).collect();
+        let starts: Vec<usize> = (0..layout.len()).map(|k| layout.para(k).start).collect();
         assert_eq!(starts, vec![0, 6, 12, 18]);
-        assert_eq!(layout.paras().as_ptr(), table, "the vector was kept");
+        assert_eq!(
+            std::ptr::from_ref(&*layout.para(0)),
+            table,
+            "the vector was kept"
+        );
         for k in [0, 2, 3] {
-            let p = &layout.paras()[k];
+            let p = &layout.para(k);
             assert_eq!(Arc::as_ptr(&p.shaped), shaped[k], "paragraph {k}");
             assert_eq!(Arc::strong_count(&p.shaped), 1, "paragraph {k} not cloned");
         }
-        assert_ne!(Arc::as_ptr(&layout.paras()[1].shaped), shaped[1]);
+        assert_ne!(Arc::as_ptr(&layout.para(1).shaped), shaped[1]);
         text.splice(8..8, "\n");
         let work = layout.ensure(
             &mut text,
@@ -641,7 +615,7 @@ mod tests {
             Mask::Plain,
         );
         assert_eq!(work.shaped, 2);
-        assert_eq!(layout.paras().len(), 5);
+        assert_eq!(layout.len(), 5);
         let work = layout.ensure(
             &mut text,
             3,
@@ -656,6 +630,31 @@ mod tests {
     }
 
     #[test]
+    fn a_split_keeps_distant_paragraph_storage_in_place() {
+        let mut text = buf(&"word\n".repeat(2048));
+        let mut layout = Layout::default();
+        layout.ensure(
+            &mut text,
+            1,
+            &style(),
+            Some(100.0),
+            &FixedShaper,
+            Mask::Plain,
+        );
+        let original = std::ptr::from_ref(&*layout.para(1024));
+        text.splice(1..1, "\n");
+        layout.ensure(
+            &mut text,
+            2,
+            &style(),
+            Some(100.0),
+            &FixedShaper,
+            Mask::Plain,
+        );
+        assert_eq!(original, std::ptr::from_ref(&*layout.para(1025)));
+    }
+
+    #[test]
     fn equal_paragraphs_follow_the_splice() {
         let mut text = buf("a\na\na\n");
         let mut layout = Layout::default();
@@ -667,7 +666,7 @@ mod tests {
             &FixedShaper,
             Mask::Plain,
         );
-        let second = Arc::clone(&layout.paras()[1].shaped);
+        let second = Arc::clone(&layout.para(1).shaped);
         text.splice(0..0, "a\n");
         layout.ensure(
             &mut text,
@@ -677,7 +676,7 @@ mod tests {
             &FixedShaper,
             Mask::Plain,
         );
-        assert!(Arc::ptr_eq(&second, &layout.paras()[2].shaped));
+        assert!(Arc::ptr_eq(&second, &layout.para(2).shaped));
     }
 
     fn check_against_fresh(field: &mut crate::TextFieldState, mask: Mask) {
@@ -701,8 +700,9 @@ mod tests {
             mask,
         );
         assert_eq!(layout.height(), fresh.height());
-        assert_eq!(layout.paras().len(), fresh.paras().len());
-        for (p, q) in layout.paras().iter().zip(fresh.paras()) {
+        assert_eq!(layout.len(), fresh.len());
+        for k in 0..layout.len() {
+            let (p, q) = (layout.para(k), fresh.para(k));
             assert_eq!(
                 (p.start, p.len, p.top, p.height),
                 (q.start, q.len, q.top, q.height)
@@ -721,6 +721,29 @@ mod tests {
             assert_eq!(caret, fresh.caret(at, side));
             let point = Point::new(caret.x, caret.y + caret.h / 2.0);
             assert_eq!(layout.index_at(point), fresh.index_at(point));
+        }
+    }
+
+    #[test]
+    fn splices_across_blocks_match_a_rebuild() {
+        use crate::text_field::edit::Kind;
+        use ev_host::Time;
+        let mut field = crate::TextFieldState::new();
+        field.set_text(&"a\nbb\n".repeat(450));
+        let now = Time::default();
+        check_against_fresh(&mut field, Mask::Plain);
+        for (range, text) in [
+            (120..1640, "wide word\n".to_owned()),
+            (0..0, "a\n".repeat(530)),
+            (0..174, String::new()),
+            (1300..1350, "new\n".repeat(200)),
+        ] {
+            field.replace(range, &text, Kind::Other, now);
+            check_against_fresh(&mut field, Mask::Plain);
+        }
+        for _ in 0..4 {
+            field.undo(now);
+            check_against_fresh(&mut field, Mask::Plain);
         }
     }
 
@@ -776,9 +799,9 @@ mod tests {
                 .map(|g| p.shaped.style(g.run).underline)
                 .collect()
         };
-        assert_eq!(underlined(&layout.paras()[0]), vec![false, false]);
+        assert_eq!(underlined(&layout.para(0)), vec![false, false]);
         assert_eq!(
-            underlined(&layout.paras()[1]),
+            underlined(&layout.para(1)),
             vec![false, false, true, true, false, false]
         );
         // ending the composition shapes that paragraph again, plain
@@ -792,7 +815,7 @@ mod tests {
             Mask::Plain,
         );
         assert_eq!(work.shaped, 1);
-        assert!(underlined(&layout.paras()[1]).iter().all(|u| !u));
+        assert!(underlined(&layout.para(1)).iter().all(|u| !u));
     }
 
     #[test]

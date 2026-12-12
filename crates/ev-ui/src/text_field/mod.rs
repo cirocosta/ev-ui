@@ -974,12 +974,7 @@ impl Ui<'_> {
             content.clamp(min_h, max_h)
         };
         let extent = if single {
-            state
-                .layout
-                .paras()
-                .first()
-                .map_or(0.0, |p| p.shaped.width())
-                + CARET_ROOM
+            state.layout.para(0).shaped.width() + CARET_ROOM
         } else {
             content
         };
@@ -1149,20 +1144,16 @@ impl Ui<'_> {
                 self.label(PLACEHOLDER, placeholder, &style.placeholder, !single);
             }
         } else if single {
-            if let Some(p) = state.layout.paras().first() {
-                self.paragraph(0, p);
-            }
+            self.paragraph(0, &state.layout.para(0));
         } else {
             let from = state.scroll;
             let visible = state.layout.visible(from, height.max(lh));
-            let paras = state.layout.paras();
-            let top = paras.get(visible.start).map_or(0.0, |p| p.top);
-            let after = paras
-                .get(visible.end.saturating_sub(1))
-                .map_or(0.0, |p| p.top + p.height);
+            let top = state.layout.para(visible.start).top;
+            let last = state.layout.para(visible.end - 1);
+            let after = last.top + last.height;
             self.spacer_of(TOP, top);
-            for k in visible.clone() {
-                self.paragraph(k, &paras[k]);
+            for k in visible {
+                self.paragraph(k, &state.layout.para(k));
             }
             self.spacer_of(BOTTOM, state.layout.height() - after);
         }
@@ -1242,7 +1233,7 @@ impl Ui<'_> {
     ) {
         let single = style.single_line;
         let visible = if single {
-            0..1.min(state.layout.paras().len())
+            0..1
         } else {
             state.layout.visible(state.scroll, height)
         };
@@ -1251,14 +1242,9 @@ impl Ui<'_> {
         let bleed = (style.text.size * 0.15).min(3.0);
         // only the marks on the paragraphs in view cost geometry and an
         // overlay, however long the draft
-        let paras = state.layout.paras();
-        let shown = match (
-            paras.get(visible.start),
-            paras.get(visible.end.saturating_sub(1)),
-        ) {
-            (Some(first), Some(last)) => first.start..last.start + last.len + 1,
-            _ => 0..0,
-        };
+        let first = state.layout.para(visible.start);
+        let last = state.layout.para(visible.end - 1);
+        let shown = first.start..last.start + last.len + 1;
         for at in 0..state.marks.len() {
             let (mark, paint) = state.marks[at].clone();
             let end = mark.end.min(state.buf.len());
@@ -1593,11 +1579,7 @@ impl TextFieldState {
         let delta = if along.is_finite() { along * unit } else { 0.0 };
         self.ensure_layout(cx);
         let extent = if single {
-            self.layout
-                .paras()
-                .first()
-                .map_or(0.0, |p| p.shaped.width())
-                + CARET_ROOM
+            self.layout.para(0).shaped.width() + CARET_ROOM
         } else {
             self.layout.height()
         };
