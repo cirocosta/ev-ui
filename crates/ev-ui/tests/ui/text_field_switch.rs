@@ -325,6 +325,9 @@ fn a_new_implicit_composition_for_a_custom_target_reaches_the_application() {
     t.rig.send(text_commit("か"));
     t.rig.send(compose("n", (1, 1), None));
     t.rig.send(text_commit("な"));
+    // the application's sequence finished at the button before focus
+    // returned to the original field.
+    t.rig.send(key_down(Key::Tab));
     t.rig.settle();
     let events: Vec<_> = t
         .rig
@@ -387,4 +390,91 @@ fn evicting_the_terminal_does_not_bind_later_typing_to_the_old_mark() {
     t.rig.settle();
     assert_eq!(Two::text(&t.a), "k!bc");
     assert_eq!(t.ends(), 1);
+}
+
+#[test]
+fn an_implicit_mark_in_a_new_field_cannot_return_to_the_published_owner() {
+    let mut t = two();
+    t.click_a();
+    t.rig.send(key_down(Key::Tab));
+    t.rig.send(compose("k", (1, 1), None));
+    t.rig.send(common::events::key_down_with(
+        Key::Tab,
+        ev_host::Modifiers::SHIFT,
+    ));
+    t.rig.send(text_commit("か"));
+    t.rig.send(text_commit("!"));
+    t.rig.settle();
+    assert_eq!(Two::text(&t.a), "!");
+    assert_eq!(Two::text(&t.b), "");
+    assert_eq!(t.ends(), 1);
+    assert!(
+        !t.rig
+            .app()
+            .events
+            .iter()
+            .any(|(_, event)| matches!(event, Event::Text(..)))
+    );
+}
+
+#[test]
+fn an_unfinished_implicit_mark_cannot_outlive_a_focus_round_trip() {
+    let mut t = two();
+    t.click_a();
+    t.rig.send(key_down(Key::Tab));
+    t.rig.send(compose("k", (1, 1), None));
+    t.rig.send(common::events::key_down_with(
+        Key::Tab,
+        ev_host::Modifiers::SHIFT,
+    ));
+    t.rig.settle();
+    assert_eq!(t.ends(), 1);
+    t.send(text_commit("!"));
+    assert_eq!(Two::text(&t.a), "!");
+    assert_eq!(Two::text(&t.b), "");
+}
+
+#[test]
+fn an_implicit_mark_in_a_new_field_can_finish_there_before_publication() {
+    let mut t = two();
+    t.click_a();
+    t.rig.send(key_down(Key::Tab));
+    t.rig.send(compose("k", (1, 1), None));
+    t.rig.send(text_commit("か"));
+    t.rig.send(text_commit("!"));
+    t.rig.settle();
+    assert_eq!(Two::text(&t.a), "");
+    assert_eq!(Two::text(&t.b), "か!");
+}
+
+#[test]
+fn evicting_the_terminal_must_not_discard_a_new_native_mark() {
+    let mut t = two();
+    t.a.borrow_mut().set_text("abc");
+    t.click_a();
+    t.send(compose("k", (1, 1), Some((0, 1))));
+    t.rig.send(text_commit("か"));
+    for _ in 0..4095 {
+        t.rig.send(Event::FilesLeft);
+    }
+    t.rig.send(compose("n", (1, 1), None));
+    t.rig.settle();
+    assert_eq!(Two::text(&t.a), "knbc");
+    assert_eq!(t.a.borrow().composition(), Some((1, 2)));
+    assert_eq!(t.ends(), 0, "the native mark now belongs to n");
+    t.send(text_commit("な"));
+    assert_eq!(Two::text(&t.a), "kなbc");
+}
+
+#[test]
+fn handing_over_input_must_not_discard_a_new_native_mark() {
+    let mut t = two();
+    t.click_a();
+    t.rig.send(key_down(Key::Tab));
+    t.rig.send(compose("n", (1, 1), None));
+    t.rig.settle();
+    assert_eq!(t.b.borrow().composition(), Some((0, 1)));
+    assert_eq!(t.ends(), 0, "the native mark now belongs to B");
+    t.send(text_commit("な"));
+    assert_eq!(Two::text(&t.b), "な");
 }

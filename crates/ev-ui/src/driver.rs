@@ -763,9 +763,9 @@ impl<A: App, P: Presenter> Driver<A, P> {
         let order = next_event_order(events);
         if events.len() >= EVENT_LIMIT {
             let oldest = events.remove(0);
-            if let Some((owner, snapshot)) = self.core.text_snapshot {
+            if let Some((_, snapshot)) = self.core.text_snapshot {
                 let marked = self.core.evicted_mark.unwrap_or(snapshot.mark.is_some());
-                if let Some((_, open)) = crate::text_field::ime_binding(&oldest, owner, marked) {
+                if let Some((_, open)) = crate::text_field::ime_binding(&oldest, marked) {
                     self.core.evicted_mark = Some(open);
                 }
             }
@@ -1449,6 +1449,23 @@ impl<A: App, P: Presenter> Driver<A, P> {
         }
     }
 
+    fn should_end_composition(&self, handover: bool, ended: Option<Id>) -> bool {
+        // the input method already holds the latest mark. ending an
+        // older transaction now would discard the new mark's text.
+        if self
+            .core
+            .text_snapshot
+            .is_some_and(|(_, snapshot)| snapshot.mark.is_some())
+        {
+            return false;
+        }
+        // undo can end marked text without moving its keyboard owner.
+        (handover && self.text_input.is_some())
+            || ended.is_some_and(|id| {
+                self.text_owner.is_none_or(|owner| owner == id) || self.core.inter.focus == Some(id)
+            })
+    }
+
     /// What follows a frame that is on its way to the screen: the next
     /// frame and timer, the cursor, the input method, and the events
     /// nobody consumed.
@@ -1528,18 +1545,13 @@ impl<A: App, P: Presenter> Driver<A, P> {
         } else {
             None
         };
-        // another node (or none) owns the input method now: whatever the
-        // old owner was composing is over. Its field took the marked text
-        // as typed when it lost focus (the commit policy of `AppKit`), so
-        // the host drops its own copy before the new owner describes
-        // itself; equal descriptions of two nodes do not skip the update
+        // the old field kept its marked text as typed on blur. the new
+        // owner may already have a mark of its own, so even equal
+        // descriptions from different nodes must reach the host.
         let handover = owner != self.text_owner;
-        // undo can end marked text without moving its keyboard owner.
-        let end_composition = (handover && self.text_input.is_some())
-            || ended.is_some_and(|id| {
-                self.text_owner.is_none_or(|owner| owner == id) || focus == Some(id)
-            });
-        if end_composition && let Some(w) = self.window.and_then(|id| host.window(id)) {
+        if self.should_end_composition(handover, ended)
+            && let Some(w) = self.window.and_then(|id| host.window(id))
+        {
             w.end_composition();
         }
         // a new field publication can rebase the mark even if its

@@ -93,17 +93,18 @@ pub(super) fn named_range(event: &TextEvent) -> Option<(usize, usize)> {
     }
 }
 
-/// classify an edit and say whether it leaves a mark open. an implicit
-/// start for a custom input target still belongs to the application.
-pub(crate) fn ime_binding(event: &UiEvent, owner: Id, marked: bool) -> Option<(ImeBinding, bool)> {
+/// classify an edit and say whether it leaves a mark open.
+pub(crate) fn ime_binding(event: &UiEvent, marked: bool) -> Option<(ImeBinding, bool)> {
     let Event::Text(text, _) = &event.event else {
         return None;
     };
     let open = matches!(text, TextEvent::Compose { text, .. } if !text.is_empty());
-    if named_range(text).is_some() || (!marked && open && event.target == Some(owner)) {
-        Some((ImeBinding::First, open))
+    if named_range(text).is_some() {
+        Some((ImeBinding::Named, open))
     } else if marked {
         Some((ImeBinding::Continuation, open))
+    } else if open {
+        Some((ImeBinding::Selection, true))
     } else {
         None
     }
@@ -120,19 +121,28 @@ pub(crate) fn reject_stale_ranges(
     evicted: Option<bool>,
 ) -> bool {
     let mut start = evicted.unwrap_or(marked).then_some(0);
+    let mut target = Some(owner);
     let mut rejecting = evicted == Some(true);
     let mut rejected = evicted.is_some();
     for i in 0..events.len() {
         let event = &events[i];
-        let Some((binding, open)) = ime_binding(event, owner, start.is_some()) else {
+        let Some((binding, open)) = ime_binding(event, start.is_some()) else {
             continue;
         };
-        if binding == ImeBinding::First {
+        if binding != ImeBinding::Continuation {
+            target = if binding == ImeBinding::Named {
+                Some(owner)
+            } else {
+                event.target
+            };
             start = Some(i);
             rejecting = false;
         }
         let Some(first) = start else { continue };
-        if !rejecting && (event.target != Some(owner) || focus != Some(owner)) {
+        // a different target may handle an intact sequence itself. only
+        // the published field is known to require focus at build time.
+        let blurred = target == Some(owner) && focus != target;
+        if !rejecting && (event.target != target || blurred) {
             for earlier in &events[first..i] {
                 if matches!(earlier.event, Event::Text(..)) {
                     earlier.consume();
@@ -150,6 +160,19 @@ pub(crate) fn reject_stale_ranges(
         // later application routing must distinguish a terminal commit
         // from ordinary typing, even if the owner is no longer built.
         events[i].ime = Some(binding);
+    }
+    // an unfinished mark at a transient target cannot survive a focus
+    // round trip. a completed same-target application sequence can.
+    if let Some(first) = start
+        && !rejecting
+        && focus != target
+    {
+        for event in &events[first..] {
+            if event.ime.is_some() {
+                event.consume();
+            }
+        }
+        rejected = true;
     }
     rejected
 }

@@ -27,10 +27,12 @@ pub struct KeyPress {
     pub repeat: bool,
 }
 
-/// a field-owned edit can start at the selection or require a live mark.
+/// a named range belongs to a publication. a mark started at the
+/// selection belongs to the target that received its first callback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ImeBinding {
-    First,
+    Named,
+    Selection,
     Continuation,
 }
 

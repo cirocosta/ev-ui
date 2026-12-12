@@ -854,7 +854,10 @@ impl Ui<'_> {
             .text_snapshot
             .filter(|(owner, _)| *owner == full)
             .map(|(_, snapshot)| snapshot.generation);
-        let mut owns_snapshot = state.bind_replacements(&events, full, focused, generation);
+        let owns_snapshot = state.bind_replacements(&events, full, focused, generation);
+        // a newly focused field can start at its selection before its
+        // first publication. named ranges still need a bound snapshot.
+        let mut accepts_ime = owns_snapshot || generation.is_none();
         // a state swapped out while focused never saw its blur. keep
         // its text as typed, but never publish its mark over a different
         // native composition, even on a frame without input.
@@ -873,8 +876,10 @@ impl Ui<'_> {
             let keyboard = mine && (focused || e.forwarded);
             // a rewritten or swapped state cannot inherit an old mark.
             // its terminal commit must not fall through to plain typing.
-            if keyboard && e.ime.is_some() && !owns_snapshot {
-                ended_composition = true;
+            if mine && e.ime.is_some() && (!keyboard || !accepts_ime) {
+                // a transient target must not replace the end request
+                // for the field that still owns the host description.
+                ended_composition |= keyboard;
                 e.consume();
                 continue;
             }
@@ -914,7 +919,7 @@ impl Ui<'_> {
                 // event through. an ordinary splice keeps the generation
                 // and has already adjusted any pending named ranges.
                 if state.published.as_ref().map(|p| p.generation) != before_hook {
-                    owns_snapshot = false;
+                    accepts_ime = false;
                     if state.composition.is_some() {
                         state.end_composition(now);
                         ended_composition = true;
