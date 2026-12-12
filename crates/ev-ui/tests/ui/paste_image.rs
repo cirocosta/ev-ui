@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use common::Rig;
-use common::events::{key_char, pointer_down, pointer_up};
+use common::events::{key_char, key_up, pointer_down, pointer_up};
 use common::field::{FIELD, style};
 use ev_host::Modifiers;
 use ev_ui::{TextFieldState, Ui};
@@ -54,6 +54,21 @@ fn a_pasted_image_is_taken_once_and_not_kept_for_later_frames() {
     rig.send(key_char('a', Modifiers::NONE));
     rig.settle();
     assert_eq!(images(&seen).len(), 1);
+}
+
+#[test]
+fn an_evicted_paste_does_not_leave_an_image_for_an_unrelated_event() {
+    let seen: Seen = Rc::default();
+    let mut rig = rig(&seen);
+    focus(&mut rig);
+    rig.script.host_mut().clipboard_image = Some(vec![1]);
+    rig.send(key_char('v', Modifiers::META));
+    for _ in 0..4096 {
+        rig.send(key_up(ev_host::Key::Escape));
+    }
+    rig.settle();
+    assert_eq!(rig.script.host().clipboard_image_reads, 1);
+    assert!(seen.borrow().is_empty());
 }
 
 #[test]
