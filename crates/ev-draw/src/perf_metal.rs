@@ -310,6 +310,10 @@ fn render_one(
         &world.chunks
     };
     fill(frame, chunks, scene, first, tick);
+    submit(world, frame, palette, run)
+}
+
+fn submit(world: &World, frame: &Frame, palette: &Palette, run: Option<&mut Run>) -> RenderStats {
     let mut renderer = world.renderer.borrow_mut();
     let mut offscreen = world.target.borrow_mut();
     let mut draw = || {
@@ -365,6 +369,52 @@ fn frame_instances(scene: &Scene) -> f64 {
         return (scene.in_view * 2 + 2) as f64;
     }
     (scene.in_view * 80 + 2) as f64
+}
+
+/// Eight rounded cards over a full window, one quad per card.
+pub fn cards(run: &mut Run) {
+    let Some(world) = WORLD.with(Clone::clone) else {
+        println!("draw.metal: skipped, no Metal device");
+        run.record(Sample::default());
+        return;
+    };
+    let size = Size::new(1512.0, 982.0);
+    let scale = Scale(2.0);
+    let mut builder = ChunkBuilder::new();
+    builder.back(Instance::quad(
+        Rect::new(0.0, 0.0, size.w, size.h),
+        Paint::indexed(1),
+    ));
+    for row in 0..8u8 {
+        let rect = Rect::new(156.0, 16.0 + f32::from(row) * 120.0, 1200.0, 110.0);
+        builder.back(Instance::quad(rect, Paint::indexed(2)).radius(6.0));
+    }
+    let chunk = builder.finish(size, &world.arena);
+    let palette = palette();
+    let mut frame = Frame::new();
+    frame.begin(size, scale, Rgba::TRANSPARENT);
+    let slot = frame.slot(Slot::new(Point::default(), Rect::default(), 1.0));
+    frame.draw(&chunk, slot);
+    for _ in 0..8 {
+        submit(&world, &frame, &palette, None);
+    }
+    let mut gpu = [0.0; SAMPLES];
+    let mut stats = RenderStats::default();
+    for time in &mut gpu {
+        stats = submit(&world, &frame, &palette, Some(run));
+        assert_eq!(stats.instances, 9);
+        *time = world
+            .renderer
+            .borrow()
+            .last_gpu_time()
+            .expect("completed frame")
+            .as_secs_f64()
+            * 1e6;
+    }
+    run.note("gpu_us", gpu.iter().sum::<f64>() / SAMPLES as f64);
+    run.note("gpu_p50_us", spread(&mut gpu).0);
+    run.note("draw_calls", f64::from(stats.draw_calls));
+    run.note("instances", f64::from(stats.instances));
 }
 
 /// 200 chunks in view, unchanged spans, slot offsets that change.
