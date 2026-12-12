@@ -318,6 +318,34 @@ fn an_unsampled_neighbor_cannot_activate_an_invisible_action() {
 }
 
 #[test]
+fn dense_actions_follow_device_pixel_centers_at_a_fractional_origin() {
+    let (pool, mut surface, _) = fixture(1024, 1.0 / 16.0, false);
+    let view = Rect::new(0.0, 24.03125, 800.0, 64.0);
+    for _ in 0..16 {
+        if !surface.layout(view, Scale(4.0), BUDGET).needs_frame {
+            break;
+        }
+        pool.run_pending(usize::MAX);
+    }
+    assert!(!surface.layout(view, Scale(4.0), BUDGET).needs_frame);
+    // at 4x the first device center lies halfway through row 2.
+    // rows 1 and 1024 are also shown as the edges of the view.
+    assert_eq!(surface.shown_rows().count(), 258);
+    assert_hit(&surface, view.y, 1);
+    assert_hit(&surface, (view.y + view.h).next_down(), 1024);
+    for pixel in 0..256_u16 {
+        let center = 24.125 + f32::from(pixel) / 4.0;
+        let id = 2 + u64::from(pixel) * 4;
+        assert_hit(&surface, center, id);
+        let edge = center + 1.0 / 32.0;
+        assert_hit(&surface, edge.next_down(), id);
+        let neighbor = surface.hit(Point::new(4.0, edge)).unwrap();
+        assert_eq!((neighbor.id, neighbor.hit), (id + 1, None));
+        assert!(!surface.hit_is_current(&neighbor));
+    }
+}
+
+#[test]
 fn every_pixel_in_a_tall_view_keeps_its_row() {
     let (pool, mut surface, _) = fixture(4320, 1.0, false);
     drain(&pool, &mut surface, Rect { h: 4320.0, ..VIEW });
