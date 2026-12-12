@@ -257,11 +257,7 @@ fn a_closed_inline_surface_releases_unabsorbed_results_immediately() {
     assert_eq!(pool.run_pending(0), 0);
 }
 
-#[test]
-fn inline_cleanup_can_inspect_the_queue() {
-    let pool = Arc::new(surface_support::Rig::new().inline_pool());
-    let (mut surface, released) = prepared_image(&pool);
-    // make the unabsorbed result stale and put its chunk on the grave
+fn remove_image(surface: &mut Surface<surface_support::TestList, Image>) {
     surface.set_rows(
         rows(0),
         &[ev_ui::surface::Change {
@@ -269,12 +265,44 @@ fn inline_cleanup_can_inspect_the_queue() {
             new: 0..0,
         }],
     );
+}
+
+#[test]
+fn inline_cleanup_can_inspect_the_queue() {
+    let pool = Arc::new(surface_support::Rig::new().inline_pool());
+    let (mut surface, released) = prepared_image(&pool);
+    // make the unabsorbed result stale and put its chunk on the grave
+    remove_image(&mut surface);
     surface.layout(VIEW, Scale(2.0), Duration::ZERO);
     assert_eq!(released.try_recv(), Err(TryRecvError::Empty));
     // keep the runner able to report a recursive lock
     let cleanup = std::thread::spawn(move || pool.run_pending(0));
     assert_eq!(released.recv_timeout(TIMEOUT), Ok(0));
     assert_eq!(cleanup.join().unwrap(), 0);
+}
+
+#[test]
+fn the_last_presented_chunk_retires_after_its_index_entry_is_gone() {
+    let (pool, closing, gate) = held_window();
+    let pool = Arc::new(pool);
+    drop(closing); // placeholders alone should not occupy the slot
+    let (mut surface, released) = prepared_image(&pool);
+    assert_eq!(gate.wakes.try_recv(), Ok(()));
+    let layout = surface.layout(VIEW, Scale(2.0), Duration::ZERO);
+    assert_eq!((layout.visible_rows, layout.placeholders), (1, 0));
+
+    // warming the empty snapshot keeps the previous presentation
+    remove_image(&mut surface);
+    surface.warm(ev_draw::geom::Size::new(VIEW.w, VIEW.h), Scale(2.0));
+    assert_eq!(surface.stats().chunks_retained, 0);
+    assert_eq!(surface.spent_waiting(), 0);
+    assert_eq!(pool.run_pending(0), 0);
+    assert_eq!(released.try_recv(), Err(TryRecvError::Empty));
+    drop(surface);
+    let on_close = released.try_recv();
+    gate.release();
+    assert_eq!(on_close, Err(TryRecvError::Empty));
+    assert_eq!(released.recv_timeout(TIMEOUT), Ok(0));
 }
 
 // keep the only worker behind a gate while the caller installs an image

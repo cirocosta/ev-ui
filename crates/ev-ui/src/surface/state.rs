@@ -611,8 +611,14 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Drop for Surface<L, P> {
             .extend(self.outstanding.values().map(|out| out.handle));
         self.batch.jobs.clear();
         self.pool.apply(&mut self.batch);
+        // warming a new snapshot can leave the last chunk reference in
+        // the previous presentation. placeholders own no chunks.
+        let presented = self.last.visible_rows > self.last.placeholders;
         if self.pool.threaded
-            && (self.stats.chunks_retained != 0 || !spent.is_empty() || !pending.is_empty())
+            && (self.stats.chunks_retained != 0
+                || presented
+                || !spent.is_empty()
+                || !pending.is_empty())
         {
             self.pool.retire((
                 std::mem::take(&mut self.index),
