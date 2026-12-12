@@ -772,7 +772,7 @@ impl<H: Handler> Script<H> {
     }
 
     /// Simulates a discarded native commit ending the published mark.
-    /// The next key, text callback or frame can take the notification
+    /// The next field input or frame can take the notification
     /// through [`Window::take_composition_end`].
     pub fn retire_composition(&mut self, window: WindowId) {
         if let Some(w) = self.host.windows.get_mut(&window)

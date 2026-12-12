@@ -182,7 +182,7 @@ pub trait Window {
     fn end_composition(&mut self);
     /// Returns true once if the host discarded a stale commit but the
     /// input method ended the published mark. Accept that mark as typed
-    /// before the next key, text callback or frame. The host requests a
+    /// before the next field input or frame. The host requests a
     /// frame when this happens. Hosts without deferred callbacks can
     /// keep the default.
     fn take_composition_end(&mut self) -> bool {

@@ -216,6 +216,69 @@ fn a_retired_native_commit_ends_only_the_mark_at_its_queue_position() {
 }
 
 #[test]
+fn flushing_a_claimed_terminal_finalizes_the_published_mark() {
+    for native in [true, false] {
+        let Fields { mut rig, a, .. } = fields(Claim::PreInput, "other");
+        rig.send(compose("k", (1, 1), Some((1, 2))));
+        rig.settle();
+        if native {
+            rig.script.retire_composition(rig.window);
+        }
+        rig.send(text_commit("other"));
+        assert_eq!(rig.wants_frame(), native);
+        let (driver, host) = rig.script.split_mut();
+        driver.flush_pending_input(host);
+        assert_eq!(a.borrow().composition(), None, "native={native}");
+        assert_eq!(a.borrow().undo_steps(), 1);
+        assert_eq!(rig.script.window(rig.window).unwrap().marked_range(), None);
+        rig.send(text_commit("!"));
+        rig.settle();
+        assert_eq!(Two::text(&a), "ak!c");
+    }
+}
+
+#[test]
+fn flushing_intercepted_typing_without_a_mark_stays_idle() {
+    let Fields { mut rig, .. } = fields(Claim::PreInput, "other");
+    rig.app().build = Box::new(|_| panic!("no field input to drain"));
+    rig.send(text_commit("other"));
+    let (driver, host) = rig.script.split_mut();
+    driver.flush_pending_input(host);
+    assert!(!rig.wants_frame());
+}
+
+#[test]
+fn an_intercepted_terminal_precedes_the_next_pointer_selection() {
+    for native in [true, false] {
+        for frame in [false, true] {
+            let claim = if native {
+                Claim::Build
+            } else {
+                Claim::PreInput
+            };
+            let Fields { mut rig, a, .. } = fields(claim, "other");
+            rig.send(compose("k", (1, 1), Some((1, 2))));
+            rig.settle();
+            if native {
+                rig.script.retire_composition(rig.window);
+            } else {
+                rig.send(text_commit("other"));
+            }
+            rig.send(pointer_down(5.0, 5.0));
+            rig.send(pointer_up(5.0, 5.0));
+            if frame {
+                assert!(rig.frame());
+                assert_eq!(a.borrow().selection(), (0, 0));
+            }
+            rig.send(text_commit("!"));
+            rig.settle();
+            assert_eq!(Two::text(&a), "!akc", "native={native} frame={frame}");
+            assert_eq!(a.borrow().composition(), None);
+        }
+    }
+}
+
+#[test]
 fn a_key_before_a_handled_commit_still_sees_the_live_mark() {
     let Fields { mut rig, a, .. } = fields(Claim::PreInput, "か");
     rig.send(compose("k", (1, 1), Some((1, 2))));

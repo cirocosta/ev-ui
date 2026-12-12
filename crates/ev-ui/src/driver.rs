@@ -551,7 +551,10 @@ impl<A: App, P: Presenter> Driver<A, P> {
     /// Applies text and widget input before the window's owner checks for
     /// unsaved edits. Widgets consume their queued events during a frame.
     pub fn flush_pending_input(&mut self, host: &mut dyn Host) {
-        if !self.core.events.is_empty() || self.take_composition_end(host) {
+        if !self.core.events.is_empty()
+            || (self.core.claimed_mark.is_some() && self.marked(self.text_owner))
+            || self.take_composition_end(host)
+        {
             let now = host.now();
             self.run_frame(host, &FrameTime::new(now, now, 0));
         }
@@ -1000,7 +1003,15 @@ impl<A: App, P: Presenter> Driver<A, P> {
                     let target = hit.and_then(|i| Interaction::target_for_hit(&core.prev, i));
                     let epoch = core.press_epoch;
                     let dragging = core.inter.dragging(press_owner);
+                    // a field can move its selection on this event. a
+                    // private selection scene never visits the field.
+                    let claimed_mark = if selection_scene.is_none() {
+                        core.claimed_mark.take()
+                    } else {
+                        None
+                    };
                     let queued = self.queue(event, target, used);
+                    queued.claimed_mark = claimed_mark;
                     queued.pointer_press = press_owner;
                     queued.pointer_dragging = dragging;
                     queued.pointer_epoch = epoch;
@@ -1100,11 +1111,9 @@ impl<A: App, P: Presenter> Driver<A, P> {
         event: &Event,
         hit: Option<usize>,
     ) -> bool {
+        self.take_composition_end(host);
         let target = match event {
-            Event::Key(_) | Event::Text(..) => {
-                self.take_composition_end(host);
-                self.core.inter.focus
-            }
+            Event::Key(_) | Event::Text(..) => self.core.inter.focus,
             _ => hit.and_then(|i| Interaction::target_for_hit(&self.core.prev, i)),
         };
         let mut requested = false;
@@ -1235,7 +1244,8 @@ impl<A: App, P: Presenter> Driver<A, P> {
         };
         let t = Instant::now();
         let frame_start = t;
-        self.core.begin(self.size, self.scale, now, window);
+        // resolve crossed callbacks before deciding which fields a
+        // cached declaration can keep without running.
         let marked = self.marked(self.text_owner);
         self.core.ime = crate::text_field::ImeBatch::bind(
             self.core.events.make_contiguous(),
@@ -1246,6 +1256,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             self.core.evicted_mark.take(),
             self.core.claimed_mark,
         );
+        self.core.begin(self.size, self.scale, now, window);
         self.stats.cause = self.cause.take().unwrap_or(Cause::of("host"));
         self.core.stats = self.stats;
         self.core.frame_time = *time;

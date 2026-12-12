@@ -355,7 +355,7 @@ impl Core {
         self.nodes_cached = 0;
         // the keys of the frame are the key presses nobody consumed yet
         self.input.keys.clear();
-        let mut text_edit = self.claimed_mark.is_some() || self.evicted_mark.is_some();
+        let mut text_edit = self.claimed_mark.is_some() || self.ime.needs_resync;
         for e in &self.events {
             text_edit |= e.claimed_mark.is_some()
                 || matches!(e.event, Event::Text(..))

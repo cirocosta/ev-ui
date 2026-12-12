@@ -132,7 +132,7 @@ impl App for Page {
             );
             return;
         }
-        if ui.events().next().is_some() {
+        if ui.events().any(|e| !e.consumed()) {
             self.cache_key += 1;
         }
         if self.outside_height > 0.0 {
