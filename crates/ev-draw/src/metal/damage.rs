@@ -59,7 +59,7 @@ impl MetalRenderer {
             && last.atlas == atlas
             && self.atlas_cost.uploaded_bytes == 0
             && last.contrast == contrast
-            && last.palette == *palette
+            && same_palette(&last.palette, palette)
             && old.size() == frame.size()
             && old.scale() == frame.scale()
             && old.clear() == frame.clear()
@@ -126,7 +126,15 @@ impl MetalRenderer {
     }
 }
 
-// compare the GPU words together. avoid a branch per color or coordinate.
+// comparing every packed color lets the compiler vectorize this fixed table.
+fn same_palette(a: &Palette, b: &Palette) -> bool {
+    a.colors
+        .iter()
+        .zip(&b.colors)
+        .fold(true, |same, (a, b)| same & (a.pack() == b.pack()))
+}
+
+// compare exact words in registers and stop at the first changed transient.
 fn same_transients(a: &[(Instance, SlotId)], b: &[(Instance, SlotId)]) -> bool {
     fn bits(&(instance, id): &(Instance, SlotId)) -> [u32; 9] {
         let Instance {
@@ -139,7 +147,10 @@ fn same_transients(a: &[(Instance, SlotId)], b: &[(Instance, SlotId)]) -> bool {
         let [x, y, w, h] = rect.map(f32::to_bits);
         [x, y, w, h, fill, border, glyph, shape, id.0]
     }
-    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| bits(a) == bits(b))
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(a, b)| bits(a).into_iter().zip(bits(b)).all(|(x, y)| x == y))
 }
 
 fn changed(
@@ -307,4 +318,18 @@ pub(super) fn compare(
             expected[i]
         );
     }
+}
+
+#[test]
+fn transient_comparison_preserves_signed_zero_and_nan_payloads() {
+    let mut instance = Instance::default();
+    instance.rect[0] = f32::from_bits(0x7fc0_0001);
+    let a = [(instance, SlotId(0))];
+    let mut b = a;
+    assert!(same_transients(&a, &b));
+    b[0].0.rect[1] = -0.0;
+    assert!(!same_transients(&a, &b));
+    b = a;
+    b[0].0.rect[0] = f32::from_bits(0x7fc0_0002);
+    assert!(!same_transients(&a, &b));
 }
