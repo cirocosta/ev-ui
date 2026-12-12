@@ -472,9 +472,26 @@ impl Painter {
             }
             let slot = self.slots[unit];
             let u = &table.units[unit];
-            let top = u.clip.y - u.origin.y;
+            // the renderer scales the local quad and snaps its slot
+            // separately. after a deep scroll the logical sum can lose
+            // a visible pixel. keep either intersection for clipping.
+            let scale = env.scale;
+            let device = |r: Rect| Rect::new(r.x * scale, r.y * scale, r.w * scale, r.h * scale);
+            let snap = |v: f32| (v * scale + 0.5).floor();
+            let shift = Point::new(snap(u.origin.x), snap(u.origin.y));
+            // a fractional edge can share a pixel with an antialiased
+            // rectangle just outside the clip.
+            let d = device(u.clip);
+            let clip = Rect::new(
+                d.x.floor(),
+                d.y.floor(),
+                d.max().x.ceil() - d.x.floor(),
+                d.max().y.ceil() - d.y.floor(),
+            );
+            let top = (u.clip.y - u.origin.y).min((clip.y - shift.y) / scale);
+            let bottom = (u.clip.max().y - u.origin.y).max((clip.max().y - shift.y) / scale);
             for rects in &inter.overlay_rects[o.rects.start as usize..o.rects.end as usize] {
-                rects.visit(top..top + u.clip.h, |mut r| {
+                rects.visit(top..bottom, |mut r| {
                     if o.marks {
                         r = Rect::new(r.x - o.bleed, r.y + 1.0, r.w + 2.0 * o.bleed, r.h - 2.0);
                     }
@@ -482,6 +499,10 @@ impl Painter {
                         .translate(u.origin.x, u.origin.y)
                         .intersect(u.clip)
                         .is_empty()
+                        || !device(r)
+                            .translate(shift.x, shift.y)
+                            .intersect(clip)
+                            .is_empty()
                     {
                         frame.mid(Instance::quad(r, o.selection).radius(o.radius), slot);
                         self.emitted += 1;

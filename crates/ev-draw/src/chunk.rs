@@ -301,6 +301,12 @@ struct LinePlace {
     scale: f32,
 }
 
+#[derive(Clone, Copy)]
+enum PaintLines<'a> {
+    Whole(&'a [Line]),
+    Fragments(&'a Line, &'a [Line]),
+}
+
 /// Collects instances, hit regions and texts for one chunk at a time.
 pub struct ChunkBuilder {
     back: Vec<Instance>,
@@ -499,7 +505,6 @@ impl ChunkBuilder {
     /// the caller owns hit testing and selection. this adds no [`PlacedText`]
     /// to the chunk, so [`Self::select_last_text`] still refers to the last
     /// placement made by [`Self::text`].
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // pixel values, clamped
     pub fn text_lines(
         &mut self,
         origin: Point,
@@ -509,12 +514,65 @@ impl ChunkBuilder {
         atlas: &Atlas,
         scale: Scale,
     ) {
+        self.place_lines(
+            origin,
+            shaped,
+            PaintLines::Whole(lines),
+            backend,
+            atlas,
+            scale,
+        );
+    }
+
+    /// paints disjoint fragments of one `line` as in [`Self::text_lines`].
+    /// pass the original line and origin, including its full width so
+    /// decorations stop before hanging spaces. a run's strokes follow
+    /// all its glyphs, even when some groups were skipped.
+    ///
+    /// each fragment supplies only `glyphs`, a subrange of `line.glyphs`
+    /// in ascending order, and `left`, the exact pen in chunk coordinates
+    /// (including `origin.x`). the caller must clip the result so omitted
+    /// glyphs and any omitted run boundaries are outside the visible area.
+    #[allow(clippy::too_many_arguments)] // the source line accompanies its fragments
+    pub fn text_fragments(
+        &mut self,
+        origin: Point,
+        shaped: &Shaped,
+        line: &Line,
+        fragments: &[Line],
+        backend: &dyn Shaper,
+        atlas: &Atlas,
+        scale: Scale,
+    ) {
+        self.place_lines(
+            origin,
+            shaped,
+            PaintLines::Fragments(line, fragments),
+            backend,
+            atlas,
+            scale,
+        );
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // pixel values, clamped
+    fn place_lines(
+        &mut self,
+        origin: Point,
+        shaped: &Shaped,
+        lines: PaintLines<'_>,
+        backend: &dyn Shaper,
+        atlas: &Atlas,
+        scale: Scale,
+    ) {
         self.use_atlas(atlas);
         let origin = Point::new(origin.x, origin.y + self.dy);
         let s = scale.0;
         let inverse = 1.0 / s;
+        let (lines, fragments) = match lines {
+            PaintLines::Whole(lines) => (lines, None),
+            PaintLines::Fragments(line, parts) => (std::slice::from_ref(line), Some(parts)),
+        };
         for line in lines {
-            let range = line.glyphs.start as usize..line.glyphs.end as usize;
             let mut x = origin.x + line.left;
             let place = LinePlace {
                 top: origin.y + line.top,
@@ -526,43 +584,50 @@ impl ChunkBuilder {
             let mut run = u16::MAX;
             let mut run_start = x;
             let (mut size_q, mut paint) = (0u16, crate::color::Paint::indexed(0));
-            for g in &shaped.glyphs()[range] {
-                if g.run != run {
-                    self.decorate(shaped, backend, run, (run_start, x), &place);
-                    run_start = x;
-                    run = g.run;
-                    let style = shaped.style(run);
-                    size_q = (style.size * s * 4.0).round().clamp(0.0, 65535.0) as u16;
-                    paint = style.paint;
+            for part in fragments.unwrap_or(std::slice::from_ref(line)) {
+                let range = part.glyphs.start as usize..part.glyphs.end as usize;
+                // keep x at the previous fragment's end until we know
+                // whether the run continues across this gap.
+                let mut pen = if fragments.is_some() { part.left } else { x };
+                for g in &shaped.glyphs()[range] {
+                    if g.run != run {
+                        self.decorate(shaped, backend, run, (run_start, x), &place);
+                        run_start = pen;
+                        run = g.run;
+                        let style = shaped.style(run);
+                        size_q = (style.size * s * 4.0).round().clamp(0.0, 65535.0) as u16;
+                        paint = style.paint;
+                    }
+                    let pen_x = (pen + g.x_offset) * s;
+                    let pen_y = ((origin.y + line.baseline + g.y_offset) * s).round();
+                    pen += g.advance;
+                    x = pen;
+                    let whole = pen_x.floor();
+                    let key = GlyphKey {
+                        font: g.font,
+                        glyph: g.glyph,
+                        size_q,
+                        subpixel: (((pen_x - whole) * 4.0) as u8).min(3),
+                    };
+                    let (slot, entry) = atlas.glyph_entry(key, &mut |bitmap| {
+                        backend.rasterize(key, bitmap);
+                    });
+                    if entry.w == 0 || entry.h == 0 {
+                        continue;
+                    }
+                    let rect = Rect::new(
+                        (whole + f32::from(entry.left)) * inverse,
+                        (pen_y - f32::from(entry.top)) * inverse,
+                        f32::from(entry.w) * inverse,
+                        f32::from(entry.h) * inverse,
+                    );
+                    let instance = Instance::glyph(rect, slot, paint);
+                    self.fore.push(if entry.kind == 1 {
+                        instance.color_bitmap()
+                    } else {
+                        instance
+                    });
                 }
-                let pen_x = (x + g.x_offset) * s;
-                let pen_y = ((origin.y + line.baseline + g.y_offset) * s).round();
-                x += g.advance;
-                let whole = pen_x.floor();
-                let key = GlyphKey {
-                    font: g.font,
-                    glyph: g.glyph,
-                    size_q,
-                    subpixel: (((pen_x - whole) * 4.0) as u8).min(3),
-                };
-                let (slot, entry) = atlas.glyph_entry(key, &mut |bitmap| {
-                    backend.rasterize(key, bitmap);
-                });
-                if entry.w == 0 || entry.h == 0 {
-                    continue;
-                }
-                let rect = Rect::new(
-                    (whole + f32::from(entry.left)) * inverse,
-                    (pen_y - f32::from(entry.top)) * inverse,
-                    f32::from(entry.w) * inverse,
-                    f32::from(entry.h) * inverse,
-                );
-                let instance = Instance::glyph(rect, slot, paint);
-                self.fore.push(if entry.kind == 1 {
-                    instance.color_bitmap()
-                } else {
-                    instance
-                });
             }
             self.decorate(shaped, backend, run, (run_start, x), &place);
         }

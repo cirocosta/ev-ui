@@ -589,6 +589,25 @@ fn fractional_scale_scroll_keeps_the_same_field_block() {
 }
 
 #[test]
+fn a_selection_can_reach_the_clip_after_the_slot_rounds_in_device_pixels() {
+    for (len, size, at, offset) in [
+        (1_048_576, 10.0, 1_000_000, 6_000_006.0),
+        (65_536, 14.0, 62_383, 524_300.0 + 11.0 / 16.0),
+    ] {
+        let mut style = single_style();
+        style.text.size = size;
+        let mut f = Field::with(style, 1.5, false);
+        f.set(&"x".repeat(len), at, at + 1);
+        let dx = f.state.borrow().scroll_offset() - offset;
+        f.send(scroll(12.0, 12.0, dx, 0.0));
+        assert_eq!(f.state.borrow().scroll_offset(), offset);
+        assert_eq!(f.drawn.borrow().selection.len(), 1, "offset {offset}");
+        f.send(scroll(12.0, 12.0, -4.0, 0.0));
+        assert!(f.drawn.borrow().selection.is_empty(), "offset {offset}");
+    }
+}
+
+#[test]
 fn scrolling_past_a_half_pixel_origin_keeps_the_line_clipped() {
     let mut style = single_style();
     style.padding = ev_ui::Edges::all(4.5);
