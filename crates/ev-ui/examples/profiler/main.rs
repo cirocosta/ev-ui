@@ -4,8 +4,10 @@
 mod bench;
 mod canvas;
 mod cli;
+pub mod import;
 #[cfg(target_os = "macos")]
 mod native;
+pub mod profile;
 mod record;
 mod stats;
 mod trace;

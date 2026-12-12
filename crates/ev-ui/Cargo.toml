@@ -29,9 +29,12 @@ objc2-metal = { version = "0.3", default-features = false, features = ["std", "M
 [dev-dependencies]
 ev-ui = { path = ".", features = ["probe"] }
 ev-gauge.workspace = true
+flate2 = "1"
 png = "0.18"
+quick-xml = "0.39"
+rustc-demangle = "0.1"
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 
 [[example]]
 name = "gallery"
