@@ -418,6 +418,385 @@ fn typing_in_a_long_draft_shapes_one_paragraph_and_builds_few_nodes() {
 }
 
 #[test]
+fn editing_a_long_paragraph_paints_only_near_the_viewport() {
+    // 48 glyphs per line, four lines in view plus bounded overscan.
+    for bytes in [4096, 65536] {
+        let mut f = field(&"a".repeat(bytes), bytes / 2, bytes / 2);
+        f.rig.send(text_commit("x"));
+        assert!(f.rig.frame());
+        let s = f.rig.stats();
+        assert!(s.instances_emitted < 48 * 24, "{bytes} bytes, {s:?}");
+        assert!(s.render.instances < 48 * 24, "{bytes} bytes, {s:?}");
+        assert_eq!(f.selection(), (bytes / 2 + 1, bytes / 2 + 1));
+    }
+}
+
+#[test]
+fn scrolling_a_long_paragraph_reuses_the_blocks_still_in_view() {
+    let mut f = field(&"a".repeat(4096), 0, 0);
+    f.send(scroll(50.0, 20.0, 0.0, -LINE));
+    assert_eq!(f.rig.stats().layers_rebuilt, 0);
+    f.send(scroll(50.0, 20.0, 0.0, -4.0 * LINE));
+    let s = f.rig.stats();
+    assert_eq!(s.layers_rebuilt, 1, "{s:?}");
+    assert!(s.instances_emitted < s.render.instances, "{s:?}");
+    // replace a character in the new block without reflowing its neighbor.
+    f.state.borrow_mut().select(48 * 8, 48 * 8 + 1);
+    f.send(text_commit("b"));
+    let s = f.rig.stats();
+    assert_eq!(s.layers_rebuilt, 1, "{s:?}");
+    assert!(s.instances_emitted < s.render.instances, "{s:?}");
+}
+
+#[test]
+fn selecting_a_long_paragraph_keeps_the_full_range_and_paints_nearby_rectangles() {
+    let text = "a".repeat(4096);
+    let mut f = field(&text, 0, 0);
+    f.shortcut('a', META);
+    assert_eq!(f.state.borrow().selected_text(), text);
+    let count = f.drawn.borrow().selection.len();
+    assert!((4..=8).contains(&count), "{count} selection rectangles");
+}
+
+#[test]
+fn a_tall_field_only_submits_selection_and_marks_inside_the_window() {
+    let mut style = style();
+    style.max_lines = 2048;
+    let selection = style.selection;
+    let mut f = Field::with(style, 1.0, false);
+    f.focus();
+    let text = "a".repeat(65_536);
+    f.state
+        .borrow_mut()
+        .set_marks(&[(0..text.len(), selection)], 3.0);
+    f.set(&text, 0, text.len());
+    for (height, rows, marks) in [(400.0, 29, 29), (117.0, 9, 8), (810.0, 58, 58)] {
+        f.rig.send(resized(300.0, height, 1.0));
+        assert!(f.rig.frame());
+        let drawn = f.drawn.borrow();
+        let marked = drawn.selection.iter().filter(|r| r[3] < LINE).count();
+        assert_eq!(drawn.selection.len() - marked, rows, "height {height}");
+        assert_eq!(marked, marks, "height {height}");
+        assert_eq!(f.state.borrow().selected_text(), text);
+    }
+}
+
+#[test]
+fn replacing_a_long_paragraph_with_a_new_field_state_forgets_old_glyphs() {
+    let mut f = Field::new();
+    let mut first = None;
+    for c in ["a", "b"] {
+        *f.state.borrow_mut() = TextFieldState::new();
+        f.set(&c.repeat(4096), 0, 0);
+        let slot = f
+            .rig
+            .driver()
+            .presenter()
+            .0
+            .resolved()
+            .find_map(|(instance, _)| instance.glyph_slot())
+            .expect("visible glyph");
+        assert_ne!(first, Some(slot));
+        first = Some(slot);
+    }
+}
+
+#[test]
+fn visible_field_blocks_follow_the_atlas_epoch_and_scale() {
+    let atlas = ev_draw::atlas::Atlas::with_page_limit(64, 1);
+    let mut state = TextFieldState::new();
+    state.set_text(&"a".repeat(4096));
+    state.select(8 * 48, 8 * 48);
+    let mut rig = Rig::with_atlas(300.0, 400.0, 1.0, atlas.clone(), move |ui| {
+        ui.text_field(FIELD, &mut state, "", &style());
+    });
+    let redraw = |rig: &mut Rig| {
+        rig.send(Event::Visibility(true));
+        rig.settle();
+        rig.stats().layers_rebuilt
+    };
+    assert_eq!(redraw(&mut rig), 0);
+    let instances = rig.stats().render.instances;
+    crate::surface_support::bump_epoch(&atlas);
+    assert!(redraw(&mut rig) > 0);
+    assert_eq!(rig.stats().render.instances, instances);
+    assert_eq!(redraw(&mut rig), 0);
+    rig.send(resized(300.0, 400.0, 2.0));
+    assert!(rig.frame());
+    assert!(rig.stats().instances_emitted >= 48 * 4);
+    assert_eq!(redraw(&mut rig), 0);
+}
+
+#[test]
+fn a_new_field_block_that_rolls_the_atlas_keeps_earlier_glyphs_visible() {
+    use ev_draw::atlas::{Atlas, GlyphKey};
+    use ev_draw::text::FontId;
+
+    let atlas = Atlas::with_page_limit(16, 1);
+    let mut state = TextFieldState::new();
+    state.set_text(&("a".repeat(8 * 48) + "b"));
+    state.select(0, 0);
+    let mut rig = Rig::with_atlas(300.0, 400.0, 1.0, atlas.clone(), move |ui| {
+        ui.text_field(FIELD, &mut state, "", &style());
+    });
+    // the page holds two 6 x 10 masks. fill the other half so the
+    // newly visible b evicts the a in the retained block.
+    let epoch = atlas.epoch();
+    let key = GlyphKey {
+        font: FontId(9),
+        glyph: 0,
+        size_q: 40,
+        subpixel: 0,
+    };
+    atlas.glyph(key, &mut |bitmap| {
+        bitmap.width = 6;
+        bitmap.height = 10;
+        bitmap.data.resize(60, 255);
+    });
+    assert_eq!(atlas.epoch(), epoch);
+    rig.send(scroll(30.0, 12.0, 0.0, -5.0 * LINE));
+    assert!(rig.frame());
+    assert_eq!(atlas.epoch(), epoch + 1);
+    let glyphs = rig
+        .driver()
+        .presenter()
+        .0
+        .resolved()
+        .filter_map(|(instance, _)| instance.glyph_slot());
+    let mut count = 0;
+    for slot in glyphs {
+        assert_ne!(atlas.entry(slot).w, 0, "stale slot {slot:?}");
+        count += 1;
+    }
+    assert_eq!(count, 8 * 48 + 1);
+}
+
+#[test]
+fn fractional_scale_scroll_keeps_the_same_field_block() {
+    let rebuilt = [style(), single_style()].map(|style| {
+        let (dx, dy) = if style.single_line {
+            (-1.0, 0.0)
+        } else {
+            (0.0, -1.0)
+        };
+        let mut f = Field::with(style, 1.5, false);
+        f.set(&"a".repeat(65536), 0, 0);
+        f.send(scroll(30.0, 12.0, dx, dy));
+        assert!(f.state.borrow().scroll_offset() > 0.0);
+        f.rig.stats().layers_rebuilt
+    });
+    assert_eq!(rebuilt, [0, 0], "vertical and horizontal");
+}
+
+#[test]
+fn a_selection_can_reach_the_clip_after_the_slot_rounds_in_device_pixels() {
+    for (len, size, at, offset) in [
+        (1_048_576, 10.0, 1_000_000, 6_000_006.0),
+        (65_536, 14.0, 62_383, 524_300.0 + 11.0 / 16.0),
+    ] {
+        let mut style = single_style();
+        style.text.size = size;
+        let mut f = Field::with(style, 1.5, false);
+        f.set(&"x".repeat(len), at, at + 1);
+        let dx = f.state.borrow().scroll_offset() - offset;
+        f.send(scroll(12.0, 12.0, dx, 0.0));
+        assert_eq!(f.state.borrow().scroll_offset(), offset);
+        assert_eq!(f.drawn.borrow().selection.len(), 1, "offset {offset}");
+        f.send(scroll(12.0, 12.0, -4.0, 0.0));
+        assert!(f.drawn.borrow().selection.is_empty(), "offset {offset}");
+    }
+}
+
+#[test]
+fn scrolling_past_a_half_pixel_origin_keeps_the_line_clipped() {
+    let mut style = single_style();
+    style.padding = ev_ui::Edges::all(4.5);
+    let mut f = Field::with(style, 1.0, false);
+    f.set(&"x".repeat(65_536), 0, 0);
+    // rounding +4.5 and -4.5 places the text one pixel farther left.
+    f.send(scroll(50.0, 11.0, -9.0, 0.0));
+    assert_eq!(f.rig.stats().layers_rebuilt, 1);
+    assert!(f.rig.stats().render.instances < 1024);
+    f.send(scroll(50.0, 11.0, -1.0, 0.0));
+    assert_eq!(f.rig.stats().layers_rebuilt, 0);
+}
+
+#[test]
+fn a_single_unwrapped_line_paints_near_the_horizontal_clip() {
+    let text = "x".repeat(65536);
+    let mut f = Field::single();
+    f.focus();
+    for at in [0, 2000, text.len()] {
+        f.set(&text, at, at);
+        assert!(f.rig.stats().render.instances < 1024, "{:?}", f.rig.stats());
+        assert_eq!(f.selection(), (at, at));
+    }
+}
+
+#[test]
+fn dragging_near_the_end_of_an_unwrapped_line_selects_the_exact_bytes() {
+    use common::events::{pointer_down, pointer_move};
+
+    let mut f = Field::single();
+    f.focus();
+    let end = 65_536;
+    f.set(&"a".repeat(end), end, end);
+    let scroll = f.state.borrow().scroll_offset();
+    assert!(scroll > CHAR * (end - 50) as f32);
+    let x = |n: usize| Field::x_of(n) - scroll;
+    f.send(pointer_down(x(end - 30), 11.0));
+    for head in [end - 2, end - 45, end - 30] {
+        f.send(pointer_move(x(head), 11.0));
+        assert_eq!(f.selection(), (end - 30, head));
+        assert_eq!(f.rig.stats().layers_rebuilt, 0);
+    }
+}
+
+#[test]
+fn the_first_frame_before_wrap_width_is_known_bounds_glyphs() {
+    let mut state = TextFieldState::new();
+    state.set_text(&"word ".repeat(14000));
+    let driver = common::driver(
+        Box::new(move |ui| {
+            ui.text_field(FIELD, &mut state, "", &style());
+        }),
+        300.0,
+        400.0,
+    );
+    let mut script = ev_host::Script::new(driver);
+    let window = script.windows()[0];
+    script.send(window, resized(300.0, 400.0, 1.0));
+    assert!(script.frame(window));
+    let instances = script.handler().stats().render.instances;
+    assert!((40..1024).contains(&instances), "{instances} instances");
+}
+
+fn visible_field_glyphs(rig: &Rig) -> usize {
+    rig.script
+        .handler()
+        .presenter()
+        .0
+        .resolved()
+        .filter(|(glyph, slot)| {
+            let [x, y, w, h] = slot.clip;
+            glyph.glyph_slot().is_some()
+                && !glyph
+                    .rect()
+                    .translate(slot.offset[0], slot.offset[1])
+                    .intersect(ev_draw::geom::Rect::new(x, y, w, h))
+                    .is_empty()
+        })
+        .count()
+}
+
+fn check_tall_field(paragraphs: usize, columns: usize) {
+    let mut style = style();
+    style.max_lines = 2048;
+    let mut state = TextFieldState::new();
+    state.set_text(&vec!["a".repeat(columns); paragraphs].join("\n"));
+    state.select(0, 0);
+    let root = Id::new("root");
+    let offset = Rc::new(RefCell::new(0.0));
+    let parent = Rc::clone(&offset);
+    let mut rig = Rig::new(300.0, 400.0, 1.0, move |ui| {
+        ui.set_scroll_offset(root, *parent.borrow());
+        ui.scroll(root, &ev_ui::Style::column().grow(), |ui| {
+            ui.text_field(FIELD, &mut state, "", &style);
+        });
+    });
+    for scroll in [0.0, 1e6, 0.0] {
+        *offset.borrow_mut() = scroll;
+        rig.send(Event::Visibility(true));
+        rig.settle();
+        let field = rig.rect(path(&[root, FIELD])).unwrap();
+        assert_eq!(field.y < 0.0, scroll > 0.0);
+        assert_eq!(visible_field_glyphs(&rig), 29 * 48);
+        let instances = rig.stats().render.instances;
+        // at most one extra eight-line block at either edge.
+        assert!(instances <= (29 + 16) * 48 + 1, "{instances} at {scroll}");
+    }
+}
+
+#[test]
+fn a_tall_field_skips_wrapped_paragraphs_above_and_below_the_clip() {
+    check_tall_field(128, 480);
+}
+
+#[test]
+fn a_tall_field_also_clips_many_short_paragraphs() {
+    check_tall_field(128, 384);
+    check_tall_field(1024, 48);
+}
+
+#[test]
+fn short_paragraphs_share_a_chunk_when_the_whole_field_fits_again() {
+    let mut style = style();
+    style.max_lines = 64;
+    let mut field = Field::with(style, 1.0, false);
+    field.set(&vec!["a".repeat(48); 24].join("\n"), 0, 0);
+    for height in [400.0, 100.0, 400.0] {
+        field.send(resized(300.0, height, 1.0));
+        if height > 100.0 {
+            assert_eq!(visible_field_glyphs(&field.rig), 24 * 48);
+            assert!(field.rig.stats().layers_rebuilt <= 2);
+        } else {
+            assert_eq!(visible_field_glyphs(&field.rig), 7 * 48);
+            assert!(field.rig.stats().render.instances < 10 * 48);
+        }
+    }
+}
+
+#[test]
+fn an_outer_horizontal_scroll_clips_a_wide_multiline_field() {
+    let root = Id::new("root");
+    let mut state = TextFieldState::new();
+    state.set_text(&"x".repeat(65_536));
+    let rig = Rig::new(300.0, 400.0, 1.0, move |ui| {
+        ui.set_scroll_offset(root, 1e6);
+        ui.scroll(root, &ev_ui::Style::row().grow(), |ui| {
+            ui.text_field(FIELD, &mut state, "", &style());
+        });
+    });
+    let field = rig.rect(path(&[root, FIELD])).unwrap();
+    assert!(field.x < -390_000.0, "{field:?}");
+    assert_eq!(visible_field_glyphs(&rig), 50);
+    let instances = rig.stats().render.instances;
+    assert!((40..1024).contains(&instances), "{instances} instances");
+}
+
+#[test]
+fn an_outer_horizontal_scroll_clips_each_wrapped_row() {
+    use ev_ui::{Sizing, Style};
+
+    let root = Id::new("root");
+    let wrapper = Id::new("wrapper");
+    let mut state = TextFieldState::new();
+    state.set_text(&"x".repeat(65_536));
+    let offset = Rc::new(RefCell::new(1e6));
+    let parent = Rc::clone(&offset);
+    let mut rig = Rig::new(300.0, 400.0, 1.0, move |ui| {
+        ui.set_scroll_offset(root, *parent.borrow());
+        ui.scroll(root, &Style::row().grow(), |ui| {
+            let wide = Style::column().size(Sizing::Fixed(98_312.0), Sizing::GROW);
+            ui.container(wrapper, &wide, |ui| {
+                ui.text_field(FIELD, &mut state, "", &style());
+            });
+        });
+    });
+    let field = rig.rect(path(&[root, wrapper, FIELD])).unwrap();
+    assert_eq!(field.h, 4.0 * LINE + 2.0 * PAD);
+    assert!(field.x < -98_000.0, "{field:?}");
+    assert_eq!(visible_field_glyphs(&rig), 200);
+    let instances = rig.stats().render.instances;
+    assert!((180..2048).contains(&instances), "{instances} instances");
+    *offset.borrow_mut() = -field.x - 1.0;
+    rig.send(Event::Visibility(true));
+    rig.settle();
+    assert_eq!(visible_field_glyphs(&rig), 200);
+    assert_eq!(rig.stats().layers_rebuilt, 0);
+}
+
+#[test]
 fn a_draft_survives_the_field_being_hidden() {
     let state = Rc::new(RefCell::new(TextFieldState::new()));
     let show = Rc::new(RefCell::new(true));

@@ -296,6 +296,47 @@ fn rasterize(shaper: &CoreTextShaper, key: GlyphKey) -> Bitmap {
 }
 
 #[test]
+fn clip_bounds_cover_masks_and_color_fallbacks() {
+    let shaper = CoreTextShaper::new();
+    let mut color = false;
+    for family in ["system-ui", "Helvetica", "Menlo", "Zapfino"] {
+        let font = shaper.font(family, 400, false);
+        for size_q in [160, 128, 82, 45, 32] {
+            let size = f32::from(size_q) / 4.0;
+            let shaped = glyphs(
+                &shaper,
+                "ĥ ÅgWj e\u{301}\u{302} 日本語 \u{1f600}",
+                font,
+                size,
+            );
+            let bounds = shaper.glyph_bounds(size_q);
+            for glyph in shaped {
+                for subpixel in 0..4 {
+                    let bitmap = rasterize(
+                        &shaper,
+                        GlyphKey {
+                            font: glyph.font,
+                            glyph: glyph.glyph,
+                            size_q,
+                            subpixel,
+                        },
+                    );
+                    color |= bitmap.color;
+                    let rect = Rect::new(
+                        f32::from(bitmap.left),
+                        -f32::from(bitmap.top),
+                        f32::from(bitmap.width),
+                        f32::from(bitmap.height),
+                    );
+                    assert_eq!(rect.intersect(bounds), rect, "{family} {size} {glyph:?}");
+                }
+            }
+        }
+    }
+    assert!(color, "the sample includes an Apple Color Emoji bitmap");
+}
+
+#[test]
 fn rasterizes_a_mask_glyph_in_four_subpixel_variants() {
     let shaper = CoreTextShaper::new();
     let font = helvetica(&shaper);
