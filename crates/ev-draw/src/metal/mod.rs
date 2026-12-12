@@ -798,7 +798,7 @@ impl MetalRenderer {
         let (_, missing) = self.images.counts();
         let stats = RenderStats {
             draw_calls,
-            instances: instances + count(transients),
+            instances: instances.saturating_add(count(transients)),
             index_bytes: count(index_written + transients * 8),
             slot_bytes: count(size_of_val(frame.slots())),
             atlas_bytes: count(uploaded_bytes),
