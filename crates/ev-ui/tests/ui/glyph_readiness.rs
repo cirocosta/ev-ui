@@ -696,6 +696,37 @@ fn alternating_windows_each_complete_a_label_that_fits_alone() {
 }
 
 #[test]
+fn several_callbacks_in_a_row_do_not_end_a_competing_windows_turn() {
+    // a 399-slot page can fit either label. each needs four budgets,
+    // but the host gives each window just three consecutive callbacks.
+    let atlas = Atlas::with_page_limit(272, 1);
+    let mut windows = [0x4e00, 0x5200].map(|start| {
+        let mut rig = cold_text(atlas.clone());
+        rig.send(resized(4800.0, 100.0, 1.0));
+        let line: String = (start..start + 385).filter_map(char::from_u32).collect();
+        rig.app().build = Box::new(move |ui| {
+            ui.label(Id::new("cold"), &line, &text(), false);
+        });
+        rig
+    });
+    for _ in 0..32 {
+        for rig in &mut windows {
+            for _ in 0..3 {
+                rig.script.frame_now(rig.window);
+            }
+        }
+        if windows.iter().all(|rig| !rig.wants_frame()) {
+            break;
+        }
+    }
+    for rig in &mut windows {
+        assert!(!rig.wants_frame(), "still competing for one page");
+        assert_eq!(drawn(rig).len(), 385);
+        assert!(!rig.script.wake_pending());
+    }
+}
+
+#[test]
 fn resets_between_frames_do_not_strand_a_cold_label() {
     let atlas = Atlas::with_page_limit(256, 1);
     let mut rig = cold_text(atlas.clone());

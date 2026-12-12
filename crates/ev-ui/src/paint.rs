@@ -172,39 +172,34 @@ struct Recovery {
     retried: bool,
     app_resets: u8,
     yield_left: u8,
-    backoff: u8,
-    quiet: bool,
+    displaced: bool,
+    quiet: u8,
+    burst: u8,
 }
 
 impl Recovery {
     fn begin(&mut self, atlas: &Atlas) {
         let (glyphs, images) = atlas.submissions();
         self.other_images |= images != self.images;
-        let quiet = self.frame_end == glyphs && self.epoch == atlas.epoch();
-        let yielding = self.yield_left != 0;
-        if yielding {
-            // callback order can reverse between refreshes. one quiet
-            // callback may only mean this window ran twice in a row.
-            self.yield_left = if quiet && self.quiet {
-                0
-            } else {
-                self.yield_left - 1
-            };
-        }
-        self.quiet = quiet;
-        if quiet {
+        let changed = self.epoch != atlas.epoch();
+        if self.frame_end == glyphs && !changed {
+            self.quiet = self.quiet.saturating_add(1);
+            self.yield_left = self.yield_left.saturating_sub(1);
             return;
         }
         // other submissions between callbacks invalidate a size estimate.
         self.expected = None;
         self.retried = false;
         self.app_resets = 0;
-        if !yielding && self.epoch != atlas.epoch() {
-            // after repeated losses to another window, leave it enough
-            // consecutive budgets to finish.
-            self.yield_left = self.backoff;
-            self.backoff = self.backoff.saturating_mul(2).max(2);
+        // after two losses to another window, let it keep packing.
+        // the host may deliver several callbacks to one window in a row.
+        // wait for a longer quiet stretch than we saw between producers.
+        self.burst = self.burst.max(self.quiet).max(1);
+        self.quiet = 0;
+        if self.yield_left != 0 || (changed && self.displaced) {
+            self.yield_left = self.burst.saturating_add(1);
         }
+        self.displaced |= changed;
     }
 }
 
