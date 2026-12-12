@@ -416,5 +416,17 @@ pub(super) fn parse(shared: &RawValue, profiles: &RawValue) -> Result<Profile, S
             reader.rounded_away
         ));
     }
-    reader.builder.finish()
+    // records share a relative u64 clock. restore the signed epoch, including
+    // the leading idle time removed by the builder, for source correlation.
+    let mut profile = reader.builder.finish()?;
+    let ticks = 10_i128.pow(FRACTION);
+    let whole = origin / ticks;
+    let remainder = origin % ticks;
+    profile.origin += whole
+        + if remainder.abs() >= ticks / 2 {
+            remainder.signum()
+        } else {
+            0
+        };
+    Ok(profile)
 }

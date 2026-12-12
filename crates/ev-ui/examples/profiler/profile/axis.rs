@@ -82,15 +82,18 @@ impl Overview {
         assert!(columns > 0);
         let mut bins = vec![0; columns];
         let range = profile.domain(track);
-        let col = |at| ((fraction(&range, at) * columns as f64) as usize).min(columns - 1);
+        let duration = u128::from(range.end - range.start);
+        let scaled = |at| u128::from(at - range.start) * columns as u128;
         for r in &track.records {
-            let left = col(r.at);
+            let left = (scaled(r.at) / duration) as usize;
             if track.kind == super::Kind::Points {
                 bins[left] += r.weight;
             } else {
-                let right = col(r.at + r.weight - 1);
+                // an exclusive end may lie inside a bin, even for a single
+                // unit of weight spanning many pixels in a short recording.
+                let right = scaled(r.at + r.weight).div_ceil(duration) as usize;
                 let depth = u64::from(profile.node(r.stack).unwrap().depth);
-                for b in &mut bins[left..=right] {
+                for b in &mut bins[left..right] {
                     *b = (*b).max(depth);
                 }
             }
@@ -124,6 +127,25 @@ mod tests {
         whole.move_by(1., 1., 1.);
         assert_eq!(whole.shown, whole.full);
         assert_eq!(tick(&whole.full, 1.), u64::MAX);
+    }
+
+    #[test]
+    fn overview_fills_the_full_width_of_short_intervals_and_weights() {
+        let mut b = Builder::new("test");
+        let symbol = b.symbol("work", "").unwrap();
+        let one = b.stack(&[symbol]).unwrap();
+        let two = b.stack(&[symbol, symbol]).unwrap();
+        let spans = b.track("spans", Kind::Intervals, Unit::Time).unwrap();
+        let folded = b.track("folded", Kind::Aggregate, Unit::Count).unwrap();
+        b.span(spans, 0..1, one).unwrap();
+        b.span(spans, 1..2, two).unwrap();
+        b.add(folded, 1, one).unwrap();
+        b.add(folded, 1, two).unwrap();
+        let p = b.finish().unwrap();
+        for t in &p.tracks {
+            assert_eq!(Overview::new(&p, t, 6).bins, [1, 1, 1, 2, 2, 2]);
+            assert_eq!(Overview::new(&p, t, 5).bins, [1, 1, 2, 2, 2]);
+        }
     }
 
     #[test]

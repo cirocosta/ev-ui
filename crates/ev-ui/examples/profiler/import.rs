@@ -47,8 +47,7 @@ impl Recording {
             .unwrap_or_default()
             .to_string_lossy()
             .to_ascii_lowercase();
-        let name = name.strip_suffix(".gz").unwrap_or(&name);
-        Self::decode(name, &bytes)
+        Self::decode(&name, &bytes)
     }
 
     fn decode(name: &str, bytes: &[u8]) -> Result<Self, String> {
@@ -58,7 +57,7 @@ impl Recording {
                 .map(Self::Frames)
                 .map_err(|e| e.to_string());
         }
-        external(name, bytes).map(Self::Stacks)
+        external(name.strip_suffix(".gz").unwrap_or(name), bytes).map(Self::Stacks)
     }
 }
 
@@ -81,18 +80,20 @@ fn external(name: &str, bytes: &[u8]) -> Result<Profile, String> {
     if bytes.is_empty() {
         return Err("empty recording".into());
     }
+    // Rust trait implementations in folded stacks often start with '<'.
+    let extension = Path::new(name).extension().and_then(|s| s.to_str());
+    let text =
+        || std::str::from_utf8(bytes).map_err(|_| "expected a UTF-8 recording or gzip export");
+    if matches!(extension, Some("folded" | "collapsed")) {
+        return stacks::folded(text()?);
+    }
     if bytes.starts_with(b"<") {
         return instruments::xml(bytes);
-    }
-    let text =
-        std::str::from_utf8(bytes).map_err(|_| "expected a UTF-8 recording or gzip export")?;
-    let extension = Path::new(name).extension().and_then(|s| s.to_str());
-    if matches!(extension, Some("folded" | "collapsed")) {
-        return stacks::folded(text);
     }
     if matches!(bytes[0], b'{' | b'[') {
         return json::parse(bytes);
     }
+    let text = text()?;
     if stacks::looks_like_sample(text) {
         return stacks::sample(text);
     }
@@ -164,6 +165,17 @@ mod tests {
         };
         assert_eq!(profile.tracks[0].kind, Kind::Aggregate);
         assert_eq!(profile.tracks[0].total, 5);
+    }
+
+    #[test]
+    fn folded_rust_trait_names_are_not_xml() {
+        let text = b"<app::Foo as core::fmt::Debug>::fmt;write 2\n";
+        for name in ["profile.folded", "profile.collapsed", "profile.folded.gz"] {
+            let Recording::Stacks(p) = Recording::decode(name, text).unwrap() else {
+                panic!()
+            };
+            assert_eq!(p.tracks[0].total, 2);
+        }
     }
 
     #[test]

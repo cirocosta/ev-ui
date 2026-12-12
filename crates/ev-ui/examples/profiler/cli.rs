@@ -196,6 +196,9 @@ fn task(
     {
         return Err("--summary requires --open without --screenshot".into());
     }
+    if output.screenshot.is_some() && (null || !cfg!(target_os = "macos")) {
+        return Err("--screenshot requires Metal".into());
+    }
     if let Some(Source::Open(path)) = source {
         if frames.is_some() || null || output.save.is_some() {
             return Err("--open cannot record new samples".into());
@@ -222,9 +225,6 @@ fn task(
     }
     if cfg!(target_os = "macos") && source.is_none() && !measuring && output.save.is_none() {
         return Ok(Task::Live(None));
-    }
-    if null && output.screenshot.is_some() {
-        return Err("--screenshot requires Metal".into());
     }
     Ok(Task::Benchmark {
         frames: frames.unwrap_or(1000),
@@ -266,6 +266,14 @@ mod tests {
             Ok(Task::Open { range: Some(r), .. }) if r == (0..1_000_000)));
         assert!(args("--range-ms 0..1 --live").is_err());
         assert!(args("--open trace --range-ms 0..1 --range-ms 1..2").is_err());
+    }
+
+    #[test]
+    fn screenshots_require_metal_before_reading_a_recording() {
+        assert_eq!(
+            args("--open a --screenshot b.png").is_ok(),
+            cfg!(target_os = "macos")
+        );
     }
 
     #[test]

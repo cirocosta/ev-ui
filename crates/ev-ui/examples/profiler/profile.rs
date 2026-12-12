@@ -91,7 +91,7 @@ pub struct Profile {
     pub tracks: Vec<Track>,
     pub notes: Vec<String>,
     /// Input tick subtracted from all clocked records, in nanoseconds.
-    pub origin: u64,
+    pub origin: i128,
     duration: u64,
     symbols: Vec<Symbol>,
     nodes: Vec<Node>,

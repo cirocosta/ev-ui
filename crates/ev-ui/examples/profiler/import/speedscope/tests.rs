@@ -86,6 +86,7 @@ fn ordered_events_preserve_shared_offsets_recursion_and_gaps() {
         panic!()
     };
     assert_eq!((a.kind, a.unit, a.total), (Kind::Intervals, Unit::Time, 8));
+    assert_eq!(p.origin, 1_700_000_000_123_456_001);
     assert_eq!(
         a.records
             .iter()
@@ -144,6 +145,7 @@ fn round_shared_signed_clocks_and_keep_zero_width_calls_as_marks() {
     }"#).unwrap();
     let first = &p.tracks[0];
     let second = &p.tracks[1];
+    assert_eq!(p.origin, -1);
     assert_eq!((first.records[0].at, first.total), (2, 3));
     assert_eq!((second.records[0].at, second.total), (0, 3));
     assert_eq!(second.marks.len(), 1);

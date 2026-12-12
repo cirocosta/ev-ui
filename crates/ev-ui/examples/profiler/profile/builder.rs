@@ -223,7 +223,7 @@ impl Builder {
         if profile.tracks.is_empty() {
             return Err("no supported samples, intervals or markers in this profile".into());
         }
-        profile.origin = normalize(&mut profile.tracks)?;
+        profile.origin = i128::from(normalize(&mut profile.tracks)?);
         profile.duration = profile
             .tracks
             .iter()

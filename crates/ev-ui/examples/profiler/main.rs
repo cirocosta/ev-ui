@@ -210,9 +210,6 @@ fn main() -> Result<(), String> {
                     }
                     if summary || !cfg!(target_os = "macos") {
                         print!("{}", profile.summary(current, &range));
-                        if screenshot.is_some() {
-                            return Err("--screenshot requires Metal".into());
-                        }
                         return Ok(());
                     }
                     let file = path
