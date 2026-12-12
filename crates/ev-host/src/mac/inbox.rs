@@ -30,6 +30,12 @@ impl<T> Inbox<T> {
         !self.queue.is_empty()
     }
 
+    /// visit pending callbacks in delivery order, including early arrivals.
+    pub(super) fn retain_mut(&mut self, mut keep: impl FnMut(&mut T) -> bool) {
+        self.queue.retain_mut(&mut keep);
+        self.early.retain_mut(keep);
+    }
+
     /// Offers an item. `Some` means the caller must run it now and then
     /// call [`finished`](Self::finished); `None` means the inbox kept it.
     pub(super) fn offer(&mut self, item: T, is_start: bool) -> Option<T> {

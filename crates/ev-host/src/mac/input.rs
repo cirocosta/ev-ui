@@ -35,6 +35,7 @@ use objc2_foundation::{
     NSString,
 };
 
+use super::app::{self, Queued};
 use super::guard::{guard, try_appkit};
 use super::host::{media_time, now};
 use super::view::EvView;
@@ -58,6 +59,16 @@ impl Marked {
     }
 }
 
+/// callbacks can reach the view while the handler is still building a
+/// frame. restore the last delivered mark and tell the input method if
+/// the provisional one must go.
+fn retire_pending(shared: &WindowShared) -> bool {
+    let mut marked = shared.marked.borrow_mut();
+    let provisional = marked.is_some();
+    app::retire_text(shared.id, &mut marked);
+    provisional && marked.is_none()
+}
+
 /// replace provisional coordinates before `AppKit` can query the new window.
 pub(super) fn update_field(
     view: &EvView,
@@ -65,37 +76,49 @@ pub(super) fn update_field(
     input: TextInput,
     mark: Option<(usize, usize)>,
 ) {
+    let mut discard = retire_pending(shared);
     if let Some(range) = mark {
         if let Some(marked) = shared.marked.borrow_mut().as_mut() {
             marked.sync(&input, range);
         }
     } else {
-        end_composition(view, shared);
+        discard |= shared.marked.borrow_mut().take().is_some();
     }
-    update(view, shared, Some(input));
+    publish(view, shared, Some(input), discard);
 }
 
 /// Turns the input method on or off and keeps it in step with the caret.
 pub(super) fn update(view: &EvView, shared: &WindowShared, input: Option<TextInput>) {
+    let mut discard = retire_pending(shared);
+    if input.is_none() {
+        discard |= shared.marked.borrow_mut().take().is_some();
+    }
+    publish(view, shared, input, discard);
+}
+
+fn publish(view: &EvView, shared: &WindowShared, input: Option<TextInput>, discard: bool) {
     let on = input.is_some();
     *shared.input.borrow_mut() = input;
     let Some(context) = view.inputContext() else {
         return;
     };
+    if discard {
+        try_appkit("discardMarkedText", || context.discardMarkedText());
+    }
     if on {
         // the candidate window follows the caret: tell AppKit it moved.
         try_appkit("invalidateCharacterCoordinates", || {
             context.invalidateCharacterCoordinates();
         });
-    } else if shared.marked.borrow_mut().take().is_some() {
-        try_appkit("discardMarkedText", || context.discardMarkedText());
     }
 }
 
 /// Drops the marked text and the input method's copy of it, with no
 /// event, whether or not the input method stays on.
 pub(super) fn end_composition(view: &EvView, shared: &WindowShared) {
-    if shared.marked.borrow_mut().take().is_some()
+    let pending = retire_pending(shared);
+    let marked = shared.marked.borrow_mut().take().is_some();
+    if (pending || marked)
         && let Some(context) = view.inputContext()
     {
         try_appkit("discardMarkedText", || context.discardMarkedText());
@@ -417,21 +440,26 @@ fn text_time(shared: &WindowShared) -> Time {
     shared.event_time.get().unwrap_or_else(now)
 }
 
-fn post_text(shared: &WindowShared, event: TextEvent) {
-    shared.post(Event::Text(event, text_time(shared)));
+fn post_text(shared: &WindowShared, event: TextEvent, previous: Option<Marked>) {
+    let time = text_time(shared);
+    if previous.is_some() || matches!(event, TextEvent::Compose { .. }) {
+        app::post(Queued::Mark(shared.id, event, time, previous));
+    } else {
+        shared.post(Event::Text(event, time));
+    }
 }
 
 /// `insertText:replacementRange:`: final text.
 pub(super) fn insert_text(shared: &WindowShared, text: String, replacement: NSRange) {
     shared.touched.set(true);
-    let was_composing = shared.marked.borrow_mut().take().is_some();
+    let previous = shared.marked.borrow_mut().take();
     if text.is_empty() {
-        if was_composing {
-            post_text(shared, TextEvent::CancelCompose);
+        if previous.is_some() {
+            post_text(shared, TextEvent::CancelCompose, previous);
         }
         return;
     }
-    let event = if !was_composing && range_is_set(replacement) {
+    let event = if previous.is_none() && range_is_set(replacement) {
         // the accent menu replaces the character it already inserted.
         TextEvent::CommitReplacing {
             text,
@@ -443,7 +471,7 @@ pub(super) fn insert_text(shared: &WindowShared, text: String, replacement: NSRa
     } else {
         TextEvent::Commit(text)
     };
-    post_text(shared, event);
+    post_text(shared, event, previous);
 }
 
 /// `setMarkedText:selectedRange:replacementRange:`: composition text.
@@ -454,9 +482,10 @@ pub(super) fn set_marked_text(
     replacement: NSRange,
 ) {
     shared.touched.set(true);
+    let previous = shared.marked.borrow_mut().take();
     if text.is_empty() {
-        if shared.marked.borrow_mut().take().is_some() {
-            post_text(shared, TextEvent::CancelCompose);
+        if previous.is_some() {
+            post_text(shared, TextEvent::CancelCompose, previous);
         }
         return;
     }
@@ -467,7 +496,7 @@ pub(super) fn set_marked_text(
             replacement.location.saturating_add(replacement.length),
         )
     });
-    let start = match (replaced, shared.marked.borrow().as_ref()) {
+    let start = match (replaced, &previous) {
         // the method names where the marked text goes.
         (Some((from, _)), _) => from,
         (None, Some(marked)) => marked.range.0,
@@ -496,6 +525,7 @@ pub(super) fn set_marked_text(
             selection,
             replacement: replaced,
         },
+        previous,
     );
 }
 
@@ -506,7 +536,7 @@ pub(super) fn unmark_text(shared: &WindowShared) {
     let marked = shared.marked.borrow_mut().take();
     if let Some(marked) = marked {
         shared.touched.set(true);
-        post_text(shared, TextEvent::Commit(marked.text));
+        post_text(shared, TextEvent::Commit(marked.text.clone()), Some(marked));
     }
 }
 
@@ -670,5 +700,49 @@ mod tests {
             marked.text, "e\u{301}",
             "unmark still commits the original text"
         );
+    }
+
+    #[test]
+    fn stale_mark_updates_and_commit_restore_the_last_delivered_mark() {
+        use super::super::inbox::Inbox;
+        use crate::WindowId;
+
+        let mut inbox = Inbox::new();
+        let window = WindowId(1);
+        let time = Time::default();
+        let mark = |text: &str| Marked {
+            text: text.to_owned(),
+            range: (2, 3),
+            selection: (3, 3),
+        };
+        assert!(inbox.offer(Queued::Start, true).is_some());
+        let mut current = Some(mark("a"));
+        for (text, replacement) in [("k", Some((2, 3))), ("ka", None)] {
+            let event = TextEvent::Compose {
+                text: text.to_owned(),
+                replacement,
+                selection: (1, 1),
+            };
+            let previous = current.replace(mark(text));
+            assert!(
+                inbox
+                    .offer(Queued::Mark(window, event, time, previous), false)
+                    .is_none()
+            );
+        }
+        let commit = TextEvent::Commit("か".into());
+        assert!(
+            inbox
+                .offer(Queued::Mark(window, commit, time, current.take()), false)
+                .is_none()
+        );
+        let plain = Event::Text(TextEvent::Commit("!".into()), time);
+        assert!(inbox.offer(Queued::Event(window, plain), false).is_none());
+        inbox.retire_text(window, &mut current);
+        assert_eq!(current.unwrap().text, "a");
+        assert!(
+            matches!(inbox.finished(true), Some(Queued::Event(_, Event::Text(TextEvent::Commit(text), _))) if text == "!")
+        );
+        assert!(inbox.finished(false).is_none());
     }
 }

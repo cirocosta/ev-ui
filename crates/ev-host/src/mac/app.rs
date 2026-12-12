@@ -43,6 +43,14 @@ use crate::{Command, Event, Handler, WindowId};
 pub(super) enum Queued {
     Start,
     Event(WindowId, Event),
+    /// a native mark transition. keep the displaced mark until delivery
+    /// in case a running callback supersedes its input description.
+    Mark(
+        WindowId,
+        crate::TextEvent,
+        crate::Time,
+        Option<input::Marked>,
+    ),
     BrowserHidden(WindowId),
     FallbackFrame(WindowId, crate::FrameTime, Fallback),
     Command(Command),
@@ -110,6 +118,35 @@ pub(super) fn post(item: Queued) {
     }
 }
 
+/// every callback still queued for this window predates the new
+/// description. ordinary typing and callbacks to other windows survive.
+pub(super) fn retire_text(window: WindowId, marked: &mut Option<input::Marked>) {
+    CORE.with(|core| {
+        if let Some(core) = core.borrow().as_ref() {
+            core.inbox.borrow_mut().retire_text(window, marked);
+        }
+    });
+}
+
+impl Inbox<Queued> {
+    pub(super) fn retire_text(&mut self, window: WindowId, marked: &mut Option<input::Marked>) {
+        let mut restored = false;
+        self.retain_mut(|item| match item {
+            Queued::Event(id, Event::Text(crate::TextEvent::CommitReplacing { .. }, _)) => {
+                *id != window
+            }
+            Queued::Mark(id, _, _, previous) if *id == window => {
+                if !restored {
+                    *marked = previous.take();
+                    restored = true;
+                }
+                false
+            }
+            _ => true,
+        });
+    }
+}
+
 /// The main-queue half of `Waker::wake`.
 pub(super) fn deliver_wake() {
     post(Queued::Wake);
@@ -159,6 +196,11 @@ impl Core {
                             Fallback::Wheel(ticket) => w.shared().begin_wheel_fallback(ticket),
                         }) {
                             Self::run_frame(&mut **handler, host, window, frame);
+                        }
+                    }
+                    Queued::Mark(window, text, time, _) => {
+                        if host.windows.contains_key(&window) {
+                            handler.event(host, window, Event::Text(text, time));
                         }
                     }
                     Queued::Event(window, event) => {
@@ -534,5 +576,45 @@ impl AppDelegate {
     /// The selector menu items send.
     pub(super) fn action() -> objc2::runtime::Sel {
         sel!(menuItemChosen:)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{TextEvent, Time};
+
+    #[test]
+    fn republishing_drops_only_dependent_callbacks_in_that_window() {
+        let (a, b) = (WindowId(1), WindowId(2));
+        let mut inbox = Inbox::new();
+        assert!(inbox.offer(Queued::Start, true).is_some());
+        assert!(inbox.finished(true).is_none());
+        assert!(inbox.offer(Queued::Wake, false).is_some());
+        let replace = || TextEvent::CommitReplacing {
+            text: "X".into(),
+            range: (1, 2),
+        };
+        let time = Time::default();
+        for (window, text) in [
+            (a, replace()),
+            (b, replace()),
+            (a, TextEvent::Commit("!".into())),
+        ] {
+            assert!(
+                inbox
+                    .offer(Queued::Event(window, Event::Text(text, time)), false)
+                    .is_none()
+            );
+        }
+        // a publishes a new description before the running callback returns.
+        inbox.retire_text(a, &mut None);
+        assert!(
+            matches!(inbox.finished(false), Some(Queued::Event(id, Event::Text(TextEvent::CommitReplacing { .. }, _))) if id == b)
+        );
+        assert!(
+            matches!(inbox.finished(false), Some(Queued::Event(id, Event::Text(TextEvent::Commit(text), _))) if id == a && text == "!")
+        );
+        assert!(inbox.finished(false).is_none());
     }
 }
