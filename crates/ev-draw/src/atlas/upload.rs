@@ -17,7 +17,6 @@ pub(crate) struct Demand {
     /// every slot before this one is already resident or stale. a sparse
     /// upload never advances this past an earlier, still pending batch.
     ready: u32,
-    epoch: u64,
     slots: Vec<u32>,
     partial: Option<UploadBatch>,
 }
@@ -41,6 +40,8 @@ pub(crate) struct Budget {
     pixels: usize,
     batches: usize,
     background: usize,
+    #[cfg(target_os = "macos")]
+    pub retry_epoch: Option<u64>,
 }
 
 impl Budget {
@@ -49,6 +50,8 @@ impl Budget {
             pixels: PIXEL_BUDGET,
             batches: BATCH_BUDGET,
             background,
+            #[cfg(target_os = "macos")]
+            retry_epoch: None,
         }
     }
 
@@ -127,10 +130,10 @@ impl Demand {
         {
             core.sealed.insert(partial.first_slot, partial);
         }
-        if core.epoch != self.epoch {
+        #[cfg(target_os = "macos")]
+        if budget.retry_epoch.is_some_and(|epoch| epoch != core.epoch) {
             // apply the reset even if a retry spent the background share.
             budget.background = budget.background.max(1);
-            self.epoch = core.epoch;
         }
         let limit = frame.atlas_slot_limit();
         if limit > core.open.first_slot && !core.open.is_empty() {

@@ -437,6 +437,7 @@ fn atlas_progress_retries_until_the_screen_and_capture_are_complete() {
     let arena = Arena::new(blocks.clone(), 256);
     let atlas = Atlas::new(512);
     let glyph = atlas.image(512, 512, &[255, 0, 0, 255].repeat(512 * 512));
+    atlas.image(128, 128, &[0, 0, 255, 255].repeat(128 * 128));
     let renderer =
         MetalRenderer::new(device.clone(), arena.clone(), blocks, atlas.clone()).unwrap();
     let presenter = MetalPresenter::offscreen(device, renderer, 16, 16).unwrap();
@@ -474,5 +475,14 @@ fn atlas_progress_retries_until_the_screen_and_capture_are_complete() {
         }
     }
     assert_eq!(script.handler().app().received, [8]);
+    let capture = script.handler().presenter().renderer().last_atlas_cost();
+    assert_eq!(
+        capture.uploaded_bytes, 0,
+        "capture spent a second allowance"
+    );
+    assert!(!script.frame(window));
+    script.send(window, Event::Visibility(true));
+    assert!(script.frame(window));
+    assert_eq!(script.handler().stats().render.atlas_bytes, 128 * 128 * 4);
     assert!(!script.frame(window));
 }

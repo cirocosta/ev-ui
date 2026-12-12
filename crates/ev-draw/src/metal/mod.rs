@@ -630,6 +630,7 @@ impl MetalRenderer {
         self.atlas_cost = AtlasCost::default();
         let mut budget = Budget::new(self.atlas_quota);
         if let Some(batch) = self.batches.first() {
+            budget.retry_epoch = Some(batch.epoch);
             if batch.epoch == self.atlas.epoch() {
                 for batch in &self.batches {
                     budget.charge(batch, batch.pixels());
@@ -705,6 +706,11 @@ impl MetalRenderer {
     /// remains [`DEFAULT_ATLAS_QUOTA`] for any setting.
     pub fn set_atlas_quota(&mut self, bytes: usize) {
         self.atlas_quota = bytes;
+    }
+
+    /// current background allowance, in full shelf run bytes.
+    pub fn atlas_quota(&self) -> usize {
+        self.atlas_quota
     }
 
     /// Brings the index list up to date, checking every span against the

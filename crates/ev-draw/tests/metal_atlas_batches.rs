@@ -482,3 +482,31 @@ fn epoch_change_discards_a_partial_page_before_its_slot_is_published() {
         }
     }
 }
+
+#[test]
+fn an_epoch_reset_without_a_retry_honors_zero_background_quota() {
+    let Some(mut env) = env_with_page_limit(1 << 12, 256, 1) else {
+        return;
+    };
+    env.renderer.set_atlas_quota(0);
+    let old = env
+        .atlas
+        .image(256, 256, &[255, 0, 0, 255].repeat(256 * 256));
+    env.begin(16.0, 16.0, 1.0, BLACK);
+    let slot = env.slot(0.0, 0.0);
+    let icon = |glyph| {
+        Instance::image_glyph(Rect::new(0.0, 0.0, 16.0, 16.0), glyph, RED.into()).color_bitmap()
+    };
+    env.frame.mid(icon(old), slot);
+    let palette = Palette::default();
+    assert_eq!(env.render(&palette).0.at(5, 5), RED);
+    let fresh = env
+        .atlas
+        .image(256, 256, &[0, 0, 255, 255].repeat(256 * 256));
+    assert_eq!(env.atlas.epoch(), 1);
+    let (stale, stats) = env.render(&palette);
+    assert_eq!(stale.at(5, 5), BLACK);
+    assert_eq!(stats.atlas_bytes, 0);
+    env.frame.over(icon(fresh), slot);
+    assert_eq!(env.render(&palette).0.at(5, 5), BLUE);
+}

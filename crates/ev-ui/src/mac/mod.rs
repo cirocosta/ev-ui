@@ -242,8 +242,12 @@ impl Presenter for MetalPresenter {
         }
         let target = self.scratch.as_mut()?;
         let submitted_before = self.renderer.submitted_serial();
+        // the on-screen attempt already had its background allowance.
+        let quota = self.renderer.atlas_quota();
+        self.renderer.set_atlas_quota(0);
         self.renderer
             .render_to(frame, palette, Target::Offscreen(target), Present::Now);
+        self.renderer.set_atlas_quota(quota);
         if self.renderer.submitted_serial() == submitted_before {
             return None;
         }
