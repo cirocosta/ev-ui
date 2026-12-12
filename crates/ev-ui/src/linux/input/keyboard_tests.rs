@@ -13,6 +13,7 @@ use crate::{EventCx, Id, NullPresenter, Sizing, TextFieldState, TextFieldStyle, 
 const SHIFT: u16 = 0x0001;
 const CTRL: u16 = 0x0040;
 const ALT: u16 = 0x0100;
+const RALT: u16 = 0x0200;
 const SUPER: u16 = 0x0400;
 const MODE: u16 = 0x4000;
 
@@ -124,8 +125,10 @@ fn focused_grid_receives_each_printable_press_or_shortcut_once() {
         ('1', 30, 1, "!"),
         (' ', 44, 0, " "),
         ('q', 20, MODE, "@"),
+        ('e', 8, RALT | MODE, "€"),
         ('c', 6, CTRL, "c"),
-        ('b', 5, ALT, "b"),
+        ('f', 9, ALT, "f"),
+        ('b', 5, RALT, "b"),
         ('c', 6, SUPER, "c"),
         ('1', 30, ALT | SHIFT, "!"),
     ] {
@@ -144,10 +147,16 @@ fn focused_grid_receives_each_printable_press_or_shortcut_once() {
             GridEvent::Text("!".into()),
             GridEvent::Text(" ".into()),
             GridEvent::Text("@".into()),
+            GridEvent::Text("€".into()),
             GridEvent::Key {
                 name: "c".into(),
                 text: String::new(),
                 modifiers: 4
+            },
+            GridEvent::Key {
+                name: "f".into(),
+                text: String::new(),
+                modifiers: 2
             },
             GridEvent::Key {
                 name: "b".into(),
@@ -330,7 +339,7 @@ fn text_keys_leave_no_orphan_releases_when_focus_or_modifiers_change() {
         (0, 52, 0),
         ((1 << 30) | 0x59, 0x59, 0),
         ('ß' as i32, 0, 0),
-        ('q' as i32, 20, 0x0200),
+        ('q' as i32, 20, RALT | MODE),
     ] {
         assert!(
             input
@@ -372,7 +381,7 @@ fn shifted_shortcuts_only_take_their_own_layout_symbol() {
 
 #[test]
 fn alt_gr_leaves_text_to_the_input_method_when_forwarding() {
-    for mask in [0x0200, MODE, CTRL | ALT | MODE] {
+    for mask in [RALT | MODE, MODE, CTRL | ALT | MODE] {
         let mut input = Input::default();
         let events: Vec<_> = press(&mut input, 'q', 20, mask, "@", false).collect();
         assert!(matches!(&events[..], [Event::Text(TextEvent::Commit(t), _)] if t == "@"));
@@ -393,7 +402,7 @@ fn repeats_and_modifier_keys_pair_only_delivered_presses() {
             .is_some()
     );
     let e = 'e' as i32;
-    for mask in [0, CTRL | ALT] {
+    for mask in [0, CTRL | ALT, CTRL | RALT] {
         for repeat in [false, true] {
             let mut key = stroke(true, e, 8, mask);
             if let SdlEvent::Key { repeat: flag, .. } = &mut key.event {

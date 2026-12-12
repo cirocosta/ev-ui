@@ -70,7 +70,52 @@ unsafe extern "C" {
 #[link(name = "libX11.so.6", kind = "dylib", modifiers = "+verbatim")]
 unsafe extern "C" {
     fn XInitThreads() -> i32;
+    fn XKeysymToKeycode(display: Handle, symbol: c_ulong) -> u8;
     fn XkbKeycodeToKeysym(display: Handle, key: u8, group: i32, level: i32) -> c_ulong;
+    fn XkbGetState(display: Handle, device: u32, state: *mut XkbState) -> i32;
+}
+
+// XkbStateRec in X11/extensions/XKBstr.h.
+#[repr(C)]
+#[derive(Default)]
+struct XkbState {
+    group: u8,
+    locked_group: u8,
+    base_group: u16,
+    latched_group: u16,
+    modifiers: [u8; 9],
+    ptr_buttons: u16,
+}
+
+// SDL2 reports both Alt_R and ISO_Level3_Shift as right Alt. even a
+// plain US keymap can have a separate virtual ISO_Level3_Shift key.
+unsafe fn right_alt_is_mode(display: Handle) -> bool {
+    const ALT_R: c_ulong = 0xffea;
+    const ISO_LEVEL3_SHIFT: c_ulong = 0xfe03;
+    const MODE_SWITCH: c_ulong = 0xff7e;
+    const CORE_KEYBOARD: u32 = 0x100;
+    // SAFETY: SDL keeps the X display alive. Xlib tracks mapping
+    // changes even when the SDL keycodes stay the same.
+    unsafe {
+        let alt = XKeysymToKeycode(display, ALT_R);
+        if alt == 0 {
+            return XKeysymToKeycode(display, ISO_LEVEL3_SHIFT) != 0
+                || XKeysymToKeycode(display, MODE_SWITCH) != 0;
+        }
+        let mode = |group| {
+            matches!(
+                XkbKeycodeToKeysym(display, alt, group, 0),
+                ISO_LEVEL3_SHIFT | MODE_SWITCH
+            )
+        };
+        // only ask the server for the active group if the same key
+        // actually switches roles across layouts.
+        if !(0..4).any(mode) {
+            return false;
+        }
+        let mut state = XkbState::default();
+        XkbGetState(display, CORE_KEYBOARD, &raw mut state) == 0 && mode(i32::from(state.group))
+    }
 }
 
 // X11 encodes Latin-1 directly and Unicode with bit 24 set. do not
@@ -86,7 +131,7 @@ fn keysym_char(symbol: c_ulong) -> Option<char> {
 
 // SDL reports the base symbol, without the X keycode or group. cache
 // possible Shift pairs on the same key in the same group at startup
-// and on keyboard layout changes. no X requests on the key path.
+// and on keyboard layout changes. matching text needs no X requests.
 unsafe fn shift_pairs(display: Handle) -> Vec<(char, char)> {
     let mut pairs = Vec::new();
     // core X11 keycodes start at 8. XKB allows up to four groups.
@@ -452,6 +497,7 @@ impl Sdl {
             }
             let mut input = self.input.get();
             if input.observe(&raw) {
+                input.resolve_right_alt(|| right_alt_is_mode(events.display));
                 self.input.set(input);
             }
             let on = match kind {
@@ -697,7 +743,8 @@ fn parse_text(input: &[u8], modifiers: u16, pairs: &[(char, char)]) -> Option<Sd
     })
 }
 
-/// A decoded event and its modifiers in SDL dequeue order.
+/// A decoded event and its modifiers in SDL dequeue order. Right Alt
+/// also carries `KMOD_MODE` when X11 maps it to a level switch.
 pub struct SdlStamped {
     pub event: SdlEvent,
     pub modifiers: u16,
@@ -752,9 +799,20 @@ pub(super) fn linked_version() -> [u8; 3] {
 struct QueuedInput {
     position: Option<(i32, i32)>,
     modifiers: u16,
+    right_alt_mode: Option<bool>,
 }
 
 impl QueuedInput {
+    fn resolve_right_alt(&mut self, lookup: impl FnOnce() -> bool) {
+        const KMOD_RALT: u16 = 0x0200;
+        const KMOD_MODE: u16 = 0x4000;
+        if self.modifiers & KMOD_RALT == 0 {
+            self.right_alt_mode = None;
+        } else if *self.right_alt_mode.get_or_insert_with(lookup) {
+            self.modifiers |= KMOD_MODE;
+        }
+    }
+
     fn observe(&mut self, raw: &RawEvent) -> bool {
         match raw.u32(0) {
             0x300 | 0x301 => {
@@ -841,6 +899,25 @@ mod tests {
         assert_eq!(clock.stamp(26, later, || 25), later);
         let wrapped = later + Duration::from_millis(1 << 32);
         assert_eq!(clock.stamp(26, wrapped, || 26), wrapped);
+    }
+
+    #[test]
+    fn right_alt_uses_the_mapping_at_the_start_of_each_hold() {
+        const RALT: u16 = 0x0200;
+        const MODE: u16 = 0x4000;
+        let mut input = QueuedInput::default();
+        let mut modifiers = |raw, mapping: Option<bool>| {
+            input.modifiers = raw;
+            input.resolve_right_alt(|| mapping.expect("unexpected keymap lookup"));
+            input.modifiers
+        };
+        assert_eq!(modifiers(RALT, Some(false)), RALT);
+        assert_eq!(modifiers(RALT | 0x40, None), RALT | 0x40);
+        assert_eq!(modifiers(MODE, None), MODE);
+        assert_eq!(modifiers(RALT, Some(true)), RALT | MODE);
+        assert_eq!(modifiers(RALT | 1, None), RALT | MODE | 1);
+        assert_eq!(modifiers(0, None), 0);
+        assert_eq!(modifiers(RALT, Some(false)), RALT);
     }
 
     #[test]

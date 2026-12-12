@@ -32,9 +32,8 @@ impl Input {
             }
             *word &= !bit;
         } else {
-            const KMOD_RALT: u16 = 0x0200;
             const KMOD_MODE: u16 = 0x4000;
-            let alt_gr = raw & (KMOD_RALT | KMOD_MODE) != 0;
+            let alt_gr = raw & KMOD_MODE != 0;
             let m = event.modifiers;
             let shortcut = m.meta() || !alt_gr && (m.ctrl() || m.alt());
             if (text_focus || alt_gr) && !shortcut && printable(event.key) {
