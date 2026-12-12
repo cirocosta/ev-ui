@@ -1,17 +1,46 @@
-//! V8 CPU profiles.
+//! Chrome Trace Event JSON and V8 CPU profiles.
 mod cpu;
+mod spans;
 #[cfg(test)]
 mod tests;
+mod trace;
 
 use crate::profile::{Builder, Profile};
 use serde::de::{Deserialize, Deserializer, Error, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 use std::{fmt, marker::PhantomData};
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Document<'a> {
+    #[serde(borrow)]
+    trace_events: Option<&'a RawValue>,
+    #[serde(borrow)]
+    nodes: Option<&'a RawValue>,
+    #[serde(borrow)]
+    head: Option<&'a RawValue>,
+}
+
 pub fn parse(bytes: &[u8]) -> Result<Profile, String> {
+    let bytes = bytes.trim_ascii_start();
+    if bytes.first() == Some(&b'[') {
+        return trace::parse(bytes);
+    }
+    let document: Document = decode(bytes, "Chrome JSON")?;
+    if let Some(events) = document.trace_events {
+        return trace::parse(events.get().as_bytes());
+    }
+    if document.nodes.is_none() {
+        return Err(if document.head.is_some() {
+            "legacy CPU profile, export a .cpuprofile with nodes and samples"
+        } else {
+            "expected Chrome traceEvents, an event array or a .cpuprofile with nodes"
+        }
+        .into());
+    }
     let mut builder = Builder::new("Chrome CPU");
     let profile = decode(bytes, "CPU profile")?;
-    if !cpu::standalone(&mut builder, &profile, "JavaScript")? {
+    if !cpu::standalone(&mut builder, &profile, "JavaScript", 0)? {
         return Err("CPU profile has no samples or positive hit counts".into());
     }
     builder.finish()

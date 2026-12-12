@@ -102,3 +102,189 @@ fn deep_reversed_cpu_graph_is_iterative_and_bounded() {
     let input = json!({"nodes":nodes, "samples":[MAX_DEPTH + 1]});
     assert!(parse(&serde_json::to_vec(&input).unwrap()).is_err());
 }
+
+#[test]
+fn merge_nested_durations_per_thread_without_billing_children_twice() {
+    let p = parse(
+        br#"{"displayTimeUnit":"ns","traceEvents":[
+        {"pid":1,"tid":2,"ph":"E","ts":109},
+        {"pid":1,"tid":2,"ph":"X","name":"paint","ts":104,"dur":3,"cat":"ui"},
+        {"pid":1,"tid":2,"ph":"B","name":"draw","ts":102},
+        {"pid":1,"tid":2,"ph":"X","name":"frame","ts":100,"dur":10,"tdur":1},
+        {"pid":2,"tid":2,"ph":"X","name":"other","ts":103,"dur":1},
+        {"pid":1,"tid":2,"ph":"M","name":"thread_name","args":{"name":"Main"}},
+        {"pid":1,"ph":"M","name":"process_name","args":{"name":"Renderer"}}
+    ]}"#,
+    )
+    .unwrap();
+    assert!(p.notes.is_empty());
+    assert_eq!(p.tracks.len(), 2);
+    let t = &p.tracks[0];
+    assert!(t.name.contains("Main 2") && t.name.contains("Renderer 1"));
+    assert_eq!(
+        (t.kind, t.unit, t.total),
+        (Kind::Intervals, Unit::Time, 10_000)
+    );
+    assert_eq!(
+        t.records.iter().map(|r| r.weight).collect::<Vec<_>>(),
+        [2000, 2000, 3000, 2000, 1000]
+    );
+    assert_eq!(path(&p, 0, 2), ["frame", "draw", "paint"]);
+    assert_eq!(path(&p, 0, 3), ["frame", "draw"]);
+    assert_eq!(path(&p, 0, 4), ["frame"]);
+    assert_eq!(p.symbol(p.path(t.records[2].stack)[2]).detail, "ui");
+    assert_eq!(p.tracks[1].records[0].at, 3000);
+}
+
+#[test]
+fn equal_boundaries_open_in_file_order_and_crossings_use_separate_tracks() {
+    let p = parse(
+        br#"[
+        {"ph":"B","ts":1,"name":"outer"},
+        {"ph":"B","ts":1,"name":"inner"},
+        {"ph":"E","ts":11},
+        {"ph":"E","ts":11},
+        {"ph":"X","name":"crossing","ts":5,"dur":10},
+        {"ph":"X","name":"child","ts":12,"dur":1},
+        {"ph":"X","name":"later","ts":30,"dur":5}
+    ]"#,
+    )
+    .unwrap();
+    assert_eq!(p.tracks.len(), 2);
+    assert_eq!(path(&p, 0, 0), ["outer", "inner"]);
+    assert_eq!(path(&p, 1, 1), ["crossing", "child"]);
+    assert_eq!(p.tracks[0].total, 15_000);
+    assert_eq!(p.tracks[1].total, 10_000);
+    assert_eq!(p.tracks[0].records[1].at, 29_000);
+    assert!(p.notes[0].contains("crossing"));
+}
+
+#[test]
+fn retain_zero_time_marks_and_report_incomplete_or_unsupported_events() {
+    let p = parse(
+        br#"[
+        {"ph":"i","ts":1700000000123456.001,"name":"first"},
+        {"ph":"I","ts":1700000000123456.002,"name":"next","args":{"data":3}},
+        {"ph":"X","ts":1700000000123456.003,"name":"zero","dur":0},
+        {"ph":"R","ts":1.700000000123456004e15,"name":"mark"},
+        {"ph":"E","ts":2},
+        {"ph":"B","ts":3,"name":"unfinished"},
+        {"ph":"b","ts":1},{"ph":"e","ts":2},{"ph":"C","ts":5},
+        {"ph":"P","name":"ProfileChunk","id":"0x5","ts":1,"args":{"data":{}}}
+    ]"#,
+    )
+    .unwrap();
+    let t = &p.tracks[0];
+    assert_eq!(t.total, 0);
+    assert_eq!(
+        t.marks.iter().map(|m| m.at).collect::<Vec<_>>(),
+        [0, 1, 2, 3]
+    );
+    assert_eq!(p.symbol(t.marks[2].symbol).name, "zero");
+    let notes = p.notes.join(" ");
+    assert!(
+        notes.contains("unsupported phases (3)")
+            && notes.contains("unpaired B/E events (2)")
+            && notes.contains("incomplete or empty CPU profiles (1)")
+    );
+}
+
+#[test]
+fn profile_header_owns_clock_and_thread_across_reordered_chunks() {
+    let p = parse(br#"[
+        {"ph":"X","pid":7,"tid":1,"ts":100,"dur":100,"name":"task"},
+        {"ph":"M","pid":7,"tid":1,"name":"thread_name","args":{"name":"Main"}},
+        {"ph":"P","pid":7,"tid":9,"id":"0x1","ts":250,"name":"ProfileChunk",
+         "args":{"data":{"cpuProfile":{"samples":[5,5]},"timeDeltas":[8,-2]}}},
+        {"ph":"P","pid":7,"tid":1,"id":"0x1","ts":110,"name":"Profile","args":{"data":{"startTime":90000}}},
+        {"ph":"P","pid":7,"tid":8,"id":"0x1","ts":150,"name":"ProfileChunk",
+         "args":{"data":{"cpuProfile":{"nodes":[
+             {"id":5,"parent":1,"callFrame":{"functionName":"draw"}},
+             {"id":1,"callFrame":{"functionName":"frame"}}
+         ],"samples":[1]},"timeDeltas":[2]}}},
+        {"ph":"P","pid":7,"tid":1,"id":"0x1","ts":260,"name":"ProfileChunk","args":{"data":{"endTime":91000}}},
+        {"ph":"P","pid":8,"tid":1,"id":"0x1","ts":130,"name":"Profile"},
+        {"ph":"P","pid":8,"tid":9,"id":"0x1","ts":200,"name":"ProfileChunk",
+         "args":{"data":{"cpuProfile":{"nodes":[{"id":1,"callFrame":{"functionName":"worker"}}],"samples":[1]},"timeDeltas":[1]}}}
+    ]"#).unwrap();
+    assert_eq!(p.tracks.len(), 3);
+    let t = &p.tracks[1];
+    assert!(t.name.contains("Main 1") && t.name.contains("0x1"));
+    assert_eq!((t.kind, t.total), (Kind::Points, 3));
+    assert_eq!(
+        t.records.iter().map(|r| r.at).collect::<Vec<_>>(),
+        [12_000, 18_000, 20_000]
+    );
+    assert_eq!(path(&p, 1, 2), ["frame", "draw"]);
+    assert_eq!(p.tracks[2].records[0].at, 31_000);
+    assert_eq!(path(&p, 2, 0), ["worker"]);
+}
+
+#[test]
+fn synthetic_cpu_profile_is_not_billed_as_a_duration() {
+    let p = parse(
+        br#"[
+        {"ph":"I","name":"record","ts":0},
+        {"ph":"X","name":"CpuProfile","ts":20,"dur":30,"args":{"data":{"cpuProfile":{
+            "nodes":[{"id":1,"callFrame":{"functionName":"inner"}}],
+            "startTime":20,"endTime":50,"samples":[1],"timeDeltas":[12]
+        }}}}
+    ]"#,
+    )
+    .unwrap();
+    assert_eq!(p.tracks[0].total, 0);
+    assert_eq!(p.tracks[1].records[0].at, 32_000);
+    assert_eq!(p.tracks[1].total, 1);
+}
+
+#[test]
+fn reject_malformed_trace_clocks_and_unsupported_json() {
+    for input in [
+        r#"{}"#,
+        r#"{"head":{}}"#,
+        r#"{"traceEvents":[{"ph":"C","ts":0}]}"#,
+        r#"[{"ph":"X","ts":1}]"#,
+        r#"[{"ph":"I","ts":-1}]"#,
+        r#"[{"ph":"I","ts":1e200}]"#,
+        r#"[{"ph":"X","ts":18446744073709551,"dur":1}]"#,
+        r#"[{"ph":"X","ts":10,"dur":-5}]"#,
+        r#"[{"ph":"I","ts":0}] {}"#,
+        r#"[{"ph":"P","name":"Profile","id":1,"ts":1},{"ph":"P","name":"Profile","id":1,"ts":2}]"#,
+    ] {
+        assert!(parse(input.as_bytes()).is_err(), "{input}");
+    }
+}
+
+#[test]
+fn every_duration_survives_partition_into_exclusive_intervals() {
+    // combine equal endpoints, crossing spans and children of crossing spans.
+    // the sum over every path containing a symbol must recover its duration.
+    let input: Vec<_> = (0..128_u32)
+        .map(|id| json!({"ph":"X","name":id.to_string(),"ts":id*19%41, "dur":(id*7%23)+1}))
+        .collect();
+    let p = parse(&serde_json::to_vec(&input).unwrap()).unwrap();
+    let mut actual = vec![0u64; input.len()];
+    for track in &p.tracks {
+        for record in &track.records {
+            for id in p.callers(record.stack) {
+                let index = p.symbol(id).name.parse::<usize>().unwrap();
+                actual[index] += record.weight;
+            }
+        }
+    }
+    for (duration, event) in actual.iter().zip(input) {
+        assert_eq!(*duration, event["dur"].as_u64().unwrap() * 1000);
+    }
+}
+
+#[test]
+fn reject_a_chunk_whose_clock_precedes_its_header() {
+    let bad = br#"[
+        {"ph":"P","name":"Profile","id":1,"ts":1234},
+        {"ph":"P","name":"ProfileChunk","id":1,"ts":1500,"args":{"data":{
+            "cpuProfile":{"nodes":[{"id":1,"callFrame":{"functionName":"f"}}],"samples":[1]},
+            "timeDeltas":[-3]
+        }}}
+    ]"#;
+    assert!(parse(bad).unwrap_err().contains("clock range"));
+}

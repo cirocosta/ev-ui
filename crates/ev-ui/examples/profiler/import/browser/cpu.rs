@@ -1,9 +1,11 @@
 //! CPU profiles are observations of a stack. a sample has no known duration.
-use super::{each, nanos};
+use super::{decode, each, nanos};
 use crate::profile::{Builder, Kind, MAX_DEPTH, MAX_RECORDS, MAX_STACKS, StackId, SymbolId, Unit};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::{borrow::Cow, collections::HashMap, fmt::Write};
+
+const INVALID_CLOCK: &str = "CPU sample falls outside profile clock range";
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -176,7 +178,7 @@ impl Tree {
 #[derive(Default)]
 struct Samples {
     tree: Tree,
-    clock: u64,
+    elapsed: u64,
     timed: Option<bool>,
     points: Vec<(u32, u64)>,
 }
@@ -210,11 +212,11 @@ impl Samples {
             each(deltas.get().as_bytes(), "CPU timeDeltas", |us: i64| {
                 // real V8 samples can arrive slightly out of order. preserve
                 // the signed delta and let the builder sort the observations.
-                self.clock = us
+                self.elapsed = us
                     .checked_mul(1000)
-                    .and_then(|dt| self.clock.checked_add_signed(dt))
-                    .ok_or("CPU sample timestamp overflow")?;
-                pending.next().ok_or(MISMATCH)?.1 = self.clock;
+                    .and_then(|dt| self.elapsed.checked_add_signed(dt))
+                    .ok_or(INVALID_CLOCK)?;
+                pending.next().ok_or(MISMATCH)?.1 = self.elapsed;
                 Ok(())
             })?;
             if pending.next().is_some() {
@@ -224,11 +226,21 @@ impl Samples {
         Ok(())
     }
 
-    fn emit(mut self, builder: &mut Builder, label: &str) -> Result<bool, String> {
+    fn emit(
+        mut self,
+        builder: &mut Builder,
+        label: &str,
+        start: u64,
+        end: Option<u64>,
+    ) -> Result<bool, String> {
         self.tree.resolve(builder)?;
         if self.timed == Some(true) {
             let track = builder.track(label, Kind::Points, Unit::Samples)?;
-            for (id, at) in self.points {
+            for (id, elapsed) in self.points {
+                let at = start
+                    .checked_add(elapsed)
+                    .filter(|&at| end.is_none_or(|limit| at <= limit))
+                    .ok_or(INVALID_CLOCK)?;
                 let node = &self.tree.nodes[self.tree.index(id)?];
                 builder.point(track, at, 1, node.stack)?;
             }
@@ -262,24 +274,53 @@ pub(super) fn standalone(
     builder: &mut Builder,
     cpu: &Cpu<'_>,
     label: &str,
+    fallback: u64,
 ) -> Result<bool, String> {
-    let clock = cpu.start_time.map(nanos).transpose()?.unwrap_or(0);
+    let start = cpu.start_time.map(nanos).transpose()?.unwrap_or(fallback);
     let end = cpu.end_time.map(nanos).transpose()?;
-    if end.is_some_and(|end| end < clock) {
+    if end.is_some_and(|end| end < start) {
         return Err("CPU profile endTime precedes startTime".into());
     }
-    let mut profile = Samples {
-        clock,
-        ..Samples::default()
-    };
+    let mut profile = Samples::default();
     profile.append(builder, cpu)?;
-    if profile.timed == Some(true)
-        && profile
-            .points
-            .iter()
-            .any(|&(_, at)| at < clock || end.is_some_and(|e| at > e))
-    {
-        return Err("CPU sample falls outside profile clock range".into());
+    profile.emit(builder, label, start, end)
+}
+
+#[derive(Deserialize)]
+struct Args<'a> {
+    #[serde(borrow)]
+    data: Data<'a>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Data<'a> {
+    #[serde(borrow)]
+    cpu_profile: Option<Cpu<'a>>,
+    #[serde(borrow)]
+    time_deltas: Option<&'a RawValue>,
+}
+
+pub(super) fn embedded(args: &RawValue) -> Result<Cpu<'_>, String> {
+    let Args { data } = decode(args.get().as_bytes(), "CPU profile chunk")?;
+    let mut cpu = data.cpu_profile.unwrap_or_default();
+    cpu.time_deltas = data.time_deltas.or(cpu.time_deltas);
+    Ok(cpu)
+}
+
+// V8 records chunks from the profiler's own thread. their timestamps order
+// the batches. only the Profile header supplies the owner and start time
+// in the trace clock (args.data.startTime may use a different clock).
+pub(super) fn chunks(
+    builder: &mut Builder,
+    label: &str,
+    start: u64,
+    mut chunks: Vec<(u64, &RawValue)>,
+) -> Result<bool, String> {
+    let mut profile = Samples::default();
+    chunks.sort_by_key(|(ts, _)| *ts);
+    for (_, args) in chunks {
+        profile.append(builder, &embedded(args)?)?;
     }
-    profile.emit(builder, label)
+    profile.emit(builder, label, start, None)
 }
