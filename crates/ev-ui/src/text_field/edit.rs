@@ -438,7 +438,7 @@ impl TextFieldState {
 }
 
 /// How many visual lines a page is.
-fn page_lines(cx: &Cx) -> usize {
+pub(super) fn page_lines(cx: &Cx) -> usize {
     let lh = cx.style.text.line_height.max(1.0);
     // a page is the whole lines in view, at least one
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]

@@ -481,3 +481,77 @@ fn a_field_with_its_own_focus_border_draws_no_ring() {
     let c = f.drawn.borrow().caret[0];
     assert!((c[0] + c[2] - (PAD + 1.0)).abs() < 1e-3, "{c:?}");
 }
+
+#[test]
+fn a_resize_wraps_a_bounded_part_of_a_long_draft_per_frame() {
+    // 48 characters fit at the original width, 23 at the narrower one.
+    let paragraph = "abcdefghijklmnopqrstuvwxyz0123456789\n";
+    let text = paragraph.repeat(4096);
+    let at = paragraph.len() * 3000;
+    let mut f = field(&text, at, at);
+    f.rig.send(resized(150.0, 400.0, 1.0));
+    let mut frames = 0;
+    let mut wraps = 0;
+    while f.rig.frame() {
+        frames += 1;
+        let this = f.rig.stats().texts_wrapped;
+        assert!(this < 512, "{this} paragraphs wrapped in frame {frames}");
+        wraps += this;
+        assert!(frames < 128, "offscreen wraps must finish");
+    }
+    assert_eq!(wraps, 4097);
+    let caret = f.state.borrow().multiline_caret().expect("caret");
+    assert!((0.0..LINE * 4.0).contains(&caret.y), "{caret:?}");
+    f.click_at(Field::x_of(1), PAD + caret.y + LINE / 2.0);
+    assert_eq!(f.selection(), (at + 1, at + 1));
+}
+
+#[test]
+fn a_click_during_resize_hits_the_line_that_was_painted() {
+    let paragraph = "abcdefghijklmnopqrstuvwxyz0123456789\n";
+    let mut f = field(&paragraph.repeat(1024), 0, 0);
+    f.rig.send(resized(150.0, 400.0, 1.0));
+    // the first frame clips to the new width but still shows one line
+    // per paragraph. the next frame will have two.
+    assert!(f.rig.frame());
+    assert_eq!(f.rig.stats().texts_wrapped, 0);
+    f.rig
+        .send(pointer_down_n(Field::x_of(1), Field::y_of(1), 1));
+    assert!(f.rig.frame());
+    let at = paragraph.len() + 1;
+    assert_eq!(f.selection(), (at, at));
+}
+
+#[test]
+fn undoing_a_resize_skips_the_untouched_blocks() {
+    let text = "abcdefghijklmnopqrstuvwxyz0123456789\n".repeat(4096);
+    let mut f = field(&text, 0, 0);
+    f.rig.send(resized(150.0, 400.0, 1.0));
+    assert!(f.rig.frame());
+    assert!(f.rig.frame());
+    assert!(f.rig.stats().texts_wrapped > 0);
+    f.rig.send(resized(300.0, 400.0, 1.0));
+    let frames = f.rig.settle();
+    assert!(frames < 6, "{frames} frames after reversing a resize");
+}
+
+#[test]
+fn rewrapping_above_a_scrolled_view_preserves_the_partial_top_line() {
+    let paragraph = "abcdefghijklmnopqrstuvwxyz0123456789\n";
+    let mut f = field(&paragraph.repeat(4096), 0, 0);
+    let top = 3000.0 * LINE + 3.0;
+    f.send(scroll(50.0, 20.0, 0.0, -top));
+    assert_eq!(f.state.borrow().scroll_offset(), top);
+    f.rig.send(resized(150.0, 400.0, 1.0));
+    assert!(f.rig.frame());
+    assert!(f.rig.frame());
+    let at = paragraph.len() * 3000 + 1;
+    f.rig
+        .send(pointer_down_n(Field::x_of(1), Field::y_of(0), 1));
+    assert!(f.rig.frame());
+    assert_eq!(f.selection(), (at, at));
+    f.send(pointer_up_n(Field::x_of(1), Field::y_of(0), 1));
+    assert_eq!(f.state.borrow().scroll_offset(), 6000.0 * LINE + 3.0);
+    f.click_at(Field::x_of(1), Field::y_of(0));
+    assert_eq!(f.selection(), (at, at));
+}

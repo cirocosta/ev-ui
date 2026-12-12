@@ -39,6 +39,11 @@
 //! between `min_lines` and `max_lines`, so a field that grows needs no
 //! extra frame. The field takes the width of its parent.
 //!
+//! Long drafts rewrap the viewport and selection first. Offscreen
+//! paragraphs retain their previous heights until later frames update
+//! them. The scroll offset tracks a visible text position as those
+//! heights change.
+//!
 //! # Input method
 //!
 //! While focused, the field describes itself to the host after each frame
@@ -510,8 +515,9 @@ impl TextFieldState {
         self.buf.comp.as_ref().map(|c| (c.start, c.end))
     }
 
-    /// How far the content is scrolled, in pixels: down for a field of
-    /// several lines, to the left for a single line.
+    /// Distance scrolled in pixels, down for a multiline field or left for
+    /// a single line. During a resize this can change while the first
+    /// visible line stays in place as earlier paragraphs rewrap.
     pub fn scroll_offset(&self) -> f32 {
         self.scroll
     }
@@ -836,6 +842,7 @@ impl Ui<'_> {
         let mut ended_composition = false;
         let mut earlier_copy: Option<String> = None;
         let events = std::mem::take(&mut self.core.events);
+        let input_width = state.layout.input_width(wrap_to);
         let rules = keys::Rules {
             submit: style.submit,
             single_line: single,
@@ -847,7 +854,7 @@ impl Ui<'_> {
             let cx = Cx {
                 shaper: self.shaper,
                 style,
-                width: wrap_to,
+                width: input_width,
                 now,
                 page,
                 clipboard: earlier_copy
@@ -954,6 +961,12 @@ impl Ui<'_> {
             state.flatten();
         }
         state.ensure_layout(&cx);
+        if state.layout.pending() && self.core.presentation_visible {
+            state.work.wrapped += state.layout.refine(&mut state.scroll);
+            if state.layout.pending() {
+                self.request_frame();
+            }
+        }
 
         // a drag past the edge scrolls, and keeps asking for frames
         let pointer = self.core.input.pointer;
@@ -1377,6 +1390,16 @@ impl TextFieldState {
         );
         self.work.shaped += w.shaped;
         self.work.wrapped += w.wrapped;
+        if self.layout.pending() {
+            let rows = cx.style.max_lines.max(cx.style.min_lines) as usize;
+            self.work.wrapped += self.layout.prepare(
+                &self.buf,
+                self.affinity,
+                &mut self.scroll,
+                cx.page,
+                rows.max(edit::page_lines(cx)),
+            );
+        }
     }
 
     /// The caret rectangle in text coordinates: the head, on its side of

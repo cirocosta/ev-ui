@@ -5,7 +5,7 @@
 
 use std::ops::{Deref, Range};
 
-use super::Para;
+use super::{Para, same_width};
 
 /// blocks split above twice this size and merge below half
 const BLOCK: usize = 128;
@@ -21,6 +21,7 @@ struct Position {
 struct Block {
     base: Position,
     paras: Vec<Para>,
+    mixed_widths: bool,
 }
 
 /// a paragraph with its absolute coordinates
@@ -46,6 +47,11 @@ impl Block {
             start: self.base.byte + para.offset,
             top: (self.base.top + para.y) as f32,
         }
+    }
+
+    fn refresh_widths(&mut self) {
+        let width = self.paras[0].wrapped_to;
+        self.mixed_widths = self.paras.iter().any(|p| !same_width(p.wrapped_to, width));
     }
 
     fn end(&self) -> Position {
@@ -103,6 +109,7 @@ impl Paragraphs {
             .map_or_else(Position::default, |i| self.blocks[i].end());
         for (i, b) in self.blocks.iter_mut().enumerate().skip(changed.start) {
             if i < changed.end {
+                b.refresh_widths();
                 let (mut byte, mut top) = (0, 0.0);
                 for p in &mut b.paras {
                     p.offset = byte;
@@ -127,6 +134,7 @@ impl Paragraphs {
         {
             self.blocks.clear();
             self.blocks.push(Block {
+                mixed_widths: false,
                 base: Position::default(),
                 paras: std::mem::take(fresh),
             });
@@ -159,6 +167,7 @@ impl Paragraphs {
         if count > 1 {
             let mut paras = std::mem::take(&mut self.blocks[first].paras).into_iter();
             let split = (0..count).map(|i| Block {
+                mixed_widths: false,
                 base: Position::default(),
                 paras: paras
                     .by_ref()
@@ -170,8 +179,19 @@ impl Paragraphs {
         self.reindex(first..first + count);
     }
 
+    /// on a resize back to the previous width, skip blocks we never touched
+    pub fn next_wrap(&self, mut from: usize, width: Option<f32>) -> Option<usize> {
+        for b in &self.blocks[self.block(from)..] {
+            if b.mixed_widths || !same_width(b.paras[0].wrapped_to, width) {
+                break;
+            }
+            from = b.base.index + b.paras.len();
+        }
+        (from < self.len()).then_some(from)
+    }
+
     /// update line breaks, adjusting positions once for the entire range
-    pub fn update(&mut self, range: Range<usize>, mut visit: impl FnMut(&mut Para)) {
+    pub fn update(&mut self, range: Range<usize>, mut visit: impl FnMut(&mut Para) -> bool) {
         if range.is_empty() {
             return;
         }
@@ -180,10 +200,14 @@ impl Paragraphs {
         for b in &mut self.blocks[blocks.clone()] {
             let lo = range.start.saturating_sub(b.base.index);
             let hi = (range.end - b.base.index).min(b.paras.len());
+            let mut changed = false;
             for p in &mut b.paras[lo..hi] {
-                visit(p);
+                changed |= visit(p);
                 moved |= p.height.to_bits() != p.lines.size.h.to_bits();
                 p.height = p.lines.size.h;
+            }
+            if changed && !moved {
+                b.refresh_widths();
             }
         }
         if moved {
