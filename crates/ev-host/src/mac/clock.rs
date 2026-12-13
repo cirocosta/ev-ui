@@ -130,7 +130,7 @@ pub(super) struct Clock {
     last_immediate: Cell<Option<(Time, Time)>>,
     /// a layer submission has already filled this refresh.
     claimed: Cell<Option<Time>>,
-    /// Keep the ordinary clock target only if the link pauses this frame.
+    /// The next refresh at submission time, used only if the link pauses.
     on_pause: Cell<Option<Time>>,
     /// one optional recovery for a queue observed in presentation receipts.
     drain: Cell<Option<Time>>,
@@ -185,13 +185,12 @@ impl Clock {
         if frame.interval == 0 || frame.kind == FrameKind::Resize {
             return;
         }
-        if frame.kind == FrameKind::Clock {
-            self.on_pause.set(Some(frame.target));
-            // Ignore misses before acquisition or during encode. Layout
-            // can take much of the frame before we even ask for a drawable.
-            if acquisition.start >= frame.target || acquisition.end < frame.target {
-                return;
-            }
+        // ignore misses before acquisition or during encode. layout can
+        // take much of the frame before we even ask for a drawable.
+        if frame.kind == FrameKind::Clock
+            && (acquisition.start >= frame.target || acquisition.end < frame.target)
+        {
+            return;
         }
         let Some(at) = submitted_at() else { return };
         // If the CPU work alone would have missed, skipping another
@@ -292,6 +291,7 @@ impl Clock {
             .last_immediate
             .get()
             .map_or(tick, |(_, at)| at.max(tick));
+        let target = self.claimed.get().map_or(target, |at| at.max(target));
         target != Time::default() && now.since(target) < Duration::from_nanos(interval) * 2
     }
 
@@ -355,8 +355,16 @@ impl WindowShared {
         if !clock.in_frame.get() || clock.live_resize.get() {
             return;
         }
+        // a late submit still occupies the next refresh when we pause.
+        // sample here, before the rest of the callback can cross a tick.
+        let at = now();
+        if frame.kind == FrameKind::Clock && frame.interval != 0 {
+            clock
+                .on_pause
+                .set(Some(refresh_after(at, frame.target, frame.interval)));
+        }
         clock.submitted(frame, &acquisition, || {
-            self.layer.displaySyncEnabled().then(now)
+            self.layer.displaySyncEnabled().then_some(at)
         });
         // With two drawables an extra queued refresh stalls acquisition
         // through the target. Delayed compositor receipts alone cannot
@@ -773,6 +781,10 @@ mod tests {
         clock.last_immediate.set(Some((ms(135), ms(148))));
         assert!(clock.drawing(ms(179)));
         assert!(!clock.drawing(ms(180)));
+        clock.claimed.set(Some(ms(164)));
+        assert!(clock.drawing(ms(195)));
+        assert!(!clock.drawing(ms(196)));
+        clock.claimed.set(None);
         for flag in [&clock.running, &clock.requested, &clock.in_frame] {
             flag.set(true);
             assert!(clock.drawing(ms(200)));
@@ -969,6 +981,40 @@ mod tests {
                 sync && submitted
             );
             assert!(!clock.defer_input(false, || true));
+        }
+    }
+
+    #[test]
+    fn a_late_cpu_frame_reserves_a_future_refresh_only_when_pausing() {
+        use objc2_quartz_core::CAMetalLayer;
+
+        let shared = WindowShared::new(crate::WindowId(1), CAMetalLayer::new());
+        let clock = &shared.clock;
+        let ms = |n| Time::from_nanos(n * 1_000_000u64);
+        let frame = FrameTime::new(ms(0), ms(16), 16_000_000);
+        for acquisition in [ms(19)..ms(20), ms(12)..ms(13), ms(14)..ms(17)] {
+            for keep_running in [true, false] {
+                clock.requested.set(true);
+                clock.running.set(true);
+                assert!(shared.begin_frame(frame));
+                let before = now();
+                shared.frame_submitted(frame, acquisition.clone(), 1, |_| None);
+                let after = now();
+                if keep_running {
+                    shared.request_frame(|| false);
+                }
+                shared.end_frame();
+                if keep_running {
+                    assert!(clock.claimed.get().is_none());
+                } else {
+                    let claimed = clock.claimed.get().unwrap();
+                    assert!(claimed > before, "expired target {claimed:?} at {before:?}");
+                    assert!(claimed <= after + Duration::from_nanos(frame.interval));
+                    assert_eq!(claimed.as_nanos() % frame.interval, 0);
+                    assert!(clock.suppress_tick(before, claimed, frame.interval));
+                    assert!(!clock.suppress_tick(before, claimed, frame.interval));
+                }
+            }
         }
     }
 
