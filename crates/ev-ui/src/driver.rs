@@ -882,7 +882,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         self.request_frame(host, cause);
     }
 
-    fn renew_retries(&mut self) {
+    pub(crate) fn renew_retries(&mut self) {
         self.painter.renew_glyph_retries();
         self.atlas_retry.reset();
         self.supersede_retry();
@@ -896,6 +896,10 @@ impl<A: App, P: Presenter> Driver<A, P> {
             Some(PendingSubmission::Retry) => Some(PendingSubmission::Parked),
             other => other,
         };
+    }
+
+    pub(crate) fn has_frame_cause(&self) -> bool {
+        self.cause.is_some()
     }
 
     /// preserve the first cause since the previous frame.
@@ -1474,7 +1478,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         let marked = self.marked(self.text_owner);
         // The owner can wake a parked upload directly. No request joined
         // it in that case. Every driver continuation carries a cause.
-        if self.atlas_retry.direct && self.cause.is_none() {
+        if self.atlas_retry.direct && !self.has_frame_cause() {
             self.renew_retries();
         } else if self.last_presentation == Some(Presentation::Deferred)
             || matches!(

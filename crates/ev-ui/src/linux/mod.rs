@@ -194,7 +194,7 @@ impl WindowConfig {
                 scale: 1.0,
                 visible: true,
                 focused: false,
-                requested: false,
+                frames: host::FrameRequests::default(),
             },
             quit: false,
             timers: Vec::new(),
@@ -339,9 +339,13 @@ fn desktop_loop<A: App>(
         }
 
         let now = host.now();
-        let ready = host.window.visible && host.window.requested && !driver.presenter().stalled;
+        let ready =
+            host.window.visible && host.window.frames.pending() && !driver.presenter().stalled;
         if ready && next_frame.is_none_or(|deadline| now >= deadline) {
-            host.window.requested = false;
+            let scheduled = driver.has_frame_cause();
+            if host.window.frames.take_owner_request(scheduled) {
+                driver.renew_retries();
+            }
             let kind = if next_frame.is_none() {
                 FrameKind::Immediate
             } else {
@@ -360,18 +364,20 @@ fn desktop_loop<A: App>(
             if let Some(error) = driver.presenter_mut().error.take() {
                 return Err(error);
             }
-            next_frame = host.window.requested.then_some(now + FRAME_INTERVAL);
-        } else if !host.window.requested || !host.window.visible {
+            next_frame = host.window.frames.pending().then_some(now + FRAME_INTERVAL);
+        } else if !host.window.frames.pending() || !host.window.visible {
             next_frame = None;
         }
 
         if event.is_none() && !host.quit {
-            let deadline =
-                if host.window.visible && host.window.requested && !driver.presenter().stalled {
-                    next_frame.or(Some(host.now()))
-                } else {
-                    None
-                };
+            let deadline = if host.window.visible
+                && host.window.frames.pending()
+                && !driver.presenter().stalled
+            {
+                next_frame.or(Some(host.now()))
+            } else {
+                None
+            };
             let timeout = wait_ms(host.now(), deadline, host.timers.iter().map(|t| t.0).min());
             event = graphics.borrow().window_event(timeout)?;
         }
@@ -414,7 +420,7 @@ fn reap<A: App>(
     let demand = driver.presenter().demand;
     while let Some(report) = graphics.try_reap()? {
         returned = true;
-        host.window.requested |= driver.atlas_retry.allows(newest, demand, &report);
+        host.window.frames.worker |= driver.atlas_retry.allows(newest, demand, &report);
     }
     // The image-capacity wake may precede the worker return that records
     // its deferred image epoch. Recheck after reclaim, not only on App::wake.
@@ -422,10 +428,10 @@ fn reap<A: App>(
         let presenter = driver.presenter_mut();
         if presenter.stalled {
             presenter.stalled = false;
-            host.window.requested = true;
+            host.window.frames.worker = true;
         }
         if host.window.visible && graphics.images_need_retry() {
-            host.window.requested = true;
+            host.window.frames.worker = true;
         }
     }
     Ok(())
@@ -529,6 +535,30 @@ mod tests {
             discarded: Some(DiscardCause::Atlas),
             atlas_upload_pending,
             ..submitted(serial, false)
+        }
+    }
+
+    #[test]
+    fn a_direct_request_survives_a_worker_retry_once() {
+        for driver_requested in [false, true] {
+            for owner_requested in [false, true] {
+                for worker_first in [false, true] {
+                    let mut frames = host::FrameRequests::default();
+                    frames.worker |= worker_first;
+                    if driver_requested {
+                        frames.request();
+                    }
+                    if owner_requested {
+                        frames.request();
+                    }
+                    frames.worker |= !worker_first;
+                    assert!(frames.pending());
+                    assert_eq!(frames.take_owner_request(driver_requested), owner_requested);
+                    assert!(!frames.pending());
+                    frames.worker = true;
+                    assert!(!frames.take_owner_request(false));
+                }
+            }
         }
     }
 
