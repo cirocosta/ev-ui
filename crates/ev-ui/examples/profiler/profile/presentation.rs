@@ -207,12 +207,16 @@ pub(super) fn summary(out: &mut String, draws: &[Draw]) {
             Verdict::NoInterval => 5,
         };
         count[slot] += 1;
-        if let Verdict::Late(n) = verdict {
-            run += 1;
-            longest = longest.max(run);
-            worst = worst.max(n);
-        } else {
-            run = 0;
+        // only an on-time draw shows that the display caught up. a draw
+        // that was not judged neither ends a run nor lengthens it.
+        match verdict {
+            Verdict::Late(n) => {
+                run += 1;
+                longest = longest.max(run);
+                worst = worst.max(n);
+            }
+            Verdict::OnTime => run = 0,
+            _ => {}
         }
     }
     let gaps = long_gaps(draws);
