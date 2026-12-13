@@ -62,12 +62,20 @@ impl Callbacks {
         }
     }
 
-    fn timings(&self, out: &mut String, run: &str) {
+    fn timings(&self, out: &mut String, run: &str, scale: f64) {
         let s = &self.all.stats;
-        let [p50, p95, p99, max] = [s.p50, s.p95, s.p99, s.peak].map(|ns| ns as f64 / 1e6);
+        let [p50, p95, p99, max] = [s.p50, s.p95, s.p99, s.peak].map(|ns| ns as f64 / scale);
         let [eight, sixteen] = self.over;
         writeln!(out, "| {run} | {} | {p50:.3} | {p95:.3} | {p99:.3} | {max:.3} | {eight} | {sixteen} | {} | {} |",
             s.count, s.skipped, s.failed).unwrap();
+    }
+}
+
+fn duration(ns: u64) -> String {
+    match ns {
+        0..1_000 => format!("{ns} ns"),
+        1_000..1_000_000 => format!("{:.3} us", ns as f64 / 1e3),
+        _ => format!("{:.3} ms", ns as f64 / 1e6),
     }
 }
 
@@ -105,15 +113,17 @@ pub fn frames(after: &Trace, before: Option<&Trace>, image: Option<&str>) -> Str
     let mut scopes = Scope::ALL;
     scopes.sort_by_key(|&scope| Reverse(current.slow.stats.exclusive(scope)));
     let top = scopes[0];
-    let p95 = current.all.stats.p95 as f64 / 1e6;
-    write!(out, "The p95 callback took **{p95:.3} ms**").unwrap();
+    let p95 = current.all.stats.p95;
+    write!(out, "The p95 callback took **{}**", duration(p95)).unwrap();
     if let Some(old) = &prior {
-        write!(
-            out,
-            " ({:+.3} ms vs before)",
-            p95 - old.all.stats.p95 as f64 / 1e6
-        )
-        .unwrap();
+        let previous = old.all.stats.p95;
+        if p95 == previous {
+            out.push_str(" (unchanged)");
+        } else {
+            let sign = if p95 > previous { '+' } else { '-' };
+            let delta = duration(p95.abs_diff(previous));
+            write!(out, " ({sign}{delta} vs before)").unwrap();
+        }
     }
     out.push_str(".\n");
     if current.slow.stats.exclusive(top) > 0 {
@@ -121,15 +131,25 @@ pub fn frames(after: &Trace, before: Option<&Trace>, image: Option<&str>) -> Str
             current.slow.mean_us(top), current.all.mean_us(top)).unwrap();
     }
 
-    out.push_str("\n## Callback duration (ms)\n\n");
+    // Use one scale for both rows, even across the millisecond boundary.
+    let (unit, scale) = if current.all.stats.p50 < 1_000_000
+        || prior
+            .as_ref()
+            .is_some_and(|old| old.all.stats.p50 < 1_000_000)
+    {
+        ("us", 1e3)
+    } else {
+        ("ms", 1e6)
+    };
+    writeln!(out, "\n## Callback duration ({unit})\n").unwrap();
     out.push_str(
-        "| Run | Callbacks | p50 | p95 | p99 | Max | >8.33 | >16.67 | Skipped | Failed |\n",
+        "| Run | Callbacks | p50 | p95 | p99 | Max | >8.33 ms | >16.67 ms | Skipped | Failed |\n",
     );
     out.push_str("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
     if let Some(old) = &prior {
-        old.timings(&mut out, "Before");
+        old.timings(&mut out, "Before", scale);
     }
-    current.timings(&mut out, now);
+    current.timings(&mut out, now, scale);
     out.push_str("\nPercentiles use nearest ranks across all callbacks, including skipped and failed presentations. \
         Threshold columns count callbacks strictly over each duration. \
         Callback time alone cannot establish display FPS or GPU time.\n");
@@ -222,6 +242,37 @@ mod tests {
         assert!(md.contains("| Hover | 1 | 0.00 | 0.00 | 7.00 | 7.00 | — | — |"));
         assert!(md.contains("**Range**"));
         assert!(!md.contains("| Analyze |"));
+    }
+
+    #[test]
+    fn frame_report_preserves_sub_microsecond_p95_changes() {
+        let trace = |ns| {
+            let mut sample = Sample::default();
+            sample.ns[Scope::Frame as usize] = ns;
+            let mut history = History::new(1);
+            history.push(sample);
+            Trace {
+                backend: Backend::Null,
+                history,
+            }
+        };
+        let before = trace(15_375);
+        let after = trace(15_167);
+        let md = frames(&after, Some(&before), None);
+        assert!(md.contains("**15.167 us** (-208 ns vs before)"));
+        assert!(md.contains("Callback duration (us)"));
+        assert!(md.contains("| Before | 1 | 15.375 | 15.375 |"));
+        assert!(md.contains("| After | 1 | 15.167 | 15.167 |"));
+        assert!(md.contains("| >8.33 ms | >16.67 ms |"));
+        let md = frames(&before, Some(&after), None);
+        assert!(md.contains("+208 ns vs before"));
+        assert!(frames(&before, Some(&before), None).contains("unchanged"));
+        assert!(frames(&trace(999), None, None).contains("**999 ns**"));
+
+        let md = frames(&trace(1_000_000), Some(&trace(999_999)), None);
+        assert!(md.contains("**1.000 ms** (+1 ns vs before)"));
+        assert!(md.contains("| Before | 1 | 999.999 |"));
+        assert!(md.contains("| After | 1 | 1000.000 |"));
     }
 
     #[test]
