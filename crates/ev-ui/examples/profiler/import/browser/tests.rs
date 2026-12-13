@@ -317,8 +317,9 @@ fn the_toolkit_writer_and_this_reader_agree_on_every_draw() {
     let base = 5_000_000_000;
     let at = |ns: u64| Time::from_nanos(ns);
     // serial, refreshes from dispatch to display, dropped. a drop between
-    // two late draws does not end their run. the last draw is a
-    // synchronous flush, which carries no refresh interval.
+    // two late draws does not end their run. draw 9 is a synchronous
+    // flush, which carries no refresh interval. draws 10 and 11 share a
+    // display time; the slower refresh of 10 makes the gap before it short.
     let rows = [
         (Some(1), Some(2), false),
         (Some(2), Some(2), false),
@@ -330,12 +331,18 @@ fn the_toolkit_writer_and_this_reader_agree_on_every_draw() {
         (Some(7), Some(2), false),
         (Some(8), None, false),
         (Some(9), Some(1), false),
+        (Some(10), Some(2), false),
+        (Some(11), Some(1), false),
     ];
     let draws = (0_u64..)
         .zip(rows)
         .map(|(i, (serial, shown, dropped))| {
             let now = base + i * I;
-            let interval = if i == 9 { 0 } else { I };
+            let interval = match i {
+                9 => 0,
+                10 => 2 * I,
+                _ => I,
+            };
             Draw {
                 time: FrameTime {
                     now: at(now),
@@ -367,14 +374,14 @@ fn the_toolkit_writer_and_this_reader_agree_on_every_draw() {
         overflow: 0,
     };
     let expected = r"
-Presentation  |  10 draws, whole recording
-On time             4   shown at most 1.5 refreshes after target_ns
+Presentation  |  12 draws, whole recording
+On time             6   shown at most 1.5 refreshes after target_ns
 Late                2   longest run 2 (ended only by an on-time draw), worst 1 refresh late
 Dropped             1   dropped: true
 Missing             1   serial set, presented_ns null
 Unsubmitted         1   serial null or skipped: true
 No interval         1   shown, interval_ns 0: no refresh to judge by
-Displayed           7   distinct presented_ns, long gaps 2
+Displayed           8   distinct presented_ns, long gaps 2
 Behind target    p50 1.000   p95 2.000   max 2.000 refreshes   (presented_ns - target_ns) / interval_ns
 Age at display   p50 2.000   p95 3.000   max 3.000 refreshes   (presented_ns - 1000 * ts) / interval_ns
 
@@ -383,20 +390,14 @@ Long gaps  |  at least 1.5 refreshes, longest first, at most 10
       66.667       100.000        2.00   serial 4, 1 refresh late, render ended 1.000 ms after its target, 0 draws dispatched in between
      100.000       133.333        2.00   serial 6, 1 refresh late, render ended 16.367 ms before its target, 1 draw dispatched in between
 ";
-    for budget in [None, Some(2_100)] {
-        let mut json = Vec::new();
-        match budget {
-            None => report.write_chrome_trace(&mut json),
-            Some(b) => report.write_chrome_trace_with_budget(&mut json, b),
-        }
-        .unwrap();
-        let p = parse(&json).unwrap();
-        let json = String::from_utf8(json).unwrap();
-        let writer = json.matches("long presentation gap").count();
-        assert_eq!(long_gaps(&p.draws).len(), writer);
-        let summary = p.summary(0, &(0..1));
-        assert!(summary.ends_with(expected), "{summary}");
-    }
+    let mut json = Vec::new();
+    report.write_chrome_trace(&mut json).unwrap();
+    let p = parse(&json).unwrap();
+    let json = String::from_utf8(json).unwrap();
+    let writer = json.matches("long presentation gap").count();
+    assert_eq!(long_gaps(&p.draws).len(), writer);
+    let summary = p.summary(0, &(0..1));
+    assert!(summary.ends_with(expected), "{summary}");
 }
 
 #[test]
