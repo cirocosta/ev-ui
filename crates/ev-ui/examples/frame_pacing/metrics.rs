@@ -3,12 +3,39 @@
 
 use std::time::Duration;
 
-use ev_ui::host::Time;
+use ev_ui::host::{FrameTime, Time};
 use ev_ui::selection_measure::Draw;
 
 fn percentile<T: Ord + Copy>(mut values: Vec<T>, percent: usize) -> Option<T> {
     let n = (values.len() * percent).div_ceil(100);
     n.checked_sub(1).map(|i| *values.select_nth_unstable(i).1)
+}
+
+pub(super) fn displayed_update(
+    draws: &[Draw],
+    trigger: &Draw,
+    wake: Time,
+    first: Option<FrameTime>,
+) -> Result<(u64, Duration), &'static str> {
+    let first = first.ok_or("data wake did not update a frame")?;
+    if first.now < wake || first.now <= trigger.time.now {
+        return Err("updated frame preceded the data wake");
+    }
+    let previous = trigger.serial.ok_or("trigger frame did not submit")?;
+    let shown = trigger
+        .presented
+        .ok_or("trigger frame did not reach the display")?;
+    // the new color persists if the first updated draw drops.
+    draws
+        .iter()
+        .skip_while(|d| d.time != first)
+        .filter_map(|d| {
+            let (serial, at) = (d.serial?, d.presented?);
+            (serial > previous && !d.skipped && !d.dropped && at > shown && at >= d.time.now)
+                .then_some((serial, at - wake))
+        })
+        .min_by_key(|&(_, latency)| latency)
+        .ok_or("data update did not reach the display")
 }
 
 #[derive(Default)]
@@ -152,7 +179,7 @@ pub(super) fn summarize(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -171,9 +198,8 @@ mod tests {
         assert_eq!(run(&[]), (0, Duration::from_nanos(97)));
     }
 
-    fn samples(interval: u64, count: u64) -> Vec<Draw> {
+    pub(crate) fn samples(interval: u64, count: u64) -> Vec<Draw> {
         use ev_ui::draw::render::{RenderInterval, RenderTiming};
-        use ev_ui::host::FrameTime;
         (1..=count)
             .map(|i| {
                 let now = Time::from_nanos(i * interval);
@@ -201,6 +227,48 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn data_update_requires_its_own_submitted_and_displayed_draw() {
+        let mut draws = samples(16_666_667, 3);
+        let trigger = draws[0];
+        let wake = trigger.end;
+        let first = draws[2].time;
+        let check = |rows: &[Draw], frame| displayed_update(rows, &trigger, wake, frame);
+        // the trigger and the next animation frame both reached the screen.
+        assert!(check(&draws, None).is_err());
+        assert!(check(&draws, Some(trigger.time)).is_err());
+        assert_eq!(check(&draws, Some(first)), Ok((3, first.target - wake)));
+        assert!(check(&draws[..2], Some(first)).is_err());
+        draws[2].serial = trigger.serial;
+        assert!(check(&draws, Some(first)).is_err());
+        draws[2].serial = None;
+        assert!(check(&draws, Some(first)).is_err());
+        draws[2].serial = Some(3);
+        draws[2].presented = Some(wake);
+        assert!(check(&draws, Some(first)).is_err());
+        // Two serials with a single timestamp cannot establish that the
+        // trigger and the update were visible on separate refreshes.
+        let mut same_tick = draws[0];
+        same_tick.presented = Some(first.target);
+        draws[2].presented = same_tick.presented;
+        assert!(displayed_update(&draws, &same_tick, wake, Some(first)).is_err());
+        draws[2].presented = None;
+        assert!(check(&draws, Some(first)).is_err());
+    }
+
+    #[test]
+    fn data_update_can_reach_the_display_on_a_retry() {
+        let mut draws = samples(16_666_667, 4);
+        let first = draws[1].time;
+        let wake = draws[0].end;
+        let check = |rows: &[Draw]| displayed_update(rows, &rows[0], wake, Some(first));
+        assert_eq!(check(&draws), Ok((2, draws[1].presented.unwrap() - wake)));
+        draws[1].presented = None;
+        draws[1].dropped = true;
+        assert!(check(&draws[..2]).is_err());
+        assert_eq!(check(&draws), Ok((3, draws[2].presented.unwrap() - wake)));
     }
 
     #[test]

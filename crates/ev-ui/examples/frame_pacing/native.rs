@@ -15,6 +15,7 @@ const RECORD: u64 = 1;
 const TRIGGER: u64 = 2;
 const PULSE: u64 = 3;
 const TIMEOUT: u64 = 4;
+const INITIAL_RED: u8 = 24;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
@@ -143,7 +144,12 @@ impl Recording {
             if wake < draw.end || wake >= first.target {
                 return Err("wake outside the immediate frame's refresh".into());
             }
-            println!("data wake {:?} after dispatch", wake - first.now);
+            let (serial, latency) =
+                super::metrics::displayed_update(&report.draws, draw, wake, self.first_update)?;
+            println!(
+                "data wake {:?} after dispatch  serial {serial}  wake to display {latency:?}",
+                wake - first.now
+            );
         } else if mode == Mode::Miss && draw.begin <= first.target {
             return Err("did not miss the target".into());
         }
@@ -165,7 +171,9 @@ impl Recording {
 struct Animation {
     _context: Context,
     active: bool,
-    data: bool,
+    pending_red: Option<u8>,
+    red: u8,
+    first_update: Option<FrameTime>,
     step: u8,
 }
 
@@ -175,7 +183,10 @@ impl App for Animation {
             event.consume();
         }
         self.step = self.step.wrapping_add(1);
-        let color = Rgba::new(24, 96, 110 + self.step.abs_diff(128), 255);
+        if self.red != INITIAL_RED {
+            self.first_update.get_or_insert(*ui.frame_time());
+        }
+        let color = Rgba::new(self.red, 96, 110 + self.step.abs_diff(128), 255);
         ui.container(
             Id::new("color"),
             &Style::column().grow().fill(color),
@@ -187,7 +198,12 @@ impl App for Animation {
     }
 
     fn wake(&mut self) -> bool {
-        std::mem::take(&mut self.data)
+        let Some(red) = self.pending_red.take() else {
+            return false;
+        };
+        self.red = red;
+        self.active = true;
+        true
     }
 }
 
@@ -195,6 +211,7 @@ struct Recording {
     trigger: FrameTime,
     report: Report,
     wake: Option<Time>,
+    first_update: Option<FrameTime>,
     covered: bool,
 }
 
@@ -270,7 +287,9 @@ impl Handler for Probe {
         let app = |cx: &Context| Animation {
             _context: cx.clone(),
             active: true,
-            data: false,
+            pending_red: None,
+            red: INITIAL_RED,
+            first_update: None,
             step: 0,
         };
         match config.open(host, app, Context::system_theme) {
@@ -295,16 +314,15 @@ impl Handler for Probe {
         let driver = &mut self.window.as_mut().unwrap().1;
         driver.event(host, id, event);
         if pulse {
-            driver.app_mut().data = true;
+            driver.app_mut().pending_red = Some(208);
             host.waker().wake();
         }
     }
 
     fn wake(&mut self, host: &mut dyn Host) {
         let driver = &mut self.window.as_mut().unwrap().1;
-        if driver.app().data {
+        if driver.app().pending_red.is_some() {
             self.wake = Some(host.now());
-            driver.app_mut().active = true;
         }
         driver.wake(host);
     }
@@ -328,12 +346,14 @@ impl Handler for Probe {
                     unreachable!()
                 };
                 let report = selection_measure::stop().unwrap();
+                let first_update = driver.app().first_update;
                 self.finish(
                     host,
                     Ok(Recording {
                         trigger,
                         report,
                         wake: self.wake,
+                        first_update,
                         covered: self.covered,
                     }),
                 );
@@ -341,5 +361,32 @@ impl Handler for Probe {
             Command::Timer(TIMEOUT) => self.finish(host, Err("frame clock timed out".into())),
             _ => driver.command(host, command),
         }
+    }
+}
+
+#[test]
+fn ongoing_animation_cannot_stand_in_for_a_data_update() {
+    let tick = 16_666_667;
+    let mut draws = super::metrics::tests::samples(tick, 20);
+    draws[0].time.kind = FrameKind::Immediate;
+    let recording = Recording {
+        trigger: draws[0].time,
+        wake: Some(draws[0].end),
+        first_update: None,
+        covered: false,
+        report: Report {
+            received: vec![],
+            applied: vec![],
+            edge_changes: 0,
+            draws,
+            evicted: 0,
+            overflow: 0,
+        },
+    };
+    for mode in [Mode::Wake, Mode::Idle] {
+        assert_eq!(
+            recording.analyze(mode, Duration::from_nanos(20 * tick), None, true),
+            Err("data wake did not update a frame".into())
+        );
     }
 }

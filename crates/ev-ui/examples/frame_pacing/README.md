@@ -21,8 +21,16 @@ Use a new trace path for each run. The first argument selects the trigger.
 | `wake` | Pause, request an immediate frame and send data before its target. The immediate frame also requests another draw. |
 | `idle` | Send the same wake with no outstanding request after the immediate frame. |
 
-The probe checks that the trigger submitted and that data arrived in
-the same refresh. It counts distinct presentation timestamps in a fixed
+The probe checks that the trigger submitted and reached the display.
+In `wake` and `idle`, the data must arrive in the same refresh.
+`App::wake` changes the red channel while the animation varies blue.
+The probe records the first build with the new color. It reports the
+serial of the first displayed update and the elapsed time from entry
+to the host wake handler until that presentation.
+A later draw can show the update if the first drops. The separate
+`--check` cadence test still rejects drops.
+
+The probe counts distinct presentation timestamps in a fixed
 window starting at the trigger. The longest gap includes both edges of
 the window. Render and drawable acquisition medians and dispatch-to-screen
 p95 use frames dispatched **after** the trigger. Display latency is measured
