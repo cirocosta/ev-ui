@@ -1,7 +1,7 @@
 //! Trace Event JSON. synchronous events use the trace clock (ts/dur), never tts/tdur.
 use super::{cpu, decode, each, nanos, spans::Thread};
 use crate::profile::{Builder, Draw, MAX_RECORDS, Profile, SymbolId};
-use serde::Deserialize;
+use serde::{Deserialize, de::IgnoredAny};
 use serde_json::value::RawValue;
 use std::{borrow::Cow, collections::BTreeMap};
 
@@ -102,6 +102,12 @@ struct Args {
     presented_ns: Option<i64>,
     skipped: bool,
     dropped: bool,
+    // newer writers add a cause to every draw, and a next request when
+    // the draw asked for the following frame.
+    #[serde(default)]
+    cause: Option<IgnoredAny>,
+    #[serde(default)]
+    next: Option<IgnoredAny>,
 }
 
 #[derive(Default)]
@@ -136,6 +142,7 @@ impl<'a> Trace<'a> {
                 render_end: None,
                 skipped: args.skipped,
                 dropped: args.dropped,
+                next: args.cause.map(|_| args.next.is_some()),
             }),
             _ => self.bare += 1,
         }

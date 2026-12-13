@@ -16,6 +16,9 @@ pub struct Draw {
     pub render_end: Option<i64>,
     pub skipped: bool,
     pub dropped: bool,
+    /// whether the draw asked for the next frame. unknown in traces
+    /// written before the writer said.
+    pub next: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +126,22 @@ pub fn long_gaps(draws: &[Draw]) -> Vec<Gap> {
             })
         })
         .collect()
+}
+
+// refreshes after a draw that asked for the next frame and before the
+// following dispatch: the following draw's target says how many passed.
+fn undispatched(draws: &[Draw]) -> Option<u64> {
+    draws.first()?.next?;
+    let skipped = draws.windows(2).filter_map(|pair| {
+        let [a, b] = pair else { return None };
+        let interval = i128::from(a.interval);
+        if a.next != Some(true) || interval == 0 {
+            return None;
+        }
+        let gap = i128::from(b.target) - i128::from(a.target);
+        u64::try_from((gap + interval / 2).div_euclid(interval) - 1).ok()
+    });
+    Some(skipped.sum())
 }
 
 fn plural(n: u64, one: &str, many: &str) -> String {
@@ -235,7 +254,7 @@ pub(super) fn summary(out: &mut String, draws: &[Draw]) {
     )
     .unwrap();
     let row = |out: &mut String, label: &str, n: u64, note: &str| {
-        write!(out, "{label:<13}{n:>8}").unwrap();
+        write!(out, "{label:<14}{n:>7}").unwrap();
         if !note.is_empty() {
             write!(out, "   {note}").unwrap();
         }
@@ -263,6 +282,10 @@ pub(super) fn summary(out: &mut String, draws: &[Draw]) {
     if count[5] > 0 {
         let note = "shown, interval_ns 0: no refresh to judge by";
         row(out, "No interval", count[5], note);
+    }
+    if let Some(n) = undispatched(draws) {
+        let note = "refreshes skipped after a draw that asked for the next frame";
+        row(out, "Not dispatched", n, note);
     }
     let displayed = shown(draws).len() as u64;
     row(
@@ -334,6 +357,7 @@ mod tests {
             render_end: None,
             skipped: false,
             dropped: false,
+            next: None,
         }
     }
 

@@ -7,10 +7,10 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 
-use ev_draw::render::RenderTiming;
+use ev_draw::render::{RenderStats, RenderTiming};
 use ev_host::{FrameTime, Pointer, Time, WindowId};
 
-use crate::{Id, PhaseTimes, Presenter};
+use crate::{Cause, Id, PhaseTimes, Presenter};
 
 mod chrome;
 
@@ -63,6 +63,16 @@ pub struct Draw {
     pub dropped: bool,
     pub browser_placement_ns: Option<u64>,
     pub driver_ns: Option<u64>,
+    /// when the frame's build began. the phases ran end to end from here.
+    pub start: Time,
+    /// what asked for this frame.
+    pub cause: Cause,
+    /// what this frame asked for the following one, if anything.
+    pub next: Option<Cause>,
+    /// what the renderer reported for this call.
+    pub render_stats: RenderStats,
+    /// values the application attached with [`annotate`] during the frame.
+    pub notes: [Option<(&'static str, u64)>; 2],
 }
 
 /// Raw records from one measurement. Missing reports remain visible.
@@ -99,6 +109,8 @@ struct Probe {
     last_painted: Option<(Extent, Highlight)>,
     generation: usize,
     frame: Option<Highlight>,
+    start: Time,
+    notes: [Option<(&'static str, u64)>; 2],
     draw_limit: usize,
 }
 
@@ -146,6 +158,8 @@ fn start_probe(window: WindowId, surface: Option<Id>, draw_limit: usize) {
             last_painted: None,
             generation: 0,
             frame: None,
+            start: Time::default(),
+            notes: [None; 2],
             draw_limit,
         });
     });
@@ -240,8 +254,32 @@ pub(crate) fn edge(window: WindowId, before: Option<Extent>, after: Option<Exten
     }
 }
 
-pub(crate) fn frame_start(window: WindowId) {
-    with_probe(window, |probe| probe.frame = None);
+pub(crate) fn frame_start(window: WindowId, now: impl FnOnce() -> Time) {
+    with_probe(window, |probe| {
+        probe.frame = None;
+        probe.start = now();
+        probe.notes = [None; 2];
+    });
+}
+
+/// Attaches a value to the draw of the frame being built, such as the
+/// version of the data it shows. A frame keeps its first two names; a
+/// repeated name replaces its value. Names are ASCII identifiers, so a
+/// trace can carry them as they are.
+pub fn annotate(window: WindowId, name: &'static str, value: u64) {
+    assert!(
+        !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+        "an annotation name is an ascii identifier: {name:?}"
+    );
+    with_probe(window, |probe| {
+        let slot = probe
+            .notes
+            .iter_mut()
+            .find(|s| s.is_none_or(|(n, _)| n == name));
+        if let Some(slot) = slot {
+            *slot = Some((name, value));
+        }
+    });
 }
 
 pub(crate) fn cleared(window: WindowId) {
@@ -279,6 +317,8 @@ mod tests;
 pub(crate) fn draw(window: WindowId, mut draw: Draw) {
     with_probe(window, |probe| {
         draw.highlight = probe.frame.take();
+        draw.start = probe.start;
+        draw.notes = probe.notes;
         let index = probe.report.draws.len();
         if index == probe.draw_limit {
             probe.report.overflow += 1;
@@ -302,6 +342,7 @@ pub(crate) fn frame_finished(
     render: u64,
     placement: u64,
     driver: u64,
+    next: Option<Cause>,
 ) {
     with_probe(window, |probe| {
         if let Some(draw) = probe
@@ -314,6 +355,7 @@ pub(crate) fn frame_finished(
             draw.phases.render = render;
             draw.browser_placement_ns = Some(placement);
             draw.driver_ns = Some(driver);
+            draw.next = next;
         }
     });
 }

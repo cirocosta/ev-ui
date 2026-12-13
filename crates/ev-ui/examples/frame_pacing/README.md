@@ -55,10 +55,13 @@ in `miss`, `wake` and `idle` get one additional refresh for the trigger
 and recovery. A short run cannot establish sustained throughput.
 
 The Chrome trace includes half a second of context before the trigger.
-On the UI thread track, inspect `nextDrawable` under `render` to see time
-blocked on the layer. The display track shows actual presentation intervals,
-including idle gaps. The profiler marks intervals of at least 1.5 refreshes
-as `long presentation gap`. These include deliberate pauses and gaps in
+On the UI thread track, each draw's `frame` span holds its `build`,
+`layout`, `hash` and `paint` phases, then `render`. Inspect `nextDrawable`
+under `render` to see time blocked on the layer. The render span's
+arguments count the draw calls, instances and bytes the call wrote. The
+display track shows actual presentation intervals, including idle gaps.
+The profiler marks intervals of at least 1.5 refreshes as
+`long presentation gap`. These include deliberate pauses and gaps in
 feedback. To see the ten longest gaps, each with the draw that ended it,
 run `profiler load miss.json --summary`. The dispatch marker's
 `target_ns` and `presented_ns` use the first dispatch as their origin.

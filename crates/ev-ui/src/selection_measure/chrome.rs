@@ -4,6 +4,7 @@ use std::fmt;
 use std::io::{self, Write};
 
 use super::{Draw, Report};
+use crate::Cause;
 
 struct Micros(u128);
 
@@ -25,21 +26,96 @@ impl fmt::Display for Micros {
 }
 
 // names are fixed labels. no input events, application text or filenames
-// are interpolated into the trace.
+// are interpolated into the trace: a cause is its kind without the call
+// site, and annotation names are identifiers.
 fn span(
     out: &mut impl Write,
     track: u8,
     name: &'static str,
     start: u128,
     end: u128,
+    args: impl fmt::Display,
 ) -> io::Result<()> {
     if end > start {
         writeln!(
             out,
-            r#",{{"ph":"X","pid":1,"tid":{track},"name":"{name}","ts":{},"dur":{}}}"#,
+            r#",{{"ph":"X","pid":1,"tid":{track},"name":"{name}","ts":{},"dur":{}{args}}}"#,
             Micros(start),
             Micros(end - start),
         )?;
+    }
+    Ok(())
+}
+
+// what the render call did, as arguments of its span.
+struct Counters<'a>(&'a Draw);
+
+impl fmt::Display for Counters<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = &self.0.render_stats;
+        write!(
+            f,
+            concat!(
+                r#","args":{{"draw_calls":{},"instances":{},"index_bytes":{},"#,
+                r#""index_list_reused":{},"slot_bytes":{},"atlas_bytes":{}}}"#,
+            ),
+            s.draw_calls,
+            s.instances,
+            s.index_bytes,
+            s.index_list_reused,
+            s.slot_bytes,
+            s.atlas_bytes,
+        )
+    }
+}
+
+struct Kind(Option<Cause>);
+
+impl fmt::Display for Kind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(cause) => write!(f, r#""{}""#, cause.kind),
+            None => f.write_str("null"),
+        }
+    }
+}
+
+struct Notes<'a>(&'a Draw);
+
+impl fmt::Display for Notes<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut comma = "";
+        for (name, value) in self.0.notes.iter().flatten() {
+            write!(f, r#"{comma}"{name}":{value}"#)?;
+            comma = ",";
+        }
+        Ok(())
+    }
+}
+
+// the phases ran end to end from the frame's start, and the render call
+// began after them. a draw whose clocks disagree keeps only its render.
+fn write_phases(out: &mut impl Write, draw: &Draw, origin: u128) -> io::Result<()> {
+    let now = u128::from(draw.time.now.as_nanos());
+    let start = u128::from(draw.start.as_nanos());
+    let begin = u128::from(draw.begin.as_nanos());
+    let p = draw.phases;
+    let phases = [
+        ("build", p.build),
+        ("layout", p.layout),
+        ("hash", p.hash),
+        ("paint", p.paint),
+    ];
+    let built = start + phases.iter().map(|(_, ns)| u128::from(*ns)).sum::<u128>();
+    if start < now || built > begin {
+        return Ok(());
+    }
+    let end = u128::from(draw.end.as_nanos());
+    span(out, 1, "frame", start - origin, end - origin, "")?;
+    let mut at = start - origin;
+    for (name, ns) in phases {
+        span(out, 1, name, at, at + u128::from(ns), "")?;
+        at += u128::from(ns);
     }
     Ok(())
 }
@@ -106,7 +182,7 @@ fn write_display(
             } else {
                 "presentation interval"
             };
-            span(out, 2, name, last.at, at)?;
+            span(out, 2, name, last.at, at, "")?;
             if let Some(budget) = budget {
                 write_age(out, budget, previous, current)?;
             }
@@ -125,13 +201,17 @@ impl Report {
     /// Write a Chrome Trace Event file for the profiler. Use a buffered
     /// writer for files. Times are relative to the first frame's dispatch.
     ///
-    /// Track 1 shows dispatch markers and the wall time of each render
-    /// call, including waits. Stages outside that call are omitted, as
-    /// when a scripted host and a Metal renderer use different clocks.
+    /// Track 1 shows dispatch markers and, for each draw, a `frame` span
+    /// holding its build, layout, hash and paint phases and the wall time
+    /// of its render call, including waits. The render span carries the
+    /// renderer's counters. Phases or stages outside the draw are omitted,
+    /// as when a scripted host and a Metal renderer use different clocks.
     /// Track 2 shows confirmed presentations and the intervals between
     /// them, including idle time. These intervals do not measure GPU work.
     /// A long gap spans at least 1.5 of the slower adjacent refreshes.
-    /// Dispatch arguments preserve submission identity and feedback.
+    /// Dispatch arguments preserve submission identity and feedback, the
+    /// kinds of this frame's cause and of its request for the next one,
+    /// the input routed since the frame before, and the annotations.
     /// Target and presentation times are in nanoseconds from the same
     /// origin. Dropped and missing reports have no presentation timestamp.
     pub fn write_chrome_trace(&self, out: impl Write) -> io::Result<()> {
@@ -189,7 +269,8 @@ impl Report {
                 concat!(
                     r#",{{"ph":"i","s":"t","pid":1,"tid":1,"name":"{:?} dispatch","ts":{},"#,
                     r#""args":{{"target_ns":{},"interval_ns":{},"serial":{},"#,
-                    r#""presented_ns":{},"skipped":{},"dropped":{}}}}}"#,
+                    r#""presented_ns":{},"skipped":{},"dropped":{},"#,
+                    r#""cause":"{}","next":{},"input_ns":{},"notes":{{{}}}}}}}"#,
                 ),
                 draw.time.kind,
                 Micros(now - origin),
@@ -199,8 +280,20 @@ impl Report {
                 Optional(presented),
                 draw.skipped,
                 draw.dropped,
+                draw.cause.kind,
+                Kind(draw.next),
+                draw.phases.input,
+                Notes(draw),
             )?;
-            span(&mut out, 1, "render", begin - origin, end - origin)?;
+            write_phases(&mut out, draw, origin)?;
+            span(
+                &mut out,
+                1,
+                "render",
+                begin - origin,
+                end - origin,
+                Counters(draw),
+            )?;
             if let Some(timing) = draw.render_timing {
                 for (name, stage) in [
                     ("atlas upload", timing.atlas),
@@ -213,7 +306,7 @@ impl Report {
                     if let Some(stage) = stage {
                         let (a, b) = (stage.begin.as_nanos(), stage.end.as_nanos());
                         if begin <= a && a < b && b <= end {
-                            span(&mut out, 1, name, a - origin, b - origin)?;
+                            span(&mut out, 1, name, a - origin, b - origin, "")?;
                         }
                     }
                 }

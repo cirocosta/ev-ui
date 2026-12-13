@@ -309,9 +309,10 @@ fn reject_a_chunk_whose_clock_precedes_its_header() {
 #[test]
 fn the_toolkit_writer_and_this_reader_agree_on_every_draw() {
     use crate::profile::long_gaps;
-    use ev_ui::PhaseTimes;
+    use ev_ui::draw::render::RenderStats;
     use ev_ui::host::{FrameKind, FrameTime, Time};
     use ev_ui::selection_measure::{Draw, Report};
+    use ev_ui::{Cause, PhaseTimes};
 
     const I: u64 = 16_666_667;
     let base = 5_000_000_000;
@@ -320,6 +321,8 @@ fn the_toolkit_writer_and_this_reader_agree_on_every_draw() {
     // two late draws does not end their run. draw 9 is a synchronous
     // flush, which carries no refresh interval. draws 10 and 11 share a
     // display time; the slower refresh of 10 makes the gap before it short.
+    // every draw asks for the next frame, and draw 12 comes two refreshes
+    // late.
     let rows = [
         (Some(1), Some(2), false),
         (Some(2), Some(2), false),
@@ -333,11 +336,12 @@ fn the_toolkit_writer_and_this_reader_agree_on_every_draw() {
         (Some(9), Some(1), false),
         (Some(10), Some(2), false),
         (Some(11), Some(1), false),
+        (Some(12), Some(2), false),
     ];
     let draws = (0_u64..)
         .zip(rows)
         .map(|(i, (serial, shown, dropped))| {
-            let now = base + i * I;
+            let now = base + if i == 12 { 14 } else { i } * I;
             let interval = match i {
                 9 => 0,
                 10 => 2 * I,
@@ -350,7 +354,13 @@ fn the_toolkit_writer_and_this_reader_agree_on_every_draw() {
                     interval,
                     kind: FrameKind::Clock,
                 },
-                phases: PhaseTimes::default(),
+                phases: PhaseTimes {
+                    build: 20_000,
+                    layout: 10_000,
+                    hash: 5_000,
+                    paint: 30_000,
+                    ..PhaseTimes::default()
+                },
                 begin: at(now + 100_000),
                 // the first late draw's render ends after its target.
                 end: at(now + if i == 3 { I + 1_000_000 } else { 300_000 }),
@@ -362,6 +372,11 @@ fn the_toolkit_writer_and_this_reader_agree_on_every_draw() {
                 dropped,
                 browser_placement_ns: None,
                 driver_ns: None,
+                start: at(now + 10_000),
+                cause: Cause::default(),
+                next: Some(Cause::default()),
+                render_stats: RenderStats::default(),
+                notes: [None; 2],
             }
         })
         .collect();
@@ -374,19 +389,21 @@ fn the_toolkit_writer_and_this_reader_agree_on_every_draw() {
         overflow: 0,
     };
     let expected = r"
-Presentation  |  12 draws, whole recording
-On time             6   shown at most 1.5 refreshes after target_ns
+Presentation  |  13 draws, whole recording
+On time             7   shown at most 1.5 refreshes after target_ns
 Late                2   longest run 2 (ended only by an on-time draw), worst 1 refresh late
 Dropped             1   dropped: true
 Missing             1   serial set, presented_ns null
 Unsubmitted         1   serial null or skipped: true
 No interval         1   shown, interval_ns 0: no refresh to judge by
-Displayed           8   distinct presented_ns, long gaps 2
+Not dispatched      2   refreshes skipped after a draw that asked for the next frame
+Displayed           9   distinct presented_ns, long gaps 3
 Behind target    p50 1.000   p95 2.000   max 2.000 refreshes   (presented_ns - target_ns) / interval_ns
 Age at display   p50 2.000   p95 3.000   max 3.000 refreshes   (presented_ns - 1000 * ts) / interval_ns
 
 Long gaps  |  at least 1.5 refreshes, longest first, at most 10
     Start ms        End ms   Refreshes   Ended by
+     200.000       266.667        2.00   serial 12, on time, render ended 16.367 ms before its target, 0 draws dispatched in between
       66.667       100.000        2.00   serial 4, 1 refresh late, render ended 1.000 ms after its target, 0 draws dispatched in between
      100.000       133.333        2.00   serial 6, 1 refresh late, render ended 16.367 ms before its target, 1 draw dispatched in between
 ";
@@ -396,6 +413,7 @@ Long gaps  |  at least 1.5 refreshes, longest first, at most 10
     let json = String::from_utf8(json).unwrap();
     let writer = json.matches("long presentation gap").count();
     assert_eq!(long_gaps(&p.draws).len(), writer);
+    // the phase spans nest: a crossing span would add a note after this.
     let summary = p.summary(0, &(0..1));
     assert!(summary.ends_with(expected), "{summary}");
 }
@@ -435,4 +453,6 @@ fn the_table_needs_every_dispatch_marker_to_carry_its_draw() {
         (d.dispatch, d.target, d.presented, d.render_end),
         (0, 16_000_000, Some(17_000_000), Some(300_000))
     );
+    // a trace from before the next request cannot count undispatched refreshes.
+    assert!(!p.summary(0, &(0..1)).contains("Not dispatched"));
 }

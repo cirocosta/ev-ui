@@ -1514,7 +1514,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         let frame_wake = self.frame_wakes.begin(host.waker());
         self.core.window_visible = self.frame_wakes.visible();
         #[cfg(feature = "perf")]
-        crate::selection_measure::frame_start(window);
+        crate::selection_measure::frame_start(window, || host.now());
         let now = time.now;
         let mut phases = PhaseTimes {
             input: std::mem::take(&mut self.input_nanos),
@@ -1803,6 +1803,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
                 phases.render,
                 placement,
                 nanos(frame_start),
+                again,
             );
         }
     }
@@ -1903,25 +1904,43 @@ impl<A: App, P: Presenter> Driver<A, P> {
         }
         #[cfg(feature = "perf")]
         if let Some(begin) = measure_begin {
-            crate::selection_measure::draw(
-                window,
-                crate::selection_measure::Draw {
-                    time: *time,
-                    phases,
-                    begin,
-                    end: host.now(),
-                    serial: submitted,
-                    skipped: self.stats.render.skipped,
-                    render_timing,
-                    highlight: None,
-                    presented: None,
-                    dropped: false,
-                    browser_placement_ns: None,
-                    driver_ns: None,
-                },
-            );
+            let draw = self.measured(time, phases, (begin, host.now()), submitted, render_timing);
+            crate::selection_measure::draw(window, draw);
         }
         self.account_frame(host, window, disposition, submitted, accepted || elided);
+    }
+
+    /// The draw trace's record of this render call.
+    #[cfg(feature = "perf")]
+    fn measured(
+        &self,
+        time: &FrameTime,
+        phases: PhaseTimes,
+        (begin, end): (Time, Time),
+        serial: Option<u64>,
+        render_timing: Option<ev_draw::render::RenderTiming>,
+    ) -> crate::selection_measure::Draw {
+        crate::selection_measure::Draw {
+            time: *time,
+            phases,
+            begin,
+            end,
+            serial,
+            skipped: self.stats.render.skipped,
+            render_timing,
+            highlight: None,
+            presented: None,
+            dropped: false,
+            browser_placement_ns: None,
+            driver_ns: None,
+            // the probe fills start and notes, and next arrives with
+            // frame_finished.
+            start: begin,
+            cause: self.stats.cause,
+            next: None,
+            render_stats: self.stats.render,
+            notes: [None; 2],
+        }
     }
 
     /// Only new serials enter the latency ring. A reused frame still

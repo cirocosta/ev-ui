@@ -623,6 +623,11 @@ fn trace_preserves_submicrosecond_stages_and_real_presentation_gaps() {
         presented,
         browser_placement_ns: None,
         driver_ns: None,
+        start: at(n),
+        cause: Cause::default(),
+        next: None,
+        render_stats: RenderStats::default(),
+        notes: [None; 2],
     };
     report.draws = vec![
         Draw {
@@ -633,10 +638,15 @@ fn trace_preserves_submicrosecond_stages_and_real_presentation_gaps() {
                 commit: stage(100_000, 110_000),
                 ..RenderTiming::default()
             }),
-            ..draw(0, Some(at(12_999)))
+            ..with_phases(&draw(0, Some(at(12_999))), at(60))
         },
+        // phases that would run into the render call are left out.
         Draw {
             dropped: true,
+            phases: PhaseTimes {
+                build: 100,
+                ..PhaseTimes::default()
+            },
             ..draw(3_000, None)
         },
         Draw {
@@ -660,6 +670,7 @@ fn trace_preserves_submicrosecond_stages_and_real_presentation_gaps() {
     assert_eq!(times("nextDrawable"), [json!([1, 0.089, 0.025])]);
     assert_eq!(times("command buffer"), [json!([1, 0.114, 0.037])]);
     assert_eq!(times("commit"), Vec::<Value>::new());
+    check_trace_phases(&events, times);
     assert_eq!(
         times("presented"),
         [json!([2, 12.999, null]), json!([2, 16.102, null])]
@@ -683,6 +694,62 @@ fn trace_preserves_submicrosecond_stages_and_real_presentation_gaps() {
     assert!(report.write_chrome_trace(std::io::sink()).is_err());
 }
 
+// what one frame did: its phases, its counters, its cause and notes.
+fn with_phases(draw: &Draw, start: Time) -> Draw {
+    let kind = |kind| Cause { kind, at: None };
+    Draw {
+        phases: PhaseTimes {
+            input: 5,
+            build: 3,
+            layout: 2,
+            hash: 1,
+            paint: 4,
+            render: 0,
+        },
+        start,
+        cause: kind("input"),
+        next: Some(kind("build")),
+        render_stats: RenderStats {
+            draw_calls: 3,
+            instances: 40,
+            index_bytes: 96,
+            index_list_reused: true,
+            slot_bytes: 64,
+            ..RenderStats::default()
+        },
+        notes: [Some(("version", 7)), None],
+        ..*draw
+    }
+}
+
+// the phases run end to end inside the first draw's frame span. the draw
+// whose phases would run into its render call has no frame span.
+fn check_trace_phases(
+    events: &[serde_json::Value],
+    times: impl Fn(&str) -> Vec<serde_json::Value>,
+) {
+    use serde_json::json;
+
+    let frames = times("frame");
+    assert_eq!(frames.len(), 4);
+    assert_eq!(frames[0], json!([1, 0.060, 1.956]));
+    assert_eq!(
+        ["build", "layout", "hash", "paint"].map(&times),
+        [
+            [json!([1, 0.060, 0.003])],
+            [json!([1, 0.063, 0.002])],
+            [json!([1, 0.065, 0.001])],
+            [json!([1, 0.066, 0.004])],
+        ]
+    );
+    let render = events.iter().find(|e| e["name"] == "render").unwrap();
+    assert_eq!(
+        render["args"],
+        json!({"draw_calls": 3, "instances": 40, "index_bytes": 96,
+               "index_list_reused": true, "slot_bytes": 64, "atlas_bytes": 0})
+    );
+}
+
 fn check_trace_feedback(events: &[serde_json::Value]) {
     use serde_json::{Value, json};
 
@@ -694,9 +761,15 @@ fn check_trace_feedback(events: &[serde_json::Value]) {
     assert_eq!(
         args[0],
         &json!({"serial": 1, "target_ns": -13, "interval_ns": 10_000,
-                "presented_ns": 12_999, "skipped": false, "dropped": false})
+                "presented_ns": 12_999, "skipped": false, "dropped": false,
+                "cause": "input", "next": "build", "input_ns": 5,
+                "notes": {"version": 7}})
     );
     assert_eq!(args[1]["dropped"], true);
+    assert_eq!(
+        (&args[1]["next"], &args[1]["notes"]),
+        (&Value::Null, &json!({}))
+    );
     assert_eq!(args[1]["presented_ns"], Value::Null);
     assert_eq!(args[2]["skipped"], true);
     assert_eq!(args[2]["serial"], Value::Null);
@@ -729,6 +802,11 @@ fn display_age_colors_only_unambiguous_intervals() {
         presented: Some(at(end)),
         browser_placement_ns: None,
         driver_ns: None,
+        start: at(now),
+        cause: Cause::default(),
+        next: None,
+        render_stats: RenderStats::default(),
+        notes: [None; 2],
     };
     start_draws_with_capacity(WindowId(1), 0);
     let mut report = stop().unwrap();
@@ -797,6 +875,11 @@ fn record_limits_preserve_coverage_counts() {
         dropped: false,
         browser_placement_ns: None,
         driver_ns: None,
+        start: stamp(0),
+        cause: Cause::default(),
+        next: None,
+        render_stats: RenderStats::default(),
+        notes: [None; 2],
     };
     for n in 1..=PENDING + 2 {
         draw(window, record(Some(n)));
@@ -814,7 +897,7 @@ fn record_limits_preserve_coverage_counts() {
     poll(window, &presenter);
     for index in PENDING + 4..=RECORDS + 3 {
         draw(window, record(None));
-        frame_finished(window, stamp(0), 1, 2, u64::try_from(index).unwrap());
+        frame_finished(window, stamp(0), 1, 2, u64::try_from(index).unwrap(), None);
     }
     for n in 1..=RECORDS + 2 {
         let pointer = Pointer::new(PointerKind::Moved, (0.0, 0.0)).with_time(stamp(n));
