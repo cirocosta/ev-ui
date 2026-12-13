@@ -148,10 +148,14 @@ struct Cold {
     style: TextStyle,
     icons: Vec<GlyphSlot>,
     floating: bool,
+    publish: Option<Box<dyn FnOnce()>>,
 }
 
 impl App for Cold {
     fn build(&mut self, ui: &mut Ui) {
+        if let Some(publish) = self.publish.take() {
+            publish();
+        }
         let labels = |ui: &mut Ui| {
             for line in &self.lines {
                 ui.label(Id::new(line), line, &self.style, false);
@@ -193,6 +197,52 @@ fn cold_lines(width: u32) -> Vec<String> {
 }
 
 #[test]
+fn publishing_a_held_label_during_the_last_retry_keeps_uploading() {
+    let atlas = Atlas::with_page_limit(512, 16);
+    let app = Cold {
+        lines: vec!["kk".into()],
+        style: super::text(),
+        icons: Vec::new(),
+        floating: false,
+        publish: None,
+    };
+    let Some(mut script) = pressure_script(&atlas, app, (320, 160)) else {
+        return;
+    };
+    let window = script.windows()[0];
+    let pixels = vec![255; 256 * 512 * 4];
+    let release = super::hold(&atlas, 'k', 40);
+    // Spend the eight restarts on new icons. Then keep the scene fixed.
+    for _ in 0..9 {
+        let icon = atlas.image(256, 512, &pixels);
+        script.handler_mut().app_mut().icons.push(icon);
+        assert!(script.frame(window));
+        assert_eq!(
+            script.handler().last_presentation(),
+            Some(Presentation::Deferred)
+        );
+    }
+    // The previous worker ticket has retired before build. No independent
+    // wake remains to rescue a mistaken restart at this point.
+    script.handler_mut().app_mut().publish = Some(Box::new(move || {
+        release();
+    }));
+    assert!(script.frame(window));
+    assert!(!script.wake_pending());
+    assert_eq!(atlas.epoch(), 0);
+    for _ in 0..16 {
+        if !script.frame(window) {
+            break;
+        }
+    }
+    assert_eq!(
+        script.handler().last_presentation(),
+        Some(Presentation::Submitted)
+    );
+    assert!(!script.frame(window));
+}
+
+#[test]
 fn finishing_cold_labels_keeps_the_last_mask_upload_scheduled() {
     for floating in [false, true] {
         let atlas = Atlas::new(256);
@@ -203,6 +253,7 @@ fn finishing_cold_labels_keeps_the_last_mask_upload_scheduled() {
                 .map(|_| atlas.image(256, 256, &vec![255; 256 * 256 * 4]))
                 .collect(),
             floating,
+            publish: None,
         };
         let Some(mut script) = pressure_script(&atlas, app, (1600, 160)) else {
             return;
@@ -239,6 +290,7 @@ fn forty_cold_labels_continue_uploading_after_the_last_glyph_is_packed() {
         },
         icons: Vec::new(),
         floating: false,
+        publish: None,
     };
     let Some(mut script) = pressure_script(&atlas, app, (2048, 2100)) else {
         return;

@@ -475,7 +475,7 @@ pub(crate) struct AtlasRetry {
 }
 
 impl AtlasRetry {
-    // rasterizing more visible glyphs advances an existing upload. a
+    // drawing more visible glyphs advances an existing upload. a
     // rollover or new custom image beyond those slots is still a restart.
     pub(crate) fn credit(&mut self, (epoch, limit): (u64, u32)) {
         if let Some((previous, high)) = &mut self.highest

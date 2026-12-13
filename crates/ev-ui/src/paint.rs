@@ -621,9 +621,10 @@ impl Painter {
                 frame.draw(&entry.chunk, slot);
             }
         }
-        // app paint can append images between the tree and each float.
-        // count only growth from our own chunks, including the final pass.
-        if self.glyphs.spent != 0 && frame.atlas_slot_limit() > before {
+        // Only our own chunks count. A worker can finish a visible glyph
+        // without spending this frame's raster budget. App images added
+        // between the tree and a float are already included in `before`.
+        if frame.atlas_slot_limit() > before {
             self.glyphs.drawn_limit = frame.atlas_slot_limit();
         }
     }
