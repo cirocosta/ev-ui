@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Check observed pixels, recorded timings and progress for the three paths."""
+import csv
+import json
+from collections import Counter
+from decimal import Decimal
+from pathlib import Path
+
+root = Path(__file__).resolve().parent
+blue = bytes([0, 0, 255]) * 16 * 16
+reverse = b"".join(bytes([v, 0, 0]) * 2 for v in range(39, 31, -1)) * 16
+
+
+def events(path):
+    trace = json.loads((root / path).read_text(), parse_float=Decimal)
+    return [e for e in trace if e["ph"] == "X"]
+
+
+def rows(path):
+    with (root / path).open() as f:
+        return list(csv.DictReader(f))
+
+
+metal = events("metal/metal.trace.json")
+worker = events("linux/worker/worker.trace.json")
+replay = rows("metal/replay.csv")
+interaction = rows("atlas-timing.csv")
+assert [int(r["frame"]) for r in interaction] == list(range(62))
+assert all(0 <= int(r["uploaded_bytes"]) <= 262144 for r in interaction)
+assert int(interaction[0]["prefix_bytes"]) >= 16777216
+assert all(int(r["prefix_bytes"]) >= 16777216 for r in interaction if int(r["uploaded_bytes"]))
+assert len(metal) == 15 and len(worker) == len(replay) == 9
+assert Counter(e["name"] for e in metal) == {
+    "atlas": 9, "commit": 2, "command buffer": 2, "encode": 2,
+}
+launch_log = (root / "linux/launcher/run.log").read_text().splitlines()
+worker_log = (root / "linux/worker/run.log").read_text().splitlines()
+assert "verified nine paints, one application frame request, no input during retries" in launch_log
+assert len([s for s in launch_log if s.startswith("paint=")]) == 9
+for i, row in enumerate(replay):
+    deferred = 1 <= i <= 7
+    pending = str(deferred).lower()
+    change = str(i >= 4).lower()
+    serial = 1 + (i == 8)
+    size = 262144 if i else 1024
+    assert int(row["attempt"]) == i and row["reverse"] == change
+    assert row["skipped"] == pending and int(row["serial"]) == serial
+    assert int(row["uploaded_bytes"]) == size and int(row["batches"]) == 1
+    assert int(row["prefix_bytes"]) == ((9 - i) * 262144 if i else 2098176)
+    stages = [e for e in metal if e["args"]["attempt"] == i]
+    assert [e["name"] for e in stages] == (
+        ["atlas"] if deferred else ["atlas", "command buffer", "encode", "commit"]
+    )
+    assert stages[0]["dur"] * 1000 == int(row["atlas_ns"])
+    for event in stages:
+        args = event["args"]
+        assert args["serial"] == serial and args["uploaded_bytes"] == size
+        assert args["deferred"] == deferred and args["reversed"] == (i >= 4)
+    assert worker[i]["args"] == {"attempt": i, "packet": i + 1}
+    assert worker[i]["name"] == ("atlas deferred" if deferred else "submitted")
+    status = "Some(Atlas)" if deferred else "None"
+    ns = int(worker[i]["dur"] * 1000)
+    assert f"packet={i + 1} discard={status} atlas_pending={pending} worker_roundtrip_ns={ns}" in worker_log
+    requested = str(i == 0).lower()
+    assert f"paint={i} reverse={change} requests_frame={requested}" in launch_log
+    ready = 9 if i == 8 else i
+    pixels = "reversed" if i == 8 else "blue"
+    capture = f"attempt={i} ready_prefix={ready} epoch=0 expected_rgba_bytes={size} captured_rgb=768 pixels={pixels}"
+    assert capture in launch_log and capture in worker_log
+    for source in ("metal", "linux/worker", "linux/launcher"):
+        sample = (root / source / f"frame-{i:02}.rgb").read_bytes()
+        assert sample == (reverse if i == 8 else blue), (source, i)
+assert len((root / "interaction.sha256").read_text().splitlines()) == 62
+pressure = (root / "linux/pressure/run.log").read_text().splitlines()
+assert "parked after 10 attempts, one independent wake requests the latest image" in pressure
+assert "four steady attempts, final 256 pixels green, no extra paint" in pressure
+assert (root / "linux/pressure/recovered.rgb").read_bytes() == bytes([0, 255, 0]) * 256
+print("Replacement pressure parked and recovered to the expected green image.")
+print("27 RGB samples, 24 trace intervals, 9 attempts and 62 interaction records checked.")
+
+assert (root / "linux/pressure/repeats.log").read_text().splitlines() == pressure * 6
+cold = (root / "linux/cold/run.log").read_text().splitlines()
+for attempt in range(1, 12):
+    glyphs = 128 * min(attempt, 10)
+    assert cold[attempt - 1] == f"attempt={attempt} glyphs={glyphs} icons=10 epoch=0"
+assert cold[11] == "11 paints, 1290 slots ready, 2560 green pixels, no extra paint"
+assert (root / "linux/cold/repeats.log").read_text().splitlines() == cold * 5
+assert (root / "linux/cold/complete.rgb").read_bytes() == bytes([0, 255, 0]) * 2560
+control = (root / "linux/cold/control.log").read_text().splitlines()
+assert control[:-1] == cold[:10]
+assert control[-1] == "prior 601ae5a4925b7ff52de581318b8ed8887772a20d exit=124"
+print("Six cold starts and six post-startup pressure runs checked against their samples.")

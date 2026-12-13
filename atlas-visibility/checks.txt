@@ -1,0 +1,39 @@
+macOS make check
+  2112 passed, 0 failed, 4 ignored
+  test arena_tests::scale::audit_arena_lifecycle ... ignored, release-mode arena lifecycle timing probe
+  test arena_tests::scale::audit_retire_burst ... ignored, release-mode retirement timing probe
+  test contrast_table ... ignored, prints the table that picked the default
+  test surface_bounds::paced_surface_layout ... ignored, paced native CPU measurement
+macOS release metal
+  33 passed, 0 failed, 0 ignored
+macOS release atlas
+  31 passed, 0 failed, 0 ignored
+macOS release elision
+  8 passed, 0 failed, 0 ignored
+macOS release UI
+  139 passed, 0 failed, 0 ignored
+Linux launcher unit tests
+  7 passed, 0 failed, 0 ignored
+Linux default suite
+  1902 passed, 0 failed, 19 ignored
+  test arena_tests::scale::audit_arena_lifecycle ... ignored, release-mode arena lifecycle timing probe
+  test arena_tests::scale::audit_retire_burst ... ignored, release-mode retirement timing probe
+  test linux_egl::draw::tests::clipped_round_segments_match_point_distance_oracle ... ignored, requires a private X11 display with SDL/OpenGL 4.3
+  test linux_egl::draw::tests::first_text_only_frame_releases_previous_oversize_attachment ... ignored, requires a private X11 display with SDL/OpenGL 4.3
+  test linux_egl::draw::tests::image_upload_is_bounded_preserves_layer_order_and_reuses_texture ... ignored, requires a private X11 display with SDL/OpenGL 4.3
+  test linux_egl::draw::tests::mixed_atlas_pages_grow_without_reuploading_or_losing_old_pixels ... ignored, requires a private X11 display with SDL/OpenGL 4.3
+  test linux_egl::draw::tests::only_current_needed_thumbnail_is_protected ... ignored, requires a private X11 display with SDL/OpenGL 4.3
+  test linux_egl::draw::tests::retired_draw_has_complete_pixels ... ignored, requires a private X11 display with SDL/OpenGL 4.3
+  test linux_egl::draw::tests::saturated_draw_submits_only_after_a_slot_retires ... ignored, requires a private X11 display with SDL/OpenGL 4.3
+  test linux_egl::draw::tests::sliced_upload_preserves_thumbnail_across_layers ... ignored, requires a private X11 display with SDL/OpenGL 4.3
+  test linux_egl::draw::tests::sliced_upload_waits_for_an_evictable_slot_without_retrying ... ignored, requires a private X11 display with SDL/OpenGL 4.3
+  test linux_egl::draw::tests::unused_thumbnail_remains_evictable_in_the_store ... ignored, requires a private X11 display with SDL/OpenGL 4.3
+  test linux_egl::worker::tests::a_new_scene_preempts_an_oversized_atlas_upload ... ignored, requires a private X11 display with SDL/OpenGL 4.3
+  test linux_egl::worker::tests::held_worker_does_not_block_admission_or_lose_the_last_frame ... ignored, requires a private X11 display with SDL/OpenGL 4.3
+  test linux_egl::worker::tests::queued_surface_serials_do_not_revive_after_resize_a_b_a ... ignored, requires a private X11 display with SDL/OpenGL 4.3
+  test linux_egl::worker::tests::reset_discards_queued_and_mixed_atlas_slots_but_fresh_frame_draws ... ignored, requires a private X11 display with SDL/OpenGL 4.3
+  test linux_egl::worker::tests::startup_keeps_a_requested_size_below_the_legacy_preview_minimum ... ignored, requires a private X11 display with SDL/OpenGL 4.3
+  test linux_egl::worker::tests::the_producer_keeps_the_timeline_after_the_gl_thread_exits ... ignored, requires a private X11 display with SDL/OpenGL 4.3
+  test surface_bounds::paced_surface_layout ... ignored, paced native CPU measurement
+Linux Xvfb tests run explicitly
+  16 passed, 0 failed, 0 ignored

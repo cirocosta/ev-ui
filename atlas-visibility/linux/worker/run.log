@@ -1,0 +1,21 @@
+OpenGL vendor string: Mesa
+OpenGL renderer string: llvmpipe (LLVM 19.1.7, 128 bits)
+OpenGL core profile version string: 4.5 (Core Profile) Mesa 25.0.7-2+deb13u1
+packet=1 discard=None atlas_pending=false worker_roundtrip_ns=6765954
+attempt=0 ready_prefix=0 epoch=0 expected_rgba_bytes=1024 captured_rgb=768 pixels=blue
+packet=2 discard=Some(Atlas) atlas_pending=true worker_roundtrip_ns=209498
+attempt=1 ready_prefix=1 epoch=0 expected_rgba_bytes=262144 captured_rgb=768 pixels=blue
+packet=3 discard=Some(Atlas) atlas_pending=true worker_roundtrip_ns=281539
+attempt=2 ready_prefix=2 epoch=0 expected_rgba_bytes=262144 captured_rgb=768 pixels=blue
+packet=4 discard=Some(Atlas) atlas_pending=true worker_roundtrip_ns=90957
+attempt=3 ready_prefix=3 epoch=0 expected_rgba_bytes=262144 captured_rgb=768 pixels=blue
+packet=5 discard=Some(Atlas) atlas_pending=true worker_roundtrip_ns=485538
+attempt=4 ready_prefix=4 epoch=0 expected_rgba_bytes=262144 captured_rgb=768 pixels=blue
+packet=6 discard=Some(Atlas) atlas_pending=true worker_roundtrip_ns=95041
+attempt=5 ready_prefix=5 epoch=0 expected_rgba_bytes=262144 captured_rgb=768 pixels=blue
+packet=7 discard=Some(Atlas) atlas_pending=true worker_roundtrip_ns=33708
+attempt=6 ready_prefix=6 epoch=0 expected_rgba_bytes=262144 captured_rgb=768 pixels=blue
+packet=8 discard=Some(Atlas) atlas_pending=true worker_roundtrip_ns=37083
+attempt=7 ready_prefix=7 epoch=0 expected_rgba_bytes=262144 captured_rgb=768 pixels=blue
+packet=9 discard=None atlas_pending=false worker_roundtrip_ns=1120493
+attempt=8 ready_prefix=9 epoch=0 expected_rgba_bytes=262144 captured_rgb=768 pixels=reversed

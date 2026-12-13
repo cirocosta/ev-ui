@@ -1,0 +1,13 @@
+[
+{"ph":"M","pid":1,"tid":1,"name":"process_name","args":{"name":"X11 OpenGL replay"}},
+{"ph":"M","pid":1,"tid":1,"name":"thread_name","args":{"name":"Submit to report"}},
+{"ph":"X","pid":1,"tid":1,"name":"submitted","cat":"worker roundtrip","ts":1.750,"dur":6765.954,"args":{"attempt":0,"packet":1}},
+{"ph":"X","pid":1,"tid":1,"name":"atlas deferred","cat":"worker roundtrip","ts":13558.949,"dur":209.498,"args":{"attempt":1,"packet":2}},
+{"ph":"X","pid":1,"tid":1,"name":"atlas deferred","cat":"worker roundtrip","ts":19055.495,"dur":281.539,"args":{"attempt":2,"packet":3}},
+{"ph":"X","pid":1,"tid":1,"name":"atlas deferred","cat":"worker roundtrip","ts":25517.409,"dur":90.957,"args":{"attempt":3,"packet":4}},
+{"ph":"X","pid":1,"tid":1,"name":"atlas deferred","cat":"worker roundtrip","ts":30986.288,"dur":485.538,"args":{"attempt":4,"packet":5}},
+{"ph":"X","pid":1,"tid":1,"name":"atlas deferred","cat":"worker roundtrip","ts":36834.831,"dur":95.041,"args":{"attempt":5,"packet":6}},
+{"ph":"X","pid":1,"tid":1,"name":"atlas deferred","cat":"worker roundtrip","ts":41829.631,"dur":33.708,"args":{"attempt":6,"packet":7}},
+{"ph":"X","pid":1,"tid":1,"name":"atlas deferred","cat":"worker roundtrip","ts":47698.799,"dur":37.083,"args":{"attempt":7,"packet":8}},
+{"ph":"X","pid":1,"tid":1,"name":"submitted","cat":"worker roundtrip","ts":52571.432,"dur":1120.493,"args":{"attempt":8,"packet":9}}
+]

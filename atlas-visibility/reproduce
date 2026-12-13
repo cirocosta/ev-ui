@@ -1,0 +1,49 @@
+#!/bin/bash
+set -euo pipefail
+here=$(cd "$(dirname "$0")"; pwd)
+rev=$(head -1 "$here/revision.txt")
+[[ "$rev" =~ ^[0-9a-f]{40}$ ]]
+test "$(git rev-parse "$rev^{tree}")" = "$(sed -n '2p' "$here/revision.txt")"
+out=$(mktemp -d "${TMPDIR:-/tmp}/atlas-proof.XXXXXXXX")
+printf 'Output in %s\n' "$out"
+mkdir "$out/merged"
+git archive "$rev" | tar xf - -C "$out/merged"
+cd "$out"
+export CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 RUST_TEST_THREADS=1 CARGO_TARGET_DIR="$out/target"
+case "$(uname -s)" in
+    Darwin)
+        cargo build --manifest-path merged/Cargo.toml --locked --release -p ev-ui --example profiler
+        cargo build --manifest-path merged/Cargo.toml --locked --release -p ev-ui -p ev-draw --features perf
+        cp "$here/src/"{atlas_interaction.rs,cold_style.rs,joint.rs,metal_replay.rs,common.rs} .
+        bash "$here/src/execute-probes" "$out" "$CARGO_TARGET_DIR" "$CARGO_TARGET_DIR/release/examples/profiler"
+        (cd metal; shasum -a 256 -c "$here/metal/frames.sha256")
+        (cd atlas-frames; shasum -a 256 -c "$here/interaction.sha256")
+        ;;
+    Linux)
+        cargo build --manifest-path merged/Cargo.toml --locked --release -p ev-ui -p ev-draw --features linux-preview,perf
+        for mode in launcher worker; do
+            mkdir "$mode"
+            (
+                cd "$mode"
+                cp "$here/src/"{common.rs,run,drive} "$here/src/$mode.rs" .
+                bash run "$mode"
+                sha256sum -c "$here/metal/frames.sha256"
+            )
+        done
+        mkdir cold
+        (
+            cd cold
+            rustc --edition=2024 -O -L dependency="$CARGO_TARGET_DIR/release/deps" --extern "ev_ui=$CARGO_TARGET_DIR/release/libev_ui.rlib" "$here/src/cold-linux.rs" -o cold
+            xvfb-run -a -e /dev/stderr -s "-screen 0 800x480x24 +extension GLX -noreset" bash -euo pipefail -c "xdotool mousemove 0 0; timeout --kill-after=3s 12s ./cold"
+            cmp complete.rgb "$here/linux/cold/complete.rgb"
+        )
+        mkdir pressure
+        (
+            cd pressure
+            rustc --edition=2024 -O -L dependency="$CARGO_TARGET_DIR/release/deps" --extern "ev_ui=$CARGO_TARGET_DIR/release/libev_ui.rlib" "$here/src/pressure.rs" -o pressure
+            xvfb-run -a -e /dev/stderr -s "-screen 0 640x480x24 +extension GLX -noreset" bash -euo pipefail -c "xdotool mousemove 0 0; timeout --kill-after=3s 12s ./pressure"
+            cmp recovered.rgb "$here/linux/pressure/recovered.rgb"
+        )
+        ;;
+    *) echo "Requires macOS with Metal or Linux with Xvfb and SDL2." >&2; exit 1 ;;
+esac

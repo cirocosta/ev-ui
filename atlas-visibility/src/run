@@ -1,0 +1,10 @@
+#!/bin/bash
+set -euo pipefail
+mode=$1
+case "$mode" in
+    launcher) crate=ev_ui ;;
+    worker) crate=ev_draw ;;
+    *) exit 1 ;;
+esac
+rustc --edition=2024 -O -L dependency="$CARGO_TARGET_DIR/release/deps" --extern "$crate=$CARGO_TARGET_DIR/release/lib$crate.rlib" "$mode.rs" -o "$mode"
+xvfb-run -a -e /dev/stderr -s "-screen 0 640x480x24 +extension GLX -noreset" bash drive "$mode"

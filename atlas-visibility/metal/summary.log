@@ -1,0 +1,12 @@
+Chrome Trace  |  1 tracks  |  4 symbols
+>   1   Metal render thread 1 · Atlas replay 1   15 intervals   0 marks   362958 ns
+
+Clock origin   0 ns    Recording   2983667 ns
+Track 1   [0..2983667) ns   intervals 15   marks 0   weight 362958 ns
+
+Track 1  |  Bottom-up (ns)
+          Self           Total   Self %  Function
+        286417          286417   78.91%  atlas  Metal
+         29124           29124    8.02%  command buffer  Metal
+         28292           28292    7.79%  commit  Metal
+         19125           19125    5.27%  encode  Metal

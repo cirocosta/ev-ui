@@ -1,0 +1,22 @@
+OpenGL vendor string: Mesa
+OpenGL renderer string: llvmpipe (LLVM 19.1.7, 128 bits)
+OpenGL core profile version string: 4.5 (Core Profile) Mesa 25.0.7-2+deb13u1
+paint=0 reverse=false requests_frame=true
+attempt=0 ready_prefix=0 epoch=0 expected_rgba_bytes=1024 captured_rgb=768 pixels=blue
+paint=1 reverse=false requests_frame=false
+attempt=1 ready_prefix=1 epoch=0 expected_rgba_bytes=262144 captured_rgb=768 pixels=blue
+paint=2 reverse=false requests_frame=false
+attempt=2 ready_prefix=2 epoch=0 expected_rgba_bytes=262144 captured_rgb=768 pixels=blue
+paint=3 reverse=false requests_frame=false
+attempt=3 ready_prefix=3 epoch=0 expected_rgba_bytes=262144 captured_rgb=768 pixels=blue
+paint=4 reverse=true requests_frame=false
+attempt=4 ready_prefix=4 epoch=0 expected_rgba_bytes=262144 captured_rgb=768 pixels=blue
+paint=5 reverse=true requests_frame=false
+attempt=5 ready_prefix=5 epoch=0 expected_rgba_bytes=262144 captured_rgb=768 pixels=blue
+paint=6 reverse=true requests_frame=false
+attempt=6 ready_prefix=6 epoch=0 expected_rgba_bytes=262144 captured_rgb=768 pixels=blue
+paint=7 reverse=true requests_frame=false
+attempt=7 ready_prefix=7 epoch=0 expected_rgba_bytes=262144 captured_rgb=768 pixels=blue
+paint=8 reverse=true requests_frame=false
+attempt=8 ready_prefix=9 epoch=0 expected_rgba_bytes=262144 captured_rgb=768 pixels=reversed
+verified nine paints, one application frame request, no input during retries

@@ -1,0 +1,10 @@
+Chrome Trace  |  1 tracks  |  2 symbols
+>   1   Submit to report 1 · X11 OpenGL replay 1   9 intervals   0 marks   9119811 ns
+
+Clock origin   1750 ns    Recording   53690175 ns
+Track 1   [0..53690175) ns   intervals 9   marks 0   weight 9119811 ns
+
+Track 1  |  Bottom-up (ns)
+          Self           Total   Self %  Function
+       7886447         7886447   86.48%  submitted  worker roundtrip
+       1233364         1233364   13.52%  atlas deferred  worker roundtrip
