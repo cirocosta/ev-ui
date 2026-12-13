@@ -1,0 +1,7 @@
+trace .agi.local/live-c/1-head-miss.json
+60.000s  3599 distinct presentations  59.983 Hz  longest gap 33.335ms
+longest interior gap outside trigger 16.668ms
+post-trigger  shown=3598 dropped=0 missing=0 unsubmitted=0
+p50 render 63.375µs  nextDrawable 16.291µs
+p95 dispatch to screen 26.466ms  1.587 refreshes
+check, log writer: 0 0

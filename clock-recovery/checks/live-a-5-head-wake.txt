@@ -1,0 +1,8 @@
+trace .agi.local/live-a/5-head-wake.json
+data wake 130.667µs after dispatch  serial 92  wake to display 37.905501ms
+60.000s  3599 distinct presentations  59.983 Hz  longest gap 21.368ms
+longest interior gap outside trigger 16.668ms
+post-trigger  shown=3599 dropped=0 missing=0 unsubmitted=0
+p50 render 68.625µs  nextDrawable 19.541µs
+p95 dispatch to screen 26.484ms  1.588 refreshes
+check, log writer: 0 0

@@ -1,0 +1,12 @@
+live-a-0-main-steady 0/3630 intervals start over budget. Longest streak 0.
+live-a-1-head-steady 0/3630 intervals start over budget. Longest streak 0.
+live-a-2-main-miss 3600/3630 intervals start over budget. Longest streak 3600.
+live-a-3-head-miss 14/3628 intervals start over budget. Longest streak 7.
+live-a-4-main-wake 31/3632 intervals start over budget. Longest streak 31.
+live-a-5-head-wake 0/3631 intervals start over budget. Longest streak 0.
+live-a-6-main-idle 3601/3634 intervals start over budget. Longest streak 3601.
+live-a-7-head-idle 0/3631 intervals start over budget. Longest streak 0.
+live-b-0-head-miss 14/3628 intervals start over budget. Longest streak 7.
+live-b-1-main-miss 3600/3631 intervals start over budget. Longest streak 3600.
+live-c-0-main-miss 3600/3630 intervals start over budget. Longest streak 3600.
+live-c-1-head-miss 7/3629 intervals start over budget. Longest streak 7.

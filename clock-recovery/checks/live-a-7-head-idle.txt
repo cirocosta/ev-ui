@@ -1,0 +1,8 @@
+trace .agi.local/live-a/7-head-idle.json
+data wake 121.25µs after dispatch  serial 92  wake to display 38.033959ms
+60.000s  3599 distinct presentations  59.983 Hz  longest gap 21.487ms
+longest interior gap outside trigger 16.670ms
+post-trigger  shown=3599 dropped=0 missing=0 unsubmitted=0
+p50 render 71.250µs  nextDrawable 20.167µs
+p95 dispatch to screen 26.418ms  1.584 refreshes
+check, log writer: 0 0

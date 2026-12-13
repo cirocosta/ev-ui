@@ -1,0 +1,8 @@
+trace .agi.local/live-b/0-head-miss.json
+60.000s  3598 distinct presentations  59.967 Hz  longest gap 33.336ms
+longest interior gap outside trigger 33.335ms
+post-trigger  shown=3597 dropped=0 missing=0 unsubmitted=0
+p50 render 138.500µs  nextDrawable 36.709µs
+p95 dispatch to screen 26.506ms  1.590 refreshes
+Error: "missed an interior refresh"
+check, log writer: 1 0

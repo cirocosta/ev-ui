@@ -1,0 +1,32 @@
+[
+  {
+    "commit": "c417c6d80fb8420b5ef183c1dfaca3a08c25fcc5",
+    "readback": false,
+    "scale": 2,
+    "serials": [
+      3,
+      4,
+      5,
+      6
+    ],
+    "last_submitted": 6,
+    "last_presented": 6,
+    "last_presented_ns": 864470878914583,
+    "underline_run_px": null
+  },
+  {
+    "commit": "c417c6d80fb8420b5ef183c1dfaca3a08c25fcc5",
+    "readback": true,
+    "scale": 2,
+    "serials": [
+      3,
+      4,
+      5,
+      6
+    ],
+    "last_submitted": 6,
+    "last_presented": 6,
+    "last_presented_ns": 864471945656292,
+    "underline_run_px": 164
+  }
+]

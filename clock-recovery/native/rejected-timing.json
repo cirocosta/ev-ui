@@ -1,0 +1,297 @@
+{
+  "commit": "c417c6d80fb8420b5ef183c1dfaca3a08c25fcc5",
+  "events": [
+    {
+      "at_ns": 864458399514666,
+      "event": "prime"
+    },
+    {
+      "at_ns": 864458399958875,
+      "event": "resized",
+      "size": [
+        360.0,
+        220.0
+      ]
+    },
+    {
+      "at_ns": 864458411663208,
+      "end_ns": 864458411790375,
+      "event": "shrink"
+    },
+    {
+      "at_ns": 864458411816500,
+      "event": "resized",
+      "size": [
+        280.0,
+        180.0
+      ]
+    },
+    {
+      "at_ns": 864458732663333,
+      "event": "mark"
+    },
+    {
+      "at_ns": 864458732787125,
+      "event": "compose"
+    }
+  ],
+  "frames": [
+    {
+      "acquire_ns": 864458400008750,
+      "coalesced": false,
+      "dispatch_ns": 864458399961125,
+      "dropped": false,
+      "end_after": false,
+      "end_before": false,
+      "field_focus": true,
+      "field_mark": null,
+      "field_text": "COMPOSE",
+      "framebuffer_only": false,
+      "grant_ns": 864458400304667,
+      "guard": true,
+      "image": "Primary-s3-p864458428041250.png",
+      "interval_ns": 16667583,
+      "kind": "Immediate",
+      "native_after": false,
+      "native_before": false,
+      "phase": "Primary",
+      "pixels": [
+        720,
+        440
+      ],
+      "pool": [
+        720,
+        440
+      ],
+      "presented_ns": 864458428041250,
+      "previous": 2,
+      "returned_ns": 864458411566916,
+      "scale": 2,
+      "serial": 3,
+      "size": [
+        360,
+        220
+      ],
+      "submitted_ns": 864458411557292,
+      "target_ns": 864458411365491,
+      "visible": true
+    },
+    {
+      "acquire_ns": 864458428673333,
+      "coalesced": false,
+      "dispatch_ns": 864458428567666,
+      "dropped": false,
+      "end_after": false,
+      "end_before": false,
+      "field_focus": true,
+      "field_mark": null,
+      "field_text": "COMPOSE",
+      "framebuffer_only": false,
+      "grant_ns": 864458429782917,
+      "guard": true,
+      "image": "Viewport-s4-p864458461376959.png",
+      "interval_ns": 16667583,
+      "kind": "Clock",
+      "native_after": false,
+      "native_before": false,
+      "phase": "Viewport",
+      "pixels": [
+        560,
+        360
+      ],
+      "pool": [
+        720,
+        440
+      ],
+      "presented_ns": 864458461376959,
+      "previous": 3,
+      "returned_ns": 864458429877916,
+      "scale": 2,
+      "serial": 4,
+      "size": [
+        280,
+        180
+      ],
+      "submitted_ns": 864458429873625,
+      "target_ns": 864458444707625,
+      "visible": true
+    },
+    {
+      "acquire_ns": 864458732902792,
+      "coalesced": false,
+      "dispatch_ns": 864458732788875,
+      "dropped": false,
+      "end_after": false,
+      "end_before": false,
+      "field_focus": true,
+      "field_mark": [
+        0,
+        7
+      ],
+      "field_text": "COMPOSE",
+      "framebuffer_only": false,
+      "grant_ns": 864458733177959,
+      "guard": true,
+      "image": "Marked-s5-p864458761398042.png",
+      "interval_ns": 16667583,
+      "kind": "Immediate",
+      "native_after": false,
+      "native_before": true,
+      "phase": "Marked",
+      "pixels": [
+        560,
+        360
+      ],
+      "pool": [
+        560,
+        360
+      ],
+      "presented_ns": 864458761398042,
+      "previous": 4,
+      "returned_ns": 864458733303708,
+      "scale": 2,
+      "serial": 5,
+      "size": [
+        280,
+        180
+      ],
+      "submitted_ns": 864458733252584,
+      "target_ns": 864458744724119,
+      "visible": true
+    },
+    {
+      "acquire_ns": 864458745356000,
+      "coalesced": false,
+      "dispatch_ns": 864458745250458,
+      "dropped": false,
+      "end_after": false,
+      "end_before": true,
+      "field_focus": true,
+      "field_mark": null,
+      "field_text": "COMPOSE",
+      "framebuffer_only": false,
+      "grant_ns": 864458746345042,
+      "guard": true,
+      "image": "Cleared-s6-p864458778065875.png",
+      "interval_ns": 16667583,
+      "kind": "Clock",
+      "native_after": false,
+      "native_before": false,
+      "phase": "Cleared",
+      "pixels": [
+        560,
+        360
+      ],
+      "pool": [
+        560,
+        360
+      ],
+      "presented_ns": 864458778065875,
+      "previous": 5,
+      "returned_ns": 864458746427416,
+      "scale": 2,
+      "serial": 6,
+      "size": [
+        280,
+        180
+      ],
+      "submitted_ns": 864458746409625,
+      "target_ns": 864458761397500,
+      "visible": true
+    }
+  ],
+  "last_presented": 6,
+  "last_presented_ns": 864458778065875,
+  "last_submitted": 6,
+  "observations": [
+    {
+      "at_ns": 864458365406708,
+      "guard": true,
+      "native_mark": false,
+      "paused": true,
+      "pending": false,
+      "phase": "warm",
+      "pool": [
+        760,
+        480
+      ],
+      "presented_ns": 864457961341958,
+      "scale": 2,
+      "serial": 2,
+      "size": [
+        380,
+        240
+      ],
+      "visible": true
+    },
+    {
+      "at_ns": 864458510150916,
+      "guard": true,
+      "native_mark": false,
+      "paused": true,
+      "pending": false,
+      "phase": "before_trim",
+      "pool": [
+        720,
+        440
+      ],
+      "presented_ns": 864458461376959,
+      "scale": 2,
+      "serial": 4,
+      "size": [
+        280,
+        180
+      ],
+      "visible": true
+    },
+    {
+      "at_ns": 864458706006708,
+      "guard": true,
+      "native_mark": false,
+      "paused": true,
+      "pending": false,
+      "phase": "settled",
+      "pool": [
+        560,
+        360
+      ],
+      "presented_ns": 864458461376959,
+      "scale": 2,
+      "serial": 4,
+      "size": [
+        280,
+        180
+      ],
+      "visible": true
+    },
+    {
+      "at_ns": 864458868611750,
+      "guard": true,
+      "native_mark": false,
+      "paused": true,
+      "pending": false,
+      "phase": "end",
+      "pool": [
+        560,
+        360
+      ],
+      "presented_ns": 864458778065875,
+      "scale": 2,
+      "serial": 6,
+      "size": [
+        280,
+        180
+      ],
+      "visible": true
+    }
+  ],
+  "readback": true,
+  "unmark": {
+    "begin_ns": 864458733255666,
+    "end_ns": 864458733284041,
+    "native_cleared": true,
+    "serial": 5,
+    "submitted_ns": 864458733252584
+  },
+  "window": "inactive accessory"
+}

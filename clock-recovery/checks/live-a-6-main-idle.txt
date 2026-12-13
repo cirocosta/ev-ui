@@ -1,0 +1,9 @@
+trace .agi.local/live-a/6-main-idle.json
+data wake 90.5µs after dispatch  serial 93  wake to display 36.241584ms
+60.000s  3598 distinct presentations  59.967 Hz  longest gap 33.336ms
+longest interior gap outside trigger 33.336ms
+post-trigger  shown=3601 dropped=0 missing=0 unsubmitted=0
+p50 render 50.209µs  nextDrawable 12.833µs
+p95 dispatch to screen 59.497ms  3.569 refreshes
+Error: "missed an interior refresh"
+check, log writer: 1 0
