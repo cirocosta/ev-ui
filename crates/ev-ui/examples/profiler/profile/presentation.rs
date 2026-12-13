@@ -297,7 +297,7 @@ pub(super) fn summary(out: &mut String, draws: &[Draw]) {
         "Displayed",
         displayed,
         &format!(
-            "distinct presented_ns, long gaps {} (at least 1.5 refreshes between display times)",
+            "distinct presented_ns, long gaps {} (next presented_ns at least 1.5 * interval_ns later, the largest nonzero interval_ns shown at either time)",
             gaps.len()
         ),
     );
@@ -328,7 +328,7 @@ fn gap_table(out: &mut String, draws: &[Draw], mut gaps: Vec<Gap>) {
     gaps.sort_by_key(|g| (std::cmp::Reverse(g.span), g.start));
     writeln!(
         out,
-        "\nLong gaps  |  at least 1.5 refreshes, longest first, at most {GAPS}"
+        "\nLong gaps  |  next presented_ns at least 1.5 * interval_ns later, longest first, at most {GAPS}"
     )
     .unwrap();
     writeln!(

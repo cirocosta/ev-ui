@@ -82,6 +82,14 @@ fn a_draw_trace_report_leads_with_the_summary_verdict() {
     }];
     let summary = trace.profile.summary(0, &trace.range);
     let verdict = &summary[summary.find("Presentation  |").unwrap()..];
+    // a count of zero still says what it counts.
+    assert!(
+        verdict
+            .contains("\nLate                0   shown more than 1.5 refreshes after target_ns\n")
+    );
+    assert!(verdict.contains(
+        "\nDisplayed           1   distinct presented_ns, long gaps 0 (next presented_ns at least 1.5 * interval_ns later, the largest nonzero interval_ns shown at either time)\n"
+    ));
     let md = stacks(trace.selection(), None, None).unwrap();
     let section = format!("\n## Presentation\n\n```text\n{verdict}```\n\n## Selection");
     assert!(md.contains(&section), "{md}");
