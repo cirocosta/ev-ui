@@ -227,11 +227,11 @@ pub(super) mod tests {
                     presented: Some(next),
                     browser_placement_ns: None,
                     driver_ns: None,
-                    start: now,
+                    build_begin: now,
                     cause: ev_ui::Cause::default(),
                     next: None,
                     render_stats: ev_ui::draw::render::RenderStats::default(),
-                    notes: [None; 2],
+                    annotations: [None; 2],
                 }
             })
             .collect()

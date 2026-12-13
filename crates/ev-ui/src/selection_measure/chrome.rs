@@ -80,12 +80,12 @@ impl fmt::Display for Kind {
     }
 }
 
-struct Notes<'a>(&'a Draw);
+struct Annotations<'a>(&'a Draw);
 
-impl fmt::Display for Notes<'_> {
+impl fmt::Display for Annotations<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut comma = "";
-        for (name, value) in self.0.notes.iter().flatten() {
+        for (name, value) in self.0.annotations.iter().flatten() {
             write!(f, r#"{comma}"{name}":{value}"#)?;
             comma = ",";
         }
@@ -93,11 +93,13 @@ impl fmt::Display for Notes<'_> {
     }
 }
 
-// the phases ran end to end from the frame's start, and the render call
-// began after them. a draw whose clocks disagree keeps only its render.
+// the phases ran end to end from the build's begin, after the dispatch
+// and before the render call. a draw whose phases do not fit there, as
+// when the clock stood still or recording began mid-frame, keeps only
+// its render.
 fn write_phases(out: &mut impl Write, draw: &Draw, origin: u128) -> io::Result<()> {
     let now = u128::from(draw.time.now.as_nanos());
-    let start = u128::from(draw.start.as_nanos());
+    let build_begin = u128::from(draw.build_begin.as_nanos());
     let begin = u128::from(draw.begin.as_nanos());
     let p = draw.phases;
     let phases = [
@@ -106,13 +108,13 @@ fn write_phases(out: &mut impl Write, draw: &Draw, origin: u128) -> io::Result<(
         ("hash", p.hash),
         ("paint", p.paint),
     ];
-    let built = start + phases.iter().map(|(_, ns)| u128::from(*ns)).sum::<u128>();
-    if start < now || built > begin {
+    let built = build_begin + phases.iter().map(|(_, ns)| u128::from(*ns)).sum::<u128>();
+    if build_begin < now || built > begin {
         return Ok(());
     }
     let end = u128::from(draw.end.as_nanos());
-    span(out, 1, "frame", start - origin, end - origin, "")?;
-    let mut at = start - origin;
+    span(out, 1, "frame", build_begin - origin, end - origin, "")?;
+    let mut at = build_begin - origin;
     for (name, ns) in phases {
         span(out, 1, name, at, at + u128::from(ns), "")?;
         at += u128::from(ns);
@@ -204,8 +206,11 @@ impl Report {
     /// Track 1 shows dispatch markers and, for each draw, a `frame` span
     /// holding its build, layout, hash and paint phases and the wall time
     /// of its render call, including waits. The render span carries the
-    /// renderer's counters. Phases or stages outside the draw are omitted,
-    /// as when a scripted host and a Metal renderer use different clocks.
+    /// renderer's counters. Phases that do not fit between the frame's
+    /// dispatch and the render call's begin are omitted, as under a host
+    /// whose clock stands still or for a recording that began mid-frame.
+    /// Stages outside the render call are omitted, as when a scripted
+    /// host and a Metal renderer use different clocks.
     /// Track 2 shows confirmed presentations and the intervals between
     /// them, including idle time. These intervals do not measure GPU work.
     /// A long gap spans at least 1.5 of the slower adjacent refreshes.
@@ -270,7 +275,7 @@ impl Report {
                     r#",{{"ph":"i","s":"t","pid":1,"tid":1,"name":"{:?} dispatch","ts":{},"#,
                     r#""args":{{"target_ns":{},"interval_ns":{},"serial":{},"#,
                     r#""presented_ns":{},"skipped":{},"dropped":{},"#,
-                    r#""cause":"{}","next":{},"input_ns":{},"notes":{{{}}}}}}}"#,
+                    r#""cause":"{}","next":{},"input_ns":{},"annotations":{{{}}}}}}}"#,
                 ),
                 draw.time.kind,
                 Micros(now - origin),
@@ -283,7 +288,7 @@ impl Report {
                 draw.cause.kind,
                 Kind(draw.next),
                 draw.phases.input,
-                Notes(draw),
+                Annotations(draw),
             )?;
             write_phases(&mut out, draw, origin)?;
             span(

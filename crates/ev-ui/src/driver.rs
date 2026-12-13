@@ -1933,13 +1933,13 @@ impl<A: App, P: Presenter> Driver<A, P> {
             dropped: false,
             browser_placement_ns: None,
             driver_ns: None,
-            // the probe fills start and notes, and next arrives with
-            // frame_finished.
-            start: begin,
+            // the probe fills build_begin and annotations, and next
+            // arrives with frame_finished.
+            build_begin: begin,
             cause: self.stats.cause,
             next: None,
             render_stats: self.stats.render,
-            notes: [None; 2],
+            annotations: [None; 2],
         }
     }
 

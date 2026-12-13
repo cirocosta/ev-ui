@@ -358,6 +358,33 @@ impl App for ClippedView {
     }
 }
 
+#[test]
+fn a_frame_carries_only_its_own_annotations() {
+    let mut script = tracking_script();
+    let id = script.windows()[0];
+    start_draws(id);
+    script.host_mut().window(id).unwrap().request_frame();
+    assert!(script.frame_now(id));
+    let sample = stop().unwrap().draws[0];
+    let at = Time::from_nanos;
+    start_draws(id);
+    frame_start(id, || at(5));
+    annotate(id, "rows", 3);
+    draw(id, sample);
+    frame_start(id, || at(20));
+    draw(id, sample);
+    let report = stop().unwrap();
+    let frames: Vec<_> = report
+        .draws
+        .iter()
+        .map(|d| (d.build_begin, d.annotations))
+        .collect();
+    assert_eq!(
+        frames,
+        [(at(5), [Some(("rows", 3)), None]), (at(20), [None, None])]
+    );
+}
+
 fn selection_script(rows: usize, options: WindowOptions) -> Script<Driver<ClippedView, Tracking>> {
     let shaper = Arc::new(FixedShaper);
     let theme = Theme::dark(&*shaper);
@@ -623,11 +650,11 @@ fn trace_preserves_submicrosecond_stages_and_real_presentation_gaps() {
         presented,
         browser_placement_ns: None,
         driver_ns: None,
-        start: at(n),
+        build_begin: at(n),
         cause: Cause::default(),
         next: None,
         render_stats: RenderStats::default(),
-        notes: [None; 2],
+        annotations: [None; 2],
     };
     report.draws = vec![
         Draw {
@@ -694,8 +721,8 @@ fn trace_preserves_submicrosecond_stages_and_real_presentation_gaps() {
     assert!(report.write_chrome_trace(std::io::sink()).is_err());
 }
 
-// what one frame did: its phases, its counters, its cause and notes.
-fn with_phases(draw: &Draw, start: Time) -> Draw {
+// what one frame did: its phases, its counters, its cause and annotations.
+fn with_phases(draw: &Draw, build_begin: Time) -> Draw {
     let kind = |kind| Cause { kind, at: None };
     Draw {
         phases: PhaseTimes {
@@ -706,7 +733,7 @@ fn with_phases(draw: &Draw, start: Time) -> Draw {
             paint: 4,
             render: 0,
         },
-        start,
+        build_begin,
         cause: kind("input"),
         next: Some(kind("build")),
         render_stats: RenderStats {
@@ -717,7 +744,7 @@ fn with_phases(draw: &Draw, start: Time) -> Draw {
             slot_bytes: 64,
             ..RenderStats::default()
         },
-        notes: [Some(("version", 7)), None],
+        annotations: [Some(("version", 7)), None],
         ..*draw
     }
 }
@@ -763,11 +790,11 @@ fn check_trace_feedback(events: &[serde_json::Value]) {
         &json!({"serial": 1, "target_ns": -13, "interval_ns": 10_000,
                 "presented_ns": 12_999, "skipped": false, "dropped": false,
                 "cause": "input", "next": "build", "input_ns": 5,
-                "notes": {"version": 7}})
+                "annotations": {"version": 7}})
     );
     assert_eq!(args[1]["dropped"], true);
     assert_eq!(
-        (&args[1]["next"], &args[1]["notes"]),
+        (&args[1]["next"], &args[1]["annotations"]),
         (&Value::Null, &json!({}))
     );
     assert_eq!(args[1]["presented_ns"], Value::Null);
@@ -802,11 +829,11 @@ fn display_age_colors_only_unambiguous_intervals() {
         presented: Some(at(end)),
         browser_placement_ns: None,
         driver_ns: None,
-        start: at(now),
+        build_begin: at(now),
         cause: Cause::default(),
         next: None,
         render_stats: RenderStats::default(),
-        notes: [None; 2],
+        annotations: [None; 2],
     };
     start_draws_with_capacity(WindowId(1), 0);
     let mut report = stop().unwrap();
@@ -875,11 +902,11 @@ fn record_limits_preserve_coverage_counts() {
         dropped: false,
         browser_placement_ns: None,
         driver_ns: None,
-        start: stamp(0),
+        build_begin: stamp(0),
         cause: Cause::default(),
         next: None,
         render_stats: RenderStats::default(),
-        notes: [None; 2],
+        annotations: [None; 2],
     };
     for n in 1..=PENDING + 2 {
         draw(window, record(Some(n)));

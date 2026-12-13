@@ -238,12 +238,8 @@ fn a_traced_animating_frame_allocates_nothing() {
     let last = report.draws[54];
     assert_eq!(last.cause.kind, "build");
     assert_eq!(last.next.map(|c| c.kind), Some("build"));
-    assert_eq!(last.notes, [Some(("frame", 54)), None]);
+    assert_eq!(last.annotations, [Some(("frame", 54)), None]);
     assert_eq!(last.render_stats, rig.stats().render);
-    // the scripted clock stands still within a frame, so the build starts
-    // at the dispatch. the phases are wall time, which a trace leaves out
-    // when it does not fit before the render call.
-    assert_eq!(last.start, last.time.now);
 }
 
 #[test]

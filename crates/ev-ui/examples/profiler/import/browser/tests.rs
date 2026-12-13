@@ -372,11 +372,11 @@ fn the_toolkit_writer_and_this_reader_agree_on_every_draw() {
                 dropped,
                 browser_placement_ns: None,
                 driver_ns: None,
-                start: at(now + 10_000),
+                build_begin: at(now + 10_000),
                 cause: Cause::default(),
                 next: Some(Cause::default()),
                 render_stats: RenderStats::default(),
-                notes: [None; 2],
+                annotations: [None; 2],
             }
         })
         .collect();
