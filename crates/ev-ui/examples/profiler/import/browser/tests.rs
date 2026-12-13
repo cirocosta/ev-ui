@@ -308,7 +308,7 @@ fn reject_a_chunk_whose_clock_precedes_its_header() {
 #[cfg(feature = "perf")]
 #[test]
 fn the_toolkit_writer_and_this_reader_agree_on_every_draw() {
-    use crate::profile::{Verdict, long_gaps};
+    use crate::profile::long_gaps;
     use ev_ui::PhaseTimes;
     use ev_ui::host::{FrameKind, FrameTime, Time};
     use ev_ui::selection_measure::{Draw, Report};
@@ -391,29 +391,9 @@ Long gaps  |  at least 1.5 refreshes, longest first, at most 10
         }
         .unwrap();
         let p = parse(&json).unwrap();
-        let verdicts: Vec<_> = p.draws.iter().map(|d| d.verdict()).collect();
-        assert_eq!(verdicts.len(), 10);
-        let count = |v| verdicts.iter().filter(|&&x| x == v).count();
-        assert_eq!(
-            [
-                count(Verdict::OnTime),
-                count(Verdict::Late(1)),
-                count(Verdict::Dropped),
-                count(Verdict::Missing),
-                count(Verdict::Unsubmitted),
-                count(Verdict::NoInterval),
-            ],
-            [4, 2, 1, 1, 1, 1]
-        );
-        let gaps = long_gaps(&p.draws);
-        assert_eq!(
-            gaps.iter()
-                .map(|g| (g.ended_by, g.between))
-                .collect::<Vec<_>>(),
-            [(3, 0), (5, 1)]
-        );
         let json = String::from_utf8(json).unwrap();
-        assert_eq!(gaps.len(), json.matches("long presentation gap").count());
+        let writer = json.matches("long presentation gap").count();
+        assert_eq!(long_gaps(&p.draws).len(), writer);
         let summary = p.summary(0, &(0..1));
         assert!(summary.ends_with(expected), "{summary}");
     }

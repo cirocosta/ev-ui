@@ -352,5 +352,7 @@ mod tests {
         assert_eq!((g.len(), g[0].ended_by), (1, 1));
         // the slower adjacent refresh sets the threshold: 2100 > 2000.
         assert!(gaps(&[(0, 1000), (2000, 1400)]).is_empty());
+        // without a refresh interval no gap is long, as in the writer.
+        assert!(gaps(&[(0, 0), (5000, 0)]).is_empty());
     }
 }

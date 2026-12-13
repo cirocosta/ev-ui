@@ -14,7 +14,7 @@ mod tests;
 pub mod timeline;
 
 pub use builder::Builder;
-pub use presentation::{Draw, Gap, Verdict, long_gaps};
+pub use presentation::{Draw, long_gaps};
 
 pub const MAX_DEPTH: usize = 1024;
 pub const MAX_SYMBOLS: usize = 500_000;
