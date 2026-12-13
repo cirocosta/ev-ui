@@ -313,7 +313,8 @@ fn desktop_loop<A: App>(
         }
         reap(driver, host, graphics)?;
         if pending.swap(false, Ordering::AcqRel) {
-            driver.atlas_retry.reset();
+            // a process-wide wake can be unrelated to this window.
+            // the driver renews retries when it requests a fresh frame.
             driver.wake(host);
         }
         for _ in 0..64 {
@@ -472,7 +473,6 @@ fn dispatch<A: App>(
         // if there is no in-flight worker packet left to wake the host.
         let presenter = driver.presenter_mut();
         presenter.stalled = false;
-        driver.atlas_retry.reset();
     }
     let text_focus =
         matches!(sdl.event, SdlEvent::Key { down: true, .. }) && input::text_focus(driver);
@@ -486,7 +486,6 @@ fn dispatch<A: App>(
             // the paired text still counts against the raw event budget.
             next.event = SdlEvent::Other;
         }
-        driver.atlas_retry.reset();
         driver.event(host, WINDOW, event);
     }
     Ok(())

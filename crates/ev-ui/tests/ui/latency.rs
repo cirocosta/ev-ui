@@ -811,6 +811,9 @@ fn atlas_restarts_are_bounded_but_a_steady_upload_can_finish() {
         .unwrap()
         .request_clock_frame();
     for _ in 0..10 {
+        // background work without a redraw must not renew the budget.
+        script.host().waker().wake();
+        assert!(script.wake_pending());
         atlas.image(1, 1, &[255; 4]);
         retry(&mut script);
     }
