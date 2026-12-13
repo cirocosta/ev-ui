@@ -396,7 +396,7 @@ Dropped             1   dropped: true
 Missing             1   serial set, presented_ns null
 Unsubmitted         1   serial null or skipped: true
 No interval         1   shown, interval_ns 0: no refresh to judge by
-Not dispatched      2   refreshes skipped after a draw that asked for the next frame
+Not dispatched      2   no dispatch for target_ns at least one interval after the render end of a draw that asked
 Displayed           9   distinct presented_ns, long gaps 3
 Behind target    p50 1.000   p95 2.000   max 2.000 refreshes   (presented_ns - target_ns) / interval_ns
 Age at display   p50 2.000   p95 3.000   max 3.000 refreshes   (presented_ns - 1000 * ts) / interval_ns

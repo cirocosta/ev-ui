@@ -128,8 +128,11 @@ pub fn long_gaps(draws: &[Draw]) -> Vec<Gap> {
         .collect()
 }
 
-// refreshes after a draw that asked for the next frame and before the
-// following dispatch: the following draw's target says how many passed.
+// refreshes the host let pass while the application waited. after a draw
+// that asked for the next frame, the targets a.target + k * interval for
+// 0 < k < steps went without a dispatch. the driver asks once the render
+// call has ended, so only targets one interval or more after that end
+// could have been served: a refresh the draw ran past is its own.
 fn undispatched(draws: &[Draw]) -> Option<u64> {
     draws.first()?.next?;
     let skipped = draws.windows(2).filter_map(|pair| {
@@ -138,8 +141,11 @@ fn undispatched(draws: &[Draw]) -> Option<u64> {
         if a.next != Some(true) || interval == 0 {
             return None;
         }
-        let gap = i128::from(b.target) - i128::from(a.target);
-        u64::try_from((gap + interval / 2).div_euclid(interval) - 1).ok()
+        let target = i128::from(a.target);
+        let steps = (i128::from(b.target) - target + interval / 2).div_euclid(interval);
+        let idle = i128::from(a.render_end?) + interval - target;
+        let first = (idle + interval - 1).div_euclid(interval).max(1);
+        u64::try_from(steps - first).ok()
     });
     Some(skipped.sum())
 }
@@ -284,7 +290,7 @@ pub(super) fn summary(out: &mut String, draws: &[Draw]) {
         row(out, "No interval", count[5], note);
     }
     if let Some(n) = undispatched(draws) {
-        let note = "refreshes skipped after a draw that asked for the next frame";
+        let note = "no dispatch for target_ns at least one interval after the render end of a draw that asked";
         row(out, "Not dispatched", n, note);
     }
     let displayed = shown(draws).len() as u64;
@@ -386,5 +392,28 @@ mod tests {
         assert!(gaps(&[(0, 1000), (2000, 1400)]).is_empty());
         // without a refresh interval no gap is long, as in the writer.
         assert!(gaps(&[(0, 0), (5000, 0)]).is_empty());
+    }
+
+    #[test]
+    fn not_dispatched_counts_only_refreshes_the_application_waited_for() {
+        // a draw targets 1000; the next targets 3000, so 2000 passed.
+        for (asked, render_end, expected) in [
+            (true, 1000, 1),
+            // the draw ran past 2000's dispatch at 1000 itself.
+            (true, 1001, 0),
+            (false, 300, 0),
+        ] {
+            let a = Draw {
+                render_end: Some(render_end),
+                next: Some(asked),
+                ..draw(1000, 1000, Some(2000))
+            };
+            let b = draw(3000, 1000, Some(4000));
+            assert_eq!(
+                undispatched(&[a, b]),
+                Some(expected),
+                "{asked} {render_end}"
+            );
+        }
     }
 }
