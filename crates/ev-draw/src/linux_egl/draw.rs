@@ -553,6 +553,11 @@ impl RetainedGl {
     /// Only the worker calls this, once immediately before consuming the
     /// packet. Owns the old batches even if the atlas resets afterwards.
     pub(super) fn checkout_reserved_atlas(&mut self, frame: &Frame) -> Result<Checkout, String> {
+        // no background uploads on this path. an empty frame can skip
+        // the atlas lock and leave a partial transfer for the next user.
+        if frame.atlas_slot_limit() == 0 {
+            return Ok(Checkout::default());
+        }
         let checkout = self.demand.take(
             &self.atlas,
             frame,

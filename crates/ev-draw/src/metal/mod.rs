@@ -267,10 +267,12 @@ pub struct AtlasCost {
     /// Number of regions passed to Metal.
     #[cfg(feature = "perf")]
     pub uploaded_regions: usize,
-    /// outstanding pixel bytes an ordered prefix drain would have copied.
+    /// outstanding pixel bytes an ordered prefix drain would have copied
+    /// at a cold dependency lookup. zero when a warm frame skips lookup.
     #[cfg(feature = "perf")]
     pub prefix_bytes: usize,
-    /// tight pixel bytes of distinct referenced slots beyond the ready prefix.
+    /// tight pixel bytes of distinct referenced slots beyond the ready
+    /// prefix at a cold lookup. zero on a prefix or sparse cache hit.
     #[cfg(feature = "perf")]
     pub visible_bytes: usize,
     /// number of batches applied, including partial transfers and retries.

@@ -335,6 +335,13 @@ fn one_visible_icon_does_not_drain_held_background() {
             assert_eq!(cost.prefix_bytes, count * 128 * 128 * 4 + 1024);
             assert_eq!(cost.visible_bytes, 1024);
             assert_eq!((cost.batches, cost.uploaded_regions), (1, 1));
+
+            // a warm sparse frame skips lookup even with a large backlog.
+            let (_, repeat) = env.render(&Palette::default());
+            assert!(!repeat.skipped);
+            let warm = env.renderer.last_atlas_cost();
+            assert_eq!((warm.prefix_bytes, warm.visible_bytes), (0, 0));
+            assert_eq!(warm.uploaded_bytes, 0);
         }
         uploads.push(cost.uploaded_bytes);
         assert!(!stats.skipped);
