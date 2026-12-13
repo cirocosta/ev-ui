@@ -297,7 +297,7 @@ pub(crate) fn frame_finished(
             .report
             .draws
             .last_mut()
-            .filter(|draw| draw.time.now == time)
+            .filter(|draw| draw.time.now == time && draw.driver_ns.is_none())
         {
             // the draw was recorded before the present call returned.
             draw.phases.render = render;

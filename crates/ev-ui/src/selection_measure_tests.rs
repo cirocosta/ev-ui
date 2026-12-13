@@ -702,8 +702,9 @@ fn record_limits_preserve_coverage_counts() {
     draw(window, record(Some(PENDING + 3)));
     presenter.available = vec![(stamp(PENDING + 3).as_nanos(), shown_at)];
     poll(window, &presenter);
-    for _ in PENDING + 4..=RECORDS + 3 {
+    for index in PENDING + 4..=RECORDS + 3 {
         draw(window, record(None));
+        frame_finished(window, stamp(0), 1, 2, u64::try_from(index).unwrap());
     }
     for n in 1..=RECORDS + 2 {
         let pointer = Pointer::new(PointerKind::Moved, (0.0, 0.0)).with_time(stamp(n));
@@ -716,6 +717,12 @@ fn record_limits_preserve_coverage_counts() {
     assert_eq!(report.evicted, 2);
     assert_eq!(report.overflow, 6);
     assert_eq!(report.draws.len(), RECORDS);
+    // scripted frames can share a timestamp. overflow must leave the
+    // final retained frame's timing intact.
+    assert_eq!(
+        report.draws.last().unwrap().driver_ns,
+        Some(u64::try_from(RECORDS).unwrap())
+    );
     assert_eq!(report.received.len(), RECORDS);
     assert_eq!(report.applied.len(), RECORDS);
     assert!(
