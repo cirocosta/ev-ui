@@ -376,7 +376,7 @@ Unsubmitted         1   serial null or skipped: true
 No interval         1   shown, interval_ns 0: no refresh to judge by
 Displayed           7   distinct presented_ns, long gaps 2
 Behind target    p50 1.000   p95 2.000   max 2.000 refreshes   (presented_ns - target_ns) / interval_ns
-Age at display   p50 2.000   p95 3.000   max 3.000 refreshes   (presented_ns - ts) / interval_ns
+Age at display   p50 2.000   p95 3.000   max 3.000 refreshes   (presented_ns - 1000 * ts) / interval_ns
 
 Long gaps  |  at least 1.5 refreshes, longest first, at most 10
     Start ms        End ms   Refreshes   Ended by

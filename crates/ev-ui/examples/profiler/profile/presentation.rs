@@ -281,7 +281,7 @@ pub(super) fn summary(out: &mut String, draws: &[Draw]) {
             out,
             "Age at display",
             &refreshes(draws, |d| d.dispatch),
-            "(presented_ns - ts) / interval_ns",
+            "(presented_ns - 1000 * ts) / interval_ns",
         );
     }
     gap_table(out, draws, gaps);
