@@ -87,6 +87,9 @@ impl Pool {
 #[derive(Default)]
 pub(super) struct Resize {
     pool: Cell<Pool>,
+    // a sweep can start at the current size. count that request for
+    // burst detection, but only move the trim deadline on a real change.
+    last_request: Cell<Option<Time>>,
     last_change: Cell<Option<Time>>,
     wait_for_pause: Cell<bool>,
     timer: OnceCell<Option<CFRetained<CFRunLoopTimer>>>,
@@ -99,11 +102,11 @@ impl Resize {
     const MAX_OVER_BUDGET: Duration = Duration::from_secs(1);
 
     pub(super) fn set_size_returned(&self) {
-        self.last_change.set(Some(now()));
+        self.last_request.set(Some(now()));
     }
 
     fn repeated(&self) -> bool {
-        self.last_change
+        self.last_request
             .get()
             .is_some_and(|last| now().since(last) < Self::QUIET)
     }
@@ -111,6 +114,7 @@ impl Resize {
     fn arm(&self, window: &Rc<WindowShared>) -> bool {
         self.timer
             .get_or_init(|| make_timer(Rc::downgrade(window), WindowShared::settle_when_idle));
+        self.last_change.set(Some(now()));
         self.schedule(Self::QUIET)
     }
 
@@ -158,26 +162,42 @@ impl WindowShared {
         scale: f64,
         screen: Option<NSSize>,
     ) {
-        let exact = pixels(bounds.size, scale);
-        let mut pool = Pool::exact(exact);
-        if let Some(screen) = screen
-            && self.reported.get().1.to_bits() == to_f32(scale).to_bits()
-            && (self.live_resize() || (self.programmatic.get() && self.resize.repeated()))
-        {
-            let reserve = self.resize.pool.get().reserve(exact, pixels(screen, scale));
-            // during tracking, wait for mouse-up to decide whether the
-            // last drawable needs a grace period.
-            if reserve.capacity != exact && (self.live_resize() || self.resize.arm(self)) {
-                pool = reserve;
-            }
-        }
         // implicit animations would make the layer trail the window edge.
         CATransaction::begin();
         CATransaction::setDisableActions(true);
         self.layer.setFrame(bounds);
         self.layer.setContentsScale(scale);
-        self.set_drawable_size(pool);
+        self.sync_pool(bounds.size, scale, screen);
         CATransaction::commit();
+    }
+
+    fn sync_pool(self: &Rc<Self>, size: NSSize, scale: f64, screen: Option<NSSize>) {
+        let exact = pixels(size, scale);
+        let (previous, prior_scale) = self.reported.get();
+        let mut pool = Pool::exact(exact);
+        if let Some(screen) = screen
+            && prior_scale.to_bits() == to_f32(scale).to_bits()
+            && (self.live_resize() || self.programmatic.get())
+        {
+            let current = self.resize.pool.get();
+            let reserve = current.reserve(exact, pixels(screen, scale));
+            // AppKit may call `setFrameSize:` even when it clamped the
+            // request to the current size. keep any pending trim or pause.
+            if !self.live_resize()
+                && previous == (to_f32(size.width), to_f32(size.height))
+                && current == reserve
+            {
+                return;
+            }
+            // during tracking, wait for mouse-up to decide whether the
+            // last drawable needs a grace period.
+            if reserve.capacity != exact
+                && (self.live_resize() || (self.resize.repeated() && self.resize.arm(self)))
+            {
+                pool = reserve;
+            }
+        }
+        self.set_drawable_size(pool);
     }
 
     fn settle_when_idle(&self) {
@@ -210,7 +230,7 @@ impl WindowShared {
             && self.clock.recent_target(now)
             && self.resize.arm(self)
         {
-            self.resize.last_change.set(Some(now));
+            self.resize.last_request.set(Some(now));
             return;
         }
         self.set_drawable_size(Pool::exact(exact));
@@ -231,7 +251,74 @@ mod tests {
     use objc2_quartz_core::CAMetalLayer;
 
     use super::*;
-    use crate::WindowId;
+    use crate::{FrameKind, FrameTime, WindowId};
+
+    fn set_size(shared: &Rc<WindowShared>, size: NSSize) {
+        shared.programmatic.set(true);
+        shared.sync_drawable(
+            NSRect::new(NSPoint::ZERO, size),
+            2.,
+            Some(NSSize::new(1512., 982.)),
+        );
+        shared
+            .reported
+            .set(((to_f32(size.width), to_f32(size.height)), 2.));
+        shared.programmatic.set(false);
+        shared.resize.set_size_returned();
+    }
+
+    #[test]
+    fn repeated_requests_without_a_size_event_cannot_extend_the_budget() {
+        let shared = WindowShared::new(WindowId(1), CAMetalLayer::new());
+        let large = NSSize::new(1400., 870.);
+        let small = NSSize::new(320., 240.);
+        set_size(&shared, large);
+        set_size(&shared, small);
+        assert_eq!(shared.layer.drawableSize(), pixels(large, 2.));
+
+        // age the shrink past the budget without sleeping. AppKit can
+        // accept a request at the minimum size without calling the view.
+        shared.resize.last_change.set(Some(Time::default()));
+        for _ in 0..60 {
+            shared.resize.set_size_returned();
+        }
+        let frame = FrameTime::new(now(), now(), 16_666_667);
+        assert!(shared.begin_frame(frame.with_kind(FrameKind::Resize)));
+        shared.settle_when_idle();
+        shared.end_frame();
+        shared.resize.invalidate();
+        assert_eq!(shared.layer.drawableSize(), pixels(small, 2.));
+    }
+
+    #[test]
+    fn same_size_callbacks_leave_the_timer_and_pause_notification_alone() {
+        let shared = WindowShared::new(WindowId(1), CAMetalLayer::new());
+        let start = NSSize::new(760., 480.);
+        let small = NSSize::new(320., 240.);
+        // the first request at a sweep endpoint matches the open window.
+        shared.sync_drawable(NSRect::new(NSPoint::ZERO, start), 2., Some(start));
+        shared.reported.set(((760., 480.), 2.));
+        shared.resize.set_size_returned();
+        set_size(&shared, small);
+        assert_eq!(shared.layer.drawableSize(), pixels(start, 2.));
+        let timer = shared.resize.timer.get().unwrap().as_ref().unwrap();
+        let deadline = timer.next_fire_date().to_bits();
+        set_size(&shared, small);
+        let unchanged = timer.next_fire_date().to_bits() == deadline;
+        assert!(shared.resize.defer(pixels(small, 2.), true, Resize::QUIET));
+        // even after a long hold the next identical request must not
+        // retire a drawable while the link is running.
+        shared.resize.last_request.set(None);
+        set_size(&shared, small);
+        let waiting =
+            shared.resize.wait_for_pause.get() && shared.layer.drawableSize() == pixels(start, 2.);
+        shared.resize.clock_paused();
+        shared.settle_when_idle();
+        shared.resize.invalidate();
+        assert!(unchanged, "unchanged geometry moved the trim timer");
+        assert!(waiting, "unchanged geometry lost the pause notification");
+        assert_eq!(shared.layer.drawableSize(), pixels(small, 2.));
+    }
 
     #[test]
     fn only_a_visible_same_scale_burst_keeps_spare_pixels() {
