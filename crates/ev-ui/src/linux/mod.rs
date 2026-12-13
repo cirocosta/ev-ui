@@ -553,8 +553,9 @@ mod tests {
             assert!(!policy.allows(serial, (serial, 1), &submitted(serial - 1, false)));
         }
         assert!(!policy.allows(10, (10, 1), &atlas(10, true)));
-        assert!(!policy.allows(11, (10, 1), &submitted(11, false)));
-        assert!(policy.allows(12, (11, 1), &atlas(12, true)));
+        assert!(!policy.allows(11, (10, 1), &atlas(11, true)));
+        assert!(!policy.allows(12, (10, 1), &submitted(12, false)));
+        assert!(policy.allows(13, (11, 1), &atlas(13, true)));
     }
 
     #[test]

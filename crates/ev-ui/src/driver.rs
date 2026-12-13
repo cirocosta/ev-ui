@@ -474,13 +474,16 @@ pub(crate) struct AtlasRetry {
 
 impl AtlasRetry {
     pub(crate) fn advance(&mut self, epoch: u64, limit: u32) -> bool {
-        if let Some((previous, high)) = self.highest {
-            if epoch == previous && limit <= high {
-                return true;
+        match self.highest {
+            Some((previous, high)) if epoch == previous && limit <= high => (),
+            previous => {
+                if previous.is_some() {
+                    self.restarts = self.restarts.saturating_add(1);
+                }
+                self.highest = Some((epoch, limit));
             }
-            self.restarts = self.restarts.saturating_add(1);
         }
-        self.highest = Some((epoch, limit));
+        // a quiet follow-up to a late rollover cannot reopen a parked upload.
         self.restarts <= 8
     }
 

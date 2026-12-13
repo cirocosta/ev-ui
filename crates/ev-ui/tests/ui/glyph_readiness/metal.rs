@@ -23,6 +23,7 @@ const CLIPPED: &str = "jÅfî yJ gpy xyz 0123456789Z";
 enum Pressure {
     Label,
     Repack(Atlas, Vec<u8>),
+    Alternate(Atlas, Vec<u8>, Option<GlyphSlot>),
     Ready(GlyphSlot),
 }
 
@@ -42,6 +43,11 @@ impl App for Pressure {
         let glyph = match self {
             Self::Label => return,
             Self::Repack(atlas, pixels) => atlas.image(512, 512, pixels),
+            Self::Alternate(atlas, pixels, saved) => saved.take().unwrap_or_else(|| {
+                let slot = atlas.image(512, 512, pixels);
+                *saved = Some(slot);
+                slot
+            }),
             Self::Ready(glyph) => *glyph,
         };
         let frame = cx.frame();
@@ -51,7 +57,7 @@ impl App for Pressure {
     }
 }
 
-fn check_pressure(atlas: &Atlas, app: Pressure) {
+fn check_pressure(atlas: &Atlas, app: Pressure, limit: usize) {
     let Some(device) = MetalRenderer::system_device() else {
         eprintln!("no Metal device");
         return;
@@ -73,7 +79,7 @@ fn check_pressure(atlas: &Atlas, app: Pressure) {
     let window = script.windows()[0];
     script.send(window, resized(960., 800., 1.));
     let mut attempts = 0;
-    while attempts < 16 && script.frame(window) {
+    while attempts < limit && script.frame(window) {
         assert_eq!(
             script.handler().last_presentation(),
             Some(Presentation::Deferred)
@@ -81,7 +87,7 @@ fn check_pressure(atlas: &Atlas, app: Pressure) {
         attempts += 1;
     }
     assert!(
-        (1..16).contains(&attempts),
+        (1..limit).contains(&attempts),
         "still uploading after {attempts} attempts"
     );
     assert!(!script.frame(window));
@@ -103,7 +109,7 @@ fn check_pressure(atlas: &Atlas, app: Pressure) {
 
 #[test]
 fn an_unfit_label_cannot_restart_an_upload_forever() {
-    check_pressure(&Atlas::with_page_limit(700, 1), Pressure::Label);
+    check_pressure(&Atlas::with_page_limit(700, 1), Pressure::Label, 16);
 }
 
 #[test]
@@ -111,8 +117,15 @@ fn appending_a_large_icon_each_paint_cannot_restart_an_upload_forever() {
     for pages in [1, 16] {
         let atlas = Atlas::with_page_limit(512, pages);
         let app = Pressure::Repack(atlas.clone(), vec![255; 512 * 512 * 4]);
-        check_pressure(&atlas, app);
+        check_pressure(&atlas, app, 16);
     }
+}
+
+#[test]
+fn alternating_replacement_with_a_quiet_tick_still_parks() {
+    let atlas = Atlas::with_page_limit(512, 1);
+    let app = Pressure::Alternate(atlas.clone(), vec![255; 512 * 512 * 4], None);
+    check_pressure(&atlas, app, 32);
 }
 
 struct Labels {
