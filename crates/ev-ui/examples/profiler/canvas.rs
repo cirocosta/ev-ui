@@ -203,6 +203,18 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Keep the fill and its selection ring in one instance, even on dense tracks.
+    pub fn bar(&mut self, rect: Rect, color: u32, edge: Option<(f32, u32)>) {
+        let radius = if rect.w >= 5. { 1.5 } else { 0. };
+        let mut bar = Instance::quad(rect, ink(color)).radius(radius);
+        if let Some((width, stroke)) = edge
+            && rect.w >= 3.
+        {
+            bar = bar.border(width.min((rect.w - 1.) * 0.5), ink(stroke));
+        }
+        self.frame.mid(bar, self.slot);
+    }
+
     pub fn shade(&mut self, rect: Rect, color: u32, alpha: u8) {
         if !rect.is_empty() {
             self.frame.mid(

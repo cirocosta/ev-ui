@@ -153,12 +153,13 @@ impl Explorer {
                 let color = if hovered == Some(tile.stack) && self.over(Rect::new(x, y, span, BAND))
                 {
                     TEXT
-                } else if selected == Some(tile.stack) {
-                    ACCENT
                 } else {
                     tint(name)
                 };
-                canvas.fill(rect, color, if w >= 5. { 1.5 } else { 0. });
+                // The initial selection can differ across recordings. Keep
+                // each span consistent with its swatch in the function list.
+                let edge = (selected == Some(tile.stack)).then_some((1.5, TEXT));
+                canvas.bar(rect, color, edge);
                 if w > 32. {
                     canvas.fit(
                         x + 5.,
