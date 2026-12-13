@@ -91,7 +91,10 @@ pub(super) fn summarize(draws: &[Draw], start: Time, end: Time, check: bool) -> 
     );
     if check {
         // fixed-refresh gate. allow the injected miss and boundary rounding.
-        let interval = intervals[0];
+        // A single long first tick must not lower the expected count
+        // for the entire recording. Use the typical display interval.
+        let middle = intervals.len() / 2;
+        let interval = *intervals.select_nth_unstable(middle).1;
         if intervals
             .iter()
             .any(|&t| t.abs_diff(interval) > interval / 100)
@@ -126,10 +129,10 @@ mod tests {
         assert_eq!(run(&[]), (0, Duration::from_nanos(97)));
     }
 
-    fn samples(interval: u64) -> Vec<Draw> {
+    fn samples(interval: u64, count: u64) -> Vec<Draw> {
         use ev_ui::draw::render::{RenderInterval, RenderTiming};
         use ev_ui::host::FrameTime;
-        (1..=20)
+        (1..=count)
             .map(|i| {
                 let now = Time::from_nanos(i * interval);
                 let next = Time::from_nanos((i + 1) * interval);
@@ -161,7 +164,7 @@ mod tests {
     #[test]
     fn gate_counts_refreshes_and_requires_complete_feedback() {
         for interval in [8_333_333, 16_666_667] {
-            let draws = samples(interval);
+            let draws = samples(interval, 20);
             let check = |rows: &[Draw]| {
                 summarize(rows, Time::default(), Time::from_nanos(21 * interval), true)
             };
@@ -181,6 +184,24 @@ mod tests {
             }
             assert!(check(&slow).is_err());
         }
+    }
+
+    #[test]
+    fn an_unusual_first_interval_cannot_hide_a_stall() {
+        let mut draws = samples(16_666_667, 3_570);
+        draws[0].time.interval = 16_800_000;
+        let check =
+            |draws: &[Draw], ns| summarize(draws, Time::default(), Time::from_nanos(ns), true);
+        assert_eq!(
+            check(&draws, 60_000_000_000),
+            Err("missed the steady redraw budget".into())
+        );
+        check(&draws, 59_500_000_000).unwrap();
+        draws[0].time.interval = 17_000_000;
+        assert_eq!(
+            check(&draws, 59_500_000_000),
+            Err("use a stable refresh rate with --check".into())
+        );
     }
 
     #[test]
