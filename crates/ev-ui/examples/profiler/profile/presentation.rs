@@ -259,12 +259,9 @@ pub(super) fn summary(out: &mut String, draws: &[Draw]) {
         plural(draws.len() as u64, "draw", "draws")
     )
     .unwrap();
+    // every count carries its definition.
     let row = |out: &mut String, label: &str, n: u64, note: &str| {
-        write!(out, "{label:<14}{n:>7}").unwrap();
-        if !note.is_empty() {
-            write!(out, "   {note}").unwrap();
-        }
-        out.push('\n');
+        writeln!(out, "{label:<14}{n:>7}   {note}").unwrap();
     };
     row(
         out,
@@ -272,14 +269,15 @@ pub(super) fn summary(out: &mut String, draws: &[Draw]) {
         count[0],
         "shown at most 1.5 refreshes after target_ns",
     );
-    let late = if count[1] == 0 {
-        String::new()
-    } else {
-        format!(
-            "longest run {longest} (ended only by an on-time draw), worst {} late",
+    let mut late = String::from("shown more than 1.5 refreshes after target_ns");
+    if count[1] > 0 {
+        write!(
+            late,
+            ", longest run {longest} (ended only by an on-time draw), worst {} late",
             plural(worst, "refresh", "refreshes")
         )
-    };
+        .unwrap();
+    }
     row(out, "Late", count[1], &late);
     row(out, "Dropped", count[2], "dropped: true");
     row(out, "Missing", count[3], "serial set, presented_ns null");
@@ -298,7 +296,10 @@ pub(super) fn summary(out: &mut String, draws: &[Draw]) {
         out,
         "Displayed",
         displayed,
-        &format!("distinct presented_ns, long gaps {}", gaps.len()),
+        &format!(
+            "distinct presented_ns, long gaps {} (at least 1.5 refreshes between display times)",
+            gaps.len()
+        ),
     );
     if displayed == 0 {
         writeln!(out, "No draw reached the display.").unwrap();

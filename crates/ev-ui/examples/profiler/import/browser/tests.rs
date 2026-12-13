@@ -391,13 +391,13 @@ fn the_toolkit_writer_and_this_reader_agree_on_every_draw() {
     let expected = r"
 Presentation  |  13 draws, whole recording
 On time             7   shown at most 1.5 refreshes after target_ns
-Late                2   longest run 2 (ended only by an on-time draw), worst 1 refresh late
+Late                2   shown more than 1.5 refreshes after target_ns, longest run 2 (ended only by an on-time draw), worst 1 refresh late
 Dropped             1   dropped: true
 Missing             1   serial set, presented_ns null
 Unsubmitted         1   serial null or skipped: true
 No interval         1   shown, interval_ns 0: no refresh to judge by
 Not dispatched      2   no dispatch for target_ns at least one interval after the render end of a draw that asked
-Displayed           9   distinct presented_ns, long gaps 3
+Displayed           9   distinct presented_ns, long gaps 3 (at least 1.5 refreshes between display times)
 Behind target    p50 1.000   p95 2.000   max 2.000 refreshes   (presented_ns - target_ns) / interval_ns
 Age at display   p50 2.000   p95 3.000   max 3.000 refreshes   (presented_ns - 1000 * ts) / interval_ns
 
