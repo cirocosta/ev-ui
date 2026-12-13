@@ -793,6 +793,43 @@ mod tests {
     }
 
     #[test]
+    fn a_resize_with_the_same_pool_and_scale_preserves_the_claimed_refresh() {
+        use objc2_foundation::{NSPoint, NSRect, NSSize};
+        use objc2_quartz_core::CAMetalLayer;
+
+        let shared = WindowShared::new(crate::WindowId(1), CAMetalLayer::new());
+        let large = NSSize::new(760., 480.);
+        let small = NSSize::new(650., 420.);
+        let sync = |size, scale| {
+            shared.sync_drawable(NSRect::new(NSPoint::ZERO, size), scale, Some(large))
+        };
+        assert!(sync(large, 1.));
+        shared.programmatic.set(true);
+        shared.resize.set_size_returned();
+        let target = now() + Duration::from_secs(1);
+        shared.clock.claimed.set(Some(target));
+        shared.clock.on_pause.set(Some(target));
+        assert!(sync(small, 1.));
+        shared.resize.invalidate();
+        assert_eq!(shared.layer.drawableSize(), large);
+        assert_eq!(shared.clock.claimed.get(), Some(target));
+        assert_eq!(shared.clock.on_pause.get(), Some(target));
+
+        // release spare capacity without a new logical size.
+        shared.programmatic.set(false);
+        assert!(!sync(small, 1.));
+        assert_eq!(shared.layer.drawableSize(), small);
+        assert!(shared.clock.claimed.get().is_none());
+        assert!(shared.clock.on_pause.get().is_none());
+
+        // the same pixel extent on a different scale starts a new cadence.
+        shared.clock.claimed.set(Some(target));
+        assert!(sync(NSSize::new(325., 210.), 2.));
+        assert_eq!(shared.layer.drawableSize(), small);
+        assert!(shared.clock.claimed.get().is_none());
+    }
+
+    #[test]
     fn releasing_a_drag_protects_the_last_draw_but_not_a_pending_request() {
         use objc2_foundation::{NSPoint, NSRect, NSSize};
         use objc2_quartz_core::CAMetalLayer;
@@ -804,7 +841,6 @@ mod tests {
             let sync =
                 |size| shared.sync_drawable(NSRect::new(NSPoint::ZERO, size), 1., Some(large));
             sync(large);
-            shared.reported.set(((760., 480.), 1.));
             shared.set_live_resize(true);
             sync(small);
             assert_eq!(shared.layer.drawableSize(), large);

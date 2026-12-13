@@ -486,18 +486,12 @@ impl EvView {
         let displayed = screen.is_some();
         let bounds = self.bounds();
         let scale = window.backingScaleFactor();
-        shared.sync_drawable(bounds, scale, screen.map(|s| s.frame().size));
-        let size = (to_f32(bounds.size.width), to_f32(bounds.size.height));
-        let reported = (size, to_f32(scale));
-        if shared.reported.replace(reported) != reported {
-            shared.clock.reset_pacing();
+        if shared.sync_drawable(bounds, scale, screen.map(|s| s.frame().size)) {
+            let (size, scale) = shared.reported.get();
             // Arm the clock before reporting the size: the handler may ask
             // for a frame while processing the event.
             let deferred = !shared.programmatic.get() && shared.defer_resize_frame(displayed);
-            shared.post(Event::Resized {
-                size,
-                scale: reported.1,
-            });
+            shared.post(Event::Resized { size, scale });
             // an unavailable clock needs a transaction. The program's own
             // set_size uses the frame requested by its Resized event instead.
             if !deferred && !shared.programmatic.get() {

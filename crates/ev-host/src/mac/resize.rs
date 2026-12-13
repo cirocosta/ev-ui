@@ -156,12 +156,13 @@ impl Resize {
 }
 
 impl WindowShared {
+    /// Update the layer and return whether to send a resize event.
     pub(super) fn sync_drawable(
         self: &Rc<Self>,
         bounds: NSRect,
         scale: f64,
         screen: Option<NSSize>,
-    ) {
+    ) -> bool {
         // implicit animations would make the layer trail the window edge.
         CATransaction::begin();
         CATransaction::setDisableActions(true);
@@ -169,6 +170,13 @@ impl WindowShared {
         self.layer.setContentsScale(scale);
         self.sync_pool(bounds.size, scale, screen);
         CATransaction::commit();
+        let size = (to_f32(bounds.size.width), to_f32(bounds.size.height));
+        let reported = (size, to_f32(scale));
+        let previous = self.reported.replace(reported);
+        if previous.1.to_bits() != reported.1.to_bits() {
+            self.clock.reset_pacing();
+        }
+        previous != reported
     }
 
     fn sync_pool(self: &Rc<Self>, size: NSSize, scale: f64, screen: Option<NSSize>) {
@@ -240,6 +248,9 @@ impl WindowShared {
         self.resize.wait_for_pause.set(false);
         self.resize.pool.set(pool);
         if self.layer.drawableSize() != pool.capacity {
+            // changing the viewport can leave the drawable in flight.
+            // replacing its storage retires the old refresh claim.
+            self.clock.reset_pacing();
             self.layer.setDrawableSize(pool.capacity);
         }
     }
@@ -260,9 +271,6 @@ mod tests {
             2.,
             Some(NSSize::new(1512., 982.)),
         );
-        shared
-            .reported
-            .set(((to_f32(size.width), to_f32(size.height)), 2.));
         shared.programmatic.set(false);
         shared.resize.set_size_returned();
     }
@@ -297,7 +305,6 @@ mod tests {
         let small = NSSize::new(320., 240.);
         // the first request at a sweep endpoint matches the open window.
         shared.sync_drawable(NSRect::new(NSPoint::ZERO, start), 2., Some(start));
-        shared.reported.set(((760., 480.), 2.));
         shared.resize.set_size_returned();
         set_size(&shared, small);
         assert_eq!(shared.layer.drawableSize(), pixels(start, 2.));
@@ -326,8 +333,6 @@ mod tests {
         let screen = Some(NSSize::new(1512., 982.));
         let sync = |points: NSSize, scale, display| {
             shared.sync_drawable(NSRect::new(NSPoint::ZERO, points), scale, display);
-            let size = (to_f32(points.width), to_f32(points.height));
-            shared.reported.set((size, to_f32(scale)));
             assert_eq!(shared.layer.bounds().size, points);
             shared.layer.drawableSize()
         };
@@ -401,9 +406,6 @@ mod tests {
         let screen = Some(NSSize::new(3024., 1964.));
         let sync = |size: NSSize| {
             shared.sync_drawable(NSRect::new(NSPoint::ZERO, size), 1., screen);
-            shared
-                .reported
-                .set(((to_f32(size.width), to_f32(size.height)), 1.));
             shared.layer.drawableSize()
         };
         let tall = NSSize::new(1000., 1600.);
