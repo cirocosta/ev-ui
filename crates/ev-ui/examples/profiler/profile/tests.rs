@@ -121,6 +121,24 @@ fn ranges_use_one_clock_and_never_infer_a_timestamp_from_a_weight() {
 }
 
 #[test]
+fn summary_shows_full_sample_extents_on_the_recording_clock() {
+    let mut b = Builder::new("test");
+    let symbol = b.symbol("rank", "").unwrap();
+    let stack = b.stack(&[symbol]).unwrap();
+    let worker = b.track("worker", Kind::Points, Unit::Time).unwrap();
+    let markers = b.track("marks", Kind::Points, Unit::Count).unwrap();
+    b.mark(markers, 100, symbol).unwrap();
+    b.point(worker, 140, 5_000, stack).unwrap();
+    b.point(worker, 120, 7_000, stack).unwrap();
+    b.mark(worker, 160, symbol).unwrap();
+    let p = b.finish().unwrap();
+    let text = p.summary(0, &(0..21));
+    assert_eq!(text.matches("sample times").count(), 1);
+    assert!(text.contains("sample times [20..41) ns"), "{text}");
+    assert!(text.contains("observations 1   marks 0   weight 7000 ns"));
+}
+
+#[test]
 fn simultaneous_point_observations_count_once_at_the_boundary() {
     let mut b = Builder::new("test");
     let symbol = b.symbol("frame", "").unwrap();

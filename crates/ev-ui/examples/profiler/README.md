@@ -22,6 +22,15 @@ the host's profiling permission. To choose a destination, put `--output`
 before `--` and use a new `.trace` path on macOS or a new `.perf` path on
 Linux. If Linux export fails, the error identifies the saved recording.
 
+If `xctrace` exits with an error after saving a trace, the profiler
+returns a failure. Inspect the existing file without rerunning the
+workload or opening a window. The trace may be incomplete.
+
+```sh
+"$profiler" load run.trace --summary
+"$profiler" load run.trace --track 3 --range-ms 150..300 --summary
+```
+
 To inspect an existing Linux `perf.data`, export the samples first.
 
 ```sh
@@ -30,6 +39,10 @@ perf script --ns -i perf.data -F comm,pid,tid,cpu,time,event,ip,sym,dso > run.pe
 ```
 
 On either platform, use `--summary` to find the one-based track numbers.
+Each sampled track lists its full sample times on the recording clock,
+from the first sample to one nanosecond past the last. These bounds
+exclude markers. The selected range applies to the table below the list.
+
 Create a report in a **new** directory. For example, to compare the same
 worker in two Instruments XML exports, use its track number in each file.
 

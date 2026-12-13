@@ -168,11 +168,15 @@ fn instruments(
     let status = time_profiler(command, path, &options, seconds).status();
     let _ = fs::remove_file(options);
     let status = status.map_err(|e| format!("cannot launch xcrun xctrace ({e})"))?;
+    instruments_status(status, path)
+}
+
+fn instruments_status(status: std::process::ExitStatus, path: &Path) -> Result<(), String> {
     if !status.success() {
         return Err(if path.is_dir() {
             format!(
-                "xctrace record failed ({status}). Try profiler load {}",
-                path.display()
+                "xctrace record failed ({status}). Try profiler load '{}' --summary",
+                path.to_string_lossy().replace('\'', "'\\''")
             )
         } else {
             format!(

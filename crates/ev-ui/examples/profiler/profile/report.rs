@@ -48,7 +48,7 @@ impl Profile {
         .unwrap();
         for (index, track) in self.tracks.iter().enumerate() {
             let prefix = if current == index { '>' } else { ' ' };
-            writeln!(
+            write!(
                 out,
                 "{prefix} {:3}   {}   {} {}   {} marks   {} {}",
                 index + 1,
@@ -60,6 +60,13 @@ impl Profile {
                 track.unit.label()
             )
             .unwrap();
+            if track.kind == Kind::Points
+                && let (Some(first), Some(last)) = (track.records.first(), track.records.last())
+            {
+                // a point occupies one selectable tick regardless of weight.
+                write!(out, "   sample times [{}..{}) ns", first.at, last.at + 1).unwrap();
+            }
+            out.push('\n');
         }
         let t = &self.tracks[current];
         let report = Analysis::new(self, t, range);

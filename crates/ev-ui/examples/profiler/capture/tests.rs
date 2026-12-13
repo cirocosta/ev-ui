@@ -33,6 +33,17 @@ fn perf_fields_match_the_importer_instructions() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn saved_trace_after_a_failed_recording_suggests_a_read_only_summary() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let status = std::process::ExitStatus::from_raw(54 << 8);
+    let error = instruments_status(status, Path::new(".")).unwrap_err();
+    assert!(error.contains(&status.to_string()));
+    assert!(error.contains("profiler load '.' --summary"), "{error}");
+}
+
 #[test]
 fn perf_preflight_defers_only_the_missing_event_modifier() {
     let prior = crate::import::stacks::perf(
