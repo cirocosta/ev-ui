@@ -18,7 +18,13 @@ pub fn run(input: Input, view: Inspection) -> Result<(), String> {
         _ => None,
     };
     // read the baseline before a workload can create or replace it.
-    let prior = view.baseline.as_deref().map(Recording::open).transpose()?;
+    let mut prior = view.baseline.as_deref().map(Recording::open).transpose()?;
+    let baseline_track = match (&mut prior, &view.mode) {
+        (Some(Recording::Stacks(p)), Mode::Report(r)) => {
+            p.select_tracks(r.baseline_track.as_deref(), "--baseline-track")?
+        }
+        _ => None,
+    };
     let (recording, path) = match input {
         Input::File(path) => (Recording::open(&path)?, path),
         Input::Record {
@@ -27,7 +33,7 @@ pub fn run(input: Input, view: Inspection) -> Result<(), String> {
             seconds,
         } => {
             if let Some(prior) = &prior {
-                check_recording_baseline(prior, &view)?;
+                check_recording_baseline(prior, &view, baseline_track)?;
             }
             if let (Some(output), Some(dest)) = (&output, destination)
                 && capture::fresh_path(output)? == dest
@@ -44,24 +50,24 @@ pub fn run(input: Input, view: Inspection) -> Result<(), String> {
         }
         (Recording::Stacks(profile), None) => stacks(&path, profile, view, None),
         (Recording::Stacks(profile), Some(Recording::Stacks(base))) => {
-            stacks(&path, profile, view, Some(base))
+            stacks(&path, profile, view, Some((base, baseline_track)))
         }
         _ => Err("cannot compare a stack profile with a frame log".into()),
     }
 }
 
-fn check_recording_baseline(prior: &Recording, view: &Inspection) -> Result<(), String> {
+fn check_recording_baseline(
+    prior: &Recording,
+    view: &Inspection,
+    track: Option<usize>,
+) -> Result<(), String> {
     let Recording::Stacks(profile) = prior else {
         return Err("cannot compare a stack profile with a frame log".into());
     };
-    let Mode::Report(report) = &view.mode else {
+    let Mode::Report(_) = &view.mode else {
         return Err("compare stack profiles with --report DIR --compare BEFORE".into());
     };
-    let candidates = evidence::baseline_candidates(
-        profile,
-        report.baseline_track,
-        capture::compatible_baseline,
-    )?;
+    let candidates = evidence::baseline_candidates(profile, track, capture::compatible_baseline)?;
     // all candidates share the same clock. the recorded thread name can
     // disambiguate them later.
     profile.window(&profile.tracks[candidates[0]], view.range.clone())?;
@@ -120,22 +126,18 @@ fn viewer(
 
 fn stacks(
     path: &Path,
-    profile: Profile,
+    mut profile: Profile,
     view: Inspection,
-    prior: Option<Profile>,
+    prior: Option<(Profile, Option<usize>)>,
 ) -> Result<(), String> {
     if view.baseline.is_some() && !matches!(view.mode, Mode::Report(_)) {
         return Err("compare stack profiles with --report DIR --compare BEFORE".into());
     }
     let time = view.timeline;
-    let track = view
-        .track
+    let track = profile
+        .select_tracks(view.track.as_deref(), "--track")?
         .unwrap_or_else(|| profile.primary(time || view.range.is_some()));
-    let active = profile
-        .tracks
-        .get(track)
-        .ok_or_else(|| format!("--track must be in 1..={}", profile.tracks.len()))?;
-    let range = profile.window(active, view.range.clone())?;
+    let range = profile.window(&profile.tracks[track], view.range.clone())?;
     if matches!(view.mode, Mode::Summary)
         || (!cfg!(target_os = "macos") && matches!(view.mode, Mode::Window))
     {
@@ -161,12 +163,13 @@ fn stacks(
         }
         Mode::Report(report) => {
             let selection = after.evidence("profile.png");
-            let before = if let Some((path, profile)) = view.baseline.as_deref().zip(prior) {
+            let before = if let Some((path, (profile, index))) = view.baseline.as_deref().zip(prior)
+            {
                 let (id, range) = evidence::baseline(
                     &selection.profile.tracks[track],
                     selection.range,
                     &profile,
-                    report.baseline_track,
+                    index,
                     view.range,
                 )?;
                 Some(viewer(path, profile, id, range, time)?)
@@ -331,15 +334,17 @@ mod tests {
                 };
                 run(input, view).unwrap_err()
             };
-            let errors = [None, Some(0), Some(1)].map(check);
+            let errors = [None, Some(vec![0]), Some(vec![1]), Some(vec![0, 1])].map(check);
             fs::remove_file(path).unwrap();
             assert!(!dir.exists());
             assert!(errors[0].contains("same track kind"), "{errors:?}");
             assert!(errors[1].contains("same track kind"), "{errors:?}");
-            assert!(
-                errors[2].contains("--baseline-track must be in 1..=1"),
-                "{errors:?}"
-            );
+            for error in &errors[2..] {
+                assert!(
+                    error.contains("--baseline-track must be in 1..=1"),
+                    "{error}"
+                );
+            }
         }
     }
 
@@ -366,13 +371,11 @@ mod tests {
             check_recording_baseline(
                 &prior,
                 &Inspection {
-                    mode: Mode::Report(Report {
-                        baseline_track: index,
-                        ..report("clock")
-                    }),
+                    mode: Mode::Report(report("clock")),
                     range,
                     ..Inspection::default()
                 },
+                index,
             )
         };
         assert!(check(None, None).is_ok());
@@ -392,7 +395,7 @@ mod tests {
             .unwrap();
         let view = Inspection {
             mode: Mode::Report(Report {
-                baseline_track: Some(1),
+                baseline_track: Some(vec![1]),
                 ..report
             }),
             baseline: Some(path.clone()),

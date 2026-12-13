@@ -206,6 +206,109 @@ fn rejects_impossible_totals_overlaps_and_excessive_depth() {
 }
 
 #[test]
+fn combined_tracks_keep_the_clock_and_the_weight_of_each_sample() {
+    let mut b = Builder::new("test");
+    let root = b.symbol("run", "").unwrap();
+    let leaf = b.symbol("rank", "").unwrap();
+    let stack = b.stack(&[root, leaf]).unwrap();
+    let later = b.track("second", Kind::Points, Unit::Time).unwrap();
+    let early = b.track("first", Kind::Points, Unit::Time).unwrap();
+    b.gap(100);
+    b.point(early, 103, 500, stack).unwrap();
+    b.point(early, 110, 7, stack).unwrap();
+    b.point(later, 111, 19, stack).unwrap();
+    b.point(later, 140, 300, stack).unwrap();
+    let mut p = b.finish().unwrap();
+    assert_eq!(p.select_tracks(Some(&[1]), "--track").unwrap(), Some(1));
+    assert_eq!(p.tracks.len(), 2);
+    let id = p.select_tracks(Some(&[1, 0]), "--track").unwrap().unwrap();
+    let group = &p.tracks[id];
+    assert_eq!(id, 2);
+    assert_eq!(group.total, 826);
+    assert_eq!(&group.records[..2], &p.tracks[1].records);
+    assert_eq!(&group.records[2..], &p.tracks[0].records);
+    assert_eq!(p.origin, 100);
+    assert_eq!(p.domain(group), 0..41);
+    let summary = p.summary(id, &(10..40));
+    assert!(summary.contains("Combined tracks 2,1"));
+    assert!(summary.contains("observations 2   marks 0   weight 26 ns"));
+    let viewer = crate::explore::Explorer::new(p, "sample".into(), id, 10..40);
+    let selection = viewer.evidence("profile.png");
+    assert_eq!(selection.analysis.symbol(root).total, 26);
+    assert_eq!(selection.analysis.symbol(leaf).direct, 26);
+    let md = crate::evidence::stacks(selection, None, None).unwrap();
+    assert!(md.contains("Combined tracks 2,1"));
+    assert!(md.contains("2 observations · 0 marks · **26 ns**"));
+}
+
+#[test]
+fn track_lists_reject_overlap_mixed_measures_and_overflow_without_mutation() {
+    let mut b = Builder::new("test");
+    let f = b.symbol("run", "").unwrap();
+    let stack = b.stack(&[f]).unwrap();
+    let first = b.perf_track("a", "cycles:u").unwrap();
+    b.point(first, 0, 1, stack).unwrap();
+    b.point(first, 10, 1, stack).unwrap();
+    for (at, weight, event) in [
+        (9, 1, "cycles:u"),
+        (10, 1, "cycles:u"),
+        (11, 1, "cycles:k"),
+        (12, u64::MAX, "cycles:u"),
+    ] {
+        let t = b.perf_track("b", event).unwrap();
+        b.point(t, at, weight, stack).unwrap();
+    }
+    let bytes = b.track("heap", Kind::Points, Unit::Bytes).unwrap();
+    b.point(bytes, 15, 1, stack).unwrap();
+    let span = b.track("wall", Kind::Intervals, Unit::Time).unwrap();
+    b.span(span, 17..18, stack).unwrap();
+    let folded = b.track("folded", Kind::Aggregate, Unit::Samples).unwrap();
+    b.add(folded, 1, stack).unwrap();
+    let marks = b.perf_track("marks", "cycles:u").unwrap();
+    b.mark(marks, 20, f).unwrap();
+    let cpu = b.perf_track("cpu", "cycles:u").unwrap();
+    b.point(cpu, 21, 1, stack).unwrap();
+    b.thread_cpu(
+        cpu,
+        ThreadCpu {
+            deltas_ns: vec![None],
+            ..ThreadCpu::default()
+        },
+    )
+    .unwrap();
+    let mut p = b.finish().unwrap();
+    let count = p.tracks.len();
+    for other in 0..=count {
+        let error = p.select_tracks(Some(&[0, other]), "--track").unwrap_err();
+        if other == 4 {
+            assert!(error.contains("overflow"), "{error}");
+        }
+    }
+    assert!(p.select_tracks(Some(&[4, 0]), "--track").is_err());
+    assert_eq!(p.tracks.len(), count);
+}
+
+#[test]
+fn combined_tracks_spend_the_remaining_import_budget() {
+    let mut p = crate::import::stacks::perf(
+        "a 1/1 1.0: cycles:u: 10 run (app)\nb 1/2 2.0: cycles:u: 10 run (app)",
+    )
+    .unwrap();
+    let combine = |p: &mut Profile| p.select_tracks(Some(&[0, 1]), "--track");
+    assert_eq!(p.records_left, MAX_RECORDS - 2);
+    p.records_left = 1;
+    assert!(combine(&mut p).is_err());
+    p.records_left = 2;
+    let room = std::mem::take(&mut p.text_left);
+    assert!(combine(&mut p).is_err());
+    p.text_left = room;
+    assert_eq!(combine(&mut p).unwrap(), Some(2));
+    assert_eq!(p.records_left, 0);
+    assert!(p.text_left < room);
+    assert_eq!(p.tracks[2].perf_event.as_deref(), Some("cycles:u"));
+}
+
+#[test]
 fn demangles_and_preserves_source_context() {
     let mut b = Builder::new("test");
     let symbol = b

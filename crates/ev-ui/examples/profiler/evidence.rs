@@ -31,10 +31,6 @@ pub struct Selection<'a> {
 const MISMATCH: &str =
     "comparison needs the same track kind and weight unit, and the same event for perf";
 
-fn compatible(a: &Track, b: &Track) -> bool {
-    a.kind == b.kind && a.unit == b.unit && a.perf_event == b.perf_event
-}
-
 /// a recorder can check the measurements before it knows the thread names.
 pub fn baseline_candidates(
     before: &Profile,
@@ -65,7 +61,7 @@ pub fn baseline(
     index: Option<usize>,
     requested: Option<Range<u64>>,
 ) -> Result<(usize, Range<u64>), String> {
-    let candidates = baseline_candidates(before, index, |t| compatible(t, after))?;
+    let candidates = baseline_candidates(before, index, |t| t.compatible(after))?;
     let index = if let &[i] = candidates.as_slice() {
         i
     } else {
@@ -143,7 +139,7 @@ pub fn stacks(
     let mut out = String::from("# Stack profile\n\n");
     let mut changes = String::new();
     if let Some(prior) = before {
-        if !compatible(track, &prior.profile.tracks[prior.track]) {
+        if !track.compatible(&prior.profile.tracks[prior.track]) {
             return Err(MISMATCH.into());
         }
         if let Some(lead) = changes::write(&mut changes, prior, after, alias)? {

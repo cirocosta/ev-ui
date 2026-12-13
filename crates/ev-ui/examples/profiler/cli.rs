@@ -1,7 +1,7 @@
 //! choose a recording source before allocating a renderer or opening files.
 use std::{ffi::OsString, ops::Range, path::PathBuf};
 
-use crate::trace;
+use crate::{profile::MAX_TRACKS, trace};
 
 pub const HELP: &str = "\
 profiler record [--output FILE] [--duration SECONDS] [view options] [--] COMMAND [ARGS...]
@@ -16,9 +16,9 @@ macOS uses Xcode Time Profiler (.trace), Linux uses perf (.perf) and prints a su
 --duration limits recording on macOS. It does not limit the program's runtime.
 
 View options
-  [--track N] [--range-ms START..END] [--timeline]
+  [--track N[,N...]] [--range-ms START..END] [--timeline]
   [--summary | --screenshot FILE.png | --report DIR] [--compare BEFORE]
-  [--baseline-track N] [--image-alias OLD=NEW]
+  [--baseline-track N[,N...]] [--image-alias OLD=NEW]
 
 With no arguments, open the live inspector on macOS or run the CPU benchmark elsewhere.
 --live saves up to the last 16384 frames on close. Use new paths for all outputs.
@@ -26,6 +26,8 @@ With no arguments, open the live inspector on macOS or run the CPU benchmark els
 load, --open or a filename opens a recording on macOS. --summary prints it without a window.
 --timeline opens the time view of a timestamped stack profile.
 --track selects a thread or event lane by its 1-based number in the stack report.
+List non-overlapping sample tracks in time order to combine their weights.
+When comparing a list, specify both --track and --baseline-track.
 --range-ms starts at the first timestamp across all tracks. END is exclusive.
 Use decimal milliseconds with up to six fractional digits. The end clips to the recording.
 Stack reports accept Instruments .trace or Time Profiler XML, macOS sample,
@@ -46,7 +48,7 @@ pub struct Output {
 
 #[derive(Default)]
 pub struct Inspection {
-    pub track: Option<usize>,
+    pub track: Option<Vec<usize>>,
     pub range: Option<Range<u64>>,
     pub baseline: Option<PathBuf>,
     pub timeline: bool,
@@ -69,7 +71,7 @@ pub enum Mode {
 
 pub struct Report {
     pub dir: PathBuf,
-    pub baseline_track: Option<usize>,
+    pub baseline_track: Option<Vec<usize>>,
     pub alias: Option<(String, String)>,
 }
 
@@ -78,7 +80,7 @@ struct Options {
     view: Inspection,
     output: Output,
     report: Option<PathBuf>,
-    baseline_track: Option<usize>,
+    baseline_track: Option<Vec<usize>>,
     alias: Option<(String, String)>,
     frames: Option<usize>,
     null: bool,
@@ -234,17 +236,31 @@ impl Options {
                 once(&mut self.view.range, arg, range)
             }
             "--track" | "--baseline-track" => {
-                let id = args
+                let value = args
                     .next()
-                    .and_then(|s| s.to_str()?.parse::<usize>().ok())
-                    .and_then(|n| n.checked_sub(1))
-                    .ok_or_else(|| format!("{arg} needs a positive index"))?;
+                    .and_then(|s| s.into_string().ok())
+                    .unwrap_or_default();
+                let mut ids = Vec::new();
+                let mut seen = [false; MAX_TRACKS];
+                // a list needs room for the combined track too.
+                let max = MAX_TRACKS - usize::from(value.contains(','));
+                for part in value.split(',') {
+                    let id = part
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|n| (1..=max).contains(n))
+                        .ok_or_else(|| format!("{arg} needs track numbers in 1..={max}"))?;
+                    if std::mem::replace(&mut seen[id - 1], true) {
+                        return Err(format!("{arg} repeats track {id}"));
+                    }
+                    ids.push(id - 1);
+                }
                 let slot = if arg == "--track" {
                     &mut self.view.track
                 } else {
                     &mut self.baseline_track
                 };
-                once(slot, arg, id)
+                once(slot, arg, ids)
             }
             "--image-alias" => {
                 let names = args
@@ -389,6 +405,13 @@ impl Options {
         }
         let mut view = self.view;
         view.baseline = self.output.compare;
+        let tracks = [view.track.as_deref(), self.baseline_track.as_deref()];
+        if view.baseline.is_some()
+            && tracks.iter().flatten().any(|ids| ids.len() > 1)
+            && tracks.contains(&None)
+        {
+            return Err("comparing track lists requires both --track and --baseline-track".into());
+        }
         let outputs = [
             self.summary,
             self.benchmark,
@@ -489,8 +512,8 @@ mod tests {
         for command in ["load run.xml", "run.xml", "--open run.xml"] {
             assert!(matches!(
                 args(&format!("{command} --track 3 --summary")),
-                Ok(Task::Open { input: Input::File(path), view: Inspection {track: Some(2), mode: Mode::Summary, ..} })
-                    if path == std::path::Path::new("run.xml")
+                Ok(Task::Open { input: Input::File(path), view: Inspection {track: Some(ids), mode: Mode::Summary, ..} })
+                    if path == std::path::Path::new("run.xml") && ids == [2]
             ));
         }
         for invalid in ["load", "load one two", "one --open two", "--live load two"] {
@@ -532,6 +555,35 @@ mod tests {
             "--report out",
             "--live --report out",
             "--benchmark --baseline-track 1",
+        ] {
+            assert!(args(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn track_lists_are_explicit_and_bounded_before_recording() {
+        for valid in [
+            "record --summary --track 7,2,10 app",
+            "record --summary --track 8192 app",
+            "after --track 4,7 --compare before --baseline-track 5,9 --report out",
+            "after --track 1 --compare before --baseline-track 2,3 --report out",
+        ] {
+            assert!(args(valid).is_ok(), "{valid}");
+        }
+        for invalid in [
+            "record --track 0,1 app",
+            "record --track 1,01 app",
+            "record --track 1, app",
+            "record --track ,1 app",
+            "record --track 1,,2 app",
+            "record --track 2,x app",
+            "record --track 1,18446744073709551616 app",
+            "record --track 2,8193 app",
+            "record --track 8192,1 app",
+            "record --track 2,3 --track 1 app",
+            "record --compare base --report out --track 2,3 app",
+            "record --compare base --report out --baseline-track 2,3 app",
+            "record --compare base --report out --track 2 --baseline-track 1,1 app",
         ] {
             assert!(args(invalid).is_err(), "{invalid}");
         }
@@ -603,9 +655,9 @@ mod tests {
         assert!(matches!(
             args("--track 1 --open a"),
             Ok(Task::Open {
-                view: Inspection { track: Some(0), .. },
+                view: Inspection { track: Some(ids), .. },
                 ..
-            })
+            }) if ids == [0]
         ));
         for invalid in [
             "--track 1",

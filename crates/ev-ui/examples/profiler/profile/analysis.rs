@@ -2,10 +2,94 @@
 //! Each record contributes once, to its leaf. Propagating those costs in
 //! reverse insertion order needs one addition per distinct caller edge.
 
-use super::{Kind, Profile, Record, StackId, SymbolId, Track};
+use super::{Kind, MAX_TRACKS, Profile, Record, StackId, SymbolId, Track, builder::MAX_LABEL};
+use std::fmt::Write;
 use std::ops::Range;
 
 impl Profile {
+    /// Keep the original track numbers. A list adds one temporary lane
+    /// on the same clock for the inspector, summary and report.
+    pub(crate) fn select_tracks(
+        &mut self,
+        ids: Option<&[usize]>,
+        flag: &str,
+    ) -> Result<Option<usize>, String> {
+        let Some(ids) = ids else { return Ok(None) };
+        let n = self.tracks.len();
+        if ids.is_empty() || ids.iter().any(|&i| i >= n) {
+            return Err(format!("{flag} must be in 1..={n}"));
+        }
+        if let [i] = ids {
+            return Ok(Some(*i));
+        }
+        let first = &self.tracks[ids[0]];
+        let mut end = 0;
+        let mut total = 0u64;
+        let mut count = 0;
+        let mut name = String::from("Combined tracks ");
+        for &i in ids {
+            let t = &self.tracks[i];
+            if t.kind != Kind::Points
+                || t.records.is_empty()
+                || !t.marks.is_empty()
+                || t.cpu.is_some()
+            {
+                return Err(format!(
+                    "{flag} lists need sampled tracks without markers or CPU deltas (track {})",
+                    i + 1
+                ));
+            }
+            if !t.compatible(first) {
+                return Err(format!(
+                    "{flag} lists need the same weight unit and perf event"
+                ));
+            }
+            let span = t.extent();
+            if span.start < end {
+                return Err(format!(
+                    "{flag} lists need disjoint sample times in chronological order (track {})",
+                    i + 1
+                ));
+            }
+            end = span.end;
+            total = total
+                .checked_add(t.total)
+                .ok_or("combined track weight overflow")?;
+            if count != 0 {
+                name.push(',');
+            }
+            write!(name, "{}", i + 1).unwrap();
+            count += t.records.len();
+        }
+        if n >= MAX_TRACKS || count > self.records_left {
+            return Err("combined track exceeds the track or record limit".into());
+        }
+        if let Some(event) = &first.perf_event {
+            write!(name, " · {event}").unwrap();
+        }
+        let text = name.len() + first.perf_event.as_deref().map_or(0, str::len);
+        if name.len() > MAX_LABEL || text > self.text_left {
+            return Err("combined track exceeds the label limit".into());
+        }
+        let mut records = Vec::with_capacity(count);
+        for &i in ids {
+            records.extend_from_slice(&self.tracks[i].records);
+        }
+        self.tracks.push(Track {
+            name,
+            kind: Kind::Points,
+            unit: first.unit,
+            perf_event: first.perf_event.clone(),
+            total,
+            records,
+            marks: Vec::new(),
+            cpu: None,
+        });
+        self.records_left -= count;
+        self.text_left -= text;
+        Ok(Some(n))
+    }
+
     /// All timed tracks share a clock, even if one starts late or ends
     /// early. An aggregate has its own axis in units of weight.
     pub fn domain(&self, track: &Track) -> Range<u64> {
@@ -37,6 +121,10 @@ impl Profile {
 }
 
 impl Track {
+    pub(crate) fn compatible(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.unit == other.unit && self.perf_event == other.perf_event
+    }
+
     /// Content extent on the common nanosecond clock, or in units of weight
     /// for a profile without a clock. Every observation has a selectable tick.
     pub fn extent(&self) -> Range<u64> {

@@ -55,6 +55,31 @@ and modifiers must also match. Reports include a Markdown summary and, on
 macOS, screenshots. Review paths, symbols and labels before sharing. The
 tool keeps the report local.
 
+### Combine sequential workers
+
+A workload can start a fresh worker for each round. Check each recording's
+track numbers and sample times first. Select the rounds you want in time
+order, omitting any warm-up. For example, these commands select three
+workers in each recording.
+
+```sh
+"$profiler" load after.xml --track 11,15,20 --summary
+"$profiler" load after.xml --track 11,15,20 --compare before.xml \
+  --baseline-track 11,15,19 --report workers
+```
+
+A list adds a temporary track labeled with its member numbers. Reuse
+the list to reproduce the selection. The profiler sums sample weights
+and keeps timestamps and gaps on the original clock. The usual
+`--range-ms` filter applies to that clock. Confirm the workers belong
+to the workload you intend to compare. The profiler uses the numbers
+you give it and never groups by name.
+
+Lists require matching units and perf events, disjoint sample times,
+and nonempty point tracks without markers or thread CPU deltas. When
+either side uses a list, specify both selectors. One side can be a
+single track.
+
 ## Explore a recording on macOS
 
 Open a timestamped stack profile in the interactive viewer. Choose the

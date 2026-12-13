@@ -2,15 +2,14 @@
 //! expansion limits, bounds checks and clock normalization.
 
 use super::{
-    Kind, MAX_DEPTH, MAX_RECORDS, MAX_STACKS, MAX_SYMBOLS, Mark, Node, Profile, Record, StackId,
-    Symbol, SymbolId, ThreadCpu, Track, TrackId, Unit,
+    Kind, MAX_DEPTH, MAX_RECORDS, MAX_STACKS, MAX_SYMBOLS, MAX_TRACKS, Mark, Node, Profile, Record,
+    StackId, Symbol, SymbolId, ThreadCpu, Track, TrackId, Unit,
 };
 use std::collections::HashMap;
 use std::ops::Range;
 
-const MAX_LABEL: usize = 64 * 1024;
+pub(super) const MAX_LABEL: usize = 64 * 1024;
 const MAX_TEXT: usize = 64 * 1024 * 1024;
-const MAX_TRACKS: usize = 8192;
 
 // source file IDs distinguish equal display labels within one import.
 // keep them out of the finished profile and cross-recording comparisons.
@@ -21,8 +20,6 @@ pub struct Builder {
     symbols: HashMap<SymbolKey, SymbolId>,
     scratch: SymbolKey,
     paths: HashMap<(StackId, SymbolId), StackId>,
-    remaining: usize,
-    text_left: usize,
     gap_ticks: Option<(u64, u64)>,
 }
 
@@ -35,14 +32,14 @@ impl Builder {
                 notes: Vec::new(),
                 origin: 0,
                 duration: 0,
+                records_left: MAX_RECORDS,
+                text_left: MAX_TEXT,
                 nodes: Vec::new(),
                 symbols: Vec::new(),
             },
             symbols: HashMap::new(),
             scratch: SymbolKey::default(),
             paths: HashMap::new(),
-            remaining: MAX_RECORDS,
-            text_left: MAX_TEXT,
             gap_ticks: None,
         }
     }
@@ -72,7 +69,8 @@ impl Builder {
         if self.symbols.len() == MAX_SYMBOLS {
             return Err("too many profile symbols".into());
         }
-        self.text_left = self
+        self.profile.text_left = self
+            .profile
             .text_left
             .checked_sub(name.len() + detail.len())
             .ok_or("profile labels exceed 64 MiB")?;
@@ -136,7 +134,8 @@ impl Builder {
         if tracks.len() == MAX_TRACKS || name.trim().is_empty() || name.len() > MAX_LABEL {
             return Err("too many tracks or invalid track name".into());
         }
-        self.text_left = self
+        self.profile.text_left = self
+            .profile
             .text_left
             .checked_sub(name.len() + perf_event.map_or(0, str::len))
             .ok_or("track names exceed text limit")?;
@@ -155,8 +154,9 @@ impl Builder {
     }
 
     fn reserve(&mut self, track: TrackId) -> Result<&mut Track, String> {
-        self.remaining = self
-            .remaining
+        self.profile.records_left = self
+            .profile
+            .records_left
             .checked_sub(1)
             .ok_or("profile exceeds 4000000 records")?;
         self.profile
@@ -271,7 +271,6 @@ impl Builder {
             mut profile,
             symbols,
             paths,
-            mut text_left,
             gap_ticks,
             ..
         } = self;
@@ -309,8 +308,8 @@ impl Builder {
             if let Ok(decoded) = rustc_demangle::try_demangle(&symbol.name) {
                 let label = format!("{decoded:#}");
                 let extra = label.len().saturating_sub(symbol.name.len());
-                if label.len() <= MAX_LABEL && extra <= text_left {
-                    text_left -= extra;
+                if label.len() <= MAX_LABEL && extra <= profile.text_left {
+                    profile.text_left -= extra;
                     symbol.name = label;
                 }
             }
@@ -399,7 +398,7 @@ fn demangling_spends_remaining_bytes_in_symbol_order() {
         let stack = b.stack(&[a, z]).unwrap();
         let track = b.track("work", Kind::Aggregate, Unit::Count).unwrap();
         b.add(track, 1, stack).unwrap();
-        b.text_left = 4;
+        b.profile.text_left = 4;
         let profile = b.finish().unwrap();
         assert_eq!(profile.symbol(a).name, "a::b::c::d::e::f::g::h::i::j");
         assert_eq!(profile.symbol(z).name, second);

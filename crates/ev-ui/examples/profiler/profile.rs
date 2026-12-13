@@ -18,6 +18,7 @@ pub const MAX_DEPTH: usize = 1024;
 pub const MAX_SYMBOLS: usize = 500_000;
 pub const MAX_STACKS: usize = 2_000_000;
 pub const MAX_RECORDS: usize = 4_000_000;
+pub(crate) const MAX_TRACKS: usize = 8192;
 
 #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct SymbolId(u32);
@@ -112,6 +113,9 @@ pub struct Profile {
     /// Input tick subtracted from all clocked records, in nanoseconds.
     pub origin: i128,
     duration: u64,
+    // adding a temporary track spends the remaining import budget.
+    records_left: usize,
+    text_left: usize,
     symbols: Vec<Symbol>,
     nodes: Vec<Node>,
 }
