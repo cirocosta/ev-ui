@@ -28,6 +28,7 @@
 //! follow-up allocates a delayed main-queue closure so timers and input run.
 
 use std::cell::{Cell, RefCell};
+use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -178,7 +179,7 @@ impl Clock {
     fn submitted(
         &self,
         frame: FrameTime,
-        wait: Duration,
+        acquisition: &Range<Time>,
         submitted_at: impl FnOnce() -> Option<Time>,
     ) {
         if frame.interval == 0 || frame.kind == FrameKind::Resize {
@@ -186,15 +187,17 @@ impl Clock {
         }
         if frame.kind == FrameKind::Clock {
             self.on_pause.set(Some(frame.target));
-            // a late-latched frame might only have 2 ms to draw on a
-            // 16 ms display. compare the wait to its actual budget.
-            let budget = frame.target.since(frame.now);
-            if budget.is_zero() || wait < budget / 2 {
+            // Ignore misses before acquisition or during encode. Layout
+            // can take much of the frame before we even ask for a drawable.
+            if acquisition.start >= frame.target || acquisition.end < frame.target {
                 return;
             }
         }
         let Some(at) = submitted_at() else { return };
-        if frame.kind == FrameKind::Immediate || at >= frame.target {
+        // If the CPU work alone would have missed, skipping another
+        // tick would penalize a slow producer without draining a queue.
+        let wait = acquisition.end - acquisition.start;
+        if frame.kind == FrameKind::Immediate || at.since(frame.target) < wait {
             self.claimed
                 .set(Some(refresh_after(at, frame.target, frame.interval)));
         }
@@ -325,7 +328,7 @@ impl WindowShared {
     pub(super) fn frame_submitted(
         &self,
         frame: FrameTime,
-        wait: Duration,
+        acquisition: Range<Time>,
         serial: u64,
         presented_at: impl FnOnce(u64) -> Option<Time>,
     ) {
@@ -333,7 +336,9 @@ impl WindowShared {
         if !clock.in_frame.get() || clock.live_resize.get() {
             return;
         }
-        clock.submitted(frame, wait, || self.layer.displaySyncEnabled().then(now));
+        clock.submitted(frame, &acquisition, || {
+            self.layer.displaySyncEnabled().then(now)
+        });
         // With two drawables an extra queued refresh stalls acquisition
         // through the target. Delayed compositor receipts alone cannot
         // tell us to skip a frame, and need no polling on this path.
@@ -350,6 +355,7 @@ impl WindowShared {
         // Any delay until the timer fires can hide the entire wait. At
         // an ordinary tick, receipts can shift by a refresh even while
         // the layer hands out drawables immediately. Require pressure.
+        let wait = acquisition.end - acquisition.start;
         let pressure = clock.latched.take() == Some(frame.target)
             || wait >= Duration::from_nanos(frame.interval / 100);
         let mut feedback = clock.feedback.get();
@@ -728,6 +734,10 @@ impl WindowShared {
 mod tests {
     use super::*;
 
+    fn acquire(frame: FrameTime, micros: u64) -> Range<Time> {
+        frame.now..frame.now + Duration::from_micros(micros)
+    }
+
     #[test]
     fn initial_size_waits_for_clock_installation() {
         use objc2_quartz_core::CAMetalLayer;
@@ -828,7 +838,7 @@ mod tests {
         let start = now();
         let immediate = FrameTime::new(start, start + Duration::from_secs(1), DEFAULT_INTERVAL)
             .with_kind(FrameKind::Immediate);
-        clock.submitted(immediate, Duration::ZERO, || Some(start));
+        clock.submitted(immediate, &(start..start), || Some(start));
         assert!(!clock.running.get());
         assert!(!clock.defer_input(false, || false));
         assert!(clock.defer_input(false, || true));
@@ -842,14 +852,14 @@ mod tests {
         let t = Time::from_nanos(DEFAULT_INTERVAL);
         let target = Time::from_nanos(2 * DEFAULT_INTERVAL);
         let mut frame = FrameTime::new(t, target, DEFAULT_INTERVAL).with_kind(FrameKind::Immediate);
-        clock.submitted(frame, Duration::ZERO, || None);
+        clock.submitted(frame, &(t..t), || None);
         assert!(!clock.suppress_tick(t, target, DEFAULT_INTERVAL));
         frame.kind = FrameKind::Resize;
-        clock.submitted(frame, Duration::from_secs(1), || panic!("resize"));
+        clock.submitted(frame, &(t..target), || panic!("resize"));
         frame.kind = FrameKind::Clock;
-        clock.submitted(frame, Duration::ZERO, || panic!("normal acquisition"));
+        clock.submitted(frame, &(t..t), || panic!("normal acquisition"));
         frame.interval = 0;
-        clock.submitted(frame, Duration::from_secs(1), || panic!("no interval"));
+        clock.submitted(frame, &(t..target), || panic!("no interval"));
         assert!(!clock.suppress_tick(t, target, DEFAULT_INTERVAL));
     }
 
@@ -868,7 +878,7 @@ mod tests {
             let frame = FrameTime::new(start, start + Duration::from_secs(1), DEFAULT_INTERVAL);
             assert!(shared.begin_frame(frame));
             if submitted {
-                shared.frame_submitted(frame, Duration::from_micros(5), 1, |_| None);
+                shared.frame_submitted(frame, acquire(frame, 5), 1, |_| None);
             }
             shared.end_frame();
             assert!(!clock.running.get());
@@ -898,7 +908,7 @@ mod tests {
             };
             shared.request_frame(|| false);
             assert!(shared.begin_frame(frame));
-            clock.submitted(frame, Duration::ZERO, || Some(frame.now));
+            clock.submitted(frame, &acquire(frame, 0), || Some(frame.now));
             shared.request_frame(|| false);
             shared.end_frame();
             shared.request_frame(|| false);
@@ -920,17 +930,34 @@ mod tests {
             };
             let done = frame.target + Duration::from_micros(800);
             let next = Time::from_nanos(3 * interval);
-            let slow = Duration::from_nanos(interval);
-            clock.submitted(frame, slow, || Some(done));
+            let slow = frame.now..frame.target;
+            clock.submitted(frame, &slow, || Some(done));
             assert!(clock.suppress_tick(done, next, interval));
             assert!(!clock.suppress_tick(done, next, interval));
             // a late tick without a blocked acquire needs no recovery.
-            clock.submitted(frame, Duration::from_micros(320), || Some(done));
+            clock.submitted(frame, &acquire(frame, 320), || Some(done));
             assert!(!clock.suppress_tick(done, next, interval));
             // if the tick itself was missed the queue has drained.
-            clock.submitted(frame, slow, || Some(done));
+            clock.submitted(frame, &slow, || Some(done));
             assert!(!clock.suppress_tick(next, Time::from_nanos(4 * interval), interval));
         }
+    }
+
+    #[test]
+    fn acquisition_after_expensive_prep_can_still_take_the_target() {
+        let clock = Clock::new();
+        let ms = |n| Time::from_nanos(n * 1_000_000u64);
+        let frame = FrameTime::new(ms(16), ms(32), 16_000_000);
+        // Ten milliseconds of layout followed by a wait from 26 to 33.
+        // Without that wait this submission would be on time.
+        clock.submitted(frame, &(ms(26)..ms(33)), || Some(ms(34)));
+        assert!(clock.suppress_tick(ms(34), ms(48), frame.interval));
+        // Even a long wait cannot account for a later CPU miss.
+        clock.submitted(frame, &(ms(20)..ms(33)), || Some(ms(45)));
+        assert!(!clock.suppress_tick(ms(46), ms(48), frame.interval));
+        // A CPU miss on either side of the call needs no layer query.
+        clock.submitted(frame, &(ms(32)..ms(41)), || panic!("late start"));
+        clock.submitted(frame, &(ms(18)..ms(31)), || panic!("late encode"));
     }
 
     #[test]
@@ -965,7 +992,7 @@ mod tests {
             }
             // A configured lead that never arms cannot mask pressure.
             let whole = Duration::from_nanos(interval);
-            assert!(replay(interval, 3, Some(whole), |_| (2, 2)).is_empty());
+            assert_eq!(replay(interval, 3, Some(whole), |_| (2, 2)), []);
         }
     }
 
@@ -1003,7 +1030,7 @@ mod tests {
             }
             assert!(shared.begin_frame(frame));
             let wait = Duration::from_nanos(interval * sample(tick).1 / 1000);
-            shared.frame_submitted(frame, wait, tick, |serial| {
+            shared.frame_submitted(frame, frame.now..frame.now + wait, tick, |serial| {
                 assert_eq!(count, 3, "two drawables need no receipt polling");
                 let shown = Time::from_nanos((serial + 1 + sample(serial).0) * interval);
                 (shown < now).then_some(shown)
@@ -1056,14 +1083,14 @@ mod tests {
         };
         let done = target + Duration::from_micros(940);
         let next = Time::from_nanos(3 * interval);
-        clock.submitted(frame, Duration::from_micros(2_890), || Some(done));
+        clock.submitted(frame, &acquire(frame, 2_890), || Some(done));
         assert!(clock.suppress_tick(done, next, interval));
         // unrelated work using the remaining time is not a drawable stall.
-        clock.submitted(frame, Duration::from_micros(25), || Some(done));
+        clock.submitted(frame, &acquire(frame, 25), || Some(done));
         assert!(!clock.suppress_tick(done, next, interval));
         // acquiring just before the deadline does not take the next tick.
         let early = frame.now + Duration::from_micros(1_880);
-        clock.submitted(frame, Duration::from_micros(1_840), || Some(early));
+        clock.submitted(frame, &acquire(frame, 1_840), || Some(early));
         assert!(!clock.suppress_tick(early, next, interval));
     }
 

@@ -165,8 +165,10 @@ impl MetalPresenter {
             self.disposition = Presentation::Unavailable;
         } else if self.renderer.submitted_serial() != previous {
             self.disposition = Presentation::Submitted;
-            if let (Some(mac), Some(wait)) = (mac, self.renderer.last_drawable_wait()) {
-                mac.frame_submitted(*time, wait, self.serial(), |serial| {
+            if let (Some(mac), Some(call)) = (mac, self.renderer.last_drawable_acquisition()) {
+                let epoch = Time::default();
+                let acquisition = epoch + call.begin..epoch + call.end;
+                mac.frame_submitted(*time, acquisition, self.serial(), |serial| {
                     self.presented_at(serial)
                 });
             }

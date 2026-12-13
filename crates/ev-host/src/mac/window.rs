@@ -427,19 +427,19 @@ impl MacWindow {
     }
 
     /// Report a frame committed to this window's layer during its callback.
-    /// `drawable_wait` measures acquisition alone. `serial` identifies the
-    /// submission. Return the display time of a previous serial on the
+    /// `acquisition` spans just `nextDrawable` on the host clock. `serial`
+    /// identifies the submission. Return a previous serial's display time on the
     /// host clock, or `None` for a missing or dropped receipt. Never wait
     /// for a timestamp. The clock can use it to drain a queued drawable.
     pub fn frame_submitted(
         &self,
         frame: FrameTime,
-        drawable_wait: Duration,
+        acquisition: std::ops::Range<Time>,
         serial: u64,
         presented_at: impl FnOnce(u64) -> Option<Time>,
     ) {
         self.shared
-            .frame_submitted(frame, drawable_wait, serial, presented_at);
+            .frame_submitted(frame, acquisition, serial, presented_at);
     }
 
     /// `AppKit` live-resize state and the layer's transaction flag.
