@@ -16,14 +16,14 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAppearanceCustomization, NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSEvent,
-    NSEventPhase, NSPasteboardTypeFileURL, NSTextInputClient, NSTrackingArea,
+    NSEventPhase, NSPasteboardTypeFileURL, NSScreen, NSTextInputClient, NSTrackingArea,
     NSTrackingAreaOptions, NSView, NSViewLayerContentsPlacement, NSViewLayerContentsRedrawPolicy,
+    NSWindow,
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSAttributedStringKey, NSObjectProtocol, NSPoint, NSRange,
     NSRangePointer, NSRect, NSSize, NSString, NSUInteger,
 };
-use objc2_quartz_core::CATransaction;
 
 use super::guard::{guard, guard_or};
 use super::host::appearance_of;
@@ -161,6 +161,7 @@ define_class!(
                 let _: () = unsafe { msg_send![super(self), viewDidEndLiveResize] };
                 let shared = self.ivars();
                 shared.set_live_resize(false);
+                shared.settle_resize();
                 // give the settled size a frame if one is not already owed.
                 shared.request_frame(|| false);
                 if !shared.is_visible() || !self.display_link_can_tick() {
@@ -470,9 +471,8 @@ impl EvView {
         view
     }
 
-    /// Makes the layer match the view: frame, scale and drawable size, then
-    /// tells the handler. External size changes wait for the display clock
-    /// when it can tick.
+    /// Update the visible layer geometry before telling the handler.
+    /// External changes wait for the display clock when it can tick.
     pub(super) fn sync_layer(&self) {
         self.keep_traffic_lights();
         let shared = self.ivars();
@@ -482,19 +482,11 @@ impl EvView {
             shared.release_deferred_frame();
             return;
         };
-        let displayed = self.display_link_can_tick();
+        let screen = self.visible_screen(&window);
+        let displayed = screen.is_some();
         let bounds = self.bounds();
         let scale = window.backingScaleFactor();
-        // implicit animations would make the layer trail the window edge.
-        CATransaction::begin();
-        CATransaction::setDisableActions(true);
-        shared.layer.setFrame(bounds);
-        shared.layer.setContentsScale(scale);
-        shared.layer.setDrawableSize(NSSize::new(
-            (bounds.size.width * scale).round(),
-            (bounds.size.height * scale).round(),
-        ));
-        CATransaction::commit();
+        shared.sync_drawable(bounds, scale, screen.map(|s| s.frame().size));
         let size = (to_f32(bounds.size.width), to_f32(bounds.size.height));
         let reported = (size, to_f32(scale));
         if shared.reported.replace(reported) != reported {
@@ -519,10 +511,16 @@ impl EvView {
     }
 
     pub(super) fn display_link_can_tick(&self) -> bool {
-        !self.isHiddenOrHasHiddenAncestor()
-            && self
-                .window()
-                .is_some_and(|window| window.isVisible() && window.screen().is_some())
+        self.window()
+            .and_then(|window| self.visible_screen(&window))
+            .is_some()
+    }
+
+    fn visible_screen(&self, window: &NSWindow) -> Option<Retained<NSScreen>> {
+        if self.isHiddenOrHasHiddenAncestor() || !window.isVisible() {
+            return None;
+        }
+        window.screen()
     }
 
     /// The system lays the title bar's buttons out again when the window

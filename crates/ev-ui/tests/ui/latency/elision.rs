@@ -164,6 +164,7 @@ fn resize_capture_and_reveal_require_a_new_submission() {
 fn misses_never_become_the_reference_for_reuse() {
     for miss in [
         Presentation::Unavailable,
+        Presentation::Deferred,
         Presentation::Failed,
         Presentation::Covered,
     ] {
@@ -173,7 +174,7 @@ fn misses_never_become_the_reference_for_reuse() {
         assert!(script.frame(window));
         assert_eq!(script.handler().presenter().serial(), 0);
         assert_eq!(script.handler().last_presentation(), Some(miss));
-        if miss != Presentation::Unavailable {
+        if matches!(miss, Presentation::Covered | Presentation::Failed) {
             assert!(!script.frame(window));
             script.send(window, Event::Visibility(true));
         }

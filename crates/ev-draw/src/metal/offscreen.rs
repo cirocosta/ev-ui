@@ -189,6 +189,73 @@ mod tests {
     use crate::render::NullRenderer;
 
     #[test]
+    fn a_window_on_a_larger_target_clears_and_clips_to_the_visible_pixels() {
+        let Some(device) = MetalRenderer::system_device() else {
+            eprintln!("skipped: no Metal device");
+            return;
+        };
+        let blocks = Arc::new(MetalBlocks::new(device.clone()));
+        let arena = Arena::new(blocks.clone(), 32);
+        let mut renderer = MetalRenderer::new(device, arena, blocks, Atlas::default()).unwrap();
+        let mut target = renderer.create_offscreen(40, 32).unwrap();
+        let mut frame = Frame::new();
+        let palette = Palette::default();
+        for (points, scale, width, height) in [
+            ((16., 12.), 1., 16, 12),
+            ((16., 12.), 2., 32, 24),
+            ((17., 13.), 1.5, 26, 20),
+            // the drawable can lag on one axis when the other shrinks.
+            ((32., 12.), 2., 40, 24),
+            ((16., 25.), 2., 32, 32),
+            ((20., 16.), 2., 40, 32),
+        ] {
+            frame.begin(
+                Size::new(points.0, points.1),
+                Scale(scale),
+                Rgba::hex(0x0000_00ff),
+            );
+            let slot = frame.slot(Slot::new(Point::default(), Rect::default(), 1.));
+            frame.over(
+                Instance::quad(Rect::new(0., 0., 48., 48.), Rgba::hex(0xffff_ffff).into()),
+                slot,
+            );
+
+            // use a readable texture in place of a drawable.
+            let (_, command) = renderer
+                .encode(
+                    &frame,
+                    &palette,
+                    &mut Target::Offscreen(&mut target),
+                    Present::InTransaction,
+                    Some(crate::metal::window_pixels(&frame)),
+                    #[cfg(feature = "perf")]
+                    None,
+                )
+                .unwrap();
+            target.latest = command;
+            let bytes = target.read().unwrap();
+            for (index, pixel) in bytes.as_chunks::<4>().0.iter().enumerate() {
+                let (x, y) = (index % 40, index / 40);
+                let expected = if x < width && y < height {
+                    [255; 4]
+                } else {
+                    [0, 0, 0, 255]
+                };
+                assert_eq!(*pixel, expected, "{points:?} @{scale}x at ({x},{y})");
+            }
+
+            // an ordinary offscreen render owns the whole texture.
+            renderer.render_to(
+                &frame,
+                &palette,
+                Target::Offscreen(&mut target),
+                Present::Now,
+            );
+            assert_eq!(target.read().unwrap(), [255; 40 * 32 * 4]);
+        }
+    }
+
+    #[test]
     fn a_metal_timeline_requires_its_own_blocks_and_rejects_headless_readers() {
         let Some(device) = MetalRenderer::system_device() else {
             eprintln!("skipped: no Metal device");

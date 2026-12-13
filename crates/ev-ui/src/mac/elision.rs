@@ -43,13 +43,16 @@ impl App for Content {
 type Bench = Script<Driver<Content, MetalPresenter>>;
 
 fn setup() -> Option<(Bench, Arena, ImageStore)> {
+    setup_with_atlas(Atlas::default())
+}
+
+fn setup_with_atlas(atlas: Atlas) -> Option<(Bench, Arena, ImageStore)> {
     let Some(device) = MetalRenderer::system_device() else {
         eprintln!("skipped without a Metal device");
         return None;
     };
     let blocks = Arc::new(MetalBlocks::new(device.clone()));
     let arena = Arena::new(blocks.clone(), 64);
-    let atlas = Atlas::default();
     let store = ImageStore::new();
     let mut renderer =
         MetalRenderer::new(device.clone(), arena.clone(), blocks, atlas.clone()).unwrap();
@@ -83,6 +86,77 @@ fn first_pixel(script: &mut Bench) -> [u8; 4] {
     let presenter = script.handler_mut().presenter_mut();
     let pixels = presenter.offscreen.as_mut().unwrap().read().unwrap();
     pixels[..4].try_into().unwrap()
+}
+
+#[test]
+fn atlas_retries_keep_the_last_pixels_until_the_latest_scene_is_complete() {
+    let atlas = Atlas::new(256);
+    let Some((mut script, arena, _)) = setup_with_atlas(atlas.clone()) else {
+        return;
+    };
+    let window = script.windows()[0];
+    let size = Size::new(8.0, 8.0);
+    let icon = |x, width, glyph| {
+        Instance::image_glyph(Rect::new(x, 0.0, width, 8.0), glyph, Paint::indexed(1))
+            .color_bitmap()
+    };
+    let read = |script: &mut Bench| {
+        let presenter = script.handler_mut().presenter_mut();
+        presenter.offscreen.as_mut().unwrap().read().unwrap()
+    };
+
+    // every earlier image needs a whole frame's budget. the last icon
+    // must draw immediately even with background uploads enabled.
+    let glyphs: Vec<_> = (0..8u8)
+        .map(|i| atlas.image(256, 256, &[32 + i, 0, 0, 255].repeat(256 * 256)))
+        .collect();
+    let stripes = |reverse| {
+        let mut builder = ChunkBuilder::new();
+        for (i, &glyph) in (0u8..).zip(&glyphs) {
+            let x = if reverse { 7 - i } else { i };
+            builder.fore(icon(f32::from(x), 1.0, glyph));
+        }
+        builder.finish(size, &arena)
+    };
+    let mut first = ChunkBuilder::new();
+    let blue = atlas.image(16, 16, &[0, 0, 255, 255].repeat(16 * 16));
+    first.fore(icon(0.0, 8.0, blue));
+    script.handler_mut().app_mut().chunk = Some(first.finish(size, &arena));
+    assert!(script.frame(window));
+    assert_eq!(script.handler().stats().render.atlas_bytes, 1024);
+    assert_eq!(script.handler().presenter().serial(), 1);
+    let previous = read(&mut script);
+    assert_eq!(previous, [255, 0, 0, 255].repeat(16 * 16));
+    assert!(!script.frame(window));
+
+    // request the stripes once. change their order partway through the
+    // upload without sending any more events or requesting a frame.
+    script.handler_mut().app_mut().chunk = Some(stripes(false));
+    script.command(Command::Menu(1));
+    for attempt in 1..=8 {
+        if attempt == 4 {
+            script.handler_mut().app_mut().chunk = Some(stripes(true));
+        }
+        assert!(script.frame(window), "stranded at attempt {attempt}");
+        let driver = script.handler();
+        assert_eq!(driver.stats().render.atlas_bytes, 256 * 1024);
+        if attempt < 8 {
+            assert_eq!(driver.last_presentation(), Some(Presentation::Deferred));
+            assert_eq!(driver.presenter().serial(), 1);
+            assert_eq!(read(&mut script), previous);
+        }
+    }
+    assert_eq!(
+        script.handler().last_presentation(),
+        Some(Presentation::Submitted)
+    );
+    assert_eq!(script.handler().presenter().serial(), 2);
+    let row: Vec<_> = (0..8u8)
+        .rev()
+        .flat_map(|i| [0, 0, 32 + i, 255].repeat(2))
+        .collect();
+    assert_eq!(read(&mut script), row.repeat(16));
+    assert!(!script.frame(window));
 }
 
 #[cfg(feature = "perf")]

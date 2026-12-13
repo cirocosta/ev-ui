@@ -62,5 +62,9 @@ required-features = ["perf"]
 name = "covered_capture"
 required-features = ["perf"]
 
+[[example]]
+name = "resize_present"
+required-features = ["perf"]
+
 [lints]
 workspace = true

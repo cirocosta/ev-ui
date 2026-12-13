@@ -60,13 +60,37 @@ impl Host for Desktop {
     }
 }
 
+/// a worker retry can join a window request in either order. only
+/// the latter can bring new work that renews the upload allowance.
+#[derive(Default)]
+pub(super) struct FrameRequests {
+    pub worker: bool,
+    window: u8,
+}
+
+impl FrameRequests {
+    pub fn request(&mut self) {
+        self.window = self.window.saturating_add(1);
+    }
+
+    pub fn pending(&self) -> bool {
+        self.worker || self.window != 0
+    }
+
+    pub fn take_owner_request(&mut self, driver_requested: bool) -> bool {
+        // a driver continuation accounts for one request. the window
+        // owner can also ask directly, without a driver cause.
+        std::mem::take(self).window > u8::from(driver_requested)
+    }
+}
+
 pub(super) struct NativeWindow {
     pub graphics: Graphics,
     pub size: (f32, f32),
     pub scale: f32,
     pub visible: bool,
     pub focused: bool,
-    pub requested: bool,
+    pub frames: FrameRequests,
 }
 
 impl NativeWindow {
@@ -102,7 +126,7 @@ impl Window for NativeWindow {
         }
     }
     fn request_frame(&mut self) {
-        self.requested = true;
+        self.frames.request();
     }
     fn set_display_sync(&mut self, _: bool) {}
     fn set_frame_lead(&mut self, _: Option<Duration>) {}

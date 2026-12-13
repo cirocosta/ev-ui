@@ -31,6 +31,8 @@ struct Packet {
 pub struct SubmissionReport {
     pub serial: u64,
     pub discarded: Option<DiscardCause>,
+    /// an atlas discard made progress. submit the newest scene again.
+    pub atlas_upload_pending: bool,
     pub image_upload_pending: bool,
     #[cfg(test)]
     pixel_size: (i32, i32),
@@ -49,6 +51,7 @@ impl SubmissionReport {
         Self {
             serial: packet.serial,
             discarded: None,
+            atlas_upload_pending: false,
             image_upload_pending: false,
             #[cfg(test)]
             pixel_size: packet.configure.pixels().expect("admitted with a drawable"),
@@ -339,9 +342,11 @@ fn draw(
         report.discarded = Some(DiscardCause::Surface);
         return Ok(report);
     }
-    if !renderer.checkout_reserved_atlas(&packet.frame) {
+    let checkout = renderer.checkout_reserved_atlas(&packet.frame)?;
+    if checkout.stale || checkout.pending {
         renderer.discard_reserved(packet.serial);
         report.discarded = Some(DiscardCause::Atlas);
+        report.atlas_upload_pending = checkout.pending;
         return Ok(report);
     }
     let size = packet
@@ -562,6 +567,59 @@ mod tests {
         );
         drop(worker);
         assert_eq!(wakes.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
+    fn a_new_scene_preempts_an_oversized_atlas_upload() {
+        let blocks = Arc::new(RetainedBlocks::default());
+        let arena = Arena::new(blocks.clone(), 256);
+        let atlas = Atlas::with_page_limit(512, 2);
+        let red = [255, 0, 0, 255];
+        let blue = [0, 0, 255, 255];
+        let large = atlas.image(512, 512, &red.repeat(512 * 512));
+        let small = atlas.image(16, 16, &blue.repeat(16 * 16));
+        let mut worker = start_held(blocks, arena.clone(), atlas, (16, 16), || {}, || {}).unwrap();
+        let size = Size::new(16.0, 16.0);
+        let mut frame = Frame::new();
+        for (glyph, expected) in [
+            (large, None),
+            (small, Some(blue)),
+            (large, None),
+            (large, None),
+            (large, Some(red)),
+            (small, Some(blue)),
+        ] {
+            frame.begin(size, Scale(1.0), Rgba::hex(0x0000_00ff));
+            let slot = frame.slot(Slot::new(Point::default(), Rect::default(), 1.0));
+            let mut builder = ChunkBuilder::new();
+            let rect = Rect::new(0.0, 0.0, 16.0, 16.0);
+            builder.fore(
+                Instance::image_glyph(rect, glyph, Rgba::hex(0xffff_ffff).into()).color_bitmap(),
+            );
+            let chunk = builder.finish(size, &arena);
+            frame.draw(&chunk, slot);
+            let submitted = worker.try_submit(&frame, &Palette::default()).unwrap();
+            let packet = worker.rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let report = worker.reclaim(packet).unwrap();
+            assert_eq!(submitted, Some(report.serial));
+            assert_eq!(report.atlas_upload_pending, expected.is_none());
+            if let Some(color) = expected {
+                assert_eq!(report.discarded, None);
+                assert!(
+                    report
+                        .pixels
+                        .unwrap()
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .all(|&p| p == color)
+                );
+            } else {
+                assert_eq!(report.discarded, Some(DiscardCause::Atlas));
+                assert!(report.pixels.is_none());
+            }
+        }
     }
 
     #[test]

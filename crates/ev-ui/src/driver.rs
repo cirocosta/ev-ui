@@ -27,13 +27,14 @@
 //!   caret blink and delays do not spin frames;
 //! - the window was resized, changed scale, or became visible, or the
 //!   appearance changed;
+//! - a required atlas upload made progress and needs another frame;
 //! - a visible scene missed its drawable. Retry once on the next host
 //!   frame, then wait for fresh demand. Visibility and size changes
 //!   renew the retry allowance;
 //! - the display explicitly dropped the latest visible submission. its
 //!   callback wakes one retry on a fresh display tick, even if later
 //!   frames reused the same pixels. only consecutive drops of the first
-//!   build and its retry request a second tick. fresh work keeps its normal
+//!   draw and its retry request a second tick. fresh work keeps its normal
 //!   timing.
 //! - a layout change moved a different node under a stationary pointer
 //!   (that frame already shows the new hover; a focus or press change
@@ -51,6 +52,9 @@
 //! the visible working set must fit in the atlas. if a callback keeps
 //! displacing the same glyphs without making progress, the driver stops
 //! requesting retries. a later frame or glyph wake gets a fresh attempt.
+//! uploads can span arbitrarily many frames for a fixed set of slots.
+//! if rebuilding keeps replacing those slots or adding new ones, retries
+//! pause after eight restarts and wait for independent demand.
 //!
 //! Limits: one window; the first `Resized` event of the window starts the
 //! first frame.
@@ -204,8 +208,8 @@ pub trait App {
     }
 
     /// The pixels of a frame that `Ui::capture` or `PaintCx::capture`
-    /// asked for, with the tag given there. Called after the frame was
-    /// presented; only a presenter that can read pixels back delivers it.
+    /// asked for, with the tag given there. Only a presenter that can
+    /// read pixels back delivers it, even when the window is covered.
     fn captured(&mut self, _tag: u64, _capture: &Capture) {}
 }
 
@@ -454,7 +458,58 @@ pub struct FrameStats {
 enum PendingSubmission {
     Retry,
     DropRetry,
+    // the dropped serial is retired once the retry starts uploading.
+    DropUpload,
     Parked,
+}
+
+// a paint callback can replace the very upload that requested it.
+// remember the highest slot so alternating subsets do not spend retries.
+#[derive(Default)]
+pub(crate) struct AtlasRetry {
+    highest: Option<(u64, u32)>,
+    restarts: u8,
+    direct: bool,
+    #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+    pub(crate) stale_retry_spent: bool,
+}
+
+impl AtlasRetry {
+    // drawing more visible glyphs advances an existing upload. a
+    // rollover or new custom image beyond those slots is still a restart.
+    pub(crate) fn credit(&mut self, (epoch, limit): (u64, u32)) {
+        if let Some((previous, high)) = &mut self.highest
+            && *previous == epoch
+        {
+            *high = (*high).max(limit);
+        }
+    }
+
+    pub(crate) fn advance(&mut self, epoch: u64, limit: u32) -> bool {
+        match self.highest {
+            Some((previous, high)) if epoch == previous && limit <= high => (),
+            previous => {
+                if previous.is_some() {
+                    self.restarts = self.restarts.saturating_add(1);
+                }
+                self.highest = Some((epoch, limit));
+            }
+        }
+        // a quiet follow-up to a late rollover cannot reopen a parked upload.
+        self.restarts <= 8
+    }
+
+    // the Linux launcher reports provisional success at handoff. only
+    // its newest worker reply can complete an asynchronous upload.
+    fn complete_direct(&mut self) {
+        if self.direct {
+            self.reset();
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
+    }
 }
 
 // paint generations and measurement spans can change while the same
@@ -463,15 +518,17 @@ enum PendingSubmission {
 struct DropWatch {
     signal: Option<Arc<dyn Fn() + Send + Sync>>,
     serial: Option<NonZeroU64>,
+    opportunities: u8,
 }
 
 impl DropWatch {
-    fn eligible(&self, pending: Option<PendingSubmission>, frames: u64) -> bool {
+    fn eligible(&self, pending: Option<PendingSubmission>) -> bool {
         match pending {
             None | Some(PendingSubmission::Parked) => true,
             // a new window can lose both its first draw and the next
             // tick. only that first retry can request one more tick.
-            Some(PendingSubmission::DropRetry) => frames == 1 && self.serial.is_some(),
+            Some(PendingSubmission::DropRetry) => self.opportunities == 1 && self.serial.is_some(),
+            Some(PendingSubmission::DropUpload) => self.opportunities == 1,
             Some(PendingSubmission::Retry) => false,
         }
     }
@@ -534,6 +591,7 @@ pub struct Driver<A: App, P: Presenter> {
     last: Option<Box<LastSubmission>>,
     frame_wakes: FrameWakes,
     drop_watch: DropWatch,
+    pub(crate) atlas_retry: AtlasRetry,
     pub(crate) draft_pool: Option<Arc<crate::surface::Pool>>,
     size: Size,
     scale: Scale,
@@ -607,6 +665,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             last,
             frame_wakes: FrameWakes::default(),
             drop_watch: DropWatch::default(),
+            atlas_retry: AtlasRetry::default(),
             draft_pool: None,
             size: Size::default(),
             scale: Scale::default(),
@@ -819,19 +878,28 @@ impl<A: App, P: Presenter> Driver<A, P> {
 
     fn want(&mut self, host: &mut dyn Host, cause: Cause) {
         // input and wakes can coalesce with an already queued retry.
-        self.painter.renew_glyph_retries();
-        self.supersede_retry();
+        self.renew_retries();
         self.request_frame(host, cause);
+    }
+
+    pub(crate) fn renew_retries(&mut self) {
+        self.painter.renew_glyph_retries();
+        self.atlas_retry.reset();
+        self.supersede_retry();
     }
 
     fn supersede_retry(&mut self) {
         // independent demand supersedes a queued retry. keep the limit
         // on consecutive misses, but watch the new scene if it submits.
         self.pending = match self.pending {
-            Some(PendingSubmission::DropRetry) => None,
+            Some(PendingSubmission::DropRetry | PendingSubmission::DropUpload) => None,
             Some(PendingSubmission::Retry) => Some(PendingSubmission::Parked),
             other => other,
         };
+    }
+
+    pub(crate) fn has_frame_cause(&self) -> bool {
+        self.cause.is_some()
     }
 
     /// preserve the first cause since the previous frame.
@@ -1408,10 +1476,16 @@ impl<A: App, P: Presenter> Driver<A, P> {
         };
         self.take_composition_end(host);
         let marked = self.marked(self.text_owner);
-        if matches!(
-            self.pending,
-            Some(PendingSubmission::Retry | PendingSubmission::DropRetry)
-        ) {
+        // The owner can wake a parked upload directly. No request joined
+        // it in that case. Every driver continuation carries a cause.
+        if self.atlas_retry.direct && !self.has_frame_cause() {
+            self.renew_retries();
+        } else if self.last_presentation == Some(Presentation::Deferred)
+            || matches!(
+                self.pending,
+                Some(PendingSubmission::Retry | PendingSubmission::DropRetry)
+            )
+        {
             // a retry asks exactly once. the window owner or input method
             // can request the same frame without going through want.
             let (coalesced, visible) = host.window(window).map_or((Some(false), false), |w| {
@@ -1423,6 +1497,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
                 || (marked && self.core.claimed_mark.is_some())
                 || (visible && (self.frame_wakes.take() || self.presenter.images_need_retry()))
             {
+                self.atlas_retry.reset();
                 self.supersede_retry();
             } else if coalesced == Some(false)
                 && self.pending == Some(PendingSubmission::DropRetry)
@@ -1545,7 +1620,8 @@ impl<A: App, P: Presenter> Driver<A, P> {
         phases.hash = nanos(t);
 
         let t = Instant::now();
-        let mut worker_progress = self.painter.build(&paint_env);
+        let label_progress = self.painter.build(&paint_env);
+        let mut row_progress = false;
         self.frame
             .begin(self.size, self.scale, core.theme.clear_color());
         self.painter.assign(&core.table);
@@ -1565,7 +1641,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         }
         self.app.paint(&mut PaintCx {
             frame_wake: &frame_wake,
-            worker_progress: &mut worker_progress,
+            row_progress: &mut row_progress,
             table: &core.table,
             frame: &mut self.frame,
             scale: self.scale,
@@ -1589,7 +1665,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             self.app.paint_float(
                 &mut PaintCx {
                     frame_wake: &frame_wake,
-                    worker_progress: &mut worker_progress,
+                    row_progress: &mut row_progress,
                     table: &core.table,
                     frame: &mut self.frame,
                     scale: self.scale,
@@ -1632,12 +1708,22 @@ impl<A: App, P: Presenter> Driver<A, P> {
         core.commit();
         phases.paint = nanos(t);
 
+        // a watched row can arrive after begin retired the worker wake.
+        // give that receipt the same upload allowance as a delivered wake.
+        // fewer missing labels alone can also mean a label disappeared.
+        if row_progress {
+            self.atlas_retry.reset();
+        }
         // progress during build or paint belongs to this submission.
         // image resolution in the presenter clears the previous wait.
         if matches!(
             self.pending,
-            Some(PendingSubmission::Retry | PendingSubmission::DropRetry)
-        ) && (worker_progress || self.presenter.images_need_retry())
+            Some(
+                PendingSubmission::Retry
+                    | PendingSubmission::DropRetry
+                    | PendingSubmission::DropUpload
+            )
+        ) && (label_progress || row_progress || self.presenter.images_need_retry())
         {
             self.supersede_retry();
         }
@@ -1650,6 +1736,21 @@ impl<A: App, P: Presenter> Driver<A, P> {
             phases,
         );
         phases.render = nanos(t);
+        if matches!(
+            self.last_presentation,
+            Some(Presentation::Submitted | Presentation::Deferred)
+        ) {
+            self.atlas_retry.credit(self.painter.glyph_progress());
+        }
+        let uploading = self.last_presentation == Some(Presentation::Deferred)
+            && self
+                .atlas_retry
+                .advance(self.atlas.epoch(), self.frame.atlas_slot_limit());
+        // keep explicit requests independent of the painter's own recovery.
+        if self.core.request || paint_request.is_some() || moved {
+            self.atlas_retry.reset();
+            self.supersede_retry();
+        }
         if self.painter.needs_frame(&self.atlas, &self.frame) && self.frame_wakes.visible() {
             paint_request.get_or_insert(Location::caller());
         }
@@ -1675,11 +1776,17 @@ impl<A: App, P: Presenter> Driver<A, P> {
                 kind: "paint",
                 at: paint_request,
             })
+        } else if moved {
+            Some(Cause::of("hover"))
+        } else if uploading {
+            Some(Cause::of("atlas"))
         } else {
-            moved.then_some(Cause::of("hover"))
+            (self.pending == Some(PendingSubmission::Retry)
+                && self.last_presentation == Some(Presentation::Unavailable))
+            .then_some(Cause::of("retry"))
         };
-        if self.last_presentation.is_some() {
-            self.capture_requested();
+        if let Some(disposition) = self.last_presentation {
+            self.capture_requested(disposition);
             self.presenter.finish_frame(&mut self.frame);
             if let Some(last) = &mut self.last
                 && last.revision.is_some()
@@ -1737,7 +1844,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             if !visible {
                 revision = None;
             }
-            let watch = visible && self.drop_watch.eligible(self.pending, self.stats.frames);
+            let watch = visible && self.drop_watch.eligible(self.pending);
             // a draw trace needs the presenter's actual outcome and timing
             // even when the window could keep showing the same pixels.
             #[cfg(feature = "perf")]
@@ -1827,12 +1934,26 @@ impl<A: App, P: Presenter> Driver<A, P> {
         submitted: Option<u64>,
         scene_current: bool,
     ) {
+        // an upload yields before a drawable can be requested. a miss
+        // or a reused frame still counts as a display opportunity.
+        if disposition != Some(Presentation::Deferred) {
+            self.drop_watch.opportunities = self.drop_watch.opportunities.saturating_add(1);
+        }
         self.last_presentation = disposition;
         self.stats.oldest_input = self.oldest_input;
         self.pending = match disposition {
             None | Some(Presentation::Submitted | Presentation::Failed) => {
+                self.atlas_retry.complete_direct();
                 self.oldest_input = None;
                 None
+            }
+            // a fresh upload budget never grants another draw or drop retry.
+            Some(Presentation::Deferred) => {
+                self.atlas_retry.direct = true;
+                match self.pending {
+                    Some(PendingSubmission::DropRetry) => Some(PendingSubmission::DropUpload),
+                    other => other,
+                }
             }
             Some(Presentation::Unavailable) if self.pending.is_none() && self.cause.is_none() => {
                 Some(PendingSubmission::Retry)
@@ -1884,7 +2005,12 @@ impl<A: App, P: Presenter> Driver<A, P> {
     }
 
     /// Reads the frame back for a capture the application asked for.
-    fn capture_requested(&mut self) {
+    fn capture_requested(&mut self, disposition: Presentation) {
+        // even a failed attempt may have spent its upload allowance.
+        // keep the newest request without starting a second draw.
+        if matches!(disposition, Presentation::Deferred | Presentation::Failed) {
+            return;
+        }
         let Some(tag) = self.core.capture.take() else {
             return;
         };
@@ -1893,6 +2019,10 @@ impl<A: App, P: Presenter> Driver<A, P> {
             .capture(&self.frame, &self.core.theme.palette)
         {
             self.app.captured(tag, &pixels);
+        } else if disposition == Presentation::Covered {
+            // only the capture tried to upload. let reveal or another
+            // independent request finish it without waking a hidden window.
+            self.core.capture = Some(tag);
         }
     }
 
@@ -2055,11 +2185,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             self.secure = secure;
         }
         if let Some(cause) = again {
-            // the frame's own follow-up cannot renew its retry allowance.
-            self.supersede_retry();
             self.request_frame(host, cause);
-        } else if self.pending == Some(PendingSubmission::Retry) {
-            self.request_frame(host, Cause::of("retry"));
         }
         if let Some(at) = wake_at {
             self.schedule(host, at);

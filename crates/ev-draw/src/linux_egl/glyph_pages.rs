@@ -1,7 +1,7 @@
 //! Lazily bounded GL array storage for the existing mask/color atlas.
 use glow::HasContext;
 
-use crate::atlas::{DirtyRect, NewPage, SlotEntry};
+use crate::atlas::{DirtyRect, SlotEntry};
 
 const TARGET: u32 = glow::TEXTURE_2D_ARRAY;
 const MAX_LAYERS: i32 = 16;
@@ -25,7 +25,7 @@ struct Page {
 
 #[derive(Default)]
 pub(super) struct Pages {
-    map: Vec<Page>,
+    map: Vec<Option<Page>>,
     arrays: [Array; 2],
 }
 
@@ -55,10 +55,10 @@ impl Pages {
         }
     }
 
-    pub(super) fn open(&mut self, gl: &glow::Context, page: NewPage) -> Result<(), String> {
-        let kind = usize::from(page.kind);
-        let size = i32::from(page.size);
-        if kind >= self.arrays.len() || usize::from(page.page) != self.map.len() || size <= 0 {
+    fn open(&mut self, gl: &glow::Context, rect: DirtyRect, edge: u16) -> Result<(), String> {
+        let kind = usize::from(rect.kind);
+        let size = i32::from(edge);
+        if kind >= self.arrays.len() || size <= 0 {
             return Err("bad glyph atlas page".into());
         }
         let array = &mut self.arrays[kind];
@@ -103,7 +103,11 @@ impl Pages {
             array.capacity = capacity;
             array.side = size;
         }
-        self.map.push(Page {
+        let id = usize::from(rect.page);
+        if self.map.len() <= id {
+            self.map.resize(id + 1, None);
+        }
+        self.map[id] = Some(Page {
             kind,
             layer: array.layers,
         });
@@ -112,15 +116,17 @@ impl Pages {
     }
 
     pub(super) fn upload(
-        &self,
+        &mut self,
         gl: &glow::Context,
         rect: DirtyRect,
         bytes: &[u8],
+        side: u16,
     ) -> Result<usize, String> {
-        let page = self
-            .map
-            .get(usize::from(rect.page))
-            .ok_or("missing glyph atlas page")?;
+        let id = usize::from(rect.page);
+        if self.map.get(id).is_none_or(Option::is_none) {
+            self.open(gl, rect, side)?;
+        }
+        let page = self.map[id].ok_or("missing glyph atlas page")?;
         let array = &self.arrays[page.kind];
         let (x, y, w, h) = (
             i32::from(rect.x),
@@ -176,6 +182,7 @@ impl Pages {
         let page = self
             .map
             .get(usize::from(entry.page))
+            .and_then(Option::as_ref)
             .ok_or("missing glyph slot page")?;
         if usize::from(entry.kind) != page.kind {
             return Err("glyph slot format does not match its page".into());

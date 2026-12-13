@@ -161,7 +161,9 @@ impl MetalPresenter {
         };
         #[cfg(not(feature = "perf"))]
         let stats = self.renderer.render_to(frame, palette, target, present);
-        if stats.skipped {
+        if stats.atlas_pending {
+            self.disposition = Presentation::Deferred;
+        } else if stats.skipped {
             self.disposition = Presentation::Unavailable;
         } else if self.renderer.submitted_serial() != previous {
             self.disposition = Presentation::Submitted;
@@ -284,8 +286,12 @@ impl Presenter for MetalPresenter {
         }
         let target = self.scratch.as_mut()?;
         let submitted_before = self.renderer.submitted_serial();
+        // the on-screen attempt already had its background allowance.
+        let quota = self.renderer.atlas_quota();
+        self.renderer.set_atlas_quota(0);
         self.renderer
             .render_to(frame, palette, Target::Offscreen(target), Present::Now);
+        self.renderer.set_atlas_quota(quota);
         if self.renderer.submitted_serial() == submitted_before {
             return None;
         }
