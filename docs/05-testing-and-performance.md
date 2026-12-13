@@ -66,8 +66,11 @@ redraws with one deliberate miss. Use a new trace file for each run.
 cargo build --locked --release -p ev-ui --features perf --example frame_pacing --example profiler
 target/release/examples/frame_pacing miss --check --trace miss.json
 target/release/examples/profiler load miss.json --track 1 --timeline
+target/release/examples/profiler load miss.json --summary
 ```
 
+The `--summary` section lists the ten longest gaps, each with the draw
+that ended it.
 Use `steady` as a control. Compare `wake`, where the immediate draw already
 requested another frame, with `idle`, where only the update requests one.
 Both runs report which draw showed the new color and how long it took

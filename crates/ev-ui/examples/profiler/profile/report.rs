@@ -1,6 +1,6 @@
 //! Plain-text view of the same selection used by the inspector.
 
-use super::{Kind, Profile, Unit, analysis::Analysis};
+use super::{Kind, Profile, Unit, analysis::Analysis, presentation};
 use std::fmt::Write;
 
 impl Unit {
@@ -123,6 +123,9 @@ impl Profile {
                 )
                 .unwrap();
             }
+        }
+        if !self.draws.is_empty() {
+            presentation::summary(&mut out, &self.draws);
         }
         for note in &self.notes {
             writeln!(out, "Note   {}", plain(note)).unwrap();
