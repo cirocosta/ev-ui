@@ -59,9 +59,9 @@ On the UI thread track, inspect `nextDrawable` under `render` to see time
 blocked on the layer. The display track shows actual presentation intervals,
 including idle gaps. The profiler marks intervals of at least 1.5 refreshes
 as `long presentation gap`. These include deliberate pauses and gaps in
-feedback. To see each long gap with the draw that ended it, run
-`profiler load miss.json --summary`. Both timestamps use the first
-dispatch as their origin.
+feedback. To see the ten longest gaps, each with the draw that ended it,
+run `profiler load miss.json --summary`. The dispatch marker's
+`target_ns` and `presented_ns` use the first dispatch as their origin.
 
 On track 3, **Age at display**, look for runs of `Over budget` frames.
 Each slice starts when a frame reached the display and ends at the next

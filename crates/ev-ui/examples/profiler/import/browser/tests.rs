@@ -369,7 +369,7 @@ fn the_toolkit_writer_and_this_reader_agree_on_every_draw() {
     let expected = r"
 Presentation  |  10 draws, whole recording
 On time             4   shown at most 1.5 refreshes after target_ns
-Late                2   longest run 2, worst 1 refresh late
+Late                2   longest run 2 (ended only by an on-time draw), worst 1 refresh late
 Dropped             1   dropped: true
 Missing             1   serial set, presented_ns null
 Unsubmitted         1   serial null or skipped: true

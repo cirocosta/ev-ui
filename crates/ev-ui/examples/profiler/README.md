@@ -85,12 +85,21 @@ single track.
 A Chrome trace written by the toolkit's draw measurement prints a
 Presentation section in `--summary`. A draw is on time when it was shown
 at most 1.5 refreshes after its `target_ns`; a healthy draw is shown
-about one refresh after. The rows count draws that were late, dropped,
-missing a report, or never submitted, and the distinct display times.
-A run of late draws ends only at an on-time draw. A shown draw without a
-refresh interval, such as a synchronous flush, is counted apart and not
-judged. The long gaps list each pause of 1.5 refreshes or more, with the
-draw that ended it.
+about one refresh after. The host applies this rule to clock frames.
+The summary also applies it to immediate and resize frames, whose target
+is an estimate. In the recordings so far, immediate draws were shown
+about one refresh after that estimate, as clock draws are. Resize frames
+have not been measured.
+
+The rows count draws that were late, dropped, missing a report, or never
+submitted, and the distinct display times. A run of late draws ends only
+at an on-time draw. The host resets its own late state at a missing or
+dropped receipt, because it acts only on adjacent late receipts. The
+summary is for diagnosis: a draw that was not shown does not show that
+the display caught up. A shown draw without a refresh interval, such as
+a synchronous flush, is counted apart and not judged. The gap table
+lists the ten longest intervals of 1.5 refreshes or more between display
+times, each with the draw that ended it.
 
 ## Explore a recording on macOS
 

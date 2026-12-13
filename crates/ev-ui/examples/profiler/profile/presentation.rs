@@ -31,9 +31,11 @@ pub enum Verdict {
 }
 
 impl Draw {
-    // the host's own rule: ev-host/src/mac/clock/feedback.rs treats a
-    // lag of at most 1.5 refreshes as healthy. a healthy draw is shown
-    // about one refresh after its target, so half a refresh is too tight.
+    // the host's rule: ev-host/src/mac/clock/feedback.rs treats a lag of
+    // at most 1.5 refreshes as healthy. a healthy draw is shown about one
+    // refresh after its target, so half a refresh is too tight. the host
+    // judges clock frames only; this also judges immediate and resize
+    // frames, whose target is an estimate.
     pub fn verdict(&self) -> Verdict {
         if self.serial.is_none() || self.skipped {
             return Verdict::Unsubmitted;
@@ -44,7 +46,7 @@ impl Draw {
         let Some(presented) = self.presented else {
             return Verdict::Missing;
         };
-        // the host judges no frame without a refresh interval either.
+        // the host's miss check skips frames without an interval too.
         if self.interval == 0 {
             return Verdict::NoInterval;
         }
@@ -177,7 +179,8 @@ fn ended_by(draw: &Draw, gap: &Gap) -> String {
         }
         .as_str(),
     );
-    if let Some(end) = draw.render_end {
+    // a flush's target is its dispatch: its render always ends after it.
+    if let Some(end) = draw.render_end.filter(|_| draw.interval > 0) {
         let after = i128::from(end) - i128::from(draw.target);
         write!(
             text,
@@ -248,7 +251,7 @@ pub(super) fn summary(out: &mut String, draws: &[Draw]) {
         String::new()
     } else {
         format!(
-            "longest run {longest}, worst {} late",
+            "longest run {longest} (ended only by an on-time draw), worst {} late",
             plural(worst, "refresh", "refreshes")
         )
     };

@@ -69,7 +69,8 @@ target/release/examples/profiler load miss.json --track 1 --timeline
 target/release/examples/profiler load miss.json --summary
 ```
 
-The `--summary` section lists each long gap with the draw that ended it.
+The `--summary` section lists the ten longest gaps, each with the draw
+that ended it.
 Use `steady` as a control. Compare `wake`, where the immediate draw already
 requested another frame, with `idle`, where only the update requests one.
 Both runs report which draw showed the new color and how long it took
