@@ -1,6 +1,7 @@
 //! prove the replacement frame has exactly the pixels of a fresh render.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use ev_draw::arena::Arena;
 use ev_draw::atlas::{Atlas, GlyphKey, GlyphSlot};
@@ -16,6 +17,7 @@ use ev_ui::{
 };
 
 use super::{hold_key, resized};
+use crate::surface_support::{TestSurface, TextPrepare, VIEW, everything, rows};
 
 const LABEL: &str = "Worker glyph is ready";
 const CLIPPED: &str = "jÅfî yJ gpy xyz 0123456789Z";
@@ -60,7 +62,15 @@ impl App for Pressure {
 fn pressure_script<A: App>(
     atlas: &Atlas,
     app: A,
+    size: (u16, u16),
+) -> Option<Script<Driver<A, MetalPresenter>>> {
+    with_arena(atlas, size, |_| app)
+}
+
+fn with_arena<A: App>(
+    atlas: &Atlas,
     (width, height): (u16, u16),
+    app: impl FnOnce(&Arena) -> A,
 ) -> Option<Script<Driver<A, MetalPresenter>>> {
     let Some(device) = MetalRenderer::system_device() else {
         eprintln!("no Metal device");
@@ -74,7 +84,7 @@ fn pressure_script<A: App>(
         MetalPresenter::offscreen(device, renderer, usize::from(width), usize::from(height))
             .unwrap();
     let mut script = Script::new(Driver::new(
-        app,
+        app(&arena),
         presenter,
         Arc::new(FixedShaper),
         atlas.clone(),
@@ -149,6 +159,7 @@ struct Cold {
     icons: Vec<GlyphSlot>,
     floating: bool,
     publish: Option<Box<dyn FnOnce()>>,
+    row: Option<TestSurface>,
 }
 
 impl App for Cold {
@@ -175,6 +186,10 @@ impl App for Cold {
     }
 
     fn paint(&mut self, cx: &mut PaintCx) {
+        if let Some(surface) = &mut self.row {
+            surface.layout_in(cx, VIEW, Duration::ZERO);
+            surface.paint(cx.frame());
+        }
         let frame = cx.frame();
         let slot = frame.slot(Slot::new(Point::default(), Rect::default(), 1.0));
         for (i, &glyph) in (0u8..).zip(&self.icons) {
@@ -205,13 +220,53 @@ fn publishing_a_held_label_during_the_last_retry_keeps_uploading() {
         icons: Vec::new(),
         floating: false,
         publish: None,
+        row: None,
     };
-    let Some(mut script) = pressure_script(&atlas, app, (320, 160)) else {
+    let Some(script) = pressure_script(&atlas, app, (320, 160)) else {
         return;
     };
+    let release = super::hold(&atlas, 'k', 40);
+    publish_on_last_retry(&atlas, script, move || {
+        release();
+    });
+}
+
+#[test]
+fn adopting_a_prepared_row_during_the_last_retry_keeps_uploading() {
+    use ev_ui::surface::Pool;
+
+    let atlas = Atlas::with_page_limit(512, 16);
+    let mut worker = None;
+    let Some(script) = with_arena(&atlas, (400, 160), |arena| {
+        let pool = Pool::inline(Arc::new(FixedShaper), atlas.clone(), arena.clone());
+        let mut row = TestSurface::new(Arc::new(TextPrepare::new()), &pool);
+        let list = rows(1);
+        row.set_rows(list.clone(), &everything(&list));
+        worker = Some(pool);
+        Cold {
+            lines: Vec::new(),
+            style: super::text(),
+            icons: Vec::new(),
+            floating: false,
+            publish: None,
+            row: Some(row),
+        }
+    }) else {
+        return;
+    };
+    let worker = worker.unwrap();
+    publish_on_last_retry(&atlas, script, move || {
+        assert_eq!(worker.run_pending(1), 1);
+    });
+}
+
+fn publish_on_last_retry(
+    atlas: &Atlas,
+    mut script: Script<Driver<Cold, MetalPresenter>>,
+    publish: impl FnOnce() + 'static,
+) {
     let window = script.windows()[0];
     let pixels = vec![255; 256 * 512 * 4];
-    let release = super::hold(&atlas, 'k', 40);
     // Spend the eight restarts on new icons. Then keep the scene fixed.
     for _ in 0..9 {
         let icon = atlas.image(256, 512, &pixels);
@@ -224,9 +279,7 @@ fn publishing_a_held_label_during_the_last_retry_keeps_uploading() {
     }
     // The previous worker ticket has retired before build. No independent
     // wake remains to rescue a mistaken restart at this point.
-    script.handler_mut().app_mut().publish = Some(Box::new(move || {
-        release();
-    }));
+    script.handler_mut().app_mut().publish = Some(Box::new(publish));
     assert!(script.frame(window));
     assert!(!script.wake_pending());
     assert_eq!(atlas.epoch(), 0);
@@ -254,6 +307,7 @@ fn finishing_cold_labels_keeps_the_last_mask_upload_scheduled() {
                 .collect(),
             floating,
             publish: None,
+            row: None,
         };
         let Some(mut script) = pressure_script(&atlas, app, (1600, 160)) else {
             return;
@@ -291,6 +345,7 @@ fn forty_cold_labels_continue_uploading_after_the_last_glyph_is_packed() {
         icons: Vec::new(),
         floating: false,
         publish: None,
+        row: None,
     };
     let Some(mut script) = pressure_script(&atlas, app, (2048, 2100)) else {
         return;

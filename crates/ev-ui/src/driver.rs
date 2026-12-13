@@ -1616,7 +1616,8 @@ impl<A: App, P: Presenter> Driver<A, P> {
         phases.hash = nanos(t);
 
         let t = Instant::now();
-        let mut worker_progress = self.painter.build(&paint_env);
+        let label_progress = self.painter.build(&paint_env);
+        let mut row_progress = false;
         self.frame
             .begin(self.size, self.scale, core.theme.clear_color());
         self.painter.assign(&core.table);
@@ -1636,7 +1637,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         }
         self.app.paint(&mut PaintCx {
             frame_wake: &frame_wake,
-            worker_progress: &mut worker_progress,
+            row_progress: &mut row_progress,
             table: &core.table,
             frame: &mut self.frame,
             scale: self.scale,
@@ -1660,7 +1661,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             self.app.paint_float(
                 &mut PaintCx {
                     frame_wake: &frame_wake,
-                    worker_progress: &mut worker_progress,
+                    row_progress: &mut row_progress,
                     table: &core.table,
                     frame: &mut self.frame,
                     scale: self.scale,
@@ -1703,6 +1704,12 @@ impl<A: App, P: Presenter> Driver<A, P> {
         core.commit();
         phases.paint = nanos(t);
 
+        // a watched row can arrive after begin retired the worker wake.
+        // give that receipt the same upload allowance as a delivered wake.
+        // fewer missing labels alone can also mean a label disappeared.
+        if row_progress {
+            self.atlas_retry.reset();
+        }
         // progress during build or paint belongs to this submission.
         // image resolution in the presenter clears the previous wait.
         if matches!(
@@ -1712,7 +1719,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
                     | PendingSubmission::DropRetry
                     | PendingSubmission::DropUpload
             )
-        ) && (worker_progress || self.presenter.images_need_retry())
+        ) && (label_progress || row_progress || self.presenter.images_need_retry())
         {
             self.supersede_retry();
         }
