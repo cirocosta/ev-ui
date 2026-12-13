@@ -235,7 +235,7 @@ impl Core {
                         }
                     }
                     Queued::EndMark { window, cancel } => {
-                        if let Some(w) = host.windows.get(&window) {
+                        if let Some(w) = host.windows.get_mut(&window) {
                             if let Some(time) = cancel {
                                 handler.event(
                                     host,
@@ -243,7 +243,7 @@ impl Core {
                                     Event::Text(crate::TextEvent::CancelCompose, time),
                                 );
                             } else {
-                                w.shared().retire_composition();
+                                w.retire_composition();
                             }
                         }
                     }

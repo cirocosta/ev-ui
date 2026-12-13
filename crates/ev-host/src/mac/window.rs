@@ -119,11 +119,6 @@ impl WindowShared {
         post(Queued::Event(self.id, event));
     }
 
-    pub(super) fn retire_composition(&self) {
-        self.composition_ended.set(true);
-        self.request_frame(|| false);
-    }
-
     /// Reports a visibility change, if there is one.
     fn set_visible(&self, visible: bool) {
         if self.visible.replace(visible) != visible {
@@ -421,6 +416,12 @@ impl MacWindow {
         &self.shared
     }
 
+    pub(super) fn retire_composition(&mut self) {
+        self.shared.composition_ended.set(true);
+        // a queued end can arrive just after the current draw committed.
+        self.request_frame();
+    }
+
     pub(super) fn suspend_browsers(&self) {
         if let Some(tabs) = &self.browsers {
             tabs.suspend();
@@ -569,8 +570,10 @@ impl Window for MacWindow {
     }
 
     fn set_display_sync(&mut self, enabled: bool) {
-        self.shared.clock.reset_pacing();
-        self.shared.layer.setDisplaySyncEnabled(enabled);
+        if self.shared.layer.displaySyncEnabled() != enabled {
+            self.shared.clock.reset_pacing();
+            self.shared.layer.setDisplaySyncEnabled(enabled);
+        }
     }
 
     fn set_frame_lead(&mut self, lead: Option<Duration>) {
