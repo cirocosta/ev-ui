@@ -37,8 +37,9 @@ p95 use frames dispatched **after** the trigger. Display latency is measured
 from the host's dispatch timestamp. It excludes time waiting for input
 delivery. The probe lets feedback drain for 250 ms after demand stops.
 
-The default duration is 60 seconds. Use `--seconds 2` through `--seconds 60`
-for shorter tests or displays that would overflow the 8,192-record trace.
+The default duration is 60 seconds. Set `--seconds` between 2 and 60 for a
+shorter run. The probe reserves 32,768 draws before recording, enough for
+a minute at 480 Hz plus context. Overflow and feedback eviction fail the run.
 The other options override the window's frame lead in microseconds and
 its drawable count (2 or 3). A shorter lead buys time for input but leaves
 less time for submission.

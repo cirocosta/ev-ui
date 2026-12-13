@@ -212,6 +212,48 @@ fn a_draw_only_trace_joins_a_serial_without_selection_or_idle_work() {
     assert_eq!(draw.presented, Some(at));
 }
 
+#[test]
+fn draw_capacity_is_reserved_once_and_keeps_late_feedback() {
+    let mut script = tracking_script();
+    let id = script.windows()[0];
+    start_draws(id);
+    script.host_mut().window(id).unwrap().request_frame();
+    assert!(script.frame_now(id));
+    let sample = stop().unwrap().draws[0];
+    let shown = Time::from_nanos(10);
+    for limit in [0, 1, RECORDS + 1] {
+        start_draws_with_capacity(id, limit);
+        let storage = ACTIVE.with(|active| {
+            let active = active.borrow();
+            let draws = &active.as_ref().unwrap().report.draws;
+            assert!(draws.capacity() >= limit);
+            draws.as_ptr()
+        });
+        for i in 0..=limit {
+            draw(
+                id,
+                Draw {
+                    serial: (i == 0 || i == limit).then_some(u64::try_from(i).unwrap() + 1),
+                    ..sample
+                },
+            );
+        }
+        let presenter = Tracking {
+            available: vec![(1, shown)],
+            ..Tracking::default()
+        };
+        poll(id, &presenter);
+        let report = stop().unwrap();
+        assert_eq!(report.draws.len(), limit);
+        assert_eq!(report.draws.as_ptr(), storage);
+        assert_eq!(report.overflow, 1);
+        assert_eq!(report.evicted, 0);
+        if limit > 0 {
+            assert_eq!(report.draws[0].presented, Some(shown));
+        }
+    }
+}
+
 #[derive(Clone)]
 struct SelectionRow(u64);
 

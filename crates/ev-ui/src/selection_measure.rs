@@ -99,6 +99,7 @@ struct Probe {
     last_painted: Option<(Extent, Highlight)>,
     generation: usize,
     frame: Option<Highlight>,
+    draw_limit: usize,
 }
 
 thread_local! {
@@ -107,15 +108,24 @@ thread_local! {
 
 /// Starts recording one surface of one window on the current UI thread.
 pub fn start(window: WindowId, surface: Id) {
-    start_probe(window, Some(surface));
+    start_probe(window, Some(surface), RECORDS);
 }
 
-/// Starts recording one window's draws and reported presentations.
+/// Records up to 8,192 draws and their presentation reports for one window.
 pub fn start_draws(window: WindowId) {
-    start_probe(window, None);
+    start_draws_with_capacity(window, RECORDS);
 }
 
-fn start_probe(window: WindowId, surface: Option<Id>) {
+/// Records up to `limit` draws, reserving the storage before the first frame.
+///
+/// Further draws increment [`Report::overflow`] without replacing earlier
+/// samples. A zero limit counts all draws as overflow. At most 32 submissions
+/// can await feedback at once. Check [`Report::evicted`] after [`stop`].
+pub fn start_draws_with_capacity(window: WindowId, limit: usize) {
+    start_probe(window, None, limit);
+}
+
+fn start_probe(window: WindowId, surface: Option<Id>, draw_limit: usize) {
     ACTIVE.with(|active| {
         let mut active = active.borrow_mut();
         assert!(active.is_none(), "one window can be measured at a time");
@@ -127,7 +137,7 @@ fn start_probe(window: WindowId, surface: Option<Id>) {
                 received: Vec::with_capacity(inputs),
                 applied: Vec::with_capacity(inputs),
                 edge_changes: 0,
-                draws: Vec::with_capacity(RECORDS),
+                draws: Vec::with_capacity(draw_limit),
                 evicted: 0,
                 overflow: 0,
             },
@@ -136,6 +146,7 @@ fn start_probe(window: WindowId, surface: Option<Id>) {
             last_painted: None,
             generation: 0,
             frame: None,
+            draw_limit,
         });
     });
 }
@@ -269,7 +280,7 @@ pub(crate) fn draw(window: WindowId, mut draw: Draw) {
     with_probe(window, |probe| {
         draw.highlight = probe.frame.take();
         let index = probe.report.draws.len();
-        if index == RECORDS {
+        if index == probe.draw_limit {
             probe.report.overflow += 1;
             return;
         }

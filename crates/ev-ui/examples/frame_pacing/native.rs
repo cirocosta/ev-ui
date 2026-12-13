@@ -331,7 +331,8 @@ impl Handler for Probe {
         let (id, driver) = self.window.as_mut().unwrap();
         match command {
             Command::Timer(RECORD) => {
-                selection_measure::start_draws(*id);
+                // one minute at 480 Hz plus pre-trigger context and drain.
+                selection_measure::start_draws_with_capacity(*id, 32_768);
                 self.phase = Phase::Recording;
                 host.set_timer(host.now() + Duration::from_millis(500), TRIGGER);
             }
