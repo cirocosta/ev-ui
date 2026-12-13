@@ -57,16 +57,22 @@ impl App for Pressure {
     }
 }
 
-fn check_pressure(atlas: &Atlas, app: Pressure, limit: usize) {
+fn pressure_script<A: App>(
+    atlas: &Atlas,
+    app: A,
+    (width, height): (u16, u16),
+) -> Option<Script<Driver<A, MetalPresenter>>> {
     let Some(device) = MetalRenderer::system_device() else {
         eprintln!("no Metal device");
-        return;
+        return None;
     };
     let blocks = Arc::new(MetalBlocks::new(device.clone()));
     let arena = Arena::new(blocks.clone(), 256);
     let renderer =
         MetalRenderer::new(device.clone(), arena.clone(), blocks, atlas.clone()).unwrap();
-    let presenter = MetalPresenter::offscreen(device, renderer, 960, 800).unwrap();
+    let presenter =
+        MetalPresenter::offscreen(device, renderer, usize::from(width), usize::from(height))
+            .unwrap();
     let mut script = Script::new(Driver::new(
         app,
         presenter,
@@ -77,7 +83,15 @@ fn check_pressure(atlas: &Atlas, app: Pressure, limit: usize) {
         Theme::dark(&FixedShaper),
     ));
     let window = script.windows()[0];
-    script.send(window, resized(960., 800., 1.));
+    script.send(window, resized(f32::from(width), f32::from(height), 1.));
+    Some(script)
+}
+
+fn check_pressure(atlas: &Atlas, app: Pressure, limit: usize) {
+    let Some(mut script) = pressure_script(atlas, app, (960, 800)) else {
+        return;
+    };
+    let window = script.windows()[0];
     let mut attempts = 0;
     while attempts < limit && script.frame(window) {
         assert_eq!(
@@ -126,6 +140,124 @@ fn alternating_replacement_with_a_quiet_tick_still_parks() {
     let atlas = Atlas::with_page_limit(512, 1);
     let app = Pressure::Alternate(atlas.clone(), vec![255; 512 * 512 * 4], None);
     check_pressure(&atlas, app, 32);
+}
+
+struct Cold {
+    lines: Vec<String>,
+    style: TextStyle,
+    icons: Vec<GlyphSlot>,
+    floating: bool,
+}
+
+impl App for Cold {
+    fn build(&mut self, ui: &mut Ui) {
+        let labels = |ui: &mut Ui| {
+            for line in &self.lines {
+                ui.label(Id::new(line), line, &self.style, false);
+            }
+        };
+        let id = Id::new("labels");
+        if self.floating {
+            ui.floating(
+                id,
+                super::Anchor::Point(Point::default()),
+                &Style::column(),
+                labels,
+            );
+        } else {
+            ui.container(id, &Style::column().grow(), labels);
+        }
+    }
+
+    fn paint(&mut self, cx: &mut PaintCx) {
+        let frame = cx.frame();
+        let slot = frame.slot(Slot::new(Point::default(), Rect::default(), 1.0));
+        for (i, &glyph) in (0u8..).zip(&self.icons) {
+            let rect = Rect::new(f32::from(i) * 16., 128., 16., 16.);
+            frame.over(
+                Instance::image_glyph(rect, glyph, Paint::indexed(1)).color_bitmap(),
+                slot,
+            );
+        }
+    }
+}
+
+fn cold_lines(width: u32) -> Vec<String> {
+    (0..1280 / width)
+        .map(|i| {
+            let start = 0x4e00 + width * i;
+            (start..start + width).filter_map(char::from_u32).collect()
+        })
+        .collect()
+}
+
+#[test]
+fn finishing_cold_labels_keeps_the_last_mask_upload_scheduled() {
+    for floating in [false, true] {
+        let atlas = Atlas::new(256);
+        let app = Cold {
+            lines: cold_lines(128),
+            style: super::text(),
+            icons: (0..10)
+                .map(|_| atlas.image(256, 256, &vec![255; 256 * 256 * 4]))
+                .collect(),
+            floating,
+        };
+        let Some(mut script) = pressure_script(&atlas, app, (1600, 160)) else {
+            return;
+        };
+        let window = script.windows()[0];
+        for attempt in 1..=10 {
+            assert!(script.frame(window), "stalled at {attempt}");
+            assert_eq!(atlas.epoch(), 0);
+            assert_eq!(atlas.submissions().0, 128 * attempt);
+            assert_eq!(script.handler().stats().render.atlas_bytes, 256 * 1024);
+            assert_eq!(
+                script.handler().last_presentation(),
+                Some(Presentation::Deferred)
+            );
+        }
+        assert!(script.frame(window), "stranded the completed labels");
+        assert_eq!(
+            script.handler().last_presentation(),
+            Some(Presentation::Submitted)
+        );
+        assert!(!script.frame(window));
+    }
+}
+
+#[test]
+fn forty_cold_labels_continue_uploading_after_the_last_glyph_is_packed() {
+    let atlas = Atlas::default();
+    let app = Cold {
+        lines: cold_lines(32),
+        style: TextStyle {
+            size: 50.,
+            line_height: 50.,
+            ..super::text()
+        },
+        icons: Vec::new(),
+        floating: false,
+    };
+    let Some(mut script) = pressure_script(&atlas, app, (2048, 2100)) else {
+        return;
+    };
+    let window = script.windows()[0];
+    for attempt in 1..=32 {
+        assert!(script.frame(window), "stalled at {attempt}");
+        assert_eq!(atlas.epoch(), 0);
+        assert_eq!(atlas.submissions().0, 128 * attempt.min(10));
+        if script.handler().last_presentation() == Some(Presentation::Submitted) {
+            assert!(attempt > 10);
+            assert!(!script.frame(window));
+            return;
+        }
+        assert_eq!(
+            script.handler().last_presentation(),
+            Some(Presentation::Deferred)
+        );
+    }
+    panic!("still uploading after 32 attempts");
 }
 
 struct Labels {

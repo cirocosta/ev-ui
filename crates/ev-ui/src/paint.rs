@@ -154,6 +154,7 @@ struct Glyphs {
     remaining: usize,
     waiting: usize,
     spent: u64,
+    drawn_limit: u32,
     more: bool,
     epoch: u64,
     repair: bool,
@@ -597,6 +598,7 @@ impl Painter {
     /// Draws the chunks of the units of `scope`, each with a slot for its
     /// origin and clip, into the frame's current layer.
     pub fn draw(&mut self, env: &PaintEnv, frame: &mut Frame, scope: Scope) {
+        let before = frame.atlas_slot_limit();
         let units = &env.table.units;
         if self.slots.len() != units.len() {
             self.slots.clear();
@@ -619,6 +621,15 @@ impl Painter {
                 frame.draw(&entry.chunk, slot);
             }
         }
+        // app paint can append images between the tree and each float.
+        // count only growth from our own chunks, including the final pass.
+        if self.glyphs.spent != 0 && frame.atlas_slot_limit() > before {
+            self.glyphs.drawn_limit = frame.atlas_slot_limit();
+        }
+    }
+
+    pub fn glyph_progress(&self) -> (u64, u32) {
+        (self.glyphs.epoch, self.glyphs.drawn_limit)
     }
 
     /// Hover or press overlay and focus ring of the nodes of `scope`, as

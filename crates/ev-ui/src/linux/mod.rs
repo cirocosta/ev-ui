@@ -545,6 +545,27 @@ mod tests {
     }
 
     #[test]
+    fn only_visible_glyph_progress_is_free_on_the_latest_packet() {
+        let mut policy = AtlasRetry::default();
+        for serial in 1..=11_u32 {
+            let limit = serial * 128;
+            let serial = u64::from(serial);
+            policy.credit((0, limit));
+            assert!(!policy.allows(serial, (0, limit), &submitted(serial - 1, false)));
+            assert!(policy.allows(serial, (0, limit), &atlas(serial, true)));
+        }
+        for serial in 12..=20_u32 {
+            let limit = serial * 128;
+            let serial = u64::from(serial);
+            policy.credit((0, limit));
+            assert_eq!(
+                policy.allows(serial, (0, limit + 1), &atlas(serial, true)),
+                serial < 20
+            );
+        }
+    }
+
+    #[test]
     fn only_the_latest_packet_can_advance_or_renew_uploads() {
         let mut policy = AtlasRetry::default();
         for serial in 1..=9 {
