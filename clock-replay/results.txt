@@ -1,0 +1,18 @@
+recorded clock=58034 queries=11455 claimed=11455 disagreements=0
+10 ms model 0 eligible=3600 half_budget=1 crossing=3600
+10 ms model 1 eligible=3601 half_budget=0 crossing=3601
+series=1 delay_ns=0 old=[36] new=[] reads=[3622, 4]
+series=1 delay_ns=900000 old=[36] new=[] reads=[3622, 4]
+series=1 delay_ns=4000000 old=[36] new=[] reads=[3622, 4]
+series=2 delay_ns=0 old=[2373] new=[3088] reads=[3622, 544]
+series=2 delay_ns=900000 old=[2373] new=[3088] reads=[3622, 544]
+series=2 delay_ns=4000000 old=[2373] new=[3088] reads=[3622, 544]
+series=3 delay_ns=0 old=[] new=[] reads=[3621, 0]
+series=3 delay_ns=900000 old=[] new=[] reads=[3621, 0]
+series=3 delay_ns=4000000 old=[] new=[] reads=[3621, 0]
+series=4 delay_ns=0 old=[618] new=[] reads=[3619, 0]
+series=4 delay_ns=900000 old=[618] new=[] reads=[3619, 0]
+series=4 delay_ns=4000000 old=[618] new=[] reads=[3619, 0]
+series=11 delay_ns=0 old=[36] new=[37] reads=[1107, 1079]
+series=11 delay_ns=900000 old=[36] new=[37] reads=[1107, 1079]
+series=11 delay_ns=4000000 old=[36] new=[37] reads=[1107, 1079]
