@@ -16,6 +16,9 @@ pub struct Draw {
     pub render_end: Option<i64>,
     pub skipped: bool,
     pub dropped: bool,
+    /// whether the draw asked for the next frame. unknown in traces
+    /// written before the writer said.
+    pub next: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +126,28 @@ pub fn long_gaps(draws: &[Draw]) -> Vec<Gap> {
             })
         })
         .collect()
+}
+
+// refreshes the host let pass while the application waited. after a draw
+// that asked for the next frame, the targets a.target + k * interval for
+// 0 < k < steps went without a dispatch. the driver asks once the render
+// call has ended, so only targets one interval or more after that end
+// could have been served: a refresh the draw ran past is its own.
+fn undispatched(draws: &[Draw]) -> Option<u64> {
+    draws.first()?.next?;
+    let skipped = draws.windows(2).filter_map(|pair| {
+        let [a, b] = pair else { return None };
+        let interval = i128::from(a.interval);
+        if a.next != Some(true) || interval == 0 {
+            return None;
+        }
+        let target = i128::from(a.target);
+        let steps = (i128::from(b.target) - target + interval / 2).div_euclid(interval);
+        let idle = i128::from(a.render_end?) + interval - target;
+        let first = (idle + interval - 1).div_euclid(interval).max(1);
+        u64::try_from(steps - first).ok()
+    });
+    Some(skipped.sum())
 }
 
 fn plural(n: u64, one: &str, many: &str) -> String {
@@ -235,7 +260,7 @@ pub(super) fn summary(out: &mut String, draws: &[Draw]) {
     )
     .unwrap();
     let row = |out: &mut String, label: &str, n: u64, note: &str| {
-        write!(out, "{label:<13}{n:>8}").unwrap();
+        write!(out, "{label:<14}{n:>7}").unwrap();
         if !note.is_empty() {
             write!(out, "   {note}").unwrap();
         }
@@ -263,6 +288,10 @@ pub(super) fn summary(out: &mut String, draws: &[Draw]) {
     if count[5] > 0 {
         let note = "shown, interval_ns 0: no refresh to judge by";
         row(out, "No interval", count[5], note);
+    }
+    if let Some(n) = undispatched(draws) {
+        let note = "no dispatch for target_ns at least one interval after the render end of a draw that asked";
+        row(out, "Not dispatched", n, note);
     }
     let displayed = shown(draws).len() as u64;
     row(
@@ -334,6 +363,7 @@ mod tests {
             render_end: None,
             skipped: false,
             dropped: false,
+            next: None,
         }
     }
 
@@ -362,5 +392,28 @@ mod tests {
         assert!(gaps(&[(0, 1000), (2000, 1400)]).is_empty());
         // without a refresh interval no gap is long, as in the writer.
         assert!(gaps(&[(0, 0), (5000, 0)]).is_empty());
+    }
+
+    #[test]
+    fn not_dispatched_counts_only_refreshes_the_application_waited_for() {
+        // a draw targets 1000; the next targets 3000, so 2000 passed.
+        for (asked, render_end, expected) in [
+            (true, 1000, 1),
+            // the draw ran past 2000's dispatch at 1000 itself.
+            (true, 1001, 0),
+            (false, 300, 0),
+        ] {
+            let a = Draw {
+                render_end: Some(render_end),
+                next: Some(asked),
+                ..draw(1000, 1000, Some(2000))
+            };
+            let b = draw(3000, 1000, Some(4000));
+            assert_eq!(
+                undispatched(&[a, b]),
+                Some(expected),
+                "{asked} {render_end}"
+            );
+        }
     }
 }

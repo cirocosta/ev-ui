@@ -227,6 +227,11 @@ pub(super) mod tests {
                     presented: Some(next),
                     browser_placement_ns: None,
                     driver_ns: None,
+                    build_begin: now,
+                    cause: ev_ui::Cause::default(),
+                    next: None,
+                    render_stats: ev_ui::draw::render::RenderStats::default(),
+                    annotations: [None; 2],
                 }
             })
             .collect()

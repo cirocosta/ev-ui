@@ -97,9 +97,16 @@ at an on-time draw. The host resets its own late state at a missing or
 dropped receipt, because it acts only on adjacent late receipts. The
 summary is for diagnosis: a draw that was not shown does not show that
 the display caught up. A shown draw without a refresh interval, such as
-a synchronous flush, is counted apart and not judged. The gap table
-lists the ten longest intervals of 1.5 refreshes or more between display
-times, each with the draw that ended it.
+a synchronous flush, is counted apart and not judged. A trace that says
+whether each draw asked for the next frame also counts `Not dispatched`
+refreshes. A refresh counts when it got no dispatch although a draw had
+asked for the next frame and had ended its render call at least one
+interval before the refresh's target, so the application was waiting.
+A refresh that the asking draw ran past does not count. The row cannot
+tell a missed dispatch from a hidden window or from a host that skips a
+tick on purpose. The gap table lists the ten longest intervals of 1.5
+refreshes or more between display times, each with the draw that ended
+it.
 
 ## Explore a recording on macOS
 

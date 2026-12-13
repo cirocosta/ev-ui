@@ -203,6 +203,45 @@ fn a_steady_frame_allocates_nothing() {
     }
 }
 
+#[cfg(feature = "perf")]
+#[test]
+fn a_traced_animating_frame_allocates_nothing() {
+    use std::cell::Cell;
+
+    use ev_ui::selection_measure::{annotate, start_draws_with_capacity, stop};
+
+    let (_, chrome) = chrome_rig();
+    let built = Rc::new(Cell::new(None::<u64>));
+    let count = built.clone();
+    // the animation starts once the rig has settled.
+    let mut rig = Rig::new(1280.0, 800.0, 2.0, move |ui: &mut Ui| {
+        build(ui, &chrome);
+        if let Some(n) = count.get() {
+            count.set(Some(n + 1));
+            annotate(ui.window(), "frame", n);
+            ui.request_frame();
+        }
+    });
+    built.set(Some(0));
+    start_draws_with_capacity(rig.window, 64);
+    rig.send(Event::Visibility(true));
+    for _ in 0..5 {
+        assert!(rig.frame()); // warm-up
+    }
+    for n in 0..50 {
+        let (count, drawn) = allocations(|| rig.frame());
+        assert!(drawn);
+        assert_eq!(count, 0, "traced frame {n}");
+    }
+    let report = stop().unwrap();
+    assert_eq!(report.draws.len(), 55);
+    let last = report.draws[54];
+    assert_eq!(last.cause.kind, "build");
+    assert_eq!(last.next.map(|c| c.kind), Some("build"));
+    assert_eq!(last.annotations, [Some(("frame", 54)), None]);
+    assert_eq!(last.render_stats, rig.stats().render);
+}
+
 #[test]
 fn tracking_and_draining_delayed_presentation_reports_allocates_nothing() {
     use std::sync::{Arc, Weak};
