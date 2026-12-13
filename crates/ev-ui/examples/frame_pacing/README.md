@@ -48,5 +48,9 @@ and recovery. A short run cannot establish sustained throughput.
 The Chrome trace includes half a second of context before the trigger.
 On the UI thread track, inspect `nextDrawable` under `render` to see time
 blocked on the layer. The display track shows actual presentation intervals,
-including idle gaps. Neither track samples CPU usage. All file output
-happens once collection has stopped.
+including idle gaps. The profiler marks intervals of at least 1.5 refreshes
+as `long presentation gap`. These include deliberate pauses and gaps in
+feedback. Check the dispatch marker's `serial`, `target_ns`, `interval_ns`,
+`presented_ns`, `skipped` and `dropped` fields before attributing a gap
+to the renderer. Both timestamps use the first dispatch as their origin.
+Neither track samples CPU usage. All file output happens after collection.

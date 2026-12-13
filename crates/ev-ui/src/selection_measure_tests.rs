@@ -623,8 +623,50 @@ fn trace_preserves_submicrosecond_stages_and_real_presentation_gaps() {
         [json!([2, 12.999, null]), json!([2, 16.102, null])]
     );
     assert_eq!(times("presentation interval"), [json!([2, 12.999, 3.103])]);
+    // replay can pair a receipt with its dispatch even after drops or
+    // reordering. an expired target may precede the capture origin.
+    report.draws[0].time.target = Time::from_nanos(origin.as_nanos() - 13);
+    report.draws.push(draw(15_000, Some(at(31_102))));
+    report.draws.push(draw(18_000, Some(at(31_102))));
+    let events = parse(&report);
+    check_trace_feedback(&events);
+    // a duplicate from a slower display is still a single presentation.
+    report.draws.last_mut().unwrap().time.interval = 20_000;
+    assert!(
+        !parse(&report)
+            .iter()
+            .any(|e| e["name"] == "long presentation gap")
+    );
     report.draws[1].end = origin;
     assert!(report.write_chrome_trace(std::io::sink()).is_err());
+}
+
+fn check_trace_feedback(events: &[serde_json::Value]) {
+    use serde_json::{Value, json};
+
+    let args: Vec<_> = events
+        .iter()
+        .filter(|e| e["name"] == "Clock dispatch")
+        .map(|e| &e["args"])
+        .collect();
+    assert_eq!(
+        args[0],
+        &json!({"serial": 1, "target_ns": -13, "interval_ns": 10_000,
+                "presented_ns": 12_999, "skipped": false, "dropped": false})
+    );
+    assert_eq!(args[1]["dropped"], true);
+    assert_eq!(args[1]["presented_ns"], Value::Null);
+    assert_eq!(args[2]["skipped"], true);
+    assert_eq!(args[2]["serial"], Value::Null);
+    assert_eq!(args[3]["presented_ns"], Value::Null);
+    assert_eq!(args[3]["dropped"], false);
+    assert_eq!(args[4]["presented_ns"], 16_102);
+    let gaps: Vec<_> = events
+        .iter()
+        .filter(|e| e["name"] == "long presentation gap")
+        .map(|e| json!([e["tid"], e["ts"], e["dur"]]))
+        .collect();
+    assert_eq!(gaps, [json!([2, 16.102, 15.0])]);
 }
 
 #[test]
