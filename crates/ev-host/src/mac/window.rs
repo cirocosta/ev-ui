@@ -33,13 +33,16 @@ use super::input::{self, Marked};
 use super::resize::Resize;
 use super::view::EvView;
 use crate::{
-    Appearance, Cursor, Event, Modifiers, TextInput, Time, Window, WindowId, WindowOptions,
+    Appearance, Cursor, Event, FrameTime, Modifiers, TextInput, Time, Window, WindowId,
+    WindowOptions,
 };
 
 /// State shared by the window's callbacks. See the module contract.
 pub(super) struct WindowShared {
     pub(super) id: WindowId,
     pub(super) layer: Retained<CAMetalLayer>,
+    /// Only a third drawable can hide an extra frame from acquisition.
+    pub(super) triple_buffered: bool,
     /// The frame clock.
     pub(super) clock: Clock,
     /// The input method description, `None` when text input is off.
@@ -87,6 +90,7 @@ impl WindowShared {
     pub(super) fn new(id: WindowId, layer: Retained<CAMetalLayer>) -> Rc<Self> {
         Rc::new(Self {
             id,
+            triple_buffered: layer.maximumDrawableCount() > 2,
             layer,
             clock: Clock::new(),
             input: RefCell::new(None),
@@ -113,11 +117,6 @@ impl WindowShared {
     /// Sends an event to the handler, now or after the running callback.
     pub(super) fn post(&self, event: Event) {
         post(Queued::Event(self.id, event));
-    }
-
-    pub(super) fn retire_composition(&self) {
-        self.composition_ended.set(true);
-        self.request_frame(|| false);
     }
 
     /// Reports a visibility change, if there is one.
@@ -417,6 +416,12 @@ impl MacWindow {
         &self.shared
     }
 
+    pub(super) fn retire_composition(&mut self) {
+        self.shared.composition_ended.set(true);
+        // a queued end can arrive just after the current draw committed.
+        self.request_frame();
+    }
+
     pub(super) fn suspend_browsers(&self) {
         if let Some(tabs) = &self.browsers {
             tabs.suspend();
@@ -434,6 +439,22 @@ impl MacWindow {
     /// top left.
     pub fn metal_layer(&self) -> Retained<CAMetalLayer> {
         self.shared.layer.clone()
+    }
+
+    /// Report a frame committed to this window's layer during its callback.
+    /// `acquisition` spans just `nextDrawable` on the host clock. `serial`
+    /// identifies the submission. Return a previous serial's display time on the
+    /// host clock, or `None` for a missing or dropped receipt. Never wait
+    /// for a timestamp. The clock can use it to drain a queued drawable.
+    pub fn frame_submitted(
+        &self,
+        frame: FrameTime,
+        acquisition: std::ops::Range<Time>,
+        serial: u64,
+        presented_at: impl FnOnce(u64) -> Option<Time>,
+    ) {
+        self.shared
+            .frame_submitted(frame, acquisition, serial, presented_at);
     }
 
     /// `AppKit` live-resize state and the layer's transaction flag.
@@ -534,11 +555,13 @@ impl Window for MacWindow {
     fn request_frame(&mut self) {
         let wait = self.shared.clock.wheel_demand_waits();
         self.shared.request_frame(|| {
-            wait && self.shared.is_visible()
-                && try_appkit("wheel display availability", || {
-                    self.view.display_link_can_tick()
-                })
-                .unwrap_or(false)
+            self.shared.clock.defer_input(wait, || {
+                self.shared.is_visible()
+                    && try_appkit("input display availability", || {
+                        self.view.display_link_can_tick()
+                    })
+                    .unwrap_or(false)
+            })
         });
     }
 
@@ -547,7 +570,10 @@ impl Window for MacWindow {
     }
 
     fn set_display_sync(&mut self, enabled: bool) {
-        self.shared.layer.setDisplaySyncEnabled(enabled);
+        if self.shared.layer.displaySyncEnabled() != enabled {
+            self.shared.clock.reset_pacing();
+            self.shared.layer.setDisplaySyncEnabled(enabled);
+        }
     }
 
     fn set_frame_lead(&mut self, lead: Option<Duration>) {

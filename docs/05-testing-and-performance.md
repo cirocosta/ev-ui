@@ -57,6 +57,22 @@ allocations, drawable wait, GPU work, or presentation. Keep I/O and
 unbounded preparation off the UI thread; measure the cost of adopting the
 result as well as creating it.
 
+## Follow a missed refresh
+
+Keep the [frame pacing example] visible on macOS to record one minute of
+redraws with one deliberate miss. Use a new trace file for each run.
+
+```sh
+cargo build --locked --release -p ev-ui --features perf --example frame_pacing --example profiler
+target/release/examples/frame_pacing miss --check --trace miss.json
+target/release/examples/profiler load miss.json --track 1 --timeline
+```
+
+Use `steady` as a control. Compare `wake`, where the immediate draw already
+requested another frame, with `idle`, where only the update requests one.
+Both runs report which draw showed the new color and how long it took
+from the wake to that presentation.
+
 ## Measure resize and window opening
 
 On a visible Mac, run the [resize probe] twice. The first run holds the size
@@ -89,6 +105,7 @@ verify the timing again without sampling.
 
 [injector]: ../crates/ev-host/src/mac/synth.rs
 [to-do tests]: ../crates/ev-ui/tests/ui/todo_list.rs
+[frame pacing example]: ../crates/ev-ui/examples/frame_pacing/README.md
 [resize probe]: ../crates/ev-ui/examples/resize_present.rs
 [second-window probe]: ../crates/ev-ui/examples/window_open.rs
 [Profiler]: ../crates/ev-ui/examples/profiler/README.md

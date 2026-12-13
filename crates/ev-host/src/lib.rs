@@ -142,16 +142,17 @@ pub trait Window {
     /// between frames so layout and submission see the same geometry.
     fn set_size(&mut self, width: f32, height: f32);
     /// Asks for one [`Event::Frame`]. Idempotent until the frame arrives.
-    /// While the clock runs the frame comes with the next refresh, or
-    /// `frame_lead` before it. When the clock is idle it comes at once, as
+    /// While the clock runs the frame comes with the next available
+    /// refresh, or `frame_lead` before it. When idle it comes at once, as
     /// a [`FrameKind::Immediate`] frame, as soon as the running callback
     /// and the events queued behind it are done, and the clock then runs
     /// for as long as frames keep being requested. Without a request the
-    /// clock stops, so an idle window costs nothing. During macOS live
-    /// resize, a request at a held size resumes the clock instead of
-    /// delivering an immediate frame.
+    /// clock stops, so an idle window costs nothing. On macOS, live
+    /// resize, overdue wheel input and a refresh that already has a
+    /// submitted drawable can resume the clock instead. The clock can
+    /// leave a request pending for one tick to drain a queued drawable.
     fn request_frame(&mut self);
-    /// Asks for one [`Event::Frame`] on the next display tick, even if
+    /// Asks for one [`Event::Frame`] on the next available display tick, even if
     /// the clock is idle. An existing request keeps its timing. Hosts
     /// without a usable clock fall back to [`Self::request_frame`].
     fn request_clock_frame(&mut self) {

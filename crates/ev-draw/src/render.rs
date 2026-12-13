@@ -59,7 +59,6 @@ pub struct RenderStats {
 }
 
 /// Marks around one call on the render thread, in the native display timebase.
-#[cfg(feature = "perf")]
 #[derive(Copy, Clone, Debug)]
 pub struct RenderInterval {
     pub begin: std::time::Duration,

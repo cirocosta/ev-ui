@@ -25,7 +25,7 @@ use ev_draw::render::RenderStats;
 #[cfg(feature = "perf")]
 use ev_draw::render::RenderTiming;
 use ev_draw::text::{CoreTextShaper, DEFAULT_CACHE_BYTES, ShapeCache, Shaper};
-use ev_host::mac::{is_confirmed_occluded, metal_layer};
+use ev_host::mac::{MacWindow, is_confirmed_occluded, metal_layer};
 use ev_host::{
     Command, Event, FrameKind, FrameTime, Handler, Host, Time, Window, WindowId, WindowOptions,
 };
@@ -124,7 +124,9 @@ impl MetalPresenter {
             Present::Now
         };
         let layer;
+        let mac;
         let target = if let Some(target) = &mut self.offscreen {
+            mac = None;
             Target::Offscreen(target)
         } else {
             if time.kind != FrameKind::Resize && is_confirmed_occluded(window) {
@@ -134,10 +136,11 @@ impl MetalPresenter {
                     ..RenderStats::default()
                 };
             }
-            let Some(window_layer) = metal_layer(window) else {
+            let Some(native) = window.as_any().downcast_mut::<MacWindow>() else {
                 return RenderStats::default();
             };
-            layer = window_layer;
+            layer = native.metal_layer();
+            mac = Some(native);
             let key = std::ptr::from_ref(&*layer).addr();
             if self.layer != Some(key) {
                 self.renderer.configure_layer(&layer);
@@ -164,6 +167,13 @@ impl MetalPresenter {
             self.disposition = Presentation::Unavailable;
         } else if self.renderer.submitted_serial() != previous {
             self.disposition = Presentation::Submitted;
+            if let (Some(mac), Some(call)) = (mac, self.renderer.last_drawable_acquisition()) {
+                let epoch = Time::default();
+                let acquisition = epoch + call.begin..epoch + call.end;
+                mac.frame_submitted(*time, acquisition, self.serial(), |serial| {
+                    self.presented_at(serial)
+                });
+            }
         }
         if let Some(error) = self.renderer.take_error() {
             eprintln!("ev-ui: Metal skipped a frame: {error}");

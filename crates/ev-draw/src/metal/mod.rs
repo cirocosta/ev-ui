@@ -104,22 +104,22 @@ use crate::color::{Palette, Rgba};
 use crate::frame::Frame;
 use crate::image::{FrameImages, ImageStore};
 use crate::instance::Instance;
-use crate::render::RenderStats;
 #[cfg(feature = "perf")]
-use crate::render::{RenderInterval, RenderTiming};
+use crate::render::RenderTiming;
+use crate::render::{RenderInterval, RenderStats};
 
 fn acquire_drawable(
     layer: &CAMetalLayer,
-    wait: &mut Option<Duration>,
+    acquisition: &mut Option<RenderInterval>,
     #[cfg(feature = "perf")] timing: Option<&mut RenderTiming>,
 ) -> Option<Retained<ProtocolObject<dyn CAMetalDrawable>>> {
     let begin = Duration::from_secs_f64(CACurrentMediaTime());
     let drawable = layer.nextDrawable();
     let end = Duration::from_secs_f64(CACurrentMediaTime());
-    *wait = Some(end.saturating_sub(begin));
+    *acquisition = Some(RenderInterval { begin, end });
     #[cfg(feature = "perf")]
     if let Some(timing) = timing {
-        timing.drawable = Some(RenderInterval { begin, end });
+        timing.drawable = *acquisition;
     }
     drawable
 }
@@ -352,7 +352,7 @@ pub struct MetalRenderer {
     serial: u64,
     track_presented: bool,
     drop_signal: Option<Weak<dyn Fn() + Send + Sync>>,
-    drawable_wait: Option<Duration>,
+    drawable_acquisition: Option<RenderInterval>,
     text_contrast: f32,
     error: Option<MetalError>,
 }
@@ -508,7 +508,7 @@ impl MetalRenderer {
                 ring: Presented::default(),
             }),
             serial: 0,
-            drawable_wait: None,
+            drawable_acquisition: None,
             track_presented: false,
             drop_signal: None,
             text_contrast: DEFAULT_TEXT_CONTRAST,
@@ -672,7 +672,14 @@ impl MetalRenderer {
     /// time spent in `nextDrawable` on the last render, including a
     /// failed acquisition. `None` if it did not acquire from a layer.
     pub fn last_drawable_wait(&self) -> Option<Duration> {
-        self.drawable_wait
+        let call = self.drawable_acquisition?;
+        Some(call.end.saturating_sub(call.begin))
+    }
+
+    /// The last render's `nextDrawable` call in the display clock's
+    /// timebase, or `None` when rendering skipped the layer.
+    pub fn last_drawable_acquisition(&self) -> Option<RenderInterval> {
+        self.drawable_acquisition
     }
 
     /// The failure that made the last `render_to` skip its frame, if any.
@@ -750,7 +757,7 @@ impl MetalRenderer {
         present: Present,
         #[cfg(feature = "perf")] timing: Option<&mut RenderTiming>,
     ) -> RenderStats {
-        self.drawable_wait = None;
+        self.drawable_acquisition = None;
         autoreleasepool(|_| {
             let window = (!matches!(target, Target::Offscreen(_))).then(|| window_pixels(frame));
             match self.encode(
@@ -954,7 +961,7 @@ impl MetalRenderer {
         let acquired = if let Target::Layer(layer) = &*target {
             let Some(drawable) = acquire_drawable(
                 layer,
-                &mut self.drawable_wait,
+                &mut self.drawable_acquisition,
                 #[cfg(feature = "perf")]
                 timing.as_deref_mut(),
             ) else {

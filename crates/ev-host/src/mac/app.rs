@@ -70,7 +70,7 @@ pub(super) enum Queued {
 
 pub(super) enum Fallback {
     Timer,
-    Wheel(u64),
+    Input(u64),
 }
 
 /// Where a system request to quit stands.
@@ -224,7 +224,7 @@ impl Core {
                     Queued::FallbackFrame(window, frame, fallback) => {
                         if host.windows.get(&window).is_some_and(|w| match fallback {
                             Fallback::Timer => w.shared().begin_fallback(),
-                            Fallback::Wheel(ticket) => w.shared().begin_wheel_fallback(ticket),
+                            Fallback::Input(ticket) => w.shared().begin_input_fallback(ticket),
                         }) {
                             Self::run_frame(&mut **handler, host, window, frame);
                         }
@@ -235,7 +235,7 @@ impl Core {
                         }
                     }
                     Queued::EndMark { window, cancel } => {
-                        if let Some(w) = host.windows.get(&window) {
+                        if let Some(w) = host.windows.get_mut(&window) {
                             if let Some(time) = cancel {
                                 handler.event(
                                     host,
@@ -243,7 +243,7 @@ impl Core {
                                     Event::Text(crate::TextEvent::CancelCompose, time),
                                 );
                             } else {
-                                w.shared().retire_composition();
+                                w.retire_composition();
                             }
                         }
                     }

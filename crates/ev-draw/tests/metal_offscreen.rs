@@ -60,6 +60,7 @@ fn a_read_after_a_render_returns_the_rendered_pixels_without_waiting() {
         );
         assert!(!stats.skipped);
         assert_eq!(env.renderer.last_drawable_wait(), None);
+        assert!(env.renderer.last_drawable_acquisition().is_none());
         // no wait of any kind between the render and the read
         let pixels = target.read().expect("read");
         assert_eq!(pixels.len(), 64 * 64 * 4);
