@@ -1,0 +1,1247 @@
+{
+  "traceEvents": [
+    {
+      "ph": "M",
+      "pid": 1,
+      "tid": 1,
+      "name": "process_name",
+      "args": {
+        "name": "ev-ui"
+      }
+    },
+    {
+      "ph": "M",
+      "pid": 1,
+      "tid": 1,
+      "name": "thread_name",
+      "args": {
+        "name": "UI thread"
+      }
+    },
+    {
+      "ph": "M",
+      "pid": 1,
+      "tid": 2,
+      "name": "thread_name",
+      "args": {
+        "name": "Display"
+      }
+    },
+    {
+      "ph": "i",
+      "s": "t",
+      "pid": 1,
+      "tid": 1,
+      "name": "Clock dispatch",
+      "ts": 39402908.958
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "render",
+      "ts": 39402938.667,
+      "dur": 92.916
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "atlas upload",
+      "ts": 39402939.959,
+      "dur": 1.25
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "nextDrawable",
+      "ts": 39402944.626,
+      "dur": 31.75
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "command buffer",
+      "ts": 39402977.542,
+      "dur": 4.5
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "encode",
+      "ts": 39403005.876,
+      "dur": 10.75
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "commit",
+      "ts": 39403021.959,
+      "dur": 8.541
+    },
+    {
+      "ph": "i",
+      "s": "t",
+      "pid": 1,
+      "tid": 1,
+      "name": "Clock dispatch",
+      "ts": 39419575.5
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "render",
+      "ts": 39419593.208,
+      "dur": 73.292
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "atlas upload",
+      "ts": 39419593.75,
+      "dur": 0.626
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "nextDrawable",
+      "ts": 39419596.834,
+      "dur": 17.583
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "command buffer",
+      "ts": 39419615.292,
+      "dur": 4.708
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "encode",
+      "ts": 39419642.542,
+      "dur": 9.75
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "commit",
+      "ts": 39419656.001,
+      "dur": 9.416
+    },
+    {
+      "ph": "i",
+      "s": "t",
+      "pid": 1,
+      "tid": 1,
+      "name": "Clock dispatch",
+      "ts": 39436252.208
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "render",
+      "ts": 39436269.333,
+      "dur": 78.209
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "atlas upload",
+      "ts": 39436269.667,
+      "dur": 0.584
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "nextDrawable",
+      "ts": 39436272.542,
+      "dur": 25.5
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "command buffer",
+      "ts": 39436298.959,
+      "dur": 4.416
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "encode",
+      "ts": 39436327.751,
+      "dur": 7.625
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "commit",
+      "ts": 39436337.917,
+      "dur": 8.292
+    },
+    {
+      "ph": "i",
+      "s": "t",
+      "pid": 1,
+      "tid": 1,
+      "name": "Clock dispatch",
+      "ts": 39452913.083
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "render",
+      "ts": 39452923.917,
+      "dur": 65.75
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "atlas upload",
+      "ts": 39452924.292,
+      "dur": 0.292
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "nextDrawable",
+      "ts": 39452925.709,
+      "dur": 19.208
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "command buffer",
+      "ts": 39452945.292,
+      "dur": 2.75
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "encode",
+      "ts": 39452968.584,
+      "dur": 7.708
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "commit",
+      "ts": 39452979.417,
+      "dur": 9.625
+    },
+    {
+      "ph": "i",
+      "s": "t",
+      "pid": 1,
+      "tid": 1,
+      "name": "Clock dispatch",
+      "ts": 39469570.125
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "render",
+      "ts": 39469598.583,
+      "dur": 154.417
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "atlas upload",
+      "ts": 39469600.209,
+      "dur": 1.166
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "nextDrawable",
+      "ts": 39469605.667,
+      "dur": 45.417
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "command buffer",
+      "ts": 39469652.542,
+      "dur": 9.959
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "encode",
+      "ts": 39469705.959,
+      "dur": 19.875
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "commit",
+      "ts": 39469737.001,
+      "dur": 13.333
+    },
+    {
+      "ph": "i",
+      "s": "t",
+      "pid": 1,
+      "tid": 1,
+      "name": "Clock dispatch",
+      "ts": 39486242.417
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "render",
+      "ts": 39486268.792,
+      "dur": 150.5
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "atlas upload",
+      "ts": 39486270.376,
+      "dur": 0.749
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "nextDrawable",
+      "ts": 39486273.834,
+      "dur": 37.917
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "command buffer",
+      "ts": 39486313.167,
+      "dur": 9.5
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "encode",
+      "ts": 39486371.834,
+      "dur": 20.75
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "commit",
+      "ts": 39486401.875,
+      "dur": 14.042
+    },
+    {
+      "ph": "i",
+      "s": "t",
+      "pid": 1,
+      "tid": 1,
+      "name": "Clock dispatch",
+      "ts": 39502905.208
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "render",
+      "ts": 39502953.917,
+      "dur": 154.708
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "atlas upload",
+      "ts": 39502956.667,
+      "dur": 1.584
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "nextDrawable",
+      "ts": 39502962.459,
+      "dur": 55.0
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "command buffer",
+      "ts": 39503018.876,
+      "dur": 8.249
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "encode",
+      "ts": 39503063.667,
+      "dur": 17.417
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "commit",
+      "ts": 39503091.625,
+      "dur": 14.167
+    },
+    {
+      "ph": "i",
+      "s": "t",
+      "pid": 1,
+      "tid": 1,
+      "name": "Clock dispatch",
+      "ts": 39519576.75
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "render",
+      "ts": 39519602.917,
+      "dur": 177.041
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "atlas upload",
+      "ts": 39519604.376,
+      "dur": 0.875
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "nextDrawable",
+      "ts": 39519607.959,
+      "dur": 42.083
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "command buffer",
+      "ts": 39519668.751,
+      "dur": 11.333
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "encode",
+      "ts": 39519731.751,
+      "dur": 17.333
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "commit",
+      "ts": 39519760.084,
+      "dur": 16.583
+    },
+    {
+      "ph": "i",
+      "s": "t",
+      "pid": 1,
+      "tid": 1,
+      "name": "Clock dispatch",
+      "ts": 39536246.0
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "render",
+      "ts": 39536270.625,
+      "dur": 127.333
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "atlas upload",
+      "ts": 39536271.917,
+      "dur": 1.167
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "nextDrawable",
+      "ts": 39536276.126,
+      "dur": 35.458
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "command buffer",
+      "ts": 39536313.042,
+      "dur": 7.333
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "encode",
+      "ts": 39536353.334,
+      "dur": 16.625
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "commit",
+      "ts": 39536379.334,
+      "dur": 11.458
+    },
+    {
+      "ph": "i",
+      "s": "t",
+      "pid": 1,
+      "tid": 1,
+      "name": "Clock dispatch",
+      "ts": 39569584.833
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "render",
+      "ts": 39569635.708,
+      "dur": 209.25
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "atlas upload",
+      "ts": 39569638.584,
+      "dur": 1.208
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "nextDrawable",
+      "ts": 39569643.792,
+      "dur": 62.208
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "command buffer",
+      "ts": 39569708.209,
+      "dur": 14.25
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "encode",
+      "ts": 39569776.001,
+      "dur": 25.374
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "commit",
+      "ts": 39569817.875,
+      "dur": 21.834
+    },
+    {
+      "ph": "i",
+      "s": "t",
+      "pid": 1,
+      "tid": 1,
+      "name": "Clock dispatch",
+      "ts": 39586266.292
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "render",
+      "ts": 39586310.75,
+      "dur": 237.917
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "atlas upload",
+      "ts": 39586313.626,
+      "dur": 1.625
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "nextDrawable",
+      "ts": 39586319.75,
+      "dur": 66.75
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "command buffer",
+      "ts": 39586389.126,
+      "dur": 14.166
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "encode",
+      "ts": 39586475.625,
+      "dur": 26.751
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "commit",
+      "ts": 39586517.75,
+      "dur": 26.251
+    },
+    {
+      "ph": "i",
+      "s": "t",
+      "pid": 1,
+      "tid": 1,
+      "name": "Clock dispatch",
+      "ts": 39602907.292
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "render",
+      "ts": 39602938.958,
+      "dur": 152.375
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "atlas upload",
+      "ts": 39602940.751,
+      "dur": 1.083
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "nextDrawable",
+      "ts": 39602944.959,
+      "dur": 45.792
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "command buffer",
+      "ts": 39602992.209,
+      "dur": 11.75
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "encode",
+      "ts": 39603045.959,
+      "dur": 16.875
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "commit",
+      "ts": 39603073.584,
+      "dur": 14.542
+    },
+    {
+      "ph": "i",
+      "s": "t",
+      "pid": 1,
+      "tid": 1,
+      "name": "Clock dispatch",
+      "ts": 39619621.042
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "render",
+      "ts": 39619654.417,
+      "dur": 128.208
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "atlas upload",
+      "ts": 39619656.0,
+      "dur": 1.084
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "nextDrawable",
+      "ts": 39619660.209,
+      "dur": 40.417
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "command buffer",
+      "ts": 39619701.751,
+      "dur": 9.291
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "encode",
+      "ts": 39619744.417,
+      "dur": 16.25
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "commit",
+      "ts": 39619770.042,
+      "dur": 10.417
+    },
+    {
+      "ph": "i",
+      "s": "t",
+      "pid": 1,
+      "tid": 1,
+      "name": "Clock dispatch",
+      "ts": 39636242.75
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "render",
+      "ts": 39636276.667,
+      "dur": 117.958
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "atlas upload",
+      "ts": 39636277.875,
+      "dur": 1.5
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "nextDrawable",
+      "ts": 39636283.292,
+      "dur": 37.834
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "command buffer",
+      "ts": 39636322.459,
+      "dur": 7.042
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "encode",
+      "ts": 39636359.417,
+      "dur": 13.5
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "commit",
+      "ts": 39636381.084,
+      "dur": 11.25
+    },
+    {
+      "ph": "i",
+      "s": "t",
+      "pid": 1,
+      "tid": 1,
+      "name": "Clock dispatch",
+      "ts": 39652916.208
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "render",
+      "ts": 39652939.583,
+      "dur": 137.459
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "atlas upload",
+      "ts": 39652940.667,
+      "dur": 1.0
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "nextDrawable",
+      "ts": 39652952.167,
+      "dur": 31.833
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "command buffer",
+      "ts": 39652985.042,
+      "dur": 7.125
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "encode",
+      "ts": 39653023.376,
+      "dur": 14.125
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "commit",
+      "ts": 39653063.042,
+      "dur": 11.25
+    },
+    {
+      "ph": "i",
+      "s": "t",
+      "pid": 1,
+      "tid": 1,
+      "name": "Clock dispatch",
+      "ts": 39669587.917
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "render",
+      "ts": 39669610.167,
+      "dur": 117.958
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "atlas upload",
+      "ts": 39669611.75,
+      "dur": 0.667
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "nextDrawable",
+      "ts": 39669614.917,
+      "dur": 38.375
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "command buffer",
+      "ts": 39669654.959,
+      "dur": 5.75
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "encode",
+      "ts": 39669691.376,
+      "dur": 15.416
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "commit",
+      "ts": 39669714.251,
+      "dur": 11.125
+    },
+    {
+      "ph": "i",
+      "s": "t",
+      "pid": 1,
+      "tid": 1,
+      "name": "Clock dispatch",
+      "ts": 39686253.917
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "render",
+      "ts": 39686289.208,
+      "dur": 115.834
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "atlas upload",
+      "ts": 39686293.001,
+      "dur": 0.916
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "nextDrawable",
+      "ts": 39686296.459,
+      "dur": 33.417
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "command buffer",
+      "ts": 39686330.917,
+      "dur": 6.042
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "encode",
+      "ts": 39686368.834,
+      "dur": 14.083
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 1,
+      "name": "commit",
+      "ts": 39686390.626,
+      "dur": 11.208
+    },
+    {
+      "ph": "i",
+      "s": "t",
+      "pid": 1,
+      "tid": 2,
+      "name": "presented",
+      "ts": 39402362.834
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 2,
+      "name": "presentation interval",
+      "ts": 39402362.834,
+      "dur": 16667.958
+    },
+    {
+      "ph": "i",
+      "s": "t",
+      "pid": 1,
+      "tid": 2,
+      "name": "presented",
+      "ts": 39419030.792
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 2,
+      "name": "presentation interval",
+      "ts": 39419030.792,
+      "dur": 16667.75
+    },
+    {
+      "ph": "i",
+      "s": "t",
+      "pid": 1,
+      "tid": 2,
+      "name": "presented",
+      "ts": 39435698.542
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 2,
+      "name": "presentation interval",
+      "ts": 39435698.542,
+      "dur": 16667.875
+    },
+    {
+      "ph": "i",
+      "s": "t",
+      "pid": 1,
+      "tid": 2,
+      "name": "presented",
+      "ts": 39452366.417
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 2,
+      "name": "presentation interval",
+      "ts": 39452366.417,
+      "dur": 16667.792
+    },
+    {
+      "ph": "i",
+      "s": "t",
+      "pid": 1,
+      "tid": 2,
+      "name": "presented",
+      "ts": 39469034.209
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 2,
+      "name": "long presentation gap",
+      "ts": 39469034.209,
+      "dur": 33335.667
+    },
+    {
+      "ph": "i",
+      "s": "t",
+      "pid": 1,
+      "tid": 2,
+      "name": "presented",
+      "ts": 39502369.876
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 2,
+      "name": "presentation interval",
+      "ts": 39502369.876,
+      "dur": 16668.041
+    },
+    {
+      "ph": "i",
+      "s": "t",
+      "pid": 1,
+      "tid": 2,
+      "name": "presented",
+      "ts": 39519037.917
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 2,
+      "name": "presentation interval",
+      "ts": 39519037.917,
+      "dur": 16667.625
+    },
+    {
+      "ph": "i",
+      "s": "t",
+      "pid": 1,
+      "tid": 2,
+      "name": "presented",
+      "ts": 39535705.542
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 2,
+      "name": "presentation interval",
+      "ts": 39535705.542,
+      "dur": 16667.875
+    },
+    {
+      "ph": "i",
+      "s": "t",
+      "pid": 1,
+      "tid": 2,
+      "name": "presented",
+      "ts": 39552373.417
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 2,
+      "name": "presentation interval",
+      "ts": 39552373.417,
+      "dur": 16667.875
+    },
+    {
+      "ph": "i",
+      "s": "t",
+      "pid": 1,
+      "tid": 2,
+      "name": "presented",
+      "ts": 39569041.292
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 2,
+      "name": "presentation interval",
+      "ts": 39569041.292,
+      "dur": 16668.0
+    },
+    {
+      "ph": "i",
+      "s": "t",
+      "pid": 1,
+      "tid": 2,
+      "name": "presented",
+      "ts": 39585709.292
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 2,
+      "name": "long presentation gap",
+      "ts": 39585709.292,
+      "dur": 33335.5
+    },
+    {
+      "ph": "i",
+      "s": "t",
+      "pid": 1,
+      "tid": 2,
+      "name": "presented",
+      "ts": 39619044.792
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 2,
+      "name": "presentation interval",
+      "ts": 39619044.792,
+      "dur": 16667.834
+    },
+    {
+      "ph": "i",
+      "s": "t",
+      "pid": 1,
+      "tid": 2,
+      "name": "presented",
+      "ts": 39635712.626
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 2,
+      "name": "presentation interval",
+      "ts": 39635712.626,
+      "dur": 16667.875
+    },
+    {
+      "ph": "i",
+      "s": "t",
+      "pid": 1,
+      "tid": 2,
+      "name": "presented",
+      "ts": 39652380.501
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 2,
+      "name": "presentation interval",
+      "ts": 39652380.501,
+      "dur": 16667.75
+    },
+    {
+      "ph": "i",
+      "s": "t",
+      "pid": 1,
+      "tid": 2,
+      "name": "presented",
+      "ts": 39669048.251
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 2,
+      "name": "presentation interval",
+      "ts": 39669048.251,
+      "dur": 16667.833
+    },
+    {
+      "ph": "i",
+      "s": "t",
+      "pid": 1,
+      "tid": 2,
+      "name": "presented",
+      "ts": 39685716.084
+    },
+    {
+      "ph": "X",
+      "pid": 1,
+      "tid": 2,
+      "name": "presentation interval",
+      "ts": 39685716.084,
+      "dur": 16667.875
+    },
+    {
+      "ph": "i",
+      "s": "t",
+      "pid": 1,
+      "tid": 2,
+      "name": "presented",
+      "ts": 39702383.959
+    }
+  ]
+}

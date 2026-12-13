@@ -1,0 +1,6 @@
+test metrics::tests::a_clustered_gap_without_a_dropped_draw_fails_the_gate ... 0.167s  20 distinct presentations  120.000 Hz  longest gap 8.333ms
+post-trigger  shown=19 dropped=0 missing=0 unsubmitted=0
+0.167s  18 distinct presentations  108.000 Hz  longest gap 25.000ms
+post-trigger  shown=17 dropped=0 missing=0 unsubmitted=0
+  left: Ok(())
+ right: Err("missed an interior refresh")
