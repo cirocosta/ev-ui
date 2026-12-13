@@ -1,0 +1,4 @@
+Linux counts (passed, failed, ignored)
+suite 1903 0 19
+targeted 138 0 0
+x11-tests 16 0 0

@@ -1,0 +1,26 @@
+#!/bin/bash
+set -euo pipefail
+out=$1
+target=$2/release
+profiler=$3
+export CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 RUST_TEST_THREADS=1
+for name in atlas_interaction cold_style joint metal_replay; do
+    crate=ev_draw
+    if [[ $name == joint ]]; then crate=ev_ui; fi
+    flags=()
+    if [[ $name == joint || $name == cold_style ]]; then flags=(--test); fi
+    rustc --edition=2024 -O ${flags[@]+"${flags[@]}"} -L dependency="$target/deps" --extern "$crate=$target/lib$crate.rlib" "$out/$name.rs" -o "$out/$name"
+done
+mkdir "$out/metal" "$out/atlas-frames"
+(
+   cd "$out/metal"
+   ../metal_replay | tee replay.csv
+   shasum -a 256 frame-*.rgb | tee frames.sha256
+   "$profiler" load metal.trace.json --summary 2>&1 | tee summary.log
+)
+(
+    cd "$out/merged"
+    ../joint --nocapture 2>&1 | tee ../joint.log
+    ../cold_style --nocapture 2>&1 | tee ../cold-style.log
+    ../atlas_interaction 2>&1 | tee ../interaction.log
+)

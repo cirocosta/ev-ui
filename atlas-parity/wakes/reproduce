@@ -1,0 +1,59 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+here=$(cd "$(dirname "$0")"; pwd)
+out=$(mktemp -d "${TMPDIR:-/tmp}/atlas-request.XXXXXXXX")
+echo "Output in $out"
+export CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 RUST_TEST_THREADS=1
+for stage in before before-noop after; do
+    read -r _ rev _ tree _ < "$here/$stage/revision.txt"
+    [[ "$rev" =~ ^[0-9a-f]{40}$ ]]
+    test "$(git rev-parse "$rev^{tree}")" = "$tree"
+    path="$out/$stage"
+    mkdir -p "$path/source"
+    git archive --format=tar "$rev" > "$path/source.tar"
+    test "$(git get-tar-commit-id < "$path/source.tar")" = "$rev"
+    digest=$(sha256sum "$path/source.tar" | cut -d ' ' -f1)
+    echo "revision $rev tree $tree archive sha256 $digest" > "$path/revision.txt"
+    tar xf "$path/source.tar" -C "$path/source"
+    export CARGO_TARGET_DIR="$path/target"
+    (cd "$path/source"; cargo build --release --locked -p ev-draw -p ev-ui --features linux-preview,perf)
+    case "$stage" in
+        before) probes=(owner control) ;;
+        before-noop) probes=(noop) ;;
+        after) probes=(owner control noop) ;;
+    esac
+    for probe in "${probes[@]}"; do
+        mkdir "$path/$probe"
+        cp "$here/src/$probe.rs" "$path/$probe/owner.rs"
+        (
+            cd "$path/$probe"
+            sha256sum owner.rs > "../$probe.log"
+            rustc --edition=2024 -O -L dependency="$CARGO_TARGET_DIR/release/deps" --extern "ev_ui=$CARGO_TARGET_DIR/release/libev_ui.rlib" owner.rs -o owner
+        )
+        for run in 0 1 2 3; do
+            folder="$path/$probe"
+            log="$path/$probe.log"
+            tag=launcher
+            if test "$run" != 0; then
+                folder="$folder/repeat-$run"
+                mkdir "$folder"
+                log="$path/$probe-repeats.log"
+                tag="repeat=$run"
+            fi
+            (
+                cd "$folder"
+                rc=0
+                xvfb-run -a -e /dev/stderr -s "-screen 0 640x480x24 +extension GLX -noreset" bash -euo pipefail -c 'xdotool mousemove 0 0; timeout --kill-after=1s 3s "$1"' launch "$path/$probe/owner" || rc=$?
+                echo "$tag exit=$rc"
+                if test -f recovered.rgb; then sha256sum recovered.rgb; fi
+                case "$stage/$probe" in
+                    before/owner) test "$rc" = 124 ;;
+                    before-noop/noop) test "$rc" = 101 ;;
+                    *) test "$rc" = 0 ;;
+                esac
+            ) 2>&1 | tee -a "$log"
+        done
+    done
+done
+python3 "$here/verify" "$out"

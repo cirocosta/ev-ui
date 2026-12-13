@@ -1,0 +1,5 @@
+test arena_tests::scale::audit_arena_lifecycle ... ignored, release-mode arena lifecycle timing probe
+test arena_tests::scale::audit_retire_burst ... ignored, release-mode retirement timing probe
+test contrast_table ... ignored, prints the table that picked the default
+test surface_bounds::paced_surface_layout ... ignored, paced native CPU measurement
+macOS make check: 2126 passed, 0 failed, 4 ignored

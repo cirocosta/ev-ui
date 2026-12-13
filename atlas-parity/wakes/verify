@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Check the signed revision identifiers, each launcher exit and each RGB sample."""
+import hashlib
+import sys
+from pathlib import Path
+
+if not __debug__:
+    sys.exit("Run without -O to keep assertions enabled.")
+
+here = Path(__file__).resolve().parent
+results = Path(sys.argv[1]) if len(sys.argv) > 1 else here
+green = bytes([0, 255, 0]) * (16 * 16)
+pixel_hash = hashlib.sha256(green).hexdigest()
+begin = "start replacement pressure after the initial blank window"
+stages = {
+    "before": ("owner", "control"),
+    "before-noop": ("noop",),
+    "after": ("owner", "control", "noop"),
+}
+samples = set()
+for stage, probes in stages.items():
+    root = results / stage
+    expected_rev = (here / stage / "revision.txt").read_text().split()[:4]
+    assert (root / "revision.txt").read_text().split()[:4] == expected_rev
+    for probe in probes:
+        timed_out = stage == "before" and probe == "owner"
+        runaway = stage == "before-noop"
+        source = (here / "src" / f"{probe}.rs").read_bytes()
+        original = (root / f"{probe}.log").read_text().splitlines()
+        repeats = (root / f"{probe}-repeats.log").read_text().splitlines()
+        assert original[0] == hashlib.sha256(source).hexdigest() + "  owner.rs"
+        starts = [i for i, line in enumerate(repeats) if line == begin]
+        assert len(starts) == 3 and starts[0] == 0
+        runs = [original[1:]] + [
+            repeats[i:j] for i, j in zip(starts, starts[1:] + [len(repeats)])
+        ]
+        for run, lines in enumerate(runs):
+            prefix = f"repeat={run}" if run else "launcher"
+            expected = [begin]
+            replacements = 9 if probe != "noop" else (15 if runaway else 10)
+            for paint in range(1, replacements + 1):
+                if paint == 9 and probe != "noop":
+                    expected.append(
+                        "owner requests one frame directly during build 9"
+                        if probe == "owner"
+                        else "EventCx requests one frame during build 9"
+                    )
+                expected.append(f"attempts={paint} stable=0 slot={paint - 1} epoch=0")
+                if probe == "noop":
+                    expected.append(f"host_wake after paint {paint} declines a frame")
+            if not runaway:
+                expected.append(
+                    "parked after 10 attempts, one independent wake requests the latest image"
+                    if probe == "noop"
+                    else "paint 10 selects the single stable green 1 MiB icon"
+                )
+                expected.extend(
+                    f"attempts={replacements} stable={i} slot={replacements} epoch=0"
+                    for i in range(1, 2 if timed_out else 5)
+                )
+            assert lines[:len(expected)] == expected, (stage, probe, run, lines)
+            tail = lines[len(expected):]
+            assert not any(line.startswith("attempts=") for line in tail)
+            sample = root / probe / (f"repeat-{run}" if run else "") / "recovered.rgb"
+            if timed_out:
+                assert tail[-1] == prefix + " exit=124" and not sample.exists()
+            elif runaway:
+                assert "unbounded image replacement" in tail
+                assert tail[-1] == prefix + " exit=101" and not sample.exists()
+            else:
+                assert tail == [
+                    "four steady attempts, final 256 pixels green, no extra paint",
+                    prefix + " exit=0",
+                    pixel_hash + "  recovered.rgb",
+                ]
+                assert sample.read_bytes() == green, sample
+                samples.add(sample)
+        if timed_out:
+            status = "4 timeouts after the first stable paint"
+        elif runaway:
+            status = "4 assertion failures on replacement 16"
+        else:
+            status = "4 successful four-paint uploads"
+        print(stage, probe, status)
+assert len(samples) == 16
+print("Verified 24 runs, 16 successful captures and 4,096 green pixels.")

@@ -1,0 +1,7 @@
+before owner 4 timeouts after the first stable paint
+before control 4 successful four-paint uploads
+before-noop noop 4 assertion failures on replacement 16
+after owner 4 successful four-paint uploads
+after control 4 successful four-paint uploads
+after noop 4 successful four-paint uploads
+Verified 24 runs, 16 successful captures and 4,096 green pixels.

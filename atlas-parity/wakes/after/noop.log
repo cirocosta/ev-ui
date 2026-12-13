@@ -1,0 +1,30 @@
+0b7cac9821d73bb5809b38bb3ef7029ebd19f3195f7a5be2fc5cd4f0e1c0c281  owner.rs
+start replacement pressure after the initial blank window
+attempts=1 stable=0 slot=0 epoch=0
+host_wake after paint 1 declines a frame
+attempts=2 stable=0 slot=1 epoch=0
+host_wake after paint 2 declines a frame
+attempts=3 stable=0 slot=2 epoch=0
+host_wake after paint 3 declines a frame
+attempts=4 stable=0 slot=3 epoch=0
+host_wake after paint 4 declines a frame
+attempts=5 stable=0 slot=4 epoch=0
+host_wake after paint 5 declines a frame
+attempts=6 stable=0 slot=5 epoch=0
+host_wake after paint 6 declines a frame
+attempts=7 stable=0 slot=6 epoch=0
+host_wake after paint 7 declines a frame
+attempts=8 stable=0 slot=7 epoch=0
+host_wake after paint 8 declines a frame
+attempts=9 stable=0 slot=8 epoch=0
+host_wake after paint 9 declines a frame
+attempts=10 stable=0 slot=9 epoch=0
+host_wake after paint 10 declines a frame
+parked after 10 attempts, one independent wake requests the latest image
+attempts=10 stable=1 slot=10 epoch=0
+attempts=10 stable=2 slot=10 epoch=0
+attempts=10 stable=3 slot=10 epoch=0
+attempts=10 stable=4 slot=10 epoch=0
+four steady attempts, final 256 pixels green, no extra paint
+launcher exit=0
+0dbbbdfb52d3ca28b04204bf0a2c1029c1692b61e1d69628f544bb6bf7d81a39  recovered.rgb

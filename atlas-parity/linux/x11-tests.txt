@@ -1,0 +1,17 @@
+test linux_egl::draw::tests::clipped_round_segments_match_point_distance_oracle ... ok
+test linux_egl::draw::tests::first_text_only_frame_releases_previous_oversize_attachment ... ok
+test linux_egl::draw::tests::image_upload_is_bounded_preserves_layer_order_and_reuses_texture ... ok
+test linux_egl::draw::tests::mixed_atlas_pages_grow_without_reuploading_or_losing_old_pixels ... ok
+test linux_egl::draw::tests::only_current_needed_thumbnail_is_protected ... ok
+test linux_egl::draw::tests::retired_draw_has_complete_pixels ... ok
+test linux_egl::draw::tests::saturated_draw_submits_only_after_a_slot_retires ... ok
+test linux_egl::draw::tests::sliced_upload_preserves_thumbnail_across_layers ... ok
+test linux_egl::draw::tests::sliced_upload_waits_for_an_evictable_slot_without_retrying ... ok
+test linux_egl::draw::tests::unused_thumbnail_remains_evictable_in_the_store ... ok
+test linux_egl::worker::tests::a_new_scene_preempts_an_oversized_atlas_upload ... ok
+test linux_egl::worker::tests::held_worker_does_not_block_admission_or_lose_the_last_frame ... ok
+test linux_egl::worker::tests::queued_surface_serials_do_not_revive_after_resize_a_b_a ... ok
+test linux_egl::worker::tests::reset_discards_queued_and_mixed_atlas_slots_but_fresh_frame_draws ... ok
+test linux_egl::worker::tests::startup_keeps_a_requested_size_below_the_legacy_preview_minimum ... ok
+test linux_egl::worker::tests::the_producer_keeps_the_timeline_after_the_gl_thread_exits ... ok
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 205 filtered out; finished in 0.42s

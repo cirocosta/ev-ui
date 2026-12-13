@@ -1,0 +1,108 @@
+start replacement pressure after the initial blank window
+attempts=1 stable=0 slot=0 epoch=0
+host_wake after paint 1 declines a frame
+attempts=2 stable=0 slot=1 epoch=0
+host_wake after paint 2 declines a frame
+attempts=3 stable=0 slot=2 epoch=0
+host_wake after paint 3 declines a frame
+attempts=4 stable=0 slot=3 epoch=0
+host_wake after paint 4 declines a frame
+attempts=5 stable=0 slot=4 epoch=0
+host_wake after paint 5 declines a frame
+attempts=6 stable=0 slot=5 epoch=0
+host_wake after paint 6 declines a frame
+attempts=7 stable=0 slot=6 epoch=0
+host_wake after paint 7 declines a frame
+attempts=8 stable=0 slot=7 epoch=0
+host_wake after paint 8 declines a frame
+attempts=9 stable=0 slot=8 epoch=0
+host_wake after paint 9 declines a frame
+attempts=10 stable=0 slot=9 epoch=0
+host_wake after paint 10 declines a frame
+attempts=11 stable=0 slot=10 epoch=0
+host_wake after paint 11 declines a frame
+attempts=12 stable=0 slot=11 epoch=0
+host_wake after paint 12 declines a frame
+attempts=13 stable=0 slot=12 epoch=0
+host_wake after paint 13 declines a frame
+attempts=14 stable=0 slot=13 epoch=0
+host_wake after paint 14 declines a frame
+attempts=15 stable=0 slot=14 epoch=0
+host_wake after paint 15 declines a frame
+
+thread 'main' (215581) panicked at owner.rs:92:13:
+unbounded image replacement
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+repeat=1 exit=101
+start replacement pressure after the initial blank window
+attempts=1 stable=0 slot=0 epoch=0
+host_wake after paint 1 declines a frame
+attempts=2 stable=0 slot=1 epoch=0
+host_wake after paint 2 declines a frame
+attempts=3 stable=0 slot=2 epoch=0
+host_wake after paint 3 declines a frame
+attempts=4 stable=0 slot=3 epoch=0
+host_wake after paint 4 declines a frame
+attempts=5 stable=0 slot=4 epoch=0
+host_wake after paint 5 declines a frame
+attempts=6 stable=0 slot=5 epoch=0
+host_wake after paint 6 declines a frame
+attempts=7 stable=0 slot=6 epoch=0
+host_wake after paint 7 declines a frame
+attempts=8 stable=0 slot=7 epoch=0
+host_wake after paint 8 declines a frame
+attempts=9 stable=0 slot=8 epoch=0
+host_wake after paint 9 declines a frame
+attempts=10 stable=0 slot=9 epoch=0
+host_wake after paint 10 declines a frame
+attempts=11 stable=0 slot=10 epoch=0
+host_wake after paint 11 declines a frame
+attempts=12 stable=0 slot=11 epoch=0
+host_wake after paint 12 declines a frame
+attempts=13 stable=0 slot=12 epoch=0
+host_wake after paint 13 declines a frame
+attempts=14 stable=0 slot=13 epoch=0
+host_wake after paint 14 declines a frame
+attempts=15 stable=0 slot=14 epoch=0
+host_wake after paint 15 declines a frame
+
+thread 'main' (215610) panicked at owner.rs:92:13:
+unbounded image replacement
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+repeat=2 exit=101
+start replacement pressure after the initial blank window
+attempts=1 stable=0 slot=0 epoch=0
+host_wake after paint 1 declines a frame
+attempts=2 stable=0 slot=1 epoch=0
+host_wake after paint 2 declines a frame
+attempts=3 stable=0 slot=2 epoch=0
+host_wake after paint 3 declines a frame
+attempts=4 stable=0 slot=3 epoch=0
+host_wake after paint 4 declines a frame
+attempts=5 stable=0 slot=4 epoch=0
+host_wake after paint 5 declines a frame
+attempts=6 stable=0 slot=5 epoch=0
+host_wake after paint 6 declines a frame
+attempts=7 stable=0 slot=6 epoch=0
+host_wake after paint 7 declines a frame
+attempts=8 stable=0 slot=7 epoch=0
+host_wake after paint 8 declines a frame
+attempts=9 stable=0 slot=8 epoch=0
+host_wake after paint 9 declines a frame
+attempts=10 stable=0 slot=9 epoch=0
+host_wake after paint 10 declines a frame
+attempts=11 stable=0 slot=10 epoch=0
+host_wake after paint 11 declines a frame
+attempts=12 stable=0 slot=11 epoch=0
+host_wake after paint 12 declines a frame
+attempts=13 stable=0 slot=12 epoch=0
+host_wake after paint 13 declines a frame
+attempts=14 stable=0 slot=13 epoch=0
+host_wake after paint 14 declines a frame
+attempts=15 stable=0 slot=14 epoch=0
+host_wake after paint 15 declines a frame
+
+thread 'main' (215639) panicked at owner.rs:92:13:
+unbounded image replacement
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+repeat=3 exit=101

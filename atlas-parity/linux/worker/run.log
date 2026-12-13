@@ -1,0 +1,68 @@
+name of display: :99
+display: :99  screen: 0
+direct rendering: Yes
+Extended renderer info (GLX_MESA_query_renderer):
+    Vendor: Mesa (0xffffffff)
+    Device: llvmpipe (LLVM 19.1.7, 128 bits) (0xffffffff)
+    Version: 25.0.7
+    Accelerated: no
+    Video memory: 2917MB
+    Unified memory: yes
+    Preferred profile: core (0x1)
+    Max core profile version: 4.5
+    Max compat profile version: 4.5
+    Max GLES1 profile version: 1.1
+    Max GLES[23] profile version: 3.2
+Memory info (GL_ATI_meminfo):
+    VBO free memory - total: 63 MB, largest block: 63 MB
+    VBO free aux. memory - total: 2481 MB, largest block: 2481 MB
+    Texture free memory - total: 63 MB, largest block: 63 MB
+    Texture free aux. memory - total: 2481 MB, largest block: 2481 MB
+    Renderbuffer free memory - total: 63 MB, largest block: 63 MB
+    Renderbuffer free aux. memory - total: 2481 MB, largest block: 2481 MB
+Memory info (GL_NVX_gpu_memory_info):
+    Dedicated video memory: 4294939395 MB
+    Total available memory: 4294942312 MB
+    Currently available dedicated video memory: 63 MB
+OpenGL vendor string: Mesa
+OpenGL renderer string: llvmpipe (LLVM 19.1.7, 128 bits)
+OpenGL core profile version string: 4.5 (Core Profile) Mesa 25.0.7-2+deb13u1
+OpenGL core profile shading language version string: 4.50
+OpenGL core profile context flags: (none)
+OpenGL core profile profile mask: core profile
+
+OpenGL version string: 4.5 (Compatibility Profile) Mesa 25.0.7-2+deb13u1
+OpenGL shading language version string: 4.50
+OpenGL context flags: (none)
+OpenGL profile mask: compatibility profile
+
+OpenGL ES profile version string: OpenGL ES 3.2 Mesa 25.0.7-2+deb13u1
+OpenGL ES profile shading language version string: OpenGL ES GLSL ES 3.20
+
+packet=1 discard=None atlas_pending=false worker_roundtrip_ns=3760224
+attempt=0 ready_prefix=0 epoch=0 expected_rgba_bytes=1024 captured_rgb=768 pixels=blue
+packet=2 discard=Some(Atlas) atlas_pending=true worker_roundtrip_ns=128541
+attempt=1 ready_prefix=1 epoch=0 expected_rgba_bytes=262144 captured_rgb=768 pixels=blue
+packet=3 discard=Some(Atlas) atlas_pending=true worker_roundtrip_ns=158499
+attempt=2 ready_prefix=2 epoch=0 expected_rgba_bytes=262144 captured_rgb=768 pixels=blue
+packet=4 discard=Some(Atlas) atlas_pending=true worker_roundtrip_ns=42208
+attempt=3 ready_prefix=3 epoch=0 expected_rgba_bytes=262144 captured_rgb=768 pixels=blue
+packet=5 discard=Some(Atlas) atlas_pending=true worker_roundtrip_ns=343790
+attempt=4 ready_prefix=4 epoch=0 expected_rgba_bytes=262144 captured_rgb=768 pixels=blue
+packet=6 discard=Some(Atlas) atlas_pending=true worker_roundtrip_ns=39250
+attempt=5 ready_prefix=5 epoch=0 expected_rgba_bytes=262144 captured_rgb=768 pixels=blue
+packet=7 discard=Some(Atlas) atlas_pending=true worker_roundtrip_ns=21000
+attempt=6 ready_prefix=6 epoch=0 expected_rgba_bytes=262144 captured_rgb=768 pixels=blue
+packet=8 discard=Some(Atlas) atlas_pending=true worker_roundtrip_ns=24875
+attempt=7 ready_prefix=7 epoch=0 expected_rgba_bytes=262144 captured_rgb=768 pixels=blue
+packet=9 discard=None atlas_pending=false worker_roundtrip_ns=765745
+attempt=8 ready_prefix=9 epoch=0 expected_rgba_bytes=262144 captured_rgb=768 pixels=reversed
+acaaacac1ab48cf37dbe7f72c4b329294b983a88011ed505b9fb7e3877701f50  frame-00.rgb
+acaaacac1ab48cf37dbe7f72c4b329294b983a88011ed505b9fb7e3877701f50  frame-01.rgb
+acaaacac1ab48cf37dbe7f72c4b329294b983a88011ed505b9fb7e3877701f50  frame-02.rgb
+acaaacac1ab48cf37dbe7f72c4b329294b983a88011ed505b9fb7e3877701f50  frame-03.rgb
+acaaacac1ab48cf37dbe7f72c4b329294b983a88011ed505b9fb7e3877701f50  frame-04.rgb
+acaaacac1ab48cf37dbe7f72c4b329294b983a88011ed505b9fb7e3877701f50  frame-05.rgb
+acaaacac1ab48cf37dbe7f72c4b329294b983a88011ed505b9fb7e3877701f50  frame-06.rgb
+acaaacac1ab48cf37dbe7f72c4b329294b983a88011ed505b9fb7e3877701f50  frame-07.rgb
+dbdbdb84e06cbc77303b341a72c66eb7279262ff2789d1452fd53de49dce12fb  frame-08.rgb

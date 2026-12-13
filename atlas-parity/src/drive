@@ -1,0 +1,7 @@
+#!/bin/bash
+set -euo pipefail
+[[ "$DISPLAY" = :* ]]
+glxinfo -B
+xdotool mousemove 0 0
+timeout --kill-after=3s 12s "./$1"
+sha256sum frame-*.rgb
