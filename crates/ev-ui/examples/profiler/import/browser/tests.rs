@@ -304,3 +304,158 @@ fn reject_a_chunk_whose_clock_precedes_its_header() {
     ]"#;
     assert!(parse(bad).unwrap_err().contains("clock range"));
 }
+
+#[cfg(feature = "perf")]
+#[test]
+fn the_toolkit_writer_and_this_reader_agree_on_every_draw() {
+    use crate::profile::{Verdict, long_gaps};
+    use ev_ui::PhaseTimes;
+    use ev_ui::host::{FrameKind, FrameTime, Time};
+    use ev_ui::selection_measure::{Draw, Report};
+    use std::num::NonZeroU64;
+
+    const I: u64 = 16_666_667;
+    let base = 5_000_000_000;
+    let at = |ns: u64| Time::from_nanos(ns);
+    let draws = (0..9_u64)
+        .map(|i| {
+            let now = base + i * I;
+            let late = i == 3;
+            Draw {
+                time: FrameTime {
+                    now: at(now),
+                    target: at(now + I),
+                    interval: I,
+                    kind: FrameKind::Clock,
+                },
+                phases: PhaseTimes::default(),
+                begin: at(now + 100_000),
+                end: at(if late {
+                    now + I + 1_000_000
+                } else {
+                    now + 300_000
+                }),
+                serial: [
+                    Some(1),
+                    Some(2),
+                    Some(3),
+                    Some(4),
+                    Some(5),
+                    Some(6),
+                    None,
+                    Some(7),
+                    Some(8),
+                ][i as usize],
+                skipped: i == 6,
+                render_timing: None,
+                highlight: None,
+                presented: match i {
+                    0..=2 | 5 | 7 => Some(at(now + 2 * I)),
+                    3 => Some(at(now + 3 * I)),
+                    _ => None,
+                },
+                dropped: i == 4,
+                browser_placement_ns: None,
+                driver_ns: None,
+            }
+        })
+        .collect();
+    let report = Report {
+        received: Vec::new(),
+        applied: Vec::new(),
+        edge_changes: 0,
+        draws,
+        evicted: 0,
+        overflow: 0,
+    };
+    let expected = r"
+Presentation  |  9 draws, whole recording
+On time             5   shown at most 1.5 refreshes after target_ns
+Late                1   longest run 1, worst 1 refresh late
+Dropped             1   dropped: true
+Missing             1   serial set, presented_ns null
+Unsubmitted         1   serial null or skipped: true
+Displayed           6   distinct presented_ns, long gaps 2
+Behind target    p50 1.000   p95 2.000   max 2.000 refreshes   (presented_ns - target_ns) / interval_ns
+Age at display   p50 2.000   p95 3.000   max 3.000 refreshes   (presented_ns - ts) / interval_ns
+
+Long gaps  |  at least 1.5 refreshes, longest first, at most 10
+    Start ms        End ms   Refreshes   Ended by
+      66.667       100.000        2.00   serial 4, 1 refresh late, render ended 1.000 ms after its target, 0 draws dispatched in between
+     116.667       150.000        2.00   serial 7, on time, render ended 16.367 ms before its target, 1 draw dispatched in between
+";
+    for budget in [None, Some(2_100)] {
+        let mut json = Vec::new();
+        match budget {
+            None => report.write_chrome_trace(&mut json),
+            Some(b) => report.write_chrome_trace_with_budget(&mut json, b),
+        }
+        .unwrap();
+        let p = parse(&json).unwrap();
+        let verdicts: Vec<_> = p.draws.iter().map(|d| d.verdict()).collect();
+        assert_eq!(verdicts.len(), 9);
+        let count = |v| verdicts.iter().filter(|&&x| x == v).count();
+        assert_eq!(
+            [
+                count(Verdict::OnTime),
+                count(Verdict::Late(1)),
+                count(Verdict::Dropped),
+                count(Verdict::Missing),
+                count(Verdict::Unsubmitted),
+            ],
+            [5, 1, 1, 1, 1]
+        );
+        let gaps = long_gaps(&p.draws);
+        assert_eq!(
+            gaps.iter()
+                .map(|g| (g.ended_by, g.between))
+                .collect::<Vec<_>>(),
+            [(3, 0), (7, 1)]
+        );
+        let json = String::from_utf8(json).unwrap();
+        assert_eq!(gaps.len(), json.matches("long presentation gap").count());
+        assert!(
+            p.draws
+                .iter()
+                .all(|d| d.interval == NonZeroU64::new(I).unwrap())
+        );
+        assert!(p.summary(0, &(0..1)).ends_with(expected));
+    }
+}
+
+#[test]
+fn the_table_needs_every_dispatch_marker_to_carry_its_draw() {
+    let args = r#""args":{"target_ns":17000000,"interval_ns":16666667,"serial":1,
+        "presented_ns":18000000,"skipped":false,"dropped":false}"#;
+    // a trace from before the arguments existed has no table and no note.
+    let p = parse(br#"[{"ph":"i","ts":1,"name":"Clock dispatch"}]"#).unwrap();
+    assert!(p.draws.is_empty() && p.notes.is_empty());
+    assert!(!p.summary(0, &(0..1)).contains("Presentation"));
+    // one marker that cannot be a row drops the whole table.
+    let p = parse(
+        format!(
+            r#"[{{"ph":"i","ts":1,"name":"Clock dispatch",{args}}},
+            {{"ph":"i","ts":2,"name":"Clock dispatch","args":{{"target_ns":1,"interval_ns":0,
+            "serial":1,"presented_ns":null,"skipped":false,"dropped":false}}}}]"#
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    assert!(p.draws.is_empty());
+    assert!(p.notes[0].contains("Skipped the presentation table"));
+    // times move to the profile clock with everything else.
+    let p = parse(
+        format!(
+            r#"[{{"ph":"i","ts":1000.000,"name":"Clock dispatch",{args}}},
+            {{"ph":"X","ts":1100.000,"dur":200,"name":"render"}}]"#
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let d = p.draws[0];
+    assert_eq!(p.origin, 1_000_000);
+    assert_eq!(
+        (d.dispatch, d.target, d.presented, d.render_end),
+        (0, 16_000_000, Some(17_000_000), Some(300_000))
+    );
+}

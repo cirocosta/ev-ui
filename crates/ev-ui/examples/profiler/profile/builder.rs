@@ -2,8 +2,8 @@
 //! expansion limits, bounds checks and clock normalization.
 
 use super::{
-    Kind, MAX_DEPTH, MAX_RECORDS, MAX_STACKS, MAX_SYMBOLS, MAX_TRACKS, Mark, Node, Profile, Record,
-    StackId, Symbol, SymbolId, ThreadCpu, Track, TrackId, Unit,
+    Draw, Kind, MAX_DEPTH, MAX_RECORDS, MAX_STACKS, MAX_SYMBOLS, MAX_TRACKS, Mark, Node, Profile,
+    Record, StackId, Symbol, SymbolId, ThreadCpu, Track, TrackId, Unit,
 };
 use std::collections::HashMap;
 use std::ops::Range;
@@ -30,6 +30,7 @@ impl Builder {
                 source,
                 tracks: Vec::new(),
                 notes: Vec::new(),
+                draws: Vec::new(),
                 origin: 0,
                 duration: 0,
                 records_left: MAX_RECORDS,
@@ -151,6 +152,17 @@ impl Builder {
             cpu: None,
         });
         Ok(id)
+    }
+
+    /// the rows of a presentation table. they spend the same record budget.
+    pub fn draws(&mut self, rows: Vec<Draw>) -> Result<(), String> {
+        self.profile.records_left = self
+            .profile
+            .records_left
+            .checked_sub(rows.len())
+            .ok_or("profile exceeds 4000000 records")?;
+        self.profile.draws = rows;
+        Ok(())
     }
 
     fn reserve(&mut self, track: TrackId) -> Result<&mut Track, String> {
@@ -283,6 +295,9 @@ impl Builder {
         }
         let origin = normalize(&mut profile.tracks, gap_ticks.map(|(first, _)| first))?;
         profile.origin = i128::from(origin);
+        if !profile.draws.is_empty() {
+            shift(&mut profile.draws, origin)?;
+        }
         let gap_end = gap_ticks
             .map(|(_, last)| {
                 (last - origin)
@@ -316,6 +331,19 @@ impl Builder {
         }
         Ok(profile)
     }
+}
+
+fn shift(draws: &mut [Draw], origin: u64) -> Result<(), String> {
+    const OVERFLOW: &str = "presentation clock range overflow";
+    let origin = i64::try_from(origin).map_err(|_| OVERFLOW)?;
+    let back = |time: i64| time.checked_sub(origin).ok_or(OVERFLOW);
+    for d in draws {
+        d.dispatch = back(d.dispatch)?;
+        d.target = back(d.target)?;
+        d.presented = d.presented.map(back).transpose()?;
+        d.render_end = d.render_end.map(back).transpose()?;
+    }
+    Ok(())
 }
 
 fn sort_records(t: &mut Track) -> Result<(), String> {

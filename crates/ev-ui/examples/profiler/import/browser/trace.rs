@@ -1,9 +1,9 @@
 //! Trace Event JSON. synchronous events use the trace clock (ts/dur), never tts/tdur.
 use super::{cpu, decode, each, nanos, spans::Thread};
-use crate::profile::{Builder, MAX_RECORDS, Profile, SymbolId};
+use crate::profile::{Builder, Draw, MAX_RECORDS, Profile, SymbolId};
 use serde::Deserialize;
 use serde_json::value::RawValue;
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{borrow::Cow, collections::BTreeMap, num::NonZeroU64};
 
 const MAX_GROUPS: usize = 16_384;
 type Key = (i64, i64);
@@ -93,6 +93,17 @@ struct Session<'a> {
     chunks: Vec<(u64, &'a RawValue)>,
 }
 
+// the dispatch arguments written by selection_measure/chrome.rs.
+#[derive(Deserialize)]
+struct Args {
+    target_ns: i64,
+    interval_ns: NonZeroU64,
+    serial: Option<u64>,
+    presented_ns: Option<i64>,
+    skipped: bool,
+    dropped: bool,
+}
+
 #[derive(Default)]
 struct Trace<'a> {
     names: Names,
@@ -101,9 +112,48 @@ struct Trace<'a> {
     standalone: Vec<(Key, u64, &'a RawValue)>,
     events: usize,
     unsupported: usize,
+    // the first dispatch marker names the thread of the draws. a marker
+    // that is not a complete draw on that thread makes the table unsafe:
+    // a table with holes would report false gaps.
+    rows: Vec<Draw>,
+    draw_thread: Option<Key>,
+    bare: usize,
 }
 
 impl<'a> Trace<'a> {
+    fn dispatch(&mut self, key: Key, event: &Event<'a>, at: u64) {
+        let thread = *self.draw_thread.get_or_insert(key);
+        let args = event
+            .args
+            .and_then(|args| serde_json::from_str::<Args>(args.get()).ok());
+        match (args, i64::try_from(at)) {
+            (Some(args), Ok(dispatch)) if key == thread => self.rows.push(Draw {
+                dispatch,
+                target: args.target_ns,
+                interval: args.interval_ns,
+                serial: args.serial,
+                presented: args.presented_ns,
+                render_end: None,
+                skipped: args.skipped,
+                dropped: args.dropped,
+            }),
+            _ => self.bare += 1,
+        }
+    }
+
+    // the render span that follows a dispatch marker belongs to its draw.
+    fn render(&mut self, key: Key, at: u64, end: u64) {
+        if Some(key) != self.draw_thread {
+            return;
+        }
+        if let Some(row) = self.rows.last_mut()
+            && row.render_end.is_none()
+            && i64::try_from(at).is_ok_and(|at| at >= row.dispatch)
+        {
+            row.render_end = i64::try_from(end).ok();
+        }
+    }
+
     fn event(&mut self, builder: &mut Builder, event: &Event<'a>) -> Result<(), String> {
         self.events += 1;
         if self.events > MAX_RECORDS {
@@ -147,6 +197,9 @@ impl<'a> Trace<'a> {
                     self.events,
                     event.symbol(builder)?,
                 );
+                if event.name == "render" {
+                    self.render(key, at, end);
+                }
             }
             ('B' | 'E' | 'i' | 'I' | 'R', _) => {
                 let thread = self.threads.entry(key).or_default();
@@ -156,6 +209,9 @@ impl<'a> Trace<'a> {
                     'E' => thread.boundary(at, order, None),
                     'B' => thread.boundary(at, order, Some(event.symbol(builder)?)),
                     _ => thread.interval(at, at, order, event.symbol(builder)?),
+                }
+                if matches!(event.ph, 'i' | 'I') && event.name.ends_with(" dispatch") {
+                    self.dispatch(key, event, at);
                 }
             }
             _ => self.unsupported += 1,
@@ -189,6 +245,14 @@ impl<'a> Trace<'a> {
             if !cpu::standalone(&mut builder, &cpu::embedded(args)?, &label, start)? {
                 incomplete += 1;
             }
+        }
+        if self.bare == 0 {
+            builder.draws(self.rows)?;
+        } else if !self.rows.is_empty() {
+            builder.note(format!(
+                "Skipped the presentation table: dispatch markers without frame arguments or on another thread ({})",
+                self.bare
+            ));
         }
         for (count, note) in [
             (self.unsupported, "Skipped events with unsupported phases"),

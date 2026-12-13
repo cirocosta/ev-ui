@@ -1,0 +1,337 @@
+//! Which draws of a toolkit trace reached the display, and how late.
+//! The rows come from the dispatch markers of a Chrome trace written by
+//! `ev_ui::selection_measure::Report::write_chrome_trace`.
+
+use std::fmt::Write;
+use std::num::NonZeroU64;
+
+/// One dispatch marker. Times are in nanoseconds on the profile clock.
+#[derive(Debug, Clone, Copy)]
+pub struct Draw {
+    pub dispatch: i64,
+    pub target: i64,
+    pub interval: NonZeroU64,
+    pub serial: Option<u64>,
+    pub presented: Option<i64>,
+    pub render_end: Option<i64>,
+    pub skipped: bool,
+    pub dropped: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    OnTime,
+    /// refreshes beyond the healthy lag.
+    Late(u64),
+    Dropped,
+    Missing,
+    Unsubmitted,
+}
+
+impl Draw {
+    // the host's own rule: ev-host/src/mac/clock/feedback.rs treats a
+    // lag of at most 1.5 refreshes as healthy. a healthy draw is shown
+    // about one refresh after its target, so half a refresh is too tight.
+    pub fn verdict(&self) -> Verdict {
+        if self.serial.is_none() || self.skipped {
+            return Verdict::Unsubmitted;
+        }
+        if self.dropped {
+            return Verdict::Dropped;
+        }
+        let Some(presented) = self.presented else {
+            return Verdict::Missing;
+        };
+        let lag = i128::from(presented) - i128::from(self.target);
+        let interval = i128::from(self.interval.get());
+        let slack = interval + interval / 2;
+        // a negative lag is on time: there is no lower bound.
+        match u128::try_from(lag - slack) {
+            Ok(over) if over > 0 => Verdict::Late(
+                u64::try_from(over.div_ceil(interval.unsigned_abs())).unwrap_or(u64::MAX),
+            ),
+            _ => Verdict::OnTime,
+        }
+    }
+}
+
+/// Two consecutive distinct display times that are far apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gap {
+    pub start: i64,
+    pub end: i64,
+    pub interval: u64,
+    /// row index of the first draw shown at `end`.
+    pub ended_by: usize,
+    /// rows dispatched after the last draw shown at `start` and before `ended_by`.
+    pub between: usize,
+}
+
+struct Shown {
+    at: i64,
+    interval: u64,
+    first: usize,
+    last: usize,
+}
+
+// repeated display times count once, as in selection_measure/chrome.rs.
+fn shown(draws: &[Draw]) -> Vec<Shown> {
+    let mut rows: Vec<_> = draws
+        .iter()
+        .enumerate()
+        .filter_map(|(i, d)| Some((d.presented?, d.interval.get(), i)))
+        .collect();
+    rows.sort_unstable();
+    rows.chunk_by(|a, b| a.0 == b.0)
+        .map(|group| Shown {
+            at: group[0].0,
+            interval: group.iter().map(|r| r.1).max().unwrap_or_default(),
+            first: group.iter().map(|r| r.2).min().unwrap_or_default(),
+            last: group.iter().map(|r| r.2).max().unwrap_or_default(),
+        })
+        .collect()
+}
+
+// selection_measure/chrome.rs, write_display: a gap is long at 1.5 of the
+// slower adjacent refreshes. the order is by display time.
+pub fn long_gaps(draws: &[Draw]) -> Vec<Gap> {
+    shown(draws)
+        .windows(2)
+        .filter_map(|pair| {
+            let [a, b] = pair else { return None };
+            let interval = a.interval.max(b.interval);
+            let span = u128::try_from(i128::from(b.at) - i128::from(a.at)).ok()?;
+            (2 * span >= 3 * u128::from(interval)).then_some(Gap {
+                start: a.at,
+                end: b.at,
+                interval,
+                ended_by: b.first,
+                between: b.first.saturating_sub(a.last + 1),
+            })
+        })
+        .collect()
+}
+
+fn plural(n: u64, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+// nearest rank.
+fn percentile(sorted: &[f64], p: usize) -> f64 {
+    sorted[(sorted.len() * p).div_ceil(100) - 1]
+}
+
+fn refreshes(draws: &[Draw], from: impl Fn(&Draw) -> i64) -> Vec<f64> {
+    let mut values: Vec<_> = draws
+        .iter()
+        .filter_map(|d| {
+            let shown = i128::from(d.presented?) - i128::from(from(d));
+            Some(shown as f64 / d.interval.get() as f64)
+        })
+        .collect();
+    values.sort_by(f64::total_cmp);
+    values
+}
+
+fn distribution(out: &mut String, label: &str, sorted: &[f64], formula: &str) {
+    writeln!(
+        out,
+        "{label:<17}p50 {:.3}   p95 {:.3}   max {:.3} refreshes   {formula}",
+        percentile(sorted, 50),
+        percentile(sorted, 95),
+        sorted[sorted.len() - 1],
+    )
+    .unwrap();
+}
+
+fn ms(ns: i64) -> f64 {
+    ns as f64 / 1e6
+}
+
+fn ended_by(draw: &Draw, gap: &Gap) -> String {
+    let mut text = match draw.serial {
+        Some(serial) => format!("serial {serial}"),
+        None => "no serial".into(),
+    };
+    text.push_str(
+        match draw.verdict() {
+            Verdict::OnTime => ", on time".into(),
+            Verdict::Late(n) => format!(", {} late", plural(n, "refresh", "refreshes")),
+            Verdict::Dropped => ", dropped".into(),
+            Verdict::Missing => ", missing".into(),
+            Verdict::Unsubmitted => ", unsubmitted".into(),
+        }
+        .as_str(),
+    );
+    if let Some(end) = draw.render_end {
+        let after = i128::from(end) - i128::from(draw.target);
+        write!(
+            text,
+            ", render ended {:.3} ms {} its target",
+            after.unsigned_abs() as f64 / 1e6,
+            if after > 0 { "after" } else { "before" },
+        )
+        .unwrap();
+    }
+    write!(
+        text,
+        ", {} dispatched in between",
+        plural(gap.between as u64, "draw", "draws")
+    )
+    .unwrap();
+    text
+}
+
+const GAPS: usize = 10;
+
+pub(super) fn summary(out: &mut String, draws: &[Draw]) {
+    let mut count = [0_u64; 5];
+    let (mut run, mut longest, mut worst) = (0, 0, 0);
+    for draw in draws {
+        let verdict = draw.verdict();
+        let slot = match verdict {
+            Verdict::OnTime => 0,
+            Verdict::Late(_) => 1,
+            Verdict::Dropped => 2,
+            Verdict::Missing => 3,
+            Verdict::Unsubmitted => 4,
+        };
+        count[slot] += 1;
+        if let Verdict::Late(n) = verdict {
+            run += 1;
+            longest = longest.max(run);
+            worst = worst.max(n);
+        } else {
+            run = 0;
+        }
+    }
+    let gaps = long_gaps(draws);
+    writeln!(
+        out,
+        "\nPresentation  |  {}, whole recording",
+        plural(draws.len() as u64, "draw", "draws")
+    )
+    .unwrap();
+    let row = |out: &mut String, label: &str, n: u64, note: &str| {
+        write!(out, "{label:<13}{n:>8}").unwrap();
+        if !note.is_empty() {
+            write!(out, "   {note}").unwrap();
+        }
+        out.push('\n');
+    };
+    row(
+        out,
+        "On time",
+        count[0],
+        "shown at most 1.5 refreshes after target_ns",
+    );
+    let late = if count[1] == 0 {
+        String::new()
+    } else {
+        format!(
+            "longest run {longest}, worst {} late",
+            plural(worst, "refresh", "refreshes")
+        )
+    };
+    row(out, "Late", count[1], &late);
+    row(out, "Dropped", count[2], "dropped: true");
+    row(out, "Missing", count[3], "serial set, presented_ns null");
+    row(out, "Unsubmitted", count[4], "serial null or skipped: true");
+    let displayed = shown(draws).len() as u64;
+    row(
+        out,
+        "Displayed",
+        displayed,
+        &format!("distinct presented_ns, long gaps {}", gaps.len()),
+    );
+    if displayed == 0 {
+        writeln!(out, "No draw reached the display.").unwrap();
+    } else {
+        distribution(
+            out,
+            "Behind target",
+            &refreshes(draws, |d| d.target),
+            "(presented_ns - target_ns) / interval_ns",
+        );
+        distribution(
+            out,
+            "Age at display",
+            &refreshes(draws, |d| d.dispatch),
+            "(presented_ns - ts) / interval_ns",
+        );
+    }
+    gap_table(out, draws, gaps);
+}
+
+fn gap_table(out: &mut String, draws: &[Draw], mut gaps: Vec<Gap>) {
+    if gaps.is_empty() {
+        return;
+    }
+    // longest first, then earliest. the list is for finding the cause.
+    gaps.sort_by_key(|g| (std::cmp::Reverse(g.end - g.start), g.start));
+    writeln!(
+        out,
+        "\nLong gaps  |  at least 1.5 refreshes, longest first, at most {GAPS}"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "{:>12}  {:>12}  {:>10}   Ended by",
+        "Start ms", "End ms", "Refreshes"
+    )
+    .unwrap();
+    for gap in gaps.iter().take(GAPS) {
+        writeln!(
+            out,
+            "{:>12.3}  {:>12.3}  {:>10.2}   {}",
+            ms(gap.start),
+            ms(gap.end),
+            (gap.end - gap.start) as f64 / gap.interval as f64,
+            ended_by(&draws[gap.ended_by], gap),
+        )
+        .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn draw(target: i64, interval: u64, presented: Option<i64>) -> Draw {
+        Draw {
+            dispatch: target - interval as i64,
+            target,
+            interval: NonZeroU64::new(interval).unwrap(),
+            serial: Some(1),
+            presented,
+            render_end: None,
+            skipped: false,
+            dropped: false,
+        }
+    }
+
+    #[test]
+    fn rules_hold_at_their_boundaries() {
+        for (lag, expected) in [
+            (1500, Verdict::OnTime),
+            (1501, Verdict::Late(1)),
+            (2500, Verdict::Late(1)),
+            (2501, Verdict::Late(2)),
+            (-10, Verdict::OnTime),
+        ] {
+            let d = draw(10_000, 1000, Some(10_000 + lag));
+            assert_eq!(d.verdict(), expected, "lag {lag}");
+        }
+        let gaps = |times: &[(i64, u64)]| {
+            let draws: Vec<_> = times.iter().map(|&(at, i)| draw(0, i, Some(at))).collect();
+            long_gaps(&draws)
+        };
+        assert!(gaps(&[(0, 1000), (1499, 1000)]).is_empty());
+        assert_eq!(gaps(&[(0, 1000), (1500, 1000)]).len(), 1);
+        // equal times count once, and the first of them ends the gap.
+        let g = gaps(&[(0, 1000), (3000, 1000), (3000, 1000)]);
+        assert_eq!((g.len(), g[0].ended_by), (1, 1));
+        // the slower adjacent refresh sets the threshold: 2100 > 2000.
+        assert!(gaps(&[(0, 1000), (2000, 1400)]).is_empty());
+    }
+}

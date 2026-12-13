@@ -80,6 +80,16 @@ and nonempty point tracks without markers or thread CPU deltas. When
 either side uses a list, specify both selectors. One side can be a
 single track.
 
+## Read a draw trace
+
+A Chrome trace written by the toolkit's draw measurement prints a
+Presentation section in `--summary`. A draw is on time when it was shown
+at most 1.5 refreshes after its `target_ns`; a healthy draw is shown
+about one refresh after. The rows count draws that were late, dropped,
+missing a report, or never submitted, and the distinct display times.
+The long gaps list each pause of 1.5 refreshes or more, with the draw
+that ended it.
+
 ## Explore a recording on macOS
 
 Open a timestamped stack profile in the interactive viewer. Choose the

@@ -6,6 +6,7 @@ pub mod analysis;
 pub mod axis;
 mod builder;
 pub mod graph;
+mod presentation;
 pub mod relations;
 mod report;
 #[cfg(test)]
@@ -13,6 +14,7 @@ mod tests;
 pub mod timeline;
 
 pub use builder::Builder;
+pub use presentation::{Draw, Gap, Verdict, long_gaps};
 
 pub const MAX_DEPTH: usize = 1024;
 pub const MAX_SYMBOLS: usize = 500_000;
@@ -110,6 +112,8 @@ pub struct Profile {
     pub source: &'static str,
     pub tracks: Vec<Track>,
     pub notes: Vec<String>,
+    /// toolkit draws, when the trace carries them. empty otherwise.
+    pub draws: Vec<Draw>,
     /// Input tick subtracted from all clocked records, in nanoseconds.
     pub origin: i128,
     duration: u64,
