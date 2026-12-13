@@ -76,6 +76,7 @@ mod menu;
 mod pointer;
 mod present;
 mod probe;
+mod resize;
 mod secure;
 #[cfg(feature = "perf")]
 mod selection_input;

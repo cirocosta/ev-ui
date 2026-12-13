@@ -133,12 +133,13 @@ pub trait Window {
     fn scale(&self) -> f32;
     /// Sets the title bar text.
     fn set_title(&mut self, title: &str);
-    /// Sets the content size in logical pixels, as a program resizing its
-    /// own window (a resize sweep in a test, a window that fits its
-    /// content). The window reports it as it reports a user's resize: an
-    /// [`Event::Resized`] after the current callback returns, which
-    /// requests a frame. The system may clamp the size to the screen and to
-    /// `WindowOptions::min_size`; `Resized` carries the size it took.
+    /// Requests a content size in logical pixels. The system may clamp it
+    /// to the screen and to [`WindowOptions::min_size`]. If the size changes,
+    /// [`Event::Resized`] reports the actual size after the current callback
+    /// returns. Call [`Self::request_frame`] in response to draw the new size.
+    ///
+    /// On macOS the layer can change immediately. For a sweep use a timer
+    /// between frames so layout and submission see the same geometry.
     fn set_size(&mut self, width: f32, height: f32);
     /// Asks for one [`Event::Frame`]. Idempotent until the frame arrives.
     /// While the clock runs the frame comes with the next refresh, or

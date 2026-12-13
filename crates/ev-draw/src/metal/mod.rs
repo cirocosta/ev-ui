@@ -206,6 +206,36 @@ pub enum Target<'a> {
     Offscreen(&'a mut OffscreenTarget),
 }
 
+// offscreen damage preserves pixels outside a partial update. a window
+// instead clears the whole drawable so growth only exposes its background.
+#[derive(Clone, Copy)]
+enum Scissor {
+    Damage(MTLScissorRect),
+    Window(MTLScissorRect),
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn window_pixels(frame: &Frame) -> (usize, usize) {
+    let pixels = |points: f32| (points * frame.scale().0).round().max(1.) as usize;
+    (pixels(frame.size().w), pixels(frame.size().h))
+}
+
+fn scissor(
+    window: Option<(usize, usize)>,
+    size: (usize, usize),
+    damage: Option<MTLScissorRect>,
+) -> Option<Scissor> {
+    match window {
+        Some((w, h)) if w < size.0 || h < size.1 => Some(Scissor::Window(MTLScissorRect {
+            x: 0,
+            y: 0,
+            width: w.min(size.0),
+            height: h.min(size.1),
+        })),
+        _ => damage.map(Scissor::Damage),
+    }
+}
+
 /// How a drawable is presented.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Present {
@@ -663,6 +693,10 @@ impl MetalRenderer {
     /// scheduling on a drawable. only the opt-in debug damage check waits
     /// for GPU completion. a failure skips the frame, returns empty stats
     /// and is kept for [`MetalRenderer::take_error`].
+    ///
+    /// a drawable can exceed the frame during a window resize. the frame
+    /// occupies the top left at its own scale and spare pixels keep the
+    /// clear color. offscreen renders use the full target.
     pub fn render_to(
         &mut self,
         frame: &Frame,
@@ -704,11 +738,13 @@ impl MetalRenderer {
     ) -> RenderStats {
         self.drawable_wait = None;
         autoreleasepool(|_| {
+            let window = (!matches!(target, Target::Offscreen(_))).then(|| window_pixels(frame));
             match self.encode(
                 frame,
                 palette,
                 &mut target,
                 present,
+                window,
                 #[cfg(feature = "perf")]
                 timing,
             ) {
@@ -838,6 +874,7 @@ impl MetalRenderer {
         palette: &Palette,
         target: &mut Target<'_>,
         present: Present,
+        window: Option<(usize, usize)>,
         #[cfg(feature = "perf")] mut timing: Option<&mut RenderTiming>,
     ) -> Result<(RenderStats, Option<CommandBuffer>), MetalError> {
         self.check_writer(target)?;
@@ -913,7 +950,7 @@ impl MetalRenderer {
             frame,
             input,
             size,
-            damage,
+            scissor(window, size, damage),
             #[cfg(feature = "perf")]
             &mut timing,
         )?;
@@ -971,7 +1008,7 @@ impl MetalRenderer {
         frame: &Frame,
         (buffer, layout): (&Buffer, &Layout),
         size: (usize, usize),
-        damage: Option<MTLScissorRect>,
+        scissor: Option<Scissor>,
         #[cfg(feature = "perf")] timing: &mut Option<&mut RenderTiming>,
     ) -> Result<(u32, u32, u32), MetalError> {
         let instances = self.lists.entries_before(self.lists.runs.len());
@@ -983,7 +1020,10 @@ impl MetalRenderer {
         let attached = self.depth.attach(&self.device, size, entries);
         let depth = self.pipelines.depth.as_ref().filter(|_| attached);
         let blended = depth.map_or(&self.pipelines.color, |depth| &depth.blended);
-        let clear = damage.zip(blended.clear.as_ref());
+        let clear = match scissor {
+            Some(Scissor::Damage(rect)) => blended.clear.as_ref().map(|pipeline| (rect, pipeline)),
+            _ => None,
+        };
         if clear.is_some() {
             self.attachment.setLoadAction(MTLLoadAction::Load);
         }
@@ -1020,6 +1060,8 @@ impl MetalRenderer {
                 );
                 encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
             }
+        } else if let Some(Scissor::Window(rect)) = scissor {
+            encoder.setScissorRect(rect);
         }
         let mut draws = Draws {
             encoder: &encoder,

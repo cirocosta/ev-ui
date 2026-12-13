@@ -178,6 +178,8 @@ mod window_test {
         frames: u64,
         mark: u64,
         sizes_checked: bool,
+        /// The drag and the scripted sweep may keep a larger drawable.
+        resizing: bool,
         last_resize: Option<((f32, f32), f32)>,
         /// Allocation count at the end of the last frame callback.
         alloc_end: Option<u64>,
@@ -304,10 +306,15 @@ mod window_test {
             self.wheel_peer = Some(peer);
         }
 
-        /// Size, scale and the layer's drawable size must agree.
-        fn check_sizes(&self, host: &mut dyn Host, event_size: (f32, f32), event_scale: f32) {
+        /// The viewport is always exact. Return whether the pool is exact too.
+        fn check_sizes(
+            &self,
+            host: &mut dyn Host,
+            event_size: (f32, f32),
+            event_scale: f32,
+        ) -> bool {
             let Some(window) = self.window.and_then(|id| host.window(id)) else {
-                return;
+                return false;
             };
             let (size, scale) = (window.size(), window.scale());
             let layer = metal_layer(window);
@@ -321,23 +328,30 @@ mod window_test {
             );
             let Some(layer) = layer else {
                 check(false, || "no metal layer".into());
-                return;
+                return false;
             };
-            let drawable = layer.drawableSize();
-            let want = (f64::from(size.0 * scale), f64::from(size.1 * scale));
+            let viewport = layer.bounds().size;
             check(
-                (drawable.width - want.0).abs() < 1.0 && (drawable.height - want.1).abs() < 1.0,
-                || {
-                    format!(
-                        "drawable {}x{}, wanted {want:?}",
-                        drawable.width, drawable.height
-                    )
-                },
+                viewport == NSSize::new(f64::from(size.0), f64::from(size.1)),
+                || format!("layer bounds {viewport:?}, view {size:?}"),
+            );
+            let drawable = layer.drawableSize();
+            let want = NSSize::new(
+                f64::from(size.0 * scale).round(),
+                f64::from(size.1 * scale).round(),
+            );
+            check(
+                drawable == want
+                    || (self.resizing
+                        && drawable.width >= want.width
+                        && drawable.height >= want.height),
+                || format!("drawable {drawable:?}, viewport {want:?}"),
             );
             check(
                 (layer.contentsScale() - f64::from(scale)).abs() < 1e-6,
                 || format!("contentsScale {}, scale {scale}", layer.contentsScale()),
             );
+            drawable == want
         }
 
         fn finish(&mut self, host: &mut dyn Host) {
@@ -605,6 +619,7 @@ mod window_test {
                         || format!("external resize burst frame: {frames:?}"),
                     );
                     self.log_mark = log_len();
+                    self.resizing = true;
                     Self::probe(host, |env| {
                         probes::hidden_resize(env);
                         probes::pending_resize_then_hide(env);
@@ -648,6 +663,7 @@ mod window_test {
                     });
                     self.log_mark = log_len();
                     self.polls = 0;
+                    self.resizing = false;
                     Self::probe(host, probes::live_resize_move_and_end);
                 }
                 9 => {
@@ -724,6 +740,30 @@ mod window_test {
                 // a program that resizes its own window every frame
                 18 => {
                     self.log_mark = log_len();
+                    self.resizing = true;
+                    // Two requests in one callback exercise the pool even
+                    // when the display clock is slow during the sweep.
+                    if let Some(w) = self.window_of(host)
+                        && let Some(layer) = metal_layer(w)
+                    {
+                        w.set_size(440., 300.);
+                        let before = layer.drawableSize();
+                        w.set_size(400., 260.);
+                        let after = layer.drawableSize();
+                        let (width, height) = w.size();
+                        check(
+                            before == after
+                                && after.width > f64::from(width * w.scale())
+                                && after.height > f64::from(height * w.scale()),
+                            || {
+                                format!(
+                                    "no spare pixels in the resized pool {before:?} -> {after:?}"
+                                )
+                            },
+                        );
+                    } else {
+                        fail("missing layer for the programmatic resize burst".into());
+                    }
                     self.sweep = 40;
                     self.request(host);
                     self.wait(host);
@@ -735,6 +775,14 @@ mod window_test {
                     if self.sweep > 0 && self.poll(host) {
                         return;
                     }
+                    let settled = self
+                        .last_resize
+                        .is_some_and(|(size, scale)| self.check_sizes(host, size, scale));
+                    if !settled && self.poll(host) {
+                        return;
+                    }
+                    check(settled, || "spare drawable pixels after the sweep".into());
+                    self.resizing = false;
                     let frames = frames_since(self.log_mark);
                     self.sweep = 0;
                     check(frames.len() >= 40, || {
@@ -1283,6 +1331,7 @@ mod window_test {
             frames: 0,
             mark: 0,
             sizes_checked: false,
+            resizing: false,
             last_resize: None,
             alloc_end: None,
             alloc_gaps: 0,
