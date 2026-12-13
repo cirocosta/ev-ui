@@ -66,6 +66,9 @@ impl Draw {
 pub struct Gap {
     pub start: i64,
     pub end: i64,
+    /// `end - start`. display times from a file can be further apart
+    /// than an i64 holds.
+    pub span: u64,
     pub interval: u64,
     /// row index of the first draw shown at `end`.
     pub ended_by: usize,
@@ -106,10 +109,12 @@ pub fn long_gaps(draws: &[Draw]) -> Vec<Gap> {
         .filter_map(|pair| {
             let [a, b] = pair else { return None };
             let interval = a.interval.max(b.interval);
-            let span = u128::try_from(i128::from(b.at) - i128::from(a.at)).ok()?;
-            (interval > 0 && 2 * span >= 3 * u128::from(interval)).then_some(Gap {
+            let span = u64::try_from(i128::from(b.at) - i128::from(a.at)).ok()?;
+            let long = interval > 0 && 2 * u128::from(span) >= 3 * u128::from(interval);
+            long.then_some(Gap {
                 start: a.at,
                 end: b.at,
+                span,
                 interval,
                 ended_by: b.first,
                 between: b.first.saturating_sub(a.last + 1),
@@ -287,7 +292,7 @@ fn gap_table(out: &mut String, draws: &[Draw], mut gaps: Vec<Gap>) {
         return;
     }
     // longest first, then earliest. the list is for finding the cause.
-    gaps.sort_by_key(|g| (std::cmp::Reverse(g.end - g.start), g.start));
+    gaps.sort_by_key(|g| (std::cmp::Reverse(g.span), g.start));
     writeln!(
         out,
         "\nLong gaps  |  at least 1.5 refreshes, longest first, at most {GAPS}"
@@ -305,7 +310,7 @@ fn gap_table(out: &mut String, draws: &[Draw], mut gaps: Vec<Gap>) {
             "{:>12.3}  {:>12.3}  {:>10.2}   {}",
             ms(gap.start),
             ms(gap.end),
-            (gap.end - gap.start) as f64 / gap.interval as f64,
+            gap.span as f64 / gap.interval as f64,
             ended_by(&draws[gap.ended_by], gap),
         )
         .unwrap();
