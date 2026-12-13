@@ -223,7 +223,12 @@ impl Demand {
                 break;
             }
         }
-        while !checkout.pending && budget.background != 0 && budget.pixels != 0 {
+        // sealing a reset without entries requires room to take it now.
+        while !checkout.pending
+            && budget.background != 0
+            && budget.pixels != 0
+            && budget.batches != 0
+        {
             if core.sealed.is_empty() {
                 if core.open.is_empty() {
                     break;
@@ -393,6 +398,33 @@ mod tests {
 
         let slot = atlas.image(1, 1, &[255; 4]);
         assert_eq!(slot, future);
+        assert!(!checkout(&mut demand, &atlas, &[slot], 0, &mut out));
+        assert_eq!(out.len(), 1);
+        assert!(out[0].reset);
+        assert_eq!(out[0].entries, [(slot, atlas.entry(slot))]);
+    }
+
+    #[test]
+    fn an_exhausted_batch_budget_keeps_a_reset_for_the_next_image() {
+        let atlas = Atlas::new(256);
+        let mut demand = Demand::default();
+        let mut out = Vec::new();
+        atlas
+            .inner
+            .new_epoch(&mut atlas.inner.core.lock(), None, None);
+        let mut budget = Budget::new(usize::MAX);
+        budget.batches = 0;
+        let empty = demand.take(
+            &atlas,
+            &Frame::new(),
+            |_, _| unreachable!(),
+            budget,
+            &mut out,
+        );
+        assert!(!empty.pending);
+        assert!(out.is_empty());
+
+        let slot = atlas.image(256, 256, &vec![255; 256 * 256 * 4]);
         assert!(!checkout(&mut demand, &atlas, &[slot], 0, &mut out));
         assert_eq!(out.len(), 1);
         assert!(out[0].reset);
