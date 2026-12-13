@@ -11,25 +11,54 @@ fn percentile<T: Ord + Copy>(mut values: Vec<T>, percent: usize) -> Option<T> {
     n.checked_sub(1).map(|i| *values.select_nth_unstable(i).1)
 }
 
-// include both ends. a pause before the first or after the last
-// presentation should count even when every observed gap is regular.
-fn cadence(mut shown: Vec<Time>, start: Time, end: Time) -> (usize, Duration) {
+#[derive(Default)]
+struct Cadence {
+    shown: usize,
+    longest: Duration,
+    settled: Duration,
+    at_trigger: Duration,
+}
+
+fn cadence(mut shown: Vec<Time>, start: Time, end: Time, trigger: Option<Time>) -> Cadence {
     shown.retain(|&at| start <= at && at < end);
     shown.sort_unstable();
     shown.dedup();
-    let mut last = start;
-    let mut gap = Duration::ZERO;
-    for &at in &shown {
-        gap = gap.max(at - last);
-        last = at;
+    let mut result = Cadence {
+        shown: shown.len(),
+        ..Cadence::default()
+    };
+    for pair in shown.windows(2) {
+        let gap = pair[1] - pair[0];
+        // only the marked draw and its immediate recovery can cost a tick.
+        if trigger.is_some_and(|at| pair.contains(&at)) {
+            result.at_trigger = result.at_trigger.max(gap);
+        } else {
+            result.settled = result.settled.max(gap);
+        }
     }
-    (shown.len(), gap.max(end - last))
+    // include both edges in the reported maximum, separately from the
+    // complete display intervals used to detect an interior freeze.
+    let first = shown.first().copied().unwrap_or(end);
+    let last = shown.last().copied().unwrap_or(start);
+    result.longest = result
+        .settled
+        .max(result.at_trigger)
+        .max(first - start)
+        .max(end - last);
+    result
 }
 
 #[allow(clippy::cast_precision_loss)] // nanoseconds in a short, bounded run
-pub(super) fn summarize(draws: &[Draw], start: Time, end: Time, check: bool) -> Result<(), String> {
+pub(super) fn summarize(
+    draws: &[Draw],
+    start: Time,
+    end: Time,
+    trigger: Option<Time>,
+    check: bool,
+) -> Result<(), String> {
     let times = draws.iter().filter_map(|draw| draw.presented).collect();
-    let (shown, gap) = cadence(times, start, end);
+    let stats = cadence(times, start, end, trigger);
+    let shown = stats.shown;
     let mut renders = Vec::new();
     let mut waits = Vec::new();
     let mut latencies = Vec::new();
@@ -72,7 +101,11 @@ pub(super) fn summarize(draws: &[Draw], start: Time, end: Time, check: bool) -> 
     }
     let seconds = (end - start).as_secs_f64();
     let fps = shown as f64 / seconds;
-    println!("{seconds:.3}s  {shown} distinct presentations  {fps:.3} Hz  longest gap {gap:.3?}");
+    println!(
+        "{seconds:.3}s  {shown} distinct presentations  {fps:.3} Hz  longest gap {:.3?}",
+        stats.longest
+    );
+    println!("longest interior gap outside trigger {:.3?}", stats.settled);
     println!(
         "post-trigger  shown={} dropped={drops} missing={missing} unsubmitted={skipped}",
         latencies.len()
@@ -101,6 +134,12 @@ pub(super) fn summarize(draws: &[Draw], start: Time, end: Time, check: bool) -> 
         {
             return Err("use a stable refresh rate with --check".into());
         }
+        // round to the nearest refresh. the count allowance at the edges
+        // must not hide a gap between consecutive presentations.
+        let tick = Duration::from_nanos(interval);
+        if stats.settled >= tick + tick / 2 || stats.at_trigger >= tick * 2 + tick / 2 {
+            return Err("missed an interior refresh".into());
+        }
         if drops + missing + skipped != 0
             || (shown + 2) as u128 * u128::from(interval) < (end - start).as_nanos()
             || render >= Duration::from_millis(1)
@@ -119,7 +158,10 @@ mod tests {
     #[test]
     fn cadence_uses_distinct_displays_and_includes_stalls() {
         let t = Time::from_nanos;
-        let run = |v: &[u64]| cadence(v.iter().copied().map(t).collect(), t(3), t(100));
+        let run = |v: &[u64]| {
+            let stats = cadence(v.iter().copied().map(t).collect(), t(3), t(100), None);
+            (stats.shown, stats.longest)
+        };
         assert_eq!(
             run(&[1, 3, 8, 4, 4, 100, 102]),
             (3, Duration::from_nanos(92))
@@ -166,7 +208,13 @@ mod tests {
         for interval in [8_333_333, 16_666_667] {
             let draws = samples(interval, 20);
             let check = |rows: &[Draw]| {
-                summarize(rows, Time::default(), Time::from_nanos(21 * interval), true)
+                summarize(
+                    rows,
+                    Time::default(),
+                    Time::from_nanos(21 * interval),
+                    None,
+                    true,
+                )
             };
             check(&draws).unwrap();
             let mut bad = draws.clone();
@@ -187,11 +235,55 @@ mod tests {
     }
 
     #[test]
+    fn a_clustered_gap_without_a_dropped_draw_fails_the_gate() {
+        for interval in [16_666_667, 8_333_333] {
+            let mut draws = samples(interval, 20);
+            for draw in &mut draws {
+                draw.presented = Some(draw.time.now + Duration::from_nanos(interval / 2));
+            }
+            let check = |rows: &[Draw]| {
+                summarize(
+                    rows,
+                    Time::from_nanos(interval),
+                    Time::from_nanos(21 * interval),
+                    None,
+                    true,
+                )
+            };
+            check(&draws).unwrap();
+            draws.drain(9..11);
+            assert_eq!(check(&draws), Err("missed an interior refresh".into()));
+        }
+    }
+
+    #[test]
+    fn only_the_perturbation_and_its_recovery_get_a_tick_of_slack() {
+        let tick = 16_666_667;
+        let mut draws = samples(tick, 20);
+        let start = Time::from_nanos(tick);
+        let end = Time::from_nanos(21 * tick);
+        let check = |rows: &[Draw], mark| summarize(rows, start, end, mark, true);
+        // one omitted tick fits the count allowance, wherever it happens.
+        let omitted = draws.remove(1);
+        let trigger = draws[0].presented;
+        let failed = Err("missed an interior refresh".into());
+        assert_eq!(check(&draws, None), failed);
+        check(&draws, trigger).unwrap();
+        check(&draws, draws[1].presented).unwrap();
+        assert_eq!(check(&draws, draws[2].presented), failed);
+        draws.remove(1);
+        assert_eq!(check(&draws, trigger), failed);
+        draws.insert(1, omitted);
+        assert_eq!(check(&draws, trigger), failed);
+    }
+
+    #[test]
     fn an_unusual_first_interval_cannot_hide_a_stall() {
         let mut draws = samples(16_666_667, 3_570);
         draws[0].time.interval = 16_800_000;
-        let check =
-            |draws: &[Draw], ns| summarize(draws, Time::default(), Time::from_nanos(ns), true);
+        let check = |draws: &[Draw], ns| {
+            summarize(draws, Time::default(), Time::from_nanos(ns), None, true)
+        };
         assert_eq!(
             check(&draws, 60_000_000_000),
             Err("missed the steady redraw budget".into())

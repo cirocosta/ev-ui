@@ -147,7 +147,18 @@ impl Recording {
         } else if mode == Mode::Miss && draw.begin <= first.target {
             return Err("did not miss the target".into());
         }
-        super::metrics::summarize(&report.draws, first.now, first.now + duration, check)
+        let trigger = if mode == Mode::Steady {
+            None
+        } else {
+            draw.presented
+        };
+        super::metrics::summarize(
+            &report.draws,
+            first.now,
+            first.now + duration,
+            trigger,
+            check,
+        )
     }
 }
 

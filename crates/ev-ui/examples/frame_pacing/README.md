@@ -38,8 +38,12 @@ less time for submission.
 `--check` requires a stable refresh interval within 1%, a render median
 under 1 ms and dispatch-to-screen p95 under 2.1 refreshes. It rejects
 drops, missing feedback and unsubmitted draws after the trigger, and
-allows two presentations of slack for the deliberate miss and the
-measurement boundaries. A short run cannot establish sustained throughput.
+allows two presentations of slack in the aggregate count for the deliberate
+miss and measurement boundaries. It also checks every complete gap between
+distinct display times. At a fixed refresh rate, a gap of 1.5 refreshes or
+more fails. Only the gaps directly before and after the marked presentation
+in `miss`, `wake` and `idle` get one additional refresh for the trigger
+and recovery. A short run cannot establish sustained throughput.
 
 The Chrome trace includes half a second of context before the trigger.
 On the UI thread track, inspect `nextDrawable` under `render` to see time
