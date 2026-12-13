@@ -356,7 +356,7 @@ mod tests {
 
     fn draw(target: i64, interval: u64, presented: Option<i64>) -> Draw {
         Draw {
-            dispatch: target - interval as i64,
+            dispatch: target - interval.cast_signed(),
             target,
             interval,
             serial: Some(1),

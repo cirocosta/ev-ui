@@ -28,7 +28,7 @@ fn samply() -> Value {
         "threads":[
             {"name":"app","pid":"42","tid":"42",
              "samples":{"length":4,"stack":[null,2,1,0],"weightType":"samples","weight":[1,7,2,0],
-                        "timeDeltas":[1,0.000001,1.25,1],"threadCPUDelta":[1,0,0,0]}},
+                        "timeDeltas":[1,0.000_001,1.25,1],"threadCPUDelta":[1,0,0,0]}},
             {"name":"worker","processName":"app","pid":"42","tid":43,
              "samples":{"length":1,"stack":[2],"time":[0.5],"weight":null}},
             {"name":"markers","pid":"42","tid":"44.1",
@@ -102,7 +102,7 @@ fn per_thread_tables_and_shared_strings_keep_source_locations_separate() {
                 "stackTable":{"length":2,"frame":[0,1],"prefix":[null,0]},
                 "frameTable":{"length":2,"func":[0,1]},
                 "funcTable":{"length":2,"name":[0,1],"resource":[-1,-1],"lineNumber":[null,8],"columnNumber":[null,3]},
-                "samples":{"length":1,"stack":[1],"time":[4.123456],"weight":[0.125],"weightType":"tracing-ms"} }]
+                "samples":{"length":1,"stack":[1],"time":[4.123_456],"weight":[0.125],"weightType":"tracing-ms"} }]
         });
         let strings = json!(["root", "draw", "index.js"]);
         if version == 49 {

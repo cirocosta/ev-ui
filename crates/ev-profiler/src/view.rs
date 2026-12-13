@@ -961,7 +961,7 @@ mod tests {
                 }
             };
             hover();
-            let (_, cost) = ev_gauge::measure(|| {
+            let ((), cost) = ev_gauge::measure(|| {
                 for _ in 0..32 {
                     hover();
                 }
