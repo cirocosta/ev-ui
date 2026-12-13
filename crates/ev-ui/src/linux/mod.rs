@@ -20,11 +20,13 @@ use ev_draw::frame::Frame;
 use ev_draw::image::ImageStore;
 use ev_draw::linux_egl::{
     DiscardCause, GraphicsConfig, GraphicsWorker, RetainedBlocks, SdlEvent, SdlStamped,
+    SubmissionReport,
 };
 use ev_draw::render::RenderStats;
 use ev_draw::text::{DEFAULT_CACHE_BYTES, LinuxShaper, ShapeCache, Shaper};
 use ev_host::{Command, Event, FrameKind, FrameTime, Handler, Host, Time, Waker, Window};
 
+use crate::driver::AtlasRetry;
 use crate::surface::Pool;
 use crate::window::register_fonts;
 use crate::{App, Context, Driver, Presenter, Theme, WindowConfig};
@@ -40,7 +42,8 @@ struct OpenGl {
     serial: u64,
     stalled: bool,
     error: Option<String>,
-    atlas_retry: AtlasRetry,
+    atlas: Atlas,
+    demand: (u64, u32),
 }
 
 impl Presenter for OpenGl {
@@ -56,6 +59,7 @@ impl Presenter for OpenGl {
         match submitted {
             Ok(Some(serial)) => {
                 self.serial = serial;
+                self.demand = (self.atlas.epoch(), frame.atlas_slot_limit());
                 RenderStats::default()
             }
             Ok(None) => RenderStats {
@@ -190,7 +194,7 @@ impl WindowConfig {
                 scale: 1.0,
                 visible: true,
                 focused: false,
-                requested: false,
+                frames: host::FrameRequests::default(),
             },
             quit: false,
             timers: Vec::new(),
@@ -218,7 +222,8 @@ impl WindowConfig {
                 serial: 0,
                 stalled: false,
                 error: None,
-                atlas_retry: AtlasRetry::default(),
+                atlas: atlas.clone(),
+                demand: (0, 0),
             },
             shaper,
             atlas,
@@ -308,7 +313,8 @@ fn desktop_loop<A: App>(
         }
         reap(driver, host, graphics)?;
         if pending.swap(false, Ordering::AcqRel) {
-            driver.presenter_mut().atlas_retry.reset();
+            // a process-wide wake can be unrelated to this window.
+            // the driver renews retries when it requests a fresh frame.
             driver.wake(host);
         }
         for _ in 0..64 {
@@ -334,9 +340,13 @@ fn desktop_loop<A: App>(
         }
 
         let now = host.now();
-        let ready = host.window.visible && host.window.requested && !driver.presenter().stalled;
+        let ready =
+            host.window.visible && host.window.frames.pending() && !driver.presenter().stalled;
         if ready && next_frame.is_none_or(|deadline| now >= deadline) {
-            host.window.requested = false;
+            let scheduled = driver.has_frame_cause();
+            if host.window.frames.take_owner_request(scheduled) {
+                driver.renew_retries();
+            }
             let kind = if next_frame.is_none() {
                 FrameKind::Immediate
             } else {
@@ -355,18 +365,20 @@ fn desktop_loop<A: App>(
             if let Some(error) = driver.presenter_mut().error.take() {
                 return Err(error);
             }
-            next_frame = host.window.requested.then_some(now + FRAME_INTERVAL);
-        } else if !host.window.requested || !host.window.visible {
+            next_frame = host.window.frames.pending().then_some(now + FRAME_INTERVAL);
+        } else if !host.window.frames.pending() || !host.window.visible {
             next_frame = None;
         }
 
         if event.is_none() && !host.quit {
-            let deadline =
-                if host.window.visible && host.window.requested && !driver.presenter().stalled {
-                    next_frame.or(Some(host.now()))
-                } else {
-                    None
-                };
+            let deadline = if host.window.visible
+                && host.window.frames.pending()
+                && !driver.presenter().stalled
+            {
+                next_frame.or(Some(host.now()))
+            } else {
+                None
+            };
             let timeout = wait_ms(host.now(), deadline, host.timers.iter().map(|t| t.0).min());
             event = graphics.borrow().window_event(timeout)?;
         }
@@ -376,36 +388,25 @@ fn desktop_loop<A: App>(
 
 // retry one stale scene per request. a successful redraw ends that
 // sequence even if no input or resource wake arrives between frames.
-#[derive(Default)]
-struct AtlasRetry {
-    spent: bool,
-}
-
 impl AtlasRetry {
     fn allows(
         &mut self,
         newest: u64,
-        returned: u64,
-        discard: Option<DiscardCause>,
-        upload_pending: bool,
+        (epoch, limit): (u64, u32),
+        report: &SubmissionReport,
     ) -> bool {
-        if newest != returned {
+        if newest != report.serial {
             return false;
         }
-        match discard {
-            Some(DiscardCause::Atlas) => {
-                upload_pending || !std::mem::replace(&mut self.spent, true)
-            }
+        match report.discarded {
+            Some(DiscardCause::Atlas) if report.atlas_upload_pending => self.advance(epoch, limit),
+            Some(DiscardCause::Atlas) => !std::mem::replace(&mut self.stale_retry_spent, true),
             Some(DiscardCause::Surface) => false,
             None => {
                 self.reset();
-                upload_pending
+                report.image_upload_pending
             }
         }
-    }
-
-    fn reset(&mut self) {
-        self.spent = false;
     }
 }
 
@@ -416,25 +417,22 @@ fn reap<A: App>(
 ) -> Result<(), String> {
     let mut returned = false;
     let mut graphics = graphics.borrow_mut();
-    let presenter = driver.presenter_mut();
+    let newest = driver.presenter().serial;
+    let demand = driver.presenter().demand;
     while let Some(report) = graphics.try_reap()? {
         returned = true;
-        host.window.requested |= presenter.atlas_retry.allows(
-            presenter.serial,
-            report.serial,
-            report.discarded,
-            report.image_upload_pending,
-        );
+        host.window.frames.worker |= driver.atlas_retry.allows(newest, demand, &report);
     }
     // The image-capacity wake may precede the worker return that records
     // its deferred image epoch. Recheck after reclaim, not only on App::wake.
     if returned {
+        let presenter = driver.presenter_mut();
         if presenter.stalled {
             presenter.stalled = false;
-            host.window.requested = true;
+            host.window.frames.worker = true;
         }
         if host.window.visible && graphics.images_need_retry() {
-            host.window.requested = true;
+            host.window.frames.worker = true;
         }
     }
     Ok(())
@@ -475,7 +473,6 @@ fn dispatch<A: App>(
         // if there is no in-flight worker packet left to wake the host.
         let presenter = driver.presenter_mut();
         presenter.stalled = false;
-        presenter.atlas_retry.reset();
     }
     let text_focus =
         matches!(sdl.event, SdlEvent::Key { down: true, .. }) && input::text_focus(driver);
@@ -489,7 +486,6 @@ fn dispatch<A: App>(
             // the paired text still counts against the raw event budget.
             next.event = SdlEvent::Other;
         }
-        driver.presenter_mut().atlas_retry.reset();
         driver.event(host, WINDOW, event);
     }
     Ok(())
@@ -523,35 +519,128 @@ mod tests {
         let result = std::thread::spawn(check_initial_thread).join().unwrap();
         assert!(result.is_err());
     }
+
+    fn submitted(serial: u64, image_upload_pending: bool) -> SubmissionReport {
+        SubmissionReport {
+            serial,
+            discarded: None,
+            atlas_upload_pending: false,
+            image_upload_pending,
+        }
+    }
+
+    fn atlas(serial: u64, atlas_upload_pending: bool) -> SubmissionReport {
+        SubmissionReport {
+            discarded: Some(DiscardCause::Atlas),
+            atlas_upload_pending,
+            ..submitted(serial, false)
+        }
+    }
+
+    #[test]
+    fn a_direct_request_survives_a_worker_retry_once() {
+        for driver_requested in [false, true] {
+            for owner_requested in [false, true] {
+                for worker_first in [false, true] {
+                    let mut frames = host::FrameRequests::default();
+                    frames.worker |= worker_first;
+                    if driver_requested {
+                        frames.request();
+                    }
+                    if owner_requested {
+                        frames.request();
+                    }
+                    frames.worker |= !worker_first;
+                    assert!(frames.pending());
+                    assert_eq!(frames.take_owner_request(driver_requested), owner_requested);
+                    assert!(!frames.pending());
+                    frames.worker = true;
+                    assert!(!frames.take_owner_request(false));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn atlas_progress_retries_until_the_latest_scene_draws() {
+        let mut policy = AtlasRetry::default();
+        for serial in 1..=7 {
+            assert!(
+                policy.allows(serial, (0, 1), &atlas(serial, true)),
+                "stalled at {serial}"
+            );
+        }
+        assert!(!policy.allows(8, (0, 1), &submitted(8, false)));
+    }
+
+    #[test]
+    fn only_visible_glyph_progress_is_free_on_the_latest_packet() {
+        let mut policy = AtlasRetry::default();
+        for serial in 1..=11_u32 {
+            let limit = serial * 128;
+            let serial = u64::from(serial);
+            policy.credit((0, limit));
+            assert!(!policy.allows(serial, (0, limit), &submitted(serial - 1, false)));
+            assert!(policy.allows(serial, (0, limit), &atlas(serial, true)));
+        }
+        for serial in 12..=20_u32 {
+            let limit = serial * 128;
+            let serial = u64::from(serial);
+            policy.credit((0, limit));
+            assert_eq!(
+                policy.allows(serial, (0, limit + 1), &atlas(serial, true)),
+                serial < 20
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_latest_packet_can_advance_or_renew_uploads() {
+        let mut policy = AtlasRetry::default();
+        for serial in 1..=9 {
+            assert!(policy.allows(serial, (serial, 1), &atlas(serial, true)));
+            assert!(!policy.allows(serial, (serial + 1, 1), &atlas(serial - 1, true)));
+            assert!(!policy.allows(serial, (serial, 1), &submitted(serial - 1, false)));
+        }
+        assert!(!policy.allows(10, (10, 1), &atlas(10, true)));
+        assert!(!policy.allows(11, (10, 1), &atlas(11, true)));
+        assert!(!policy.allows(12, (10, 1), &submitted(12, false)));
+        assert!(policy.allows(13, (11, 1), &atlas(13, true)));
+    }
+
     #[test]
     fn stale_atlas_replies_cannot_spin_or_reopen_a_superseded_scene() {
         let mut policy = AtlasRetry::default();
-        assert!(!policy.allows(2, 1, Some(DiscardCause::Atlas), true));
-        assert!(policy.allows(2, 2, Some(DiscardCause::Atlas), false));
-        assert!(!policy.allows(3, 3, Some(DiscardCause::Atlas), false));
+        assert!(!policy.allows(2, (0, 1), &atlas(1, true)));
+        assert!(policy.allows(2, (0, 1), &atlas(2, false)));
+        assert!(!policy.allows(3, (0, 1), &atlas(3, false)));
         assert!(
-            policy.allows(4, 4, None, true),
+            policy.allows(4, (0, 1), &submitted(4, true)),
             "actual partial uploads must continue"
         );
-        assert!(policy.allows(5, 5, Some(DiscardCause::Atlas), false));
-        assert!(!policy.allows(6, 6, Some(DiscardCause::Atlas), false));
+        assert!(policy.allows(5, (0, 1), &atlas(5, false)));
+        assert!(!policy.allows(6, (0, 1), &atlas(6, false)));
         policy.reset();
-        assert!(policy.allows(7, 7, Some(DiscardCause::Atlas), false));
+        assert!(policy.allows(7, (0, 1), &atlas(7, false)));
     }
 
     #[test]
     fn only_a_current_success_restores_the_stale_atlas_retry() {
         let mut policy = AtlasRetry::default();
-        assert!(policy.allows(1, 1, Some(DiscardCause::Atlas), false));
-        assert!(!policy.allows(3, 2, None, true));
-        assert!(!policy.allows(3, 3, Some(DiscardCause::Atlas), false));
-        assert!(!policy.allows(4, 4, Some(DiscardCause::Surface), false));
-        assert!(policy.allows(5, 5, Some(DiscardCause::Atlas), true));
-        assert!(policy.allows(6, 6, Some(DiscardCause::Atlas), true));
-        assert!(!policy.allows(7, 7, Some(DiscardCause::Atlas), false));
+        assert!(policy.allows(1, (0, 1), &atlas(1, false)));
+        assert!(!policy.allows(3, (0, 1), &submitted(2, true)));
+        assert!(!policy.allows(3, (0, 1), &atlas(3, false)));
+        let resized = SubmissionReport {
+            discarded: Some(DiscardCause::Surface),
+            ..submitted(4, false)
+        };
+        assert!(!policy.allows(4, (0, 1), &resized));
+        assert!(policy.allows(5, (0, 1), &atlas(5, true)));
+        assert!(policy.allows(6, (0, 1), &atlas(6, true)));
+        assert!(!policy.allows(7, (0, 1), &atlas(7, false)));
 
-        assert!(!policy.allows(8, 8, None, false));
-        assert!(policy.allows(9, 9, Some(DiscardCause::Atlas), false));
-        assert!(!policy.allows(10, 10, Some(DiscardCause::Atlas), false));
+        assert!(!policy.allows(8, (0, 1), &submitted(8, false)));
+        assert!(policy.allows(9, (0, 1), &atlas(9, false)));
+        assert!(!policy.allows(10, (0, 1), &atlas(10, false)));
     }
 }

@@ -968,7 +968,9 @@ impl Ui<'_> {
     }
 
     /// Asks for the pixels of this frame, delivered to `App::captured`
-    /// with `tag` after the frame is presented. For screenshots.
+    /// with `tag`. If drawing fails, atlas uploads defer it, or a covered
+    /// capture cannot finish, the latest request follows the next ready
+    /// scene. Capture alone never wakes a covered window.
     pub fn capture(&mut self, tag: u64) {
         self.core.capture = Some(tag);
     }

@@ -70,6 +70,7 @@ pub enum Outcome {
     Submitted,
     Covered,
     Unavailable,
+    Deferred,
     Failed,
     #[default]
     Unreported,
@@ -81,6 +82,7 @@ impl From<Option<Presentation>> for Outcome {
             Some(Presentation::Submitted) => Self::Submitted,
             Some(Presentation::Covered) => Self::Covered,
             Some(Presentation::Unavailable) => Self::Unavailable,
+            Some(Presentation::Deferred) => Self::Deferred,
             Some(Presentation::Failed) => Self::Failed,
             None => Self::Unreported,
         }

@@ -154,6 +154,7 @@ struct Glyphs {
     remaining: usize,
     waiting: usize,
     spent: u64,
+    drawn_limit: u32,
     more: bool,
     epoch: u64,
     repair: bool,
@@ -597,6 +598,7 @@ impl Painter {
     /// Draws the chunks of the units of `scope`, each with a slot for its
     /// origin and clip, into the frame's current layer.
     pub fn draw(&mut self, env: &PaintEnv, frame: &mut Frame, scope: Scope) {
+        let before = frame.atlas_slot_limit();
         let units = &env.table.units;
         if self.slots.len() != units.len() {
             self.slots.clear();
@@ -619,6 +621,16 @@ impl Painter {
                 frame.draw(&entry.chunk, slot);
             }
         }
+        // Only our own chunks count. A worker can finish a visible glyph
+        // without spending this frame's raster budget. App images added
+        // between the tree and a float are already included in `before`.
+        if frame.atlas_slot_limit() > before {
+            self.glyphs.drawn_limit = frame.atlas_slot_limit();
+        }
+    }
+
+    pub fn glyph_progress(&self) -> (u64, u32) {
+        (self.glyphs.epoch, self.glyphs.drawn_limit)
     }
 
     /// Hover or press overlay and focus ring of the nodes of `scope`, as
@@ -809,7 +821,7 @@ pub(crate) fn snap_caret(c: Rect, origin: Point, scale: f32) -> Rect {
 /// the frame to draw into.
 pub struct PaintCx<'f> {
     pub(crate) frame_wake: &'f FrameWake,
-    pub(crate) worker_progress: &'f mut bool,
+    pub(crate) row_progress: &'f mut bool,
     pub(crate) table: &'f Table,
     pub(crate) frame: &'f mut Frame,
     pub(crate) scale: Scale,
@@ -881,9 +893,9 @@ impl PaintCx<'_> {
         }
     }
 
-    /// Asks for the pixels of this frame: after it is presented, the
-    /// presenter reads it back and the application gets it in
-    /// `App::captured` with `tag`. For screenshots; it waits for the GPU.
+    /// Asks for the pixels of this frame, delivered to `App::captured`
+    /// with `tag`. As with [`crate::Ui::capture`], the latest request
+    /// follows the next ready scene. Readback waits for the GPU.
     pub fn capture(&mut self, tag: u64) {
         *self.capture = Some(tag);
     }

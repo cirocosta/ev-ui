@@ -98,7 +98,8 @@ pub use self::offscreen::OffscreenTarget;
 use self::pipeline::{Pipeline, Pipelines};
 use self::presented::{Presented, Stamp};
 use crate::arena::{Arena, RendererClaim};
-use crate::atlas::{Atlas, BatchLimits, UploadBatch};
+use crate::atlas::upload::{Budget, Demand, PIXEL_BUDGET};
+use crate::atlas::{Atlas, UploadBatch};
 use crate::color::{Palette, Rgba};
 use crate::frame::Frame;
 use crate::image::{FrameImages, ImageStore};
@@ -276,9 +277,9 @@ impl Completion {
     }
 }
 
-/// The full shelf run quota beyond what a frame draws, unless
-/// [`MetalRenderer::set_atlas_quota`] says otherwise.
-pub const DEFAULT_ATLAS_QUOTA: usize = 256 * 1024;
+/// hard limit on page pixel bytes per attempt, also the default
+/// background allowance in full shelf run bytes.
+pub const DEFAULT_ATLAS_QUOTA: usize = PIXEL_BUDGET;
 
 /// What the atlas cost the last frame on the render thread, see
 /// [`MetalRenderer::last_atlas_cost`].
@@ -296,6 +297,20 @@ pub struct AtlasCost {
     /// Number of regions passed to Metal.
     #[cfg(feature = "perf")]
     pub uploaded_regions: usize,
+    /// outstanding pixel bytes an ordered prefix drain would have copied
+    /// at a cold dependency lookup. zero when a warm frame skips lookup.
+    #[cfg(feature = "perf")]
+    pub prefix_bytes: usize,
+    /// tight pixel bytes of distinct referenced slots beyond the ready
+    /// prefix at a cold lookup. zero on a prefix or sparse cache hit.
+    #[cfg(feature = "perf")]
+    pub visible_bytes: usize,
+    /// number of batches applied, including partial transfers and retries.
+    #[cfg(feature = "perf")]
+    pub batches: usize,
+    /// time applying the selected batches, including their allocations.
+    #[cfg(feature = "perf")]
+    pub apply_time: Duration,
 }
 
 /// Buffers a [`MetalRenderer`] holds, see [`MetalRenderer::pool_stats`].
@@ -325,8 +340,7 @@ pub struct MetalRenderer {
     block_instances: Vec<u32>,
     atlas: Atlas,
     batches: Vec<UploadBatch>,
-    // Present only when the front batch has already installed some backing.
-    installed_pages: Option<usize>,
+    demand: Demand,
     #[cfg(test)]
     before_retry_take: Option<Box<dyn FnOnce()>>,
     atlas_quota: usize,
@@ -478,7 +492,7 @@ impl MetalRenderer {
             block_instances: Vec::new(),
             atlas,
             batches: Vec::new(),
-            installed_pages: None,
+            demand: Demand::default(),
             #[cfg(test)]
             before_retry_take: None,
             atlas_quota: DEFAULT_ATLAS_QUOTA,
@@ -780,63 +794,93 @@ impl MetalRenderer {
         }
     }
 
-    /// Applies the atlas batches this frame needs, and a bounded share of
-    /// the rest (see `Atlas::take_batches`). The render thread copies
-    /// nothing out of the atlas: it swaps pointers under the lock, then
-    /// uploads the staged regions. Returns the bytes uploaded.
-    fn upload_atlas(&mut self, frame: &Frame) -> Result<usize, MetalError> {
+    /// retry and new work share one budget. a partial upload yields to the
+    /// newest frame on the next opportunity.
+    fn upload_atlas(&mut self, frame: &Frame) -> Result<bool, MetalError> {
         self.atlas_cost = AtlasCost::default();
-        let mut limits = BatchLimits {
-            needed: frame.atlas_slot_limit(),
-            quota: self.atlas_quota,
-        };
-        self.atlas_cost.lock_wait = if let Some(batch) = self.batches.first() {
-            let epoch = batch.epoch;
-            if epoch == self.atlas.epoch() {
-                let pending = self.batches.iter().map(UploadBatch::quota_bytes).sum();
+        let mut budget = Budget::new(self.atlas_quota);
+        if let Some(batch) = self.batches.first() {
+            budget.retry_epoch = Some(batch.epoch);
+            if batch.epoch == self.atlas.epoch() {
+                for batch in &self.batches {
+                    budget.charge(batch, batch.pixels());
+                }
                 self.apply_atlas_batches()?;
-                limits.quota = limits.quota.saturating_sub(pending);
                 #[cfg(test)]
                 if let Some(before_take) = self.before_retry_take.take() {
                     before_take();
                 }
             } else {
                 self.atlas.recycle(&mut self.batches);
-                self.installed_pages = None;
             }
-            self.atlas
-                .take_batches_after_retry(limits, &mut self.batches, epoch)
-        } else {
-            self.atlas.take_batches(limits, &mut self.batches)
-        };
+        }
+        let checkout = self.demand.take(
+            &self.atlas,
+            frame,
+            |range, out| self.blocks.glyphs(range, out),
+            budget,
+            &mut self.batches,
+        );
+        self.atlas_cost.lock_wait = checkout.lock_wait;
+        #[cfg(feature = "perf")]
+        {
+            self.atlas_cost.prefix_bytes = checkout.prefix_bytes;
+            self.atlas_cost.visible_bytes = checkout.visible_bytes;
+        }
+        // the last retry may have spent every byte before a producer
+        // reset. even an empty checkout must invalidate stale slots.
+        if self.batches.is_empty() {
+            self.pages.begin_epoch(checkout.base)?;
+        }
         self.apply_atlas_batches()?;
-        Ok(self.atlas_cost.uploaded_bytes)
+        Ok(checkout.pending)
     }
 
     fn apply_atlas_batches(&mut self) -> Result<(), MetalError> {
+        if self.batches.is_empty() {
+            return Ok(());
+        }
+        #[cfg(feature = "perf")]
+        let started = std::time::Instant::now();
         let mut applied = 0;
-        let result = self.batches.iter().try_for_each(|batch| {
-            let uploaded = self.pages.apply(batch, &mut self.installed_pages)?;
+        let result = self.batches.iter_mut().try_for_each(|batch| {
+            let uploaded = self.pages.apply(batch, self.atlas.page_size())?;
             self.atlas_cost.uploaded_bytes += uploaded.bytes;
             #[cfg(feature = "perf")]
             {
-                self.atlas_cost.staged_bytes += batch.bytes.len();
+                self.atlas_cost.batches += 1;
+                if uploaded.complete {
+                    self.atlas_cost.staged_bytes += batch.bytes.len();
+                }
                 self.atlas_cost.uploaded_regions += uploaded.regions;
             }
-            applied += 1;
+            applied += usize::from(uploaded.complete);
             Ok(())
         });
+        #[cfg(feature = "perf")]
+        {
+            self.atlas_cost.apply_time += started.elapsed();
+        }
         if applied != 0 {
             self.atlas.recycle_applied(&mut self.batches, applied);
         }
-        result
+        result?;
+        if let Some(partial) = self.batches.pop() {
+            self.demand.defer(partial);
+        }
+        Ok(())
     }
 
-    /// Sets the full shelf run quota for uploads beyond what a frame's own
-    /// glyphs need (default [`DEFAULT_ATLAS_QUOTA`]). Zero still permits
-    /// a newer epoch's reset after interrupted upload work.
+    /// sets the allowance for background shelf runs. zero still permits
+    /// required work and epoch resets. the total pixel limit per attempt
+    /// remains [`DEFAULT_ATLAS_QUOTA`] for any setting.
     pub fn set_atlas_quota(&mut self, bytes: usize) {
         self.atlas_quota = bytes;
+    }
+
+    /// current background allowance, in full shelf run bytes.
+    pub fn atlas_quota(&self) -> usize {
+        self.atlas_quota
     }
 
     /// Brings the index list up to date, checking every span against the
@@ -853,7 +897,7 @@ impl MetalRenderer {
         &mut self,
         frame: &Frame,
         #[cfg(feature = "perf")] timing: &mut Option<&mut RenderTiming>,
-    ) -> Result<usize, MetalError> {
+    ) -> Result<Option<RenderStats>, MetalError> {
         #[cfg(feature = "perf")]
         let atlas = mark(timing);
         let uploaded = self.upload_atlas(frame);
@@ -865,7 +909,12 @@ impl MetalRenderer {
                 timing.atlas_uploaded_bytes = self.atlas_cost.uploaded_bytes;
             }
         }
-        uploaded
+        Ok(uploaded?.then(|| RenderStats {
+            skipped: true,
+            atlas_pending: true,
+            atlas_bytes: u32::try_from(self.atlas_cost.uploaded_bytes).unwrap_or(u32::MAX),
+            ..RenderStats::default()
+        }))
     }
 
     fn encode(
@@ -882,16 +931,17 @@ impl MetalRenderer {
         self.sync_blocks();
 
         self.images.collect(completed);
-        let uploaded_bytes = self.prepare_atlas(
+        if let Some(pending) = self.prepare_atlas(
             frame,
             #[cfg(feature = "perf")]
             &mut timing,
-        )?;
+        )? {
+            return Ok((pending, None));
+        }
         let (reused, index_written) = self.update_lists(frame, completed)?;
 
         // the per-frame buffer: palette, uniforms, slots, transient entries
-        let (mid, over) = (frame.mid_instances(), frame.over_instances());
-        let transients = mid.len() + over.len();
+        let transients = frame.mid_instances().len() + frame.over_instances().len();
         let layout = Layout::new(frame.slots().len(), transients);
         let buffer = self.ring.take(&self.device, layout.total, completed)?;
         buffer.write(PALETTE_OFFSET, &palette.colors);
@@ -976,12 +1026,12 @@ impl MetalRenderer {
             instances: instances.saturating_add(count(transients)),
             index_bytes: count(index_written + transients * 8),
             slot_bytes: count(size_of_val(frame.slots())),
-            atlas_bytes: count(uploaded_bytes),
+            atlas_bytes: count(self.atlas_cost.uploaded_bytes),
             index_list_reused: reused,
             images: images_drawn,
             images_missing: missing,
             image_nanos: self.images.nanos(),
-            skipped: false,
+            ..RenderStats::default()
         };
         Ok((stats, Some(command_buffer)))
     }

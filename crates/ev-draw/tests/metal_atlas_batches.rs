@@ -1,7 +1,5 @@
-//! The Metal renderer and the atlas's upload batches: a frame uploads the
-//! batches its glyphs live in before it draws them, whatever the quota, and
-//! at most the quota beyond that. Skipped, with a message, without a Metal
-//! device.
+//! bounded Metal atlas uploads. a frame may wait, but it never draws
+//! incomplete glyphs. skipped with a message without a Metal device.
 #![cfg(target_os = "macos")]
 // pixel arithmetic on small, known values
 #![allow(clippy::cast_possible_truncation)]
@@ -209,8 +207,7 @@ fn frames_without_glyphs_upload_the_backlog_a_quota_at_a_time() {
     assert_eq!(env.renderer.last_atlas_cost().copied_bytes, 0);
 }
 
-/// With no quota at all a frame still uploads everything its glyphs need,
-/// and the batches before theirs.
+/// a zero background quota still permits the visible batches.
 #[test]
 fn a_glyph_in_view_is_uploaded_even_with_no_quota() {
     let Some(mut env) = env_with_page_limit(1 << 12, 4096, 16) else {
@@ -245,9 +242,12 @@ fn a_glyph_in_view_is_uploaded_even_with_no_quota() {
     );
     pixels.assert_same(&expected, "glyphs under a zero quota");
     let uploaded = env.renderer.last_atlas_cost().uploaded_bytes;
-    // the 20 backlog glyphs and the text's came; the 5 made after did not
-    assert!(uploaded >= 20 * 1600, "{uploaded}");
-    assert!(uploaded < 25 * 1600, "{uploaded}");
+    assert_eq!(uploaded, 10 * 6 * 10);
+    // all 25 earlier and later background glyphs are still queued.
+    env.renderer.set_atlas_quota(usize::MAX);
+    let (warm, stats) = env.render(&palette);
+    warm.assert_same(&expected, "filling gaps preserves existing entries");
+    assert_eq!(stats.atlas_bytes, 25 * 1600);
 }
 
 fn backlog_after(atlas: &ev_draw::atlas::Atlas) {
@@ -305,4 +305,215 @@ fn a_slot_nothing_uploaded_draws_nothing() {
         &palette,
     );
     pixels.assert_same(&expected, "the phantom slot drew nothing");
+}
+
+#[test]
+fn one_visible_icon_does_not_drain_held_background() {
+    let mut uploads = Vec::new();
+    for count in [0, 32, 256, 1024] {
+        let Some(mut env) = env_with_page_limit(1 << 12, 2048, 16) else {
+            return;
+        };
+        env.renderer.set_atlas_quota(0);
+        let red = [255, 0, 0, 255].repeat(128 * 128);
+        for _ in 0..count {
+            env.atlas.image(128, 128, &red);
+        }
+        let visible = env.atlas.image(16, 16, &[0, 0, 255, 255].repeat(16 * 16));
+        assert_eq!(env.atlas.epoch(), 0);
+        env.begin(16.0, 16.0, 1.0, BLACK);
+        let slot = env.slot(0.0, 0.0);
+        env.frame.over(
+            Instance::glyph(Rect::new(0.0, 0.0, 16.0, 16.0), visible, RED.into()).color_bitmap(),
+            slot,
+        );
+        let (pixels, stats) = env.render(&Palette::default());
+        let cost = env.renderer.last_atlas_cost();
+        eprintln!("held={count} bytes={} cost={cost:?}", stats.atlas_bytes);
+        #[cfg(feature = "perf")]
+        {
+            assert_eq!(cost.prefix_bytes, count * 128 * 128 * 4 + 1024);
+            assert_eq!(cost.visible_bytes, 1024);
+            assert_eq!((cost.batches, cost.uploaded_regions), (1, 1));
+
+            // a warm sparse frame skips lookup even with a large backlog.
+            let (_, repeat) = env.render(&Palette::default());
+            assert!(!repeat.skipped);
+            let warm = env.renderer.last_atlas_cost();
+            assert_eq!((warm.prefix_bytes, warm.visible_bytes), (0, 0));
+            assert_eq!(warm.uploaded_bytes, 0);
+        }
+        uploads.push(cost.uploaded_bytes);
+        assert!(!stats.skipped);
+        for y in 0..16 {
+            for x in 0..16 {
+                assert_eq!(pixels.at(x, y), BLUE, "held={count} at ({x}, {y})");
+            }
+        }
+    }
+    assert_eq!(uploads, [1024; 4]);
+}
+
+#[test]
+fn an_oversized_icon_advances_without_publishing_partial_pixels() {
+    use ev_draw::metal::DEFAULT_ATLAS_QUOTA;
+
+    let Some(mut env) = env_with_page_limit(1 << 12, 512, 1) else {
+        return;
+    };
+    env.renderer.set_atlas_quota(0);
+    env.begin(512.0, 512.0, 1.0, RED);
+    let mut target = env.target(512, 512);
+    env.render_into(&mut target, &Palette::default());
+
+    let data: Vec<_> = (0u16..512)
+        .flat_map(|row| [0, (row / 2) as u8, 255, 255].repeat(512))
+        .collect();
+    let large = env.atlas.image(512, 512, &data);
+    env.begin(512.0, 512.0, 1.0, BLACK);
+    let slot = env.slot(0.0, 0.0);
+    env.frame.mid(
+        Instance::glyph(Rect::new(0.0, 0.0, 512.0, 512.0), large, RED.into()).color_bitmap(),
+        slot,
+    );
+    for step in 1..=4 {
+        let stats = env.render_into(&mut target, &Palette::default());
+        assert_eq!(
+            env.renderer.last_atlas_cost().uploaded_bytes,
+            DEFAULT_ATLAS_QUOTA
+        );
+        assert_eq!(stats.skipped, step != 4);
+        assert_eq!(stats.atlas_pending, stats.skipped);
+        assert_eq!(stats.atlas_bytes as usize, DEFAULT_ATLAS_QUOTA);
+        assert_eq!(
+            env.renderer.submitted_serial(),
+            if step == 4 { 2 } else { 1 }
+        );
+        let pixels = env.read(&mut target);
+        for y in 0..512 {
+            let want = if step == 4 {
+                ev_draw::color::Rgba::new(0, (y / 2) as u8, 255, 255)
+            } else {
+                RED
+            };
+            for x in 0..512 {
+                assert_eq!(pixels.at(x, y), want, "step={step} at ({x}, {y})");
+            }
+        }
+    }
+}
+
+#[test]
+fn scroll_and_resize_can_replace_a_pending_scene_then_resume_it() {
+    let Some(mut env) = env_with_page_limit(1 << 12, 512, 2) else {
+        return;
+    };
+    env.renderer.set_atlas_quota(0);
+    let red = env
+        .atlas
+        .image(512, 512, &[255, 0, 0, 255].repeat(512 * 512));
+    let icon = |glyph| {
+        Instance::image_glyph(Rect::new(0.0, 0.0, 16.0, 16.0), glyph, RED.into()).color_bitmap()
+    };
+    let palette = Palette::default();
+    let mut small = env.target(16, 16);
+    let mut large = env.target(32, 18);
+    env.begin(16.0, 16.0, 1.0, BLACK);
+    let slot = env.slot(0.0, 0.0);
+    env.frame.mid(icon(red), slot);
+    assert!(env.render_into(&mut small, &palette).atlas_pending);
+
+    // scroll to a new retained chunk while the old page is incomplete.
+    let blue = env.atlas.image(16, 16, &[0, 0, 255, 255].repeat(16 * 16));
+    let mut builder = ChunkBuilder::new();
+    builder.back(icon(blue));
+    let chunk = builder.finish(Size::new(16.0, 16.0), &env.arena);
+    env.begin(32.0, 18.0, 1.0, BLACK);
+    let slot = env.slot(12.0, 1.0);
+    env.frame.draw_spans(&chunk, slot);
+    let stats = env.render_into(&mut large, &palette);
+    assert!(!stats.skipped);
+    assert_eq!(stats.atlas_bytes, 1024);
+
+    // leave that target in flight while filling a lower slot in the table.
+    env.begin(16.0, 16.0, 1.0, BLACK);
+    let slot = env.slot(0.0, 0.0);
+    env.frame.over(icon(red), slot);
+    for remaining in (0..3).rev() {
+        let stats = env.render_into(&mut small, &palette);
+        assert_eq!(stats.skipped, remaining != 0);
+        assert_eq!(stats.atlas_bytes, 256 * 1024);
+    }
+    assert_eq!(env.renderer.submitted_serial(), 2);
+    let red_pixels = env.read(&mut small);
+    let blue_pixels = env.read(&mut large);
+    for y in 0..18 {
+        for x in 0..32 {
+            let inside = (12..28).contains(&x) && (1..17).contains(&y);
+            assert_eq!(blue_pixels.at(x, y), if inside { BLUE } else { BLACK });
+            if y < 16 && x < 16 {
+                assert_eq!(red_pixels.at(x, y), RED);
+            }
+        }
+    }
+}
+
+#[test]
+fn epoch_change_discards_a_partial_page_before_its_slot_is_published() {
+    let Some(mut env) = env_with_page_limit(1 << 12, 512, 1) else {
+        return;
+    };
+    env.renderer.set_atlas_quota(0);
+    let old = env
+        .atlas
+        .image(512, 512, &[255, 0, 0, 255].repeat(512 * 512));
+    env.begin(32.0, 16.0, 1.0, BLACK);
+    let slot = env.slot(0.0, 0.0);
+    let icon = |x, glyph| {
+        Instance::image_glyph(Rect::new(x, 0.0, 16.0, 16.0), glyph, RED.into()).color_bitmap()
+    };
+    env.frame.mid(icon(0.0, old), slot);
+    let palette = Palette::default();
+    let mut target = env.target(32, 16);
+    assert!(env.render_into(&mut target, &palette).atlas_pending);
+    let fresh = env.atlas.image(16, 16, &[0, 0, 255, 255].repeat(16 * 16));
+    assert_eq!(env.atlas.epoch(), 1);
+    env.frame.over(icon(16.0, fresh), slot);
+    let stats = env.render_into(&mut target, &palette);
+    assert!(!stats.skipped);
+    assert_eq!(stats.atlas_bytes, 1024);
+    let pixels = env.read(&mut target);
+    for y in 0..16 {
+        for x in 0..32 {
+            assert_eq!(pixels.at(x, y), if x < 16 { BLACK } else { BLUE });
+        }
+    }
+}
+
+#[test]
+fn an_epoch_reset_without_a_retry_honors_zero_background_quota() {
+    let Some(mut env) = env_with_page_limit(1 << 12, 256, 1) else {
+        return;
+    };
+    env.renderer.set_atlas_quota(0);
+    let old = env
+        .atlas
+        .image(256, 256, &[255, 0, 0, 255].repeat(256 * 256));
+    env.begin(16.0, 16.0, 1.0, BLACK);
+    let slot = env.slot(0.0, 0.0);
+    let icon = |glyph| {
+        Instance::image_glyph(Rect::new(0.0, 0.0, 16.0, 16.0), glyph, RED.into()).color_bitmap()
+    };
+    env.frame.mid(icon(old), slot);
+    let palette = Palette::default();
+    assert_eq!(env.render(&palette).0.at(5, 5), RED);
+    let fresh = env
+        .atlas
+        .image(256, 256, &[0, 0, 255, 255].repeat(256 * 256));
+    assert_eq!(env.atlas.epoch(), 1);
+    let (stale, stats) = env.render(&palette);
+    assert_eq!(stale.at(5, 5), BLACK);
+    assert_eq!(stats.atlas_bytes, 0);
+    env.frame.over(icon(fresh), slot);
+    assert_eq!(env.render(&palette).0.at(5, 5), BLUE);
 }

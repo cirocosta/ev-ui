@@ -33,6 +33,7 @@ struct Tracking {
     next: Presentation,
     last: Presentation,
     reports_through: u64,
+    capture_attempts: u32,
     dropped: Cell<[u64; 2]>,
     repeat: bool,
     lookups: Cell<usize>,
@@ -79,6 +80,7 @@ impl Presenter for Tracking {
     }
 
     fn capture(&mut self, _: &Frame, _: &Palette) -> Option<ev_ui::Capture> {
+        self.capture_attempts += 1;
         if let Some(DropAt::Capture) = self.drop_at {
             self.drop_at = None;
             self.report_drop(self.serial);
@@ -103,6 +105,7 @@ impl Presenter for Tracking {
         if self.last != Presentation::Submitted {
             return RenderStats {
                 skipped: true,
+                atlas_pending: self.last == Presentation::Deferred,
                 ..RenderStats::default()
             };
         }
@@ -153,6 +156,7 @@ fn script_with(retains: bool, atlas: Atlas) -> Script<Driver<TestApp, Tracking>>
         next: Presentation::Submitted,
         last: Presentation::Submitted,
         reports_through: u64::MAX,
+        capture_attempts: 0,
         dropped: Cell::new([0; 2]),
         repeat: false,
         lookups: Cell::new(0),
@@ -730,6 +734,346 @@ fn terminal_failure_abandons_the_receipt() {
     assert!(script.frame(window));
     assert_eq!(script.handler().latency().samples, 0);
     assert_eq!(script.handler().stats().oldest_input, None);
+}
+
+#[test]
+fn a_failed_screen_attempt_cannot_start_a_second_upload_for_capture() {
+    let mut script = script();
+    let window = script.windows()[0];
+    let mut request = Some(7);
+    script.handler_mut().app_mut().build = Box::new(move |ui| {
+        if let Some(tag) = request.take() {
+            ui.capture(tag);
+        }
+    });
+    script.handler_mut().presenter_mut().next = Presentation::Failed;
+    assert!(script.frame(window));
+    assert_eq!(script.handler().presenter().capture_attempts, 0);
+    assert!(!script.frame(window));
+    assert!(script.next_timer_delay().is_none());
+    for _ in 0..2 {
+        script.send(window, Event::Visibility(true));
+        assert!(script.frame(window));
+        assert_eq!(script.handler().presenter().capture_attempts, 1);
+        assert!(!script.frame(window));
+    }
+}
+
+#[test]
+fn a_submission_after_atlas_progress_can_recover_from_a_drop() {
+    let mut script = script();
+    let window = script.windows()[0];
+    assert!(script.frame(window));
+    script.command(Command::Menu(1));
+    for _ in 0..3 {
+        script.handler_mut().presenter_mut().next = Presentation::Deferred;
+        assert!(script.frame(window));
+        assert_eq!(script.handler().presenter().serial(), 1);
+    }
+    assert!(script.frame(window));
+    assert_eq!(script.handler().stats().cause.kind, "atlas");
+    script.handler().presenter().report_drop(2);
+    assert!(
+        script.wake_pending(),
+        "the uploaded scene lost its drop watch"
+    );
+    assert!(script.frame(window));
+    assert_eq!(script.handler().presenter().serial(), 3);
+    script.handler().presenter().report_drop(3);
+    assert!(!script.wake_pending());
+    assert!(!script.frame(window));
+}
+
+#[test]
+fn atlas_restarts_are_bounded_but_a_steady_upload_can_finish() {
+    let atlas = Atlas::with_page_limit(1, 1);
+    let mut script = script_with(false, atlas.clone());
+    let window = script.windows()[0];
+    let retry = |script: &mut Script<Driver<TestApp, Tracking>>| {
+        script.handler_mut().presenter_mut().next = Presentation::Deferred;
+        assert!(script.frame(window));
+    };
+    // alternating a lost epoch with a quiet tick must still converge.
+    for _ in 0..9 {
+        atlas.image(1, 1, &[255; 4]);
+        retry(&mut script);
+        retry(&mut script);
+    }
+    atlas.image(1, 1, &[255; 4]);
+    retry(&mut script);
+    assert!(!script.frame(window));
+
+    // An owner request after parking runs alone. It still gets a fresh
+    // upload allowance even when there is no input event.
+    script
+        .host_mut()
+        .window(window)
+        .unwrap()
+        .request_clock_frame();
+    for _ in 0..10 {
+        // background work without a redraw must not renew the budget.
+        script.host().waker().wake();
+        assert!(script.wake_pending());
+        atlas.image(1, 1, &[255; 4]);
+        retry(&mut script);
+    }
+    assert!(!script.frame(window));
+
+    let timer = script.handler().frame_timer();
+    script.command(Command::Timer(timer));
+    for _ in 0..9 {
+        atlas.image(1, 1, &[255; 4]);
+        retry(&mut script);
+    }
+    // an independent owner request can join the last scheduled retry.
+    script.host_mut().window(window).unwrap().request_frame();
+    atlas.image(1, 1, &[255; 4]);
+    retry(&mut script);
+    for _ in 0..64 {
+        retry(&mut script);
+    }
+    assert!(script.frame(window));
+    assert_eq!(script.handler().presenter().serial(), 1);
+    assert!(!script.frame(window));
+}
+
+#[test]
+fn atlas_progress_preserves_the_drawable_retry_and_input_receipt() {
+    let mut script = script();
+    let window = script.windows()[0];
+    while script.frame(window) {}
+    let serial = script.handler().presenter().serial();
+    script.send(window, at(right_down(50.0, 20.0), 1_500_000_000));
+    script.handler_mut().app_mut().build = scene(Some("pending"));
+    for _ in 0..4 {
+        script.handler_mut().presenter_mut().next = Presentation::Deferred;
+        assert!(script.frame(window));
+        assert_eq!(script.handler().presenter().serial(), serial);
+        assert_eq!(script.handler().latency().samples, 0);
+        assert!(script.window(window).unwrap().semantics().is_none());
+    }
+    script.handler_mut().app_mut().build = scene(Some("latest"));
+    script.handler_mut().presenter_mut().next = Presentation::Unavailable;
+    assert!(script.frame(window));
+    assert_eq!(script.handler().stats().cause.kind, "atlas");
+    assert!(script.window(window).unwrap().semantics().is_none());
+    assert!(script.frame(window));
+    assert_eq!(script.handler().stats().cause.kind, "retry");
+    assert_eq!(script.window(window).unwrap().announcements(), ["latest"]);
+    assert_eq!(script.handler().presenter().serial(), serial + 1);
+    assert_eq!(script.handler().latency().samples, 1);
+    assert_eq!(script.handler().latency().max, Duration::from_millis(500));
+    assert_eq!(script.handler().app().events.len(), 1);
+    assert!(!script.frame(window));
+}
+
+#[cfg(target_os = "macos")]
+mod atlas_capture {
+    use super::*;
+    use ev_draw::atlas::GlyphSlot;
+    use ev_draw::frame::Slot;
+    use ev_draw::geom::{Point, Rect};
+    use ev_draw::instance::Instance;
+    use ev_draw::metal::{MetalBlocks, MetalRenderer};
+    use ev_ui::{App, Capture, MetalPresenter, PaintCx};
+
+    // the scripted window has no native layer. simulate occlusion only,
+    // using real Metal for every submitted frame and capture.
+    struct Screen {
+        metal: MetalPresenter,
+        covered: bool,
+    }
+
+    impl Screen {
+        fn uploaded(&self) -> usize {
+            self.metal.renderer().last_atlas_cost().uploaded_bytes
+        }
+    }
+
+    impl Presenter for Screen {
+        fn present(
+            &mut self,
+            frame: &Frame,
+            palette: &Palette,
+            window: &mut dyn Window,
+            time: &FrameTime,
+        ) -> RenderStats {
+            self.covered = !window.is_visible();
+            if self.covered {
+                return RenderStats {
+                    skipped: true,
+                    ..RenderStats::default()
+                };
+            }
+            self.metal.present(frame, palette, window, time)
+        }
+
+        fn disposition(&self, stats: &RenderStats) -> Presentation {
+            if self.covered {
+                Presentation::Covered
+            } else {
+                self.metal.disposition(stats)
+            }
+        }
+
+        fn serial(&self) -> u64 {
+            self.metal.serial()
+        }
+
+        fn capture(&mut self, frame: &Frame, palette: &Palette) -> Option<Capture> {
+            self.metal.capture(frame, palette)
+        }
+
+        fn finish_frame(&mut self, frame: &mut Frame) {
+            if self.covered {
+                self.metal.renderer_mut().discard_frame(frame);
+            } else {
+                self.metal.finish_frame(frame);
+            }
+        }
+    }
+
+    struct Picture {
+        glyph: GlyphSlot,
+        request: Option<u64>,
+        received: Vec<u64>,
+    }
+
+    impl App for Picture {
+        fn build(&mut self, ui: &mut Ui) {
+            if let Some(tag) = self.request.take() {
+                ui.capture(tag);
+            }
+        }
+
+        fn paint(&mut self, cx: &mut PaintCx) {
+            let frame = cx.frame();
+            let slot = frame.slot(Slot::new(Point::default(), Rect::default(), 1.0));
+            let rect = Rect::new(0.0, 0.0, 16.0, 16.0);
+            frame.over(
+                Instance::image_glyph(rect, self.glyph, Paint::indexed(1)).color_bitmap(),
+                slot,
+            );
+        }
+
+        fn captured(&mut self, tag: u64, pixels: &Capture) {
+            assert!(
+                pixels
+                    .bgra
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|&p| p == [0, 0, 255, 255])
+            );
+            self.received.push(tag);
+        }
+    }
+
+    fn picture() -> Option<Script<Driver<Picture, Screen>>> {
+        let Some(device) = MetalRenderer::system_device() else {
+            eprintln!("skipped, no Metal device");
+            return None;
+        };
+        let blocks = Arc::new(MetalBlocks::new(device.clone()));
+        let arena = Arena::new(blocks.clone(), 256);
+        let atlas = Atlas::new(512);
+        let glyph = atlas.image(512, 512, &[255, 0, 0, 255].repeat(512 * 512));
+        atlas.image(128, 128, &[0, 0, 255, 255].repeat(128 * 128));
+        let renderer =
+            MetalRenderer::new(device.clone(), arena.clone(), blocks, atlas.clone()).unwrap();
+        let presenter = Screen {
+            metal: MetalPresenter::offscreen(device, renderer, 16, 16).unwrap(),
+            covered: false,
+        };
+        let app = Picture {
+            glyph,
+            request: Some(7),
+            received: Vec::new(),
+        };
+        let options = WindowOptions {
+            size: (16.0, 16.0),
+            ..WindowOptions::default()
+        };
+        let driver = Driver::new(
+            app,
+            presenter,
+            Arc::new(FixedShaper),
+            atlas,
+            arena,
+            options,
+            Theme::dark(&FixedShaper),
+        );
+        Some(Script::new(driver))
+    }
+
+    #[test]
+    fn atlas_progress_retries_until_the_screen_and_capture_are_complete() {
+        let Some(mut script) = picture() else { return };
+        let window = script.windows()[0];
+        for attempt in 1..=4 {
+            if attempt == 2 {
+                script.handler_mut().app_mut().request = Some(8);
+            }
+            assert!(script.frame(window), "stranded at attempt {attempt}");
+            let driver = script.handler();
+            assert_eq!(driver.stats().render.atlas_bytes, 256 * 1024);
+            assert_eq!(driver.stats().render.atlas_pending, attempt != 4);
+            if attempt != 4 {
+                assert_eq!(driver.presenter().serial(), 0);
+                assert_eq!(driver.app().received, [] as [u64; 0]);
+            }
+        }
+        assert_eq!(script.handler().app().received, [8]);
+        assert_eq!(
+            script.handler().presenter().uploaded(),
+            0,
+            "capture spent a second allowance"
+        );
+        assert!(!script.frame(window));
+        script.send(window, Event::Visibility(true));
+        assert!(script.frame(window));
+        assert_eq!(script.handler().stats().render.atlas_bytes, 128 * 128 * 4);
+        assert!(!script.frame(window));
+    }
+
+    #[test]
+    fn a_covered_capture_waits_for_reveal_if_the_atlas_is_still_pending() {
+        let Some(mut script) = picture() else { return };
+        let window = script.windows()[0];
+        assert!(script.frame(window));
+        assert!(script.handler().stats().render.atlas_pending);
+
+        script.handler_mut().app_mut().request = Some(8);
+        script.send(window, Event::Visibility(false));
+        assert!(script.frame(window));
+        let driver = script.handler();
+        assert_eq!(driver.presenter().serial(), 0);
+        assert_eq!(driver.stats().render.atlas_bytes, 0);
+        assert_eq!(driver.presenter().uploaded(), 256 * 1024);
+        assert_eq!(driver.app().received, [] as [u64; 0]);
+        assert!(!script.frame(window));
+        assert!(script.next_timer_delay().is_none());
+
+        script.send(window, Event::Visibility(true));
+        assert!(script.frame(window));
+        assert!(script.handler().stats().render.atlas_pending);
+        assert!(script.frame(window));
+        assert_eq!(script.handler().app().received, [8]);
+        assert_eq!(script.handler().presenter().uploaded(), 0);
+        assert!(!script.frame(window));
+
+        // a covered request that already has its pixels is immediate.
+        script.handler_mut().app_mut().request = Some(9);
+        script.send(window, Event::Visibility(false));
+        script.command(Command::Menu(1));
+        assert!(script.frame(window));
+        assert_eq!(script.handler().app().received, [8, 9]);
+        assert!(!script.frame(window));
+        script.send(window, Event::Visibility(true));
+        assert!(script.frame(window));
+        assert_eq!(script.handler().app().received, [8, 9]);
+        assert!(!script.frame(window));
+    }
 }
 
 fn semantic_button(label: &str, announcement: &str) -> Arc<ev_host::Semantics> {

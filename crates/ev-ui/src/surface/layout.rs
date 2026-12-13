@@ -149,7 +149,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             && self.view.staged_index.is_none()
             && cx.frame_wake.follows(wait)
         {
-            *cx.worker_progress = true;
+            *cx.row_progress = true;
         }
     }
 

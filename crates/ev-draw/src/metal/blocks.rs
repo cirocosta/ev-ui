@@ -8,15 +8,16 @@
 
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLBuffer, MTLDevice, MTLResourceOptions};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 
 use super::{Device, MetalError};
-use crate::arena::{Block, Blocks, Grant};
+use crate::arena::{Block, Blocks, Grant, Range};
 use crate::instance::Instance;
 
 /// A Metal buffer.
@@ -150,9 +151,12 @@ struct MetalBlock {
     id: u16,
     mapped: Mapped,
     capacity: u32,
+    // normal writes are disjoint and proceed concurrently. a cold scan
+    // excludes writers even if handed a stale frame or a foreign arena.
+    access: RwLock<()>,
 }
 
-impl Block for MetalBlock {
+impl Block for Arc<MetalBlock> {
     fn capacity(&self) -> u32 {
         self.capacity
     }
@@ -176,6 +180,7 @@ impl Block for MetalBlock {
     /// the GPU.
     fn write(&self, grant: Grant, data: &[Instance]) {
         let at = grant.claim(self.id, data.len()) as usize;
+        let _writer = self.access.read();
         self.mapped.write(at * size_of::<Instance>(), data);
     }
 }
@@ -190,7 +195,7 @@ impl Block for MetalBlock {
 pub struct MetalBlocks {
     device: Shareable<Device>,
     // indexed by block id
-    buffers: Mutex<Vec<Shareable<Buffer>>>,
+    buffers: Mutex<Vec<Arc<MetalBlock>>>,
     count: AtomicU32,
 }
 
@@ -222,7 +227,37 @@ impl MetalBlocks {
 
     /// The buffer of block `id`, if it exists.
     pub(super) fn buffer(&self, id: u32) -> Option<Buffer> {
-        self.buffers.lock().get(id as usize).map(|b| b.0.clone())
+        self.buffers
+            .lock()
+            .get(id as usize)
+            .map(|b| b.mapped.buffer.clone())
+    }
+
+    pub(super) fn glyphs(&self, range: Range, slots: &mut Vec<u32>) {
+        let Some(block) = self.buffers.lock().get(usize::from(range.block)).cloned() else {
+            return;
+        };
+        if range.start.saturating_add(range.len) > block.capacity {
+            return;
+        }
+        slots.reserve(range.len as usize);
+        let _scan = block.access.write();
+        // SAFETY: Metal supplies zeroed, page-aligned storage. the checked
+        // range is inside that buffer, held by block. all instance fields
+        // accept any bits. the gate excludes CPU writes for this span and
+        // the GPU only reads arena buffers.
+        let items = unsafe {
+            std::slice::from_raw_parts(
+                block
+                    .mapped
+                    .ptr
+                    .cast::<Instance>()
+                    .as_ptr()
+                    .add(range.start as usize),
+                range.len as usize,
+            )
+        };
+        slots.extend(items.iter().filter_map(|item| item.glyph.checked_sub(1)));
     }
 }
 
@@ -235,16 +270,18 @@ impl Blocks for MetalBlocks {
             .unwrap_or_else(|error| panic!("metal arena: {error}"));
         let mut buffers = self.buffers.lock();
         assert_eq!(buffers.len(), usize::from(id), "blocks open in order");
-        buffers.push(Shareable(mapped.buffer.clone()));
+        let block = Arc::new(MetalBlock {
+            id,
+            mapped,
+            capacity,
+            access: RwLock::new(()),
+        });
+        buffers.push(Arc::clone(&block));
         self.count.store(
             u32::try_from(buffers.len()).unwrap_or(u32::MAX),
             Ordering::Release,
         );
-        Box::new(MetalBlock {
-            id,
-            mapped,
-            capacity,
-        })
+        Box::new(block)
     }
 }
 

@@ -181,8 +181,99 @@ fn first_page_failure_preserves_queued_glyphs() {
 }
 
 #[test]
+fn a_held_hole_does_not_make_retained_glyphs_cold_forever() {
+    let Some(mut scene) = Scene::new(8) else {
+        return;
+    };
+    scene.renderer.set_atlas_quota(0);
+    let earlier = scene.glyph(0);
+    scene.glyph(1);
+    let later = scene.glyph(2);
+    // split the glyphs over two blocks. neither the split nor an unrelated
+    // reclamation changes the identity of the retained glyphs.
+    scene.set_glyphs(&[later; 257]);
+    let expected = scene.render().unwrap();
+    assert!(ink(&expected) > 0);
+    assert_eq!(scene.renderer.last_atlas_cost().uploaded_bytes, 192 * 160);
+    assert_eq!(scene.frame.fore().len(), 2);
+    drop(scene.arena.upload(&[Instance::default()]));
+    scene.renderer.discard_frame(&mut Frame::new());
+    assert_eq!(scene.arena.stats().pending, 0);
+    let before = &scene.renderer.demand;
+    let (visits, sorts) = (before.visits, before.sorts);
+    assert_eq!((visits, sorts), (257, 1));
+    let start = ev_gauge::alloc::thread_counts().0;
+    for _ in 0..16 {
+        assert!(!scene.renderer.upload_atlas(&scene.frame).unwrap());
+        assert_eq!(scene.renderer.last_atlas_cost().uploaded_bytes, 0);
+    }
+    let allocs = ev_gauge::alloc::thread_counts().0 - start;
+    let demand = &scene.renderer.demand;
+    let visits = demand.visits - visits;
+    let sorts = demand.sorts - sorts;
+    eprintln!(
+        "16 warm atlas attempts, {visits} retained visits, {sorts} sorts, {allocs} allocations"
+    );
+    assert_eq!((visits, sorts, allocs), (0, 0, 0));
+    assert_pixels(&scene.render().unwrap(), &expected, "warm sparse glyphs");
+
+    // a new span still has the same highest slot, but also needs the hole.
+    scene.set_glyphs(&[earlier, later]);
+    scene.fail(AtlasAllocation::Page(0));
+    assert_eq!(ink(&scene.render().unwrap()), 128);
+    assert_eq!(
+        scene.renderer.last_atlas_cost().uploaded_bytes,
+        2 * 192 * 160
+    );
+}
+
+#[test]
+fn a_warm_sparse_frame_still_observes_a_reset() {
+    let Some(mut scene) = Scene::new(3) else {
+        return;
+    };
+    scene.renderer.set_atlas_quota(0);
+    scene.glyph(0);
+    scene.glyph(1);
+    let later = scene.glyph(2);
+    scene.set_glyphs(&[later]);
+    assert_eq!(ink(&scene.render().unwrap()), 64);
+    let fresh = scene.glyph(3);
+    assert_eq!(scene.atlas.epoch(), 1);
+    assert_eq!(ink(&scene.render().unwrap()), 0);
+    assert_eq!(scene.renderer.last_atlas_cost().uploaded_bytes, 0);
+    scene.set_glyphs(&[fresh]);
+    assert_eq!(ink(&scene.render().unwrap()), 64);
+}
+
+#[test]
 fn failure_after_one_page_preserves_page_ids() {
     page_retry(AtlasAllocation::Page(1));
+}
+
+#[test]
+fn a_failed_draw_can_spend_most_of_its_upload_allowance_before_retry() {
+    let Some(mut scene) = Scene::new(8) else {
+        return;
+    };
+    let image = [255, 0, 0, 255].repeat(128 * 128);
+    let slots = std::array::from_fn::<_, 5, _>(|_| scene.atlas.image(128, 128, &image));
+    scene.set_glyphs(&slots);
+    scene.fail(AtlasAllocation::Page(3));
+    assert_eq!(
+        scene.renderer.last_atlas_cost().uploaded_bytes,
+        3 * image.len()
+    );
+    assert_eq!(scene.renderer.batches.len(), 1);
+
+    // the next attempt must belong to a fresh opportunity. even with no
+    // background quota these two visible pages take another 128 KiB.
+    scene.renderer.set_atlas_quota(0);
+    scene.render().unwrap();
+    assert_eq!(
+        scene.renderer.last_atlas_cost().uploaded_bytes,
+        2 * image.len()
+    );
 }
 
 #[test]
