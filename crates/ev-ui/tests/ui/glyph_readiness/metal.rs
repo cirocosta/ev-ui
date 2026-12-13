@@ -10,7 +10,7 @@ use ev_draw::geom::{Point, Rect};
 use ev_draw::instance::Instance;
 use ev_draw::metal::{MetalBlocks, MetalRenderer};
 use ev_draw::text::{CoreTextShaper, FixedShaper, Shaper, StyleRun, TextStyle, shape};
-use ev_host::{Command, Script, WindowOptions};
+use ev_host::{Host, Script, WindowOptions};
 use ev_ui::{
     App, Capture, Driver, Id, MetalPresenter, PaintCx, Presentation, Sizing, Style, Theme, Ui,
 };
@@ -107,10 +107,11 @@ fn check_pressure(atlas: &Atlas, app: Pressure, limit: usize) {
     assert!(!script.frame(window));
     assert!(script.next_timer_delay().is_none());
 
-    // a new request can still finish a multi-step upload.
+    // The owner can request a new scene without a driver event or a
+    // second request coalescing with the frame.
     let latest = atlas.image(512, 512, &vec![255; 512 * 512 * 4]);
     *script.handler_mut().app_mut() = Pressure::Ready(latest);
-    script.command(Command::Menu(1));
+    script.host_mut().window(window).unwrap().request_frame();
     for _ in 0..4 {
         assert!(script.frame(window));
     }

@@ -878,10 +878,14 @@ impl<A: App, P: Presenter> Driver<A, P> {
 
     fn want(&mut self, host: &mut dyn Host, cause: Cause) {
         // input and wakes can coalesce with an already queued retry.
+        self.renew_retries();
+        self.request_frame(host, cause);
+    }
+
+    fn renew_retries(&mut self) {
         self.painter.renew_glyph_retries();
         self.atlas_retry.reset();
         self.supersede_retry();
-        self.request_frame(host, cause);
     }
 
     fn supersede_retry(&mut self) {
@@ -1468,7 +1472,11 @@ impl<A: App, P: Presenter> Driver<A, P> {
         };
         self.take_composition_end(host);
         let marked = self.marked(self.text_owner);
-        if self.last_presentation == Some(Presentation::Deferred)
+        // The owner can wake a parked upload directly. No request joined
+        // it in that case. Every driver continuation carries a cause.
+        if self.atlas_retry.direct && self.cause.is_none() {
+            self.renew_retries();
+        } else if self.last_presentation == Some(Presentation::Deferred)
             || matches!(
                 self.pending,
                 Some(PendingSubmission::Retry | PendingSubmission::DropRetry)

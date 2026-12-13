@@ -803,6 +803,19 @@ fn atlas_restarts_are_bounded_but_a_steady_upload_can_finish() {
     retry(&mut script);
     assert!(!script.frame(window));
 
+    // An owner request after parking runs alone. It still gets a fresh
+    // upload allowance even when there is no input event.
+    script
+        .host_mut()
+        .window(window)
+        .unwrap()
+        .request_clock_frame();
+    for _ in 0..10 {
+        atlas.image(1, 1, &[255; 4]);
+        retry(&mut script);
+    }
+    assert!(!script.frame(window));
+
     let timer = script.handler().frame_timer();
     script.command(Command::Timer(timer));
     for _ in 0..9 {
