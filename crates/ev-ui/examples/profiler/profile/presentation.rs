@@ -255,7 +255,7 @@ pub(super) fn summary(out: &mut String, draws: &[Draw]) {
     let gaps = long_gaps(draws);
     writeln!(
         out,
-        "\nPresentation  |  {}, whole recording",
+        "Presentation  |  {}, whole recording",
         plural(draws.len() as u64, "draw", "draws")
     )
     .unwrap();

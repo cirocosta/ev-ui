@@ -176,6 +176,7 @@ pub fn stacks(
     } else {
         out.push_str("The selection contains no weighted stacks.\n");
     }
+    presentation(&mut out, before, after);
 
     out.push_str("\n## Selection\n\n");
     if let Some(prior) = before {
@@ -208,6 +209,26 @@ pub fn stacks(
     }
     out.push_str(PRIVACY);
     Ok(out)
+}
+
+// whether every due frame was shown on time comes first. the text is the
+// one --summary prints, so the two cannot disagree.
+fn presentation(out: &mut String, before: Option<Selection<'_>>, after: Selection<'_>) {
+    let runs = [("Before", before), ("After", Some(after))];
+    let verdicts: Vec<_> = runs
+        .into_iter()
+        .filter_map(|(run, selection)| Some((run, selection?.profile.presentation()?)))
+        .collect();
+    if verdicts.is_empty() {
+        return;
+    }
+    out.push_str("\n## Presentation\n");
+    for (run, verdict) in verdicts {
+        if before.is_some() {
+            write!(out, "\n**{run}**\n").unwrap();
+        }
+        write!(out, "\n```text\n{verdict}```\n").unwrap();
+    }
 }
 
 impl Selection<'_> {

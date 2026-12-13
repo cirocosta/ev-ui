@@ -91,6 +91,9 @@ is an estimate. In the recordings so far, immediate draws were shown
 about one refresh after that estimate, as clock draws are. Resize frames
 have not been measured.
 
+A report made with `--report` carries the same section above its
+selection, also for the whole recording.
+
 The rows count draws that were late, dropped, missing a report, or never
 submitted, and the distinct display times. A run of late draws ends only
 at an on-time draw. The host resets its own late state at a missing or
