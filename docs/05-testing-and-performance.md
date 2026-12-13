@@ -40,6 +40,11 @@ For native input latency, run the gallery on a visible Mac:
 cargo run --locked --release -p ev-ui --features perf --example gallery -- --latency
 ```
 
+This injects timestamped wheel events into the native view, bypassing
+physical input and WindowServer delivery. It measures the oldest routed
+input to known presentation for frames with feedback. “Late frames” uses
+the run's median lag from the refresh target, not gaps between presentations.
+
 Compare Release builds with the same workload and display settings.
 At 60 Hz one interval is about 16.7 ms; at 120 Hz it is about 8.3 ms.
 Report the worst presentation gap during motion as well as a percentile.

@@ -27,8 +27,10 @@ The same Rust app runs on both hosts. Only the [startup contract] differs.
 
 In a new Rust 2024 binary crate on macOS, add the dependency with
 `cargo add ev-ui --git https://github.com/cirocosta/ev-ui.git`. You need
-read access to the repository. Commit `Cargo.lock` so others get the
-same revision. Put this in `src/main.rs` and run `cargo run --release`.
+read access to the repository. Use the [tested Rust toolchain]
+(`cargo +1.99.1`); a dependency's toolchain file does not select yours.
+Commit `Cargo.lock` so others get the same revision. Put this in
+`src/main.rs` and run `cargo +1.99.1 run --release`.
 
 ```rust
 use ev_ui::{App, Context, Id, Style, Ui, WindowConfig};
@@ -66,3 +68,5 @@ changed decoration can appear in that same frame.
 [example source]: ../crates/ev-ui/examples/todo_list.rs
 [to-do app]: ../crates/ev-ui/examples/todo_list.rs
 [startup contract]: platforms.md
+
+[tested Rust toolchain]: ../rust-toolchain.toml
