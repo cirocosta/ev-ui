@@ -5,10 +5,10 @@ with three drawables on macOS. The run reached 3,596 distinct presentations
 in 60 s, yet p95 dispatch to screen was 66.144 ms. Median render time alone
 (71.125 us) hid the problem.
 
-| Selection in the recording | Presentation marks | UI time in named spans | Inside `nextDrawable` |
-| --- | ---: | ---: | ---: |
-| [39.375 to 39.695 s](fast.json) | 18 | 2.364 ms | 0.686 ms (29.00%) |
-| [51.342 to 51.670 s](pressure.json) | 19 | 7.286 ms | 6.250 ms (85.78%) |
+| Selection in the recording | Dispatches | Presentations | UI time in named spans | Inside `nextDrawable` |
+| --- | ---: | ---: | ---: | ---: |
+| [39.375 to 39.695 s](fast.json) | 18 | 17 | 2.364 ms | 0.686 ms (29.00%) |
+| [51.342 to 51.670 s](pressure.json) | 19 | 19 | 7.286 ms | 6.250 ms (85.78%) |
 
 ![First selection with shorter waits](fast.png)
 ![Second selection with increased acquisition time](pressure.png)
