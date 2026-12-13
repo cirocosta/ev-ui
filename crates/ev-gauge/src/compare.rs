@@ -34,7 +34,7 @@ const INSTR_FLOOR: u64 = 20_000;
 pub(crate) struct Env {
     pub counting: bool,
     pub instructions: bool,
-    /// Under load, timing failures are only warnings.
+    /// Under load, baseline timing comparisons and the pooled tail only warn.
     pub loaded: bool,
 }
 
@@ -132,7 +132,7 @@ pub(crate) fn compare(
     if declared.report_only {
         return out;
     }
-    // timing findings degrade to warnings under load.
+    // keep the absolute p95 budget binding even on a busy machine.
     let timing = if env.loaded {
         &mut out.warnings
     } else {
@@ -499,7 +499,7 @@ mod tests {
     }
 
     #[test]
-    fn load_turns_timing_failures_into_warnings() {
+    fn load_relaxes_timing_comparisons_but_keeps_the_p95_budget() {
         let env = Env {
             loaded: true,
             ..CALM
@@ -515,7 +515,9 @@ mod tests {
         assert_eq!(out.word(), "warn:slower,warn:max");
         // counts and budget still fail under load.
         assert!(run(|s| s.allocs = 500, env).failed());
-        assert!(compare(&stats(), None, 1, Declared::default(), env).failed());
+        let over = compare(&stats(), None, 1, Declared::default(), env);
+        assert_eq!(over.failures, [Finding::OverBudget]);
+        assert_eq!(over.word(), "OVER BUDGET");
     }
 
     #[test]

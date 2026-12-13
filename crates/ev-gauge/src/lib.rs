@@ -60,7 +60,8 @@ pub fn main(cases: &[Case], baseline_path: &Path, args: &[String]) -> u8 {
     let gate = load::wait_for_calm(high_load);
     if gate.high {
         eprintln!(
-            "warning: load {:.2} is above {high_load}: timing failures are warnings",
+            "warning: load {:.2} exceeds {high_load}. SLOWER, MAX and TAIL only warn. \
+             The p95 budget still applies.",
             gate.load.unwrap_or(0.0)
         );
         if opts.write_baseline && !opts.force {
