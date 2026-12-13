@@ -19,7 +19,7 @@
 //!   link, including during live resize. `AppKit` can update the edge
 //!   without waiting for Metal.
 //!   A resize without a usable display link presents in a transaction.
-//! - A submitted immediate frame owns its refresh, even across a new
+//! - A submission owns its refresh even across a pause and a new
 //!   request. A drawable that blocked through the target can own the
 //!   following refresh instead. Leave demand pending for the next tick.
 //!
@@ -129,6 +129,8 @@ pub(super) struct Clock {
     last_immediate: Cell<Option<(Time, Time)>>,
     /// a layer submission has already filled this refresh.
     claimed: Cell<Option<Time>>,
+    /// Keep the ordinary clock target only if the link pauses this frame.
+    on_pause: Cell<Option<Time>>,
     /// one optional recovery for a queue observed in presentation receipts.
     drain: Cell<Option<Time>>,
     feedback: Cell<Feedback>,
@@ -137,6 +139,8 @@ pub(super) struct Clock {
     lead: Cell<Option<Duration>>,
     /// The target and interval of the frame the timer will deliver.
     armed: Cell<Option<(Time, u64)>>,
+    /// The timer actually delayed delivery of this target.
+    latched: Cell<Option<Time>>,
 }
 
 impl Clock {
@@ -158,11 +162,13 @@ impl Clock {
             fallback_pending: Cell::new(false),
             last_immediate: Cell::new(None),
             claimed: Cell::new(None),
+            on_pause: Cell::new(None),
             drain: Cell::new(None),
             feedback: Cell::new(Feedback::default()),
             refresh: Cell::new((Time::default(), DEFAULT_INTERVAL)),
             lead: Cell::new(None),
             armed: Cell::new(None),
+            latched: Cell::new(None),
         }
     }
 
@@ -179,6 +185,7 @@ impl Clock {
             return;
         }
         if frame.kind == FrameKind::Clock {
+            self.on_pause.set(Some(frame.target));
             // a late-latched frame might only have 2 ms to draw on a
             // 16 ms display. compare the wait to its actual budget.
             let budget = frame.target.since(frame.now);
@@ -195,6 +202,8 @@ impl Clock {
 
     pub(super) fn reset_pacing(&self) {
         self.claimed.set(None);
+        self.on_pause.set(None);
+        self.latched.set(None);
         self.last_immediate.set(None);
         self.reset_feedback();
     }
@@ -338,14 +347,11 @@ impl WindowShared {
             clock.reset_feedback();
             return;
         }
-        // A late latch can hide the entire wait. At a normal lead, require
-        // acquisition pressure too. Receipts can shift a full tick while
-        // the layer still hands out fresh drawables immediately.
-        let short_lead = clock
-            .lead
-            .get()
-            .is_some_and(|lead| lead < Duration::from_nanos(frame.interval / 2));
-        let pressure = short_lead || wait >= Duration::from_nanos(frame.interval / 100);
+        // Any delay until the timer fires can hide the entire wait. At
+        // an ordinary tick, receipts can shift by a refresh even while
+        // the layer hands out drawables immediately. Require pressure.
+        let pressure = clock.latched.take() == Some(frame.target)
+            || wait >= Duration::from_nanos(frame.interval / 100);
         let mut feedback = clock.feedback.get();
         if feedback.observe(frame, serial, pressure, presented_at)
             && self.layer.displaySyncEnabled()
@@ -599,6 +605,7 @@ impl WindowShared {
             }
         }
         clock.claimed.set(None);
+        clock.on_pause.set(None);
         clock
             .last_immediate
             .set((frame.kind == FrameKind::Immediate).then_some((frame.now, frame.target)));
@@ -621,7 +628,17 @@ impl WindowShared {
         }
         match (clock.requested.get(), clock.running.get()) {
             (true, false) => self.resume(),
-            (false, true) => self.pause(),
+            (false, true) => {
+                // Data can wake us before this drawable reaches the screen.
+                // Query the layer only when stopping continuous redraws.
+                if clock.claimed.get().is_none()
+                    && let Some(target) = clock.on_pause.take()
+                    && self.layer.displaySyncEnabled()
+                {
+                    clock.claimed.set(Some(target));
+                }
+                self.pause();
+            }
             _ => {}
         }
     }
@@ -691,6 +708,7 @@ impl WindowShared {
             return;
         };
         if clock.requested.get() && !clock.live_resize.get() {
+            clock.latched.set(Some(target));
             self.deliver_clock(target, interval);
         }
     }
@@ -836,6 +854,35 @@ mod tests {
     }
 
     #[test]
+    fn a_submitted_clock_frame_keeps_its_target_when_paused() {
+        use objc2_quartz_core::CAMetalLayer;
+
+        for (sync, submitted) in [(true, true), (false, true), (true, false)] {
+            let layer = CAMetalLayer::new();
+            layer.setDisplaySyncEnabled(sync);
+            let shared = WindowShared::new(crate::WindowId(1), layer);
+            let clock = &shared.clock;
+            clock.running.set(true);
+            clock.requested.set(true);
+            let start = now();
+            let frame = FrameTime::new(start, start + Duration::from_secs(1), DEFAULT_INTERVAL);
+            assert!(shared.begin_frame(frame));
+            if submitted {
+                shared.frame_submitted(frame, Duration::from_micros(5), 1, |_| None);
+            }
+            shared.end_frame();
+            assert!(!clock.running.get());
+            assert_eq!(clock.defer_input(false, || true), sync && submitted);
+            assert!(!clock.defer_input(false, || false));
+            assert_eq!(
+                clock.suppress_tick(start, frame.target, frame.interval),
+                sync && submitted
+            );
+            assert!(!clock.defer_input(false, || true));
+        }
+    }
+
+    #[test]
     fn a_committed_immediate_keeps_its_refresh_across_new_input() {
         use objc2_quartz_core::CAMetalLayer;
 
@@ -911,10 +958,14 @@ mod tests {
 
     #[test]
     fn a_late_latch_can_hide_the_entire_wait() {
-        let lead = Some(Duration::from_millis(3));
-        for interval in [8_333_333, 16_666_667] {
-            let skipped = replay(interval, 3, lead, |_| (2, 2));
-            assert_eq!(skipped.len(), 1);
+        for (interval, ms) in [(8_333_333, 6), (16_666_667, 10)] {
+            for lead in [Duration::from_millis(3), Duration::from_millis(ms)] {
+                let skipped = replay(interval, 3, Some(lead), |_| (2, 2));
+                assert_eq!(skipped.len(), 1, "{interval} ns, {lead:?} lead");
+            }
+            // A configured lead that never arms cannot mask pressure.
+            let whole = Duration::from_nanos(interval);
+            assert!(replay(interval, 3, Some(whole), |_| (2, 2)).is_empty());
         }
     }
 
@@ -946,6 +997,9 @@ mod tests {
                 assert!(clock.requested.get());
                 skipped.push(tick);
                 continue;
+            }
+            if Duration::from_nanos(interval).saturating_sub(budget) > MIN_ARM {
+                clock.latched.set(Some(target));
             }
             assert!(shared.begin_frame(frame));
             let wait = Duration::from_nanos(interval * sample(tick).1 / 1000);
