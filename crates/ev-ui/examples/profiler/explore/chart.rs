@@ -60,15 +60,12 @@ impl Explorer {
                 let hover = self.over(rect) && self.tracks.is_none();
                 let selected = selection.focus.is_some_and(|f| f.bar == bar);
                 let color = if hover { TEXT } else { tint(name) };
-                canvas.fill(rect, color, if rect.w >= 5. { 1.8 } else { 0. });
-                if rect.w >= 3. && (selected || picked == Some(symbol)) {
-                    canvas.outline(
-                        rect,
-                        if selected { TEXT } else { 0xffdfad },
-                        if selected { 2. } else { 1. },
-                        1.8,
-                    );
-                }
+                let edge = if selected {
+                    Some((2., TEXT))
+                } else {
+                    (picked == Some(symbol)).then_some((1., 0xffdfad))
+                };
+                canvas.bar(rect, color, edge);
                 if rect.w > 32. {
                     let label = chart_label(name, rect.w - 12.);
                     canvas.fit(
