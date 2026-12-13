@@ -2,7 +2,7 @@
 
 use super::{PRIVACY, screenshot};
 use crate::record::{Sample, Scope};
-use crate::stats::Summary;
+use crate::stats::{DeltaUs, Summary};
 use crate::trace::Trace;
 use std::cmp::Reverse;
 use std::fmt::Write;
@@ -179,16 +179,16 @@ pub fn frames(after: &Trace, before: Option<&Trace>, image: Option<&str>) -> Str
             let previous = old.slow.mean_us(scope);
             writeln!(
                 out,
-                "| {scope:?} | {:.2} | {previous:.2} | {all:.2} | {slow:.2} | {:+.2} |",
+                "| {scope:?} | {:.2} | {previous:.2} | {all:.2} | {slow:.2} | {} |",
                 old.all.mean_us(scope),
-                slow - previous
+                DeltaUs(slow - previous)
             )
             .unwrap();
         } else {
             writeln!(
                 out,
-                "| {scope:?} | {all:.2} | {slow:.2} | {:+.2} |",
-                slow - all
+                "| {scope:?} | {all:.2} | {slow:.2} | {} |",
+                DeltaUs(slow - all)
             )
             .unwrap();
         }
@@ -273,6 +273,10 @@ mod tests {
         assert!(md.contains("**1.000 ms** (+1 ns vs before)"));
         assert!(md.contains("| Before | 1 | 999.999 |"));
         assert!(md.contains("| After | 1 | 1000.000 |"));
+        // the scope table rounds to hundredths of a microsecond
+        assert!(!md.contains("| +0.00 |"));
+        assert!(!frames(&trace(999_999), Some(&trace(1_000_000)), None).contains("| -0.00 |"));
+        assert!(!frames(&before, None, None).contains("| +0.00 |"));
     }
 
     #[test]

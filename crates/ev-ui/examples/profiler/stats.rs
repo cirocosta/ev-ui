@@ -51,6 +51,26 @@ pub fn actions(history: &History) -> impl Iterator<Item = Action> {
     })
 }
 
+/// a time difference in microseconds at the scope table's precision
+pub struct DeltaUs(pub f64);
+
+impl DeltaUs {
+    pub fn rounds_to_zero(&self) -> bool {
+        self.0.abs() < 0.005
+    }
+}
+
+impl std::fmt::Display for DeltaUs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let width = f.width().unwrap_or(0);
+        if self.rounds_to_zero() {
+            write!(f, "{:>width$}", "0.00")
+        } else {
+            write!(f, "{:+width$.2}", self.0)
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Summary {
     pub count: usize,
@@ -126,6 +146,16 @@ impl Summary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scope_deltas_show_a_sign_only_when_visible() {
+        for value in [0., 0.0049, -0.0049] {
+            assert_eq!(DeltaUs(value).to_string(), "0.00");
+        }
+        assert_eq!(format!("{:8}", DeltaUs(-0.004)), "    0.00");
+        assert_eq!(format!("{:8}", DeltaUs(0.005)), "   +0.01");
+        assert_eq!(DeltaUs(-0.005).to_string(), "-0.01");
+    }
 
     #[test]
     fn measured_input_heap_distinguishes_zero_from_missing() {

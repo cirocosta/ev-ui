@@ -13,7 +13,7 @@ use crate::canvas::{
     Label,
 };
 use crate::record::{History, Scope};
-use crate::stats::Summary;
+use crate::stats::{DeltaUs, Summary};
 use ev_draw::geom::{Point, Rect};
 use ev_host::{Button, Event, Key, KeyState, Modifiers, PointerKind, ScrollUnit};
 use ev_ui::Latency;
@@ -875,19 +875,19 @@ impl View {
                 buffer.format(format_args!("{:.2}", summary.mean(value) / 1e3)),
             );
             if let Some(b) = self.baseline {
-                let delta = (summary.mean(value) - b.mean(b.exclusive(scope))) / 1e3;
+                let delta = DeltaUs((summary.mean(value) - b.mean(b.exclusive(scope))) / 1e3);
                 canvas.right(
                     right,
                     y,
                     Small,
-                    if delta.abs() < 0.005 {
+                    if delta.rounds_to_zero() {
                         DIM
-                    } else if delta > 0. {
+                    } else if delta.0 > 0. {
                         ORANGE
                     } else {
                         GREEN
                     },
-                    buffer.format(format_args!("{delta:+.2}")),
+                    buffer.format(format_args!("{delta}")),
                 );
             } else {
                 canvas.right(

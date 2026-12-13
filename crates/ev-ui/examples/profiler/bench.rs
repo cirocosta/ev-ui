@@ -10,7 +10,7 @@ use ev_ui::{Driver, NullPresenter, Presenter, Theme};
 use std::sync::Arc;
 
 use crate::explore::workload::Workload;
-use crate::stats::Summary;
+use crate::stats::{DeltaUs, Summary};
 use crate::trace::{self, Backend};
 use crate::{Explorer, History, Output, Profiler, Scope, Session, VISIBLE, window_options};
 
@@ -292,7 +292,7 @@ pub fn report(
     );
     if let Some(old) = baseline {
         println!(
-            "vs {} {}   delta us  p50 {:+.2}  p95 {:+.2}  p99 {:+.2}",
+            "vs {} {}   delta us  p50 {}  p95 {}  p99 {}",
             old.count,
             if old.count == 1 { "frame" } else { "frames" },
             delta(stats.p50, old.p50),
@@ -312,8 +312,10 @@ pub fn report(
         );
         if let Some(old) = baseline {
             print!(
-                "  {:+12.2}",
-                (stats.mean(stats.exclusive(scope)) - old.mean(old.exclusive(scope))) / 1000.
+                "  {:12}",
+                DeltaUs(
+                    (stats.mean(stats.exclusive(scope)) - old.mean(old.exclusive(scope))) / 1000.
+                )
             );
         }
         println!();
@@ -386,8 +388,8 @@ fn interactions(history: &History) {
     }
 }
 
-fn delta(new: u64, old: u64) -> f64 {
-    (new as f64 - old as f64) / 1000.
+fn delta(new: u64, old: u64) -> DeltaUs {
+    DeltaUs((new as f64 - old as f64) / 1000.)
 }
 
 #[cfg(test)]
