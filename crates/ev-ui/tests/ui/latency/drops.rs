@@ -142,6 +142,97 @@ fn after_startup(script: &mut Script<Driver<TestApp, Tracking>>) -> ev_host::Win
     window
 }
 
+#[test]
+fn uploads_preserve_a_drop_retry_without_rearming_it() {
+    for (startup, fresh) in [(false, false), (true, false), (false, true)] {
+        let mut script = script();
+        let window = if startup {
+            script.windows()[0]
+        } else {
+            after_startup(&mut script)
+        };
+        script.handler_mut().presenter_mut().drop_at = Some(DropAt::Submit(Presentation::Deferred));
+        assert!(script.frame(window));
+        assert!(script.wake_pending());
+        assert!(script.frame(window));
+        assert_eq!(
+            script.handler().last_presentation(),
+            Some(Presentation::Deferred)
+        );
+        if fresh {
+            script.host_mut().window(window).unwrap().request_frame();
+        }
+        assert!(script.frame(window));
+        let serial = if startup { 2 } else { 3 };
+        assert_eq!(script.handler().presenter().serial(), serial);
+        script.handler().presenter().report_drop(serial);
+        assert_eq!(script.wake_pending(), startup || fresh);
+        assert_eq!(script.frame(window), startup || fresh);
+        if startup || fresh {
+            script.handler().presenter().report_drop(serial + 1);
+            assert!(!script.wake_pending());
+        }
+        assert!(!script.frame(window));
+    }
+}
+
+#[test]
+fn a_missing_drawable_cannot_renew_the_upload_budget() {
+    let atlas = Atlas::with_page_limit(1, 1);
+    let mut script = script_with(false, atlas.clone());
+    let window = script.windows()[0];
+    for _ in 0..9 {
+        atlas.image(1, 1, &[255; 4]);
+        script.handler_mut().presenter_mut().next = Presentation::Deferred;
+        assert!(script.frame(window));
+    }
+    script.handler_mut().presenter_mut().next = Presentation::Unavailable;
+    assert!(script.frame(window));
+    atlas.image(1, 1, &[255; 4]);
+    script.handler_mut().presenter_mut().next = Presentation::Deferred;
+    assert!(script.frame(window));
+    assert!(!script.frame(window));
+
+    script.command(Command::Menu(1));
+    script.handler_mut().presenter_mut().next = Presentation::Deferred;
+    assert!(script.frame(window));
+    assert!(script.frame(window));
+    assert_eq!(script.handler().presenter().serial(), 1);
+    assert!(!script.frame(window));
+}
+
+#[test]
+fn uploads_during_a_drawable_retry_keep_the_same_allowance() {
+    for next in [Presentation::Unavailable, Presentation::Submitted] {
+        let mut script = script();
+        let window = after_startup(&mut script);
+        let retry = |script: &mut Script<Driver<TestApp, Tracking>>, next| {
+            script.handler_mut().presenter_mut().next = next;
+            assert!(script.frame(window));
+        };
+        retry(&mut script, Presentation::Deferred);
+        retry(&mut script, Presentation::Unavailable);
+        for _ in 0..64 {
+            retry(&mut script, Presentation::Deferred);
+        }
+        retry(&mut script, next);
+        if next == Presentation::Submitted {
+            script.handler().presenter().report_drop(2);
+            assert!(!script.wake_pending());
+        }
+        assert!(!script.frame(window));
+        assert!(script.next_timer_delay().is_none());
+
+        script.command(Command::Menu(1));
+        retry(&mut script, Presentation::Submitted);
+        let presenter = script.handler().presenter();
+        presenter.report_drop(presenter.serial());
+        assert!(script.wake_pending());
+        assert!(script.frame(window));
+        assert!(!script.frame(window));
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Arrival {
     BeforeWake,

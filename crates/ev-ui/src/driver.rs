@@ -456,9 +456,10 @@ pub struct FrameStats {
 /// name discarded arena ranges and glyphs from an expired atlas epoch.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PendingSubmission {
-    Uploading,
     Retry,
     DropRetry,
+    // the dropped serial is retired once the retry starts uploading.
+    DropUpload,
     Parked,
 }
 
@@ -468,6 +469,7 @@ enum PendingSubmission {
 pub(crate) struct AtlasRetry {
     highest: Option<(u64, u32)>,
     restarts: u8,
+    direct: bool,
     #[cfg(all(target_os = "linux", feature = "linux-preview"))]
     pub(crate) stale_retry_spent: bool,
 }
@@ -497,6 +499,14 @@ impl AtlasRetry {
         self.restarts <= 8
     }
 
+    // the Linux launcher reports provisional success at handoff. only
+    // its newest worker reply can complete an asynchronous upload.
+    fn complete_direct(&mut self) {
+        if self.direct {
+            self.reset();
+        }
+    }
+
     pub(crate) fn reset(&mut self) {
         *self = Self::default();
     }
@@ -514,10 +524,11 @@ struct DropWatch {
 impl DropWatch {
     fn eligible(&self, pending: Option<PendingSubmission>) -> bool {
         match pending {
-            None | Some(PendingSubmission::Parked | PendingSubmission::Uploading) => true,
+            None | Some(PendingSubmission::Parked) => true,
             // a new window can lose both its first draw and the next
             // tick. only that first retry can request one more tick.
             Some(PendingSubmission::DropRetry) => self.opportunities == 1 && self.serial.is_some(),
+            Some(PendingSubmission::DropUpload) => self.opportunities == 1,
             Some(PendingSubmission::Retry) => false,
         }
     }
@@ -877,7 +888,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         // independent demand supersedes a queued retry. keep the limit
         // on consecutive misses, but watch the new scene if it submits.
         self.pending = match self.pending {
-            Some(PendingSubmission::DropRetry) => None,
+            Some(PendingSubmission::DropRetry | PendingSubmission::DropUpload) => None,
             Some(PendingSubmission::Retry) => Some(PendingSubmission::Parked),
             other => other,
         };
@@ -1457,14 +1468,12 @@ impl<A: App, P: Presenter> Driver<A, P> {
         };
         self.take_composition_end(host);
         let marked = self.marked(self.text_owner);
-        if matches!(
-            self.pending,
-            Some(
-                PendingSubmission::Retry
-                    | PendingSubmission::DropRetry
-                    | PendingSubmission::Uploading
+        if self.last_presentation == Some(Presentation::Deferred)
+            || matches!(
+                self.pending,
+                Some(PendingSubmission::Retry | PendingSubmission::DropRetry)
             )
-        ) {
+        {
             // a retry asks exactly once. the window owner or input method
             // can request the same frame without going through want.
             let (coalesced, visible) = host.window(window).map_or((Some(false), false), |w| {
@@ -1690,7 +1699,11 @@ impl<A: App, P: Presenter> Driver<A, P> {
         // image resolution in the presenter clears the previous wait.
         if matches!(
             self.pending,
-            Some(PendingSubmission::Retry | PendingSubmission::DropRetry)
+            Some(
+                PendingSubmission::Retry
+                    | PendingSubmission::DropRetry
+                    | PendingSubmission::DropUpload
+            )
         ) && (worker_progress || self.presenter.images_need_retry())
         {
             self.supersede_retry();
@@ -1710,13 +1723,14 @@ impl<A: App, P: Presenter> Driver<A, P> {
         ) {
             self.atlas_retry.credit(self.painter.glyph_progress());
         }
-        let uploading = self.pending == Some(PendingSubmission::Uploading)
+        let uploading = self.last_presentation == Some(Presentation::Deferred)
             && self
                 .atlas_retry
                 .advance(self.atlas.epoch(), self.frame.atlas_slot_limit());
         // keep explicit requests independent of the painter's own recovery.
         if self.core.request || paint_request.is_some() || moved {
             self.atlas_retry.reset();
+            self.supersede_retry();
         }
         if self.painter.needs_frame(&self.atlas, &self.frame) && self.frame_wakes.visible() {
             paint_request.get_or_insert(Location::caller());
@@ -1745,8 +1759,12 @@ impl<A: App, P: Presenter> Driver<A, P> {
             })
         } else if moved {
             Some(Cause::of("hover"))
+        } else if uploading {
+            Some(Cause::of("atlas"))
         } else {
-            uploading.then_some(Cause::of("atlas"))
+            (self.pending == Some(PendingSubmission::Retry)
+                && self.last_presentation == Some(Presentation::Unavailable))
+            .then_some(Cause::of("retry"))
         };
         if let Some(disposition) = self.last_presentation {
             self.capture_requested(disposition);
@@ -1897,26 +1915,28 @@ impl<A: App, P: Presenter> Driver<A, P> {
         submitted: Option<u64>,
         scene_current: bool,
     ) {
-        self.last_presentation = disposition;
         // an upload yields before a drawable can be requested. a miss
         // or a reused frame still counts as a display opportunity.
         if disposition != Some(Presentation::Deferred) {
             self.drop_watch.opportunities = self.drop_watch.opportunities.saturating_add(1);
-            if self.pending == Some(PendingSubmission::Uploading) {
-                self.atlas_retry.reset();
-            }
         }
+        self.last_presentation = disposition;
         self.stats.oldest_input = self.oldest_input;
         self.pending = match disposition {
             None | Some(Presentation::Submitted | Presentation::Failed) => {
+                self.atlas_retry.complete_direct();
                 self.oldest_input = None;
                 None
             }
-            Some(Presentation::Deferred) => Some(PendingSubmission::Uploading),
-            Some(Presentation::Unavailable)
-                if matches!(self.pending, None | Some(PendingSubmission::Uploading))
-                    && self.cause.is_none() =>
-            {
+            // a fresh upload budget never grants another draw or drop retry.
+            Some(Presentation::Deferred) => {
+                self.atlas_retry.direct = true;
+                match self.pending {
+                    Some(PendingSubmission::DropRetry) => Some(PendingSubmission::DropUpload),
+                    other => other,
+                }
+            }
+            Some(Presentation::Unavailable) if self.pending.is_none() && self.cause.is_none() => {
                 Some(PendingSubmission::Retry)
             }
             Some(Presentation::Covered | Presentation::Unavailable) => {
@@ -2146,11 +2166,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             self.secure = secure;
         }
         if let Some(cause) = again {
-            // the frame's own follow-up cannot renew its retry allowance.
-            self.supersede_retry();
             self.request_frame(host, cause);
-        } else if self.pending == Some(PendingSubmission::Retry) {
-            self.request_frame(host, Cause::of("retry"));
         }
         if let Some(at) = wake_at {
             self.schedule(host, at);
