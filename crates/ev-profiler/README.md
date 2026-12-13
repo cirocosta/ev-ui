@@ -15,6 +15,11 @@ directory.
 cargo install --locked --git https://github.com/cirocosta/ev-ui --rev REV ev-profiler
 ```
 
+If cargo fails to authenticate when it downloads a private repository,
+set `CARGO_NET_GIT_FETCH_WITH_CLI=true`, or `net.git-fetch-with-cli` in
+the Cargo configuration. Cargo then fetches with the system `git` and
+its credentials.
+
 ## Record, inspect, compare
 
 From the repository root:
