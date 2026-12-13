@@ -87,6 +87,39 @@ impl From<Option<Presentation>> for Outcome {
     }
 }
 
+/// input routed before the callback of a scripted explorer frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Interaction {
+    Hover,
+    Zoom,
+    Pan,
+    Scroll,
+    Fit,
+    Chart,
+    Range,
+    Track,
+}
+
+/// Heap requests on the event thread while dispatching one scripted input.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Heap {
+    pub requests: u64,
+    pub bytes: u64,
+}
+
+impl Heap {
+    pub fn during(dispatch: impl FnOnce()) -> Self {
+        let before = ev_gauge::alloc::thread_counts();
+        dispatch();
+        let after = ev_gauge::alloc::thread_counts();
+        Self {
+            requests: after.0.wrapping_sub(before.0),
+            bytes: after.1.wrapping_sub(before.1),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Sample {
@@ -101,6 +134,10 @@ pub struct Sample {
     pub instances: u32,
     pub draws: u32,
     pub input_ns: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interaction: Option<Interaction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_heap: Option<Heap>,
     pub gpu_ns: Option<u64>,
 }
 
@@ -147,6 +184,8 @@ pub fn record<A: App, P: Presenter>(
         instances: stats.render.instances,
         draws: stats.render.draw_calls,
         input_ns: p.input,
+        interaction: None,
+        input_heap: None,
         gpu_ns: stats
             .gpu_time
             .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)),
@@ -169,6 +208,21 @@ impl History {
 
     pub fn full(&self) -> bool {
         self.samples.len() == self.capacity
+    }
+
+    pub fn explorer(&self) -> bool {
+        self.samples
+            .front()
+            .is_some_and(|s| s.interaction.is_some())
+    }
+
+    pub fn scope_count(&self) -> usize {
+        if self.explorer() {
+            // the seven view scopes only run while drawing frame history.
+            Scope::Analyze as usize
+        } else {
+            Scope::ALL.len()
+        }
     }
 
     pub fn push(&mut self, sample: Sample) {

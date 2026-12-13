@@ -5,12 +5,13 @@ use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
 
-use ev_draw::chunk::{Chunk, ChunkBuilder, LineFragment};
+use ev_draw::atlas::GlyphMiss;
+use ev_draw::chunk::{Chunk, ChunkBuilder, LineFragment, PaintLines};
 use ev_draw::frame::{Frame, SlotId};
 use ev_draw::geom::{Point, Rect, Scale, Size};
 use ev_draw::text::{Line, Lines, Shaped, ShapedGlyph};
 
-use super::{PaintEnv, Painter};
+use super::{PaintEnv, Painter, device_clip};
 use crate::node::{NONE, Table, Unit, UnitKind};
 use crate::style::Direction;
 use crate::text_field::{BLOCK_GLYPHS, BLOCK_LINES, nearby_lines};
@@ -85,9 +86,6 @@ fn block_range(
 
 impl Painter {
     pub(super) fn build_field(&mut self, env: &PaintEnv, unit: &Unit) {
-        if unit.clip.is_empty() {
-            return;
-        }
         let t = env.table;
         let [width, height] = t.size[unit.root as usize];
         let size = Size::new(width, height);
@@ -143,6 +141,7 @@ impl Painter {
                 cropped,
                 parts: std::mem::take(&mut retained.spare),
                 clip,
+                viewport: device_clip(unit, env.scale),
                 origin,
                 scale: env.scale,
                 shaped: Arc::clone(shaped),
@@ -156,17 +155,31 @@ impl Painter {
                     .chunk
                     .as_ref()
                     .is_some_and(|chunk| !chunk.is_stale(env.atlas))
-                    && retained
-                        .layout
-                        .as_ref()
-                        .is_some_and(|old| layout.matches(old, number))
+                    && retained.layout.as_ref().is_some_and(|old| {
+                        (!block.clipped || layout.viewport == old.viewport)
+                            && layout.matches(old, number)
+                    })
                 {
                     continue;
                 }
-                let chunk = layout.build(number, &mut self.builder, env, size);
-                self.rebuilt += 1;
-                self.emitted += chunk.instance_count();
-                block.chunk = Some(chunk);
+                match layout.build(
+                    number,
+                    &mut self.builder,
+                    env,
+                    size,
+                    &mut self.glyphs.remaining,
+                ) {
+                    Ok((chunk, complete)) => {
+                        self.rebuilt += 1;
+                        self.emitted += chunk.instance_count();
+                        block.chunk = Some(chunk);
+                        block.clipped = !complete;
+                    }
+                    Err(miss) => {
+                        block.chunk = None;
+                        self.glyphs.defer(miss, env);
+                    }
+                }
             }
             // one snapshot per visible paragraph, even when blocks have
             // survived edits to many different versions of the draft.
@@ -230,6 +243,8 @@ pub(super) struct Paragraph {
 #[derive(Default)]
 struct Block {
     chunk: Option<Chunk>,
+    // cold ink was skipped inside the retained groups. revisit it on scroll.
+    clipped: bool,
     // only long rows clipped horizontally need a pen table. retire
     // their positions with the corresponding visible block.
     rows: Vec<Fragments>,
@@ -586,6 +601,7 @@ struct Layout {
     cropped: bool,
     parts: Vec<LineFragment>,
     clip: InkClip,
+    viewport: Rect,
     origin: Point,
     scale: f32,
     shaped: Arc<Shaped>,
@@ -720,41 +736,41 @@ impl Layout {
         builder: &mut ChunkBuilder,
         env: &PaintEnv,
         size: Size,
-    ) -> Chunk {
+        remaining: &mut usize,
+    ) -> Result<(Chunk, bool), GlyphMiss> {
+        let block = &self.lines.lines[self.range(number)];
         let scale = Scale(self.scale);
-        let paint = |builder: &mut ChunkBuilder, lines: &[Line]| {
-            builder.text_lines(
+        let complete = if block.iter().all(|line| line.glyphs.len() <= BLOCK_GLYPHS) {
+            builder.try_text_block_device_clip(
                 self.origin,
                 &self.shaped,
-                lines,
+                [PaintLines::Whole(block)],
                 env.shaper,
                 env.atlas,
                 scale,
-            );
-        };
-        let block = &self.lines.lines[self.range(number)];
-        if block.iter().all(|line| line.glyphs.len() <= BLOCK_GLYPHS) {
-            paint(builder, block);
+                remaining,
+                Some(self.viewport),
+            )?
         } else {
-            for line in block {
-                if !self.cropped || line.glyphs.len() <= BLOCK_GLYPHS {
-                    let mut prefix = line.clone();
-                    prefix.glyphs.end = self.paint_end(line);
-                    paint(builder, std::slice::from_ref(&prefix));
-                    continue;
+            let rows = block.iter().map(|line| {
+                if self.cropped && line.glyphs.len() > BLOCK_GLYPHS {
+                    PaintLines::Fragments(line, self.parts(std::slice::from_ref(line)))
+                } else {
+                    PaintLines::Prefix(line, self.paint_end(line))
                 }
-                builder.text_fragments(
-                    self.origin,
-                    &self.shaped,
-                    line,
-                    self.parts(std::slice::from_ref(line)),
-                    env.shaper,
-                    env.atlas,
-                    scale,
-                );
-            }
-        }
-        builder.finish(size, env.arena)
+            });
+            builder.try_text_block_device_clip(
+                self.origin,
+                &self.shaped,
+                rows,
+                env.shaper,
+                env.atlas,
+                scale,
+                remaining,
+                Some(self.viewport),
+            )?
+        };
+        Ok((builder.finish(size, env.arena), complete))
     }
 }
 

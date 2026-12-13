@@ -45,7 +45,11 @@ type DraftStep = Box<dyn FnMut(&dyn Shaper) -> bool + Send>;
 
 pub(super) enum PoolWake {
     Callback(Arc<dyn Fn() + Send + Sync>),
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(
+        target_os = "macos",
+        test,
+        all(target_os = "linux", feature = "linux-preview")
+    ))]
     Window(ev_host::Waker),
 }
 
@@ -55,9 +59,17 @@ impl PoolWake {
     pub fn first_result(&self, matched: bool) {
         match (self, matched) {
             (Self::Callback(wake), _) => wake(),
-            #[cfg(any(target_os = "macos", test))]
+            #[cfg(any(
+                target_os = "macos",
+                test,
+                all(target_os = "linux", feature = "linux-preview")
+            ))]
             (Self::Window(host), false) => host.wake(),
-            #[cfg(any(target_os = "macos", test))]
+            #[cfg(any(
+                target_os = "macos",
+                test,
+                all(target_os = "linux", feature = "linux-preview")
+            ))]
             (Self::Window(_), true) => {}
         }
     }
@@ -708,7 +720,11 @@ impl Pool {
         Self::start(slots, shaper, atlas, arena, PoolWake::Callback(wake))
     }
 
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(
+        target_os = "macos",
+        test,
+        all(target_os = "linux", feature = "linux-preview")
+    ))]
     pub(crate) fn try_for_window(
         threads: usize,
         shaper: Arc<dyn Shaper>,

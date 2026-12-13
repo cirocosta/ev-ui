@@ -70,8 +70,8 @@ mod pipeline;
 mod presented;
 
 use std::ptr::NonNull;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use block2::RcBlock;
@@ -337,6 +337,7 @@ pub struct MetalRenderer {
     completion: Arc<Completion>,
     serial: u64,
     track_presented: bool,
+    drop_signal: Option<Weak<dyn Fn() + Send + Sync>>,
     drawable_wait: Option<Duration>,
     text_contrast: f32,
     error: Option<MetalError>,
@@ -495,6 +496,7 @@ impl MetalRenderer {
             serial: 0,
             drawable_wait: None,
             track_presented: false,
+            drop_signal: None,
             text_contrast: DEFAULT_TEXT_CONTRAST,
             error: None,
             device,
@@ -605,6 +607,17 @@ impl MetalRenderer {
     /// [`MetalRenderer::last_presented_time`]. Off by default.
     pub fn track_presentation(&mut self, on: bool) {
         self.track_presented = on;
+        if !on {
+            self.wake_on_drop(None);
+        }
+    }
+
+    /// signal once if the next tracked drawable is dropped. a new call
+    /// replaces the watch and `None` cancels it. keep the signal alive
+    /// while waiting. it runs on a Metal thread and must not block or panic.
+    pub fn wake_on_drop(&mut self, signal: Option<&Arc<dyn Fn() + Send + Sync>>) {
+        self.completion.ring.watch(0);
+        self.drop_signal = signal.map(Arc::downgrade);
     }
 
     /// When the most recent presented frame reached the screen, in seconds
@@ -1138,7 +1151,7 @@ impl MetalRenderer {
 
     /// Registers the completion handler, presents, and commits.
     fn finish(
-        &self,
+        &mut self,
         command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
         drawable: Option<&ProtocolObject<dyn CAMetalDrawable>>,
         present: Present,
@@ -1161,6 +1174,10 @@ impl MetalRenderer {
         // touches the `Arc` it owns.
         unsafe { command_buffer.addCompletedHandler(RcBlock::as_ptr(&handler)) };
         if let (true, Some(drawable)) = (self.track_presented, drawable) {
+            let signal = self.drop_signal.take();
+            self.completion
+                .ring
+                .watch(if signal.is_some() { serial } else { 0 });
             // feedback can lag GPU completion. a retained drawable must
             // not keep the arena claimed for the old queue.
             let completion = Arc::downgrade(&self.completion);
@@ -1176,7 +1193,7 @@ impl MetalRenderer {
                         .presented
                         .store(seconds.to_bits(), Ordering::Release);
                     // a frame the system dropped reports no time
-                    completion.ring.publish(serial, seconds);
+                    completion.ring.report(serial, seconds, signal.as_ref());
                 });
             // SAFETY: Metal copies the block. it accesses the ring only
             // while it holds a strong reference to its owner.

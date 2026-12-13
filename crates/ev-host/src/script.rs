@@ -11,10 +11,10 @@
 //! after the current callback returns, never inside it, and a `Resized`
 //! requests a frame.
 //!
-//! Frames follow the real host's clock: a frame requested while the clock
-//! is idle is [`FrameKind::Immediate`] and does not move the virtual
-//! clock; while frames keep being requested each one is a
-//! [`FrameKind::Clock`] frame one refresh interval later, with `target`
+//! A normal request while idle delivers a [`FrameKind::Immediate`] frame
+//! without moving the virtual clock. A visible window can start with a
+//! [`FrameKind::Clock`] frame via [`Window::request_clock_frame`]. It and
+//! each follow-up frame arrive one refresh interval later, with `target`
 //! one interval after `now`. [`Script::resize`] mimics a live resize. The
 //! script ignores `frame_lead` and `set_display_sync` beyond recording
 //! them.
@@ -57,7 +57,9 @@ pub struct ScriptWindow {
     focused: bool,
     visible: bool,
     frame_requested: bool,
-    /// The clock runs: the last frame asked for another.
+    requests_coalesced: bool,
+    current_coalesced: Option<bool>,
+    /// The last frame asked for another or the window requested a tick.
     clock_running: bool,
     minimized: bool,
     fullscreen: bool,
@@ -228,7 +230,7 @@ impl Window for ScriptWindow {
         // the real window reports what the system made of the size; the
         // script takes it as it is
         self.size = (width.max(0.0), height.max(0.0));
-        self.frame_requested = true;
+        self.request_frame();
         self.outbox.push(Event::Resized {
             size: self.size,
             scale: self.scale,
@@ -236,7 +238,18 @@ impl Window for ScriptWindow {
     }
 
     fn request_frame(&mut self) {
-        self.frame_requested = true;
+        self.requests_coalesced = std::mem::replace(&mut self.frame_requested, true);
+    }
+
+    fn request_clock_frame(&mut self) {
+        if !self.frame_requested && self.is_visible() {
+            self.clock_running = true;
+        }
+        self.request_frame();
+    }
+
+    fn frame_requests_coalesced(&self) -> Option<bool> {
+        self.current_coalesced
     }
 
     fn set_cursor(&mut self, cursor: Cursor) {
@@ -326,7 +339,7 @@ impl Window for ScriptWindow {
         } else {
             self.size = self.windowed_size;
         }
-        self.frame_requested = true;
+        self.request_frame();
         self.outbox.push(Event::Resized {
             size: self.size,
             scale: self.scale,
@@ -519,6 +532,8 @@ impl Host for ScriptHost {
             visible: true,
             // the first `Resized` asks for a frame, as on the real host.
             frame_requested: true,
+            requests_coalesced: false,
+            current_coalesced: None,
             clock_running: false,
             minimized: false,
             fullscreen: false,
@@ -750,7 +765,7 @@ impl<H: Handler> Script<H> {
             Event::Resized { size, scale } => {
                 w.size = *size;
                 w.scale = *scale;
-                w.frame_requested = true;
+                w.request_frame();
             }
             Event::Focus(focused) => {
                 w.focused = *focused;
@@ -798,10 +813,9 @@ impl<H: Handler> Script<H> {
     }
 
     /// Runs one refresh. If the window requested a frame, delivers
-    /// `Event::Frame` and returns true; otherwise changes nothing and
-    /// returns false. A frame requested while the clock was idle is
-    /// `Immediate` and leaves the clock where it is; every later one is a
-    /// `Clock` frame that first advances the clock by the refresh interval.
+    /// `Event::Frame` and returns true. Otherwise changes nothing and
+    /// returns false. A `Clock` frame advances time by one refresh interval
+    /// before delivery. An `Immediate` frame leaves the clock where it is.
     pub fn frame(&mut self, window: WindowId) -> bool {
         let Some(w) = self.host.windows.get(&window) else {
             return false;
@@ -863,6 +877,7 @@ impl<H: Handler> Script<H> {
             return false;
         };
         w.frame_requested = false;
+        w.current_coalesced = Some(std::mem::take(&mut w.requests_coalesced));
         w.frames += 1;
         let interval = self.host.interval;
         let now = self.host.now;
@@ -871,6 +886,7 @@ impl<H: Handler> Script<H> {
         self.handler
             .event(&mut self.host, window, Event::Frame(frame));
         if let Some(w) = self.host.windows.get_mut(&window) {
+            w.current_coalesced = None;
             w.clock_running = w.frame_requested;
         }
         self.drain();

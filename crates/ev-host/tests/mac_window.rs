@@ -302,10 +302,8 @@ mod window_test {
                 size: (240.0, 160.0),
                 ..WindowOptions::default()
             });
+            // the initial size alone should schedule the first frame.
             self.wheel_peer = Some(peer);
-            if let Some(window) = host.window(peer) {
-                window.request_frame();
-            }
         }
 
         /// The viewport is always exact. Return whether the pool is exact too.
@@ -1150,13 +1148,14 @@ mod window_test {
                 Phase::WheelPeerOpening => {
                     let primary = self.window.expect("the primary window");
                     let peer = self.wheel_peer.expect("the peer window");
-                    let started = frame_routes_since(self.log_mark)
-                        .iter()
-                        .any(|&(id, _)| id == peer);
-                    if self.awaiting_wheel_frame(host, started) {
+                    let mut startup = frame_routes_since(self.log_mark);
+                    startup.retain(|&(id, _)| id == peer);
+                    if self.awaiting_wheel_frame(host, !startup.is_empty()) {
                         return;
                     }
-                    check(started, || "the wheel peer did not draw at startup".into());
+                    check(startup == [(peer, FrameKind::Clock)], || {
+                        format!("expected one startup tick for the peer, got {startup:?}")
+                    });
                     self.phase = Phase::WheelScope;
                     self.log_mark = log_len();
                     self.polls = 0;

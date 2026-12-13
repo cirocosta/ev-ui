@@ -35,6 +35,8 @@ impl Frames {
         };
         let arena = Arena::new(Arc::new(HeapBlocks::new()), 64);
         let atlas = Atlas::default();
+        let wakes = crate::frame_wake::FrameWakes::default();
+        let wake = wakes.begin(ev_host::Waker::new(Arc::default(), Arc::new(|| {})));
         let old = self.painter.hashes.clone();
         let mut kept = false;
         for (core, full) in [(&mut self.retained, false), (&mut self.full, true)] {
@@ -63,6 +65,7 @@ impl Frames {
             );
             assert_eq!(!frozen.is_empty(), full || measure);
             let paint = PaintEnv {
+                frame_wake: &wake,
                 table: &core.table,
                 texts: &core.texts,
                 shaper: &FixedShaper,
