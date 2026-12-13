@@ -3,7 +3,7 @@ use super::{cpu, decode, each, nanos, spans::Thread};
 use crate::profile::{Builder, Draw, MAX_RECORDS, Profile, SymbolId};
 use serde::Deserialize;
 use serde_json::value::RawValue;
-use std::{borrow::Cow, collections::BTreeMap, num::NonZeroU64};
+use std::{borrow::Cow, collections::BTreeMap};
 
 const MAX_GROUPS: usize = 16_384;
 type Key = (i64, i64);
@@ -97,7 +97,7 @@ struct Session<'a> {
 #[derive(Deserialize)]
 struct Args {
     target_ns: i64,
-    interval_ns: NonZeroU64,
+    interval_ns: u64,
     serial: Option<u64>,
     presented_ns: Option<i64>,
     skipped: bool,

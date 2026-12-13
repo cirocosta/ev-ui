@@ -312,49 +312,46 @@ fn the_toolkit_writer_and_this_reader_agree_on_every_draw() {
     use ev_ui::PhaseTimes;
     use ev_ui::host::{FrameKind, FrameTime, Time};
     use ev_ui::selection_measure::{Draw, Report};
-    use std::num::NonZeroU64;
 
     const I: u64 = 16_666_667;
     let base = 5_000_000_000;
     let at = |ns: u64| Time::from_nanos(ns);
-    let draws = (0..9_u64)
-        .map(|i| {
+    // serial, refreshes from dispatch to display, dropped. the last draw
+    // is a synchronous flush, which carries no refresh interval.
+    let rows = [
+        (Some(1), Some(2), false),
+        (Some(2), Some(2), false),
+        (Some(3), Some(2), false),
+        (Some(4), Some(3), false),
+        (Some(5), None, true),
+        (Some(6), Some(2), false),
+        (None, None, false),
+        (Some(7), Some(2), false),
+        (Some(8), None, false),
+        (Some(9), Some(1), false),
+    ];
+    let draws = (0_u64..)
+        .zip(rows)
+        .map(|(i, (serial, shown, dropped))| {
             let now = base + i * I;
-            let late = i == 3;
+            let interval = if i == 9 { 0 } else { I };
             Draw {
                 time: FrameTime {
                     now: at(now),
-                    target: at(now + I),
-                    interval: I,
+                    target: at(now + interval),
+                    interval,
                     kind: FrameKind::Clock,
                 },
                 phases: PhaseTimes::default(),
                 begin: at(now + 100_000),
-                end: at(if late {
-                    now + I + 1_000_000
-                } else {
-                    now + 300_000
-                }),
-                serial: [
-                    Some(1),
-                    Some(2),
-                    Some(3),
-                    Some(4),
-                    Some(5),
-                    Some(6),
-                    None,
-                    Some(7),
-                    Some(8),
-                ][i as usize],
-                skipped: i == 6,
+                // the first late draw's render ends after its target.
+                end: at(now + if i == 3 { I + 1_000_000 } else { 300_000 }),
+                serial,
+                skipped: serial.is_none(),
                 render_timing: None,
                 highlight: None,
-                presented: match i {
-                    0..=2 | 5 | 7 => Some(at(now + 2 * I)),
-                    3 => Some(at(now + 3 * I)),
-                    _ => None,
-                },
-                dropped: i == 4,
+                presented: shown.map(|n| at(now + n * I)),
+                dropped,
                 browser_placement_ns: None,
                 driver_ns: None,
             }
@@ -369,13 +366,14 @@ fn the_toolkit_writer_and_this_reader_agree_on_every_draw() {
         overflow: 0,
     };
     let expected = r"
-Presentation  |  9 draws, whole recording
+Presentation  |  10 draws, whole recording
 On time             5   shown at most 1.5 refreshes after target_ns
 Late                1   longest run 1, worst 1 refresh late
 Dropped             1   dropped: true
 Missing             1   serial set, presented_ns null
 Unsubmitted         1   serial null or skipped: true
-Displayed           6   distinct presented_ns, long gaps 2
+No interval         1   shown, interval_ns 0: no refresh to judge by
+Displayed           7   distinct presented_ns, long gaps 2
 Behind target    p50 1.000   p95 2.000   max 2.000 refreshes   (presented_ns - target_ns) / interval_ns
 Age at display   p50 2.000   p95 3.000   max 3.000 refreshes   (presented_ns - ts) / interval_ns
 
@@ -393,7 +391,7 @@ Long gaps  |  at least 1.5 refreshes, longest first, at most 10
         .unwrap();
         let p = parse(&json).unwrap();
         let verdicts: Vec<_> = p.draws.iter().map(|d| d.verdict()).collect();
-        assert_eq!(verdicts.len(), 9);
+        assert_eq!(verdicts.len(), 10);
         let count = |v| verdicts.iter().filter(|&&x| x == v).count();
         assert_eq!(
             [
@@ -402,8 +400,9 @@ Long gaps  |  at least 1.5 refreshes, longest first, at most 10
                 count(Verdict::Dropped),
                 count(Verdict::Missing),
                 count(Verdict::Unsubmitted),
+                count(Verdict::NoInterval),
             ],
-            [5, 1, 1, 1, 1]
+            [5, 1, 1, 1, 1, 1]
         );
         let gaps = long_gaps(&p.draws);
         assert_eq!(
@@ -414,11 +413,6 @@ Long gaps  |  at least 1.5 refreshes, longest first, at most 10
         );
         let json = String::from_utf8(json).unwrap();
         assert_eq!(gaps.len(), json.matches("long presentation gap").count());
-        assert!(
-            p.draws
-                .iter()
-                .all(|d| d.interval == NonZeroU64::new(I).unwrap())
-        );
         assert!(p.summary(0, &(0..1)).ends_with(expected));
     }
 }
@@ -435,7 +429,7 @@ fn the_table_needs_every_dispatch_marker_to_carry_its_draw() {
     let p = parse(
         format!(
             r#"[{{"ph":"i","ts":1,"name":"Clock dispatch",{args}}},
-            {{"ph":"i","ts":2,"name":"Clock dispatch","args":{{"target_ns":1,"interval_ns":0,
+            {{"ph":"i","ts":2,"name":"Clock dispatch","args":{{"target_ns":1,
             "serial":1,"presented_ns":null,"skipped":false,"dropped":false}}}}]"#
         )
         .as_bytes(),

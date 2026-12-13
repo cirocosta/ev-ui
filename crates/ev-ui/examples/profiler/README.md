@@ -87,8 +87,9 @@ Presentation section in `--summary`. A draw is on time when it was shown
 at most 1.5 refreshes after its `target_ns`; a healthy draw is shown
 about one refresh after. The rows count draws that were late, dropped,
 missing a report, or never submitted, and the distinct display times.
-The long gaps list each pause of 1.5 refreshes or more, with the draw
-that ended it.
+A shown draw without a refresh interval, such as a synchronous flush,
+is counted apart and not judged. The long gaps list each pause of 1.5
+refreshes or more, with the draw that ended it.
 
 ## Explore a recording on macOS
 

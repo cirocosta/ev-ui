@@ -3,14 +3,14 @@
 //! `ev_ui::selection_measure::Report::write_chrome_trace`.
 
 use std::fmt::Write;
-use std::num::NonZeroU64;
 
 /// One dispatch marker. Times are in nanoseconds on the profile clock.
 #[derive(Debug, Clone, Copy)]
 pub struct Draw {
     pub dispatch: i64,
     pub target: i64,
-    pub interval: NonZeroU64,
+    /// zero when the frame had no refresh interval, as a synchronous flush.
+    pub interval: u64,
     pub serial: Option<u64>,
     pub presented: Option<i64>,
     pub render_end: Option<i64>,
@@ -26,6 +26,8 @@ pub enum Verdict {
     Dropped,
     Missing,
     Unsubmitted,
+    /// shown, but the frame carried no refresh interval.
+    NoInterval,
 }
 
 impl Draw {
@@ -42,8 +44,12 @@ impl Draw {
         let Some(presented) = self.presented else {
             return Verdict::Missing;
         };
+        // the host judges no frame without a refresh interval either.
+        if self.interval == 0 {
+            return Verdict::NoInterval;
+        }
         let lag = i128::from(presented) - i128::from(self.target);
-        let interval = i128::from(self.interval.get());
+        let interval = i128::from(self.interval);
         let slack = interval + interval / 2;
         // a negative lag is on time: there is no lower bound.
         match u128::try_from(lag - slack) {
@@ -79,7 +85,7 @@ fn shown(draws: &[Draw]) -> Vec<Shown> {
     let mut rows: Vec<_> = draws
         .iter()
         .enumerate()
-        .filter_map(|(i, d)| Some((d.presented?, d.interval.get(), i)))
+        .filter_map(|(i, d)| Some((d.presented?, d.interval, i)))
         .collect();
     rows.sort_unstable();
     rows.chunk_by(|a, b| a.0 == b.0)
@@ -93,7 +99,7 @@ fn shown(draws: &[Draw]) -> Vec<Shown> {
 }
 
 // selection_measure/chrome.rs, write_display: a gap is long at 1.5 of the
-// slower adjacent refreshes. the order is by display time.
+// slower adjacent refreshes, and needs one. the order is by display time.
 pub fn long_gaps(draws: &[Draw]) -> Vec<Gap> {
     shown(draws)
         .windows(2)
@@ -101,7 +107,7 @@ pub fn long_gaps(draws: &[Draw]) -> Vec<Gap> {
             let [a, b] = pair else { return None };
             let interval = a.interval.max(b.interval);
             let span = u128::try_from(i128::from(b.at) - i128::from(a.at)).ok()?;
-            (2 * span >= 3 * u128::from(interval)).then_some(Gap {
+            (interval > 0 && 2 * span >= 3 * u128::from(interval)).then_some(Gap {
                 start: a.at,
                 end: b.at,
                 interval,
@@ -124,9 +130,10 @@ fn percentile(sorted: &[f64], p: usize) -> f64 {
 fn refreshes(draws: &[Draw], from: impl Fn(&Draw) -> i64) -> Vec<f64> {
     let mut values: Vec<_> = draws
         .iter()
+        .filter(|d| d.interval > 0)
         .filter_map(|d| {
             let shown = i128::from(d.presented?) - i128::from(from(d));
-            Some(shown as f64 / d.interval.get() as f64)
+            Some(shown as f64 / d.interval as f64)
         })
         .collect();
     values.sort_by(f64::total_cmp);
@@ -134,12 +141,13 @@ fn refreshes(draws: &[Draw], from: impl Fn(&Draw) -> i64) -> Vec<f64> {
 }
 
 fn distribution(out: &mut String, label: &str, sorted: &[f64], formula: &str) {
+    // the shown draws may all lack an interval.
+    let Some(max) = sorted.last() else { return };
     writeln!(
         out,
-        "{label:<17}p50 {:.3}   p95 {:.3}   max {:.3} refreshes   {formula}",
+        "{label:<17}p50 {:.3}   p95 {:.3}   max {max:.3} refreshes   {formula}",
         percentile(sorted, 50),
         percentile(sorted, 95),
-        sorted[sorted.len() - 1],
     )
     .unwrap();
 }
@@ -160,6 +168,7 @@ fn ended_by(draw: &Draw, gap: &Gap) -> String {
             Verdict::Dropped => ", dropped".into(),
             Verdict::Missing => ", missing".into(),
             Verdict::Unsubmitted => ", unsubmitted".into(),
+            Verdict::NoInterval => ", no interval".into(),
         }
         .as_str(),
     );
@@ -185,7 +194,7 @@ fn ended_by(draw: &Draw, gap: &Gap) -> String {
 const GAPS: usize = 10;
 
 pub(super) fn summary(out: &mut String, draws: &[Draw]) {
-    let mut count = [0_u64; 5];
+    let mut count = [0_u64; 6];
     let (mut run, mut longest, mut worst) = (0, 0, 0);
     for draw in draws {
         let verdict = draw.verdict();
@@ -195,6 +204,7 @@ pub(super) fn summary(out: &mut String, draws: &[Draw]) {
             Verdict::Dropped => 2,
             Verdict::Missing => 3,
             Verdict::Unsubmitted => 4,
+            Verdict::NoInterval => 5,
         };
         count[slot] += 1;
         if let Verdict::Late(n) = verdict {
@@ -237,6 +247,11 @@ pub(super) fn summary(out: &mut String, draws: &[Draw]) {
     row(out, "Dropped", count[2], "dropped: true");
     row(out, "Missing", count[3], "serial set, presented_ns null");
     row(out, "Unsubmitted", count[4], "serial null or skipped: true");
+    // a synchronous flush draws with interval 0. rare, so only when present.
+    if count[5] > 0 {
+        let note = "shown, interval_ns 0: no refresh to judge by";
+        row(out, "No interval", count[5], note);
+    }
     let displayed = shown(draws).len() as u64;
     row(
         out,
@@ -301,7 +316,7 @@ mod tests {
         Draw {
             dispatch: target - interval as i64,
             target,
-            interval: NonZeroU64::new(interval).unwrap(),
+            interval,
             serial: Some(1),
             presented,
             render_end: None,
