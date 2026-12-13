@@ -124,13 +124,25 @@ impl Profile {
                 .unwrap();
             }
         }
-        if !self.draws.is_empty() {
-            presentation::summary(&mut out, &self.draws);
+        if let Some(verdict) = self.presentation() {
+            out.push('\n');
+            out.push_str(&verdict);
         }
         for note in &self.notes {
             writeln!(out, "Note   {}", plain(note)).unwrap();
         }
         out
+    }
+
+    /// The Presentation section of a draw trace, for `--summary` and
+    /// `--report` alike. None for a recording without draws.
+    pub fn presentation(&self) -> Option<String> {
+        if self.draws.is_empty() {
+            return None;
+        }
+        let mut out = String::new();
+        presentation::summary(&mut out, &self.draws);
+        Some(out)
     }
 }
 
