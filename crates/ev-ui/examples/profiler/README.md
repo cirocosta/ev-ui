@@ -16,22 +16,41 @@ profiler="$PWD/target/release/examples/profiler"
 "$profiler" record -- "$profiler" --benchmark --null --frames 24000
 ```
 
-Replace the command after `--` with your own repeatable workload. Keep
-symbols. On macOS, recording uses Xcode's Time Profiler; on Linux, it uses
-`perf` and needs the host's profiling permission. Choose `--output` to
-save somewhere other than the current directory. If Linux export fails,
-the error identifies the saved recording.
+Replace the command after `--` with your repeatable workload. Keep symbols.
+On macOS, recording uses Xcode's Time Profiler. Linux uses `perf` and needs
+the host's profiling permission. To choose a destination, put `--output`
+before `--` and use a new `.trace` path on macOS or a new `.perf` path on
+Linux. If Linux export fails, the error identifies the saved recording.
+
+To inspect an existing Linux `perf.data`, export the samples first.
 
 ```sh
-"$profiler" load run.json.gz --summary
-"$profiler" run.json.gz --track 1 --timeline
+perf script --ns -i perf.data -F comm,pid,tid,cpu,time,event,ip,sym,dso > run.perf
+"$profiler" load run.perf --summary
+```
+
+On either platform, use `--summary` to find the one-based track numbers.
+Create a report in a **new** directory. For example, to compare the same
+worker in two Instruments XML exports, use its track number in each file.
+
+```sh
 "$profiler" after.xml --track 3 --compare before.xml --baseline-track 2 --report comparison
 ```
 
-The summary tells you the one-based track numbers. Match the workload,
-thread and units across comparisons; Linux perf events and modifiers
-must also match. Review report paths, symbols and labels before sharing.
-The tool does not upload them.
+Match the workload, thread and units across comparisons. Linux perf events
+and modifiers must also match. Reports include a Markdown summary and, on
+macOS, screenshots. Review paths, symbols and labels before sharing. The
+tool keeps the report local.
+
+## Explore a recording on macOS
+
+Open a timestamped stack profile in the interactive viewer. Choose the
+track you identified in the summary.
+
+```sh
+"$profiler" run.json.gz --summary
+"$profiler" run.json.gz --track 1 --timeline
+```
 
 | View | Read it as |
 | --- | --- |

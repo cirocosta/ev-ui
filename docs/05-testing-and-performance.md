@@ -8,7 +8,7 @@ behavior first, then use the smallest tool that measures the right boundary.
 | --- | --- | --- |
 | Did the right row receive input? | Scripted host and `NullPresenter` | State, input order, geometry and redraw demand without a display |
 | What changed in render cost? | `make perf` on macOS | Headless CPU work and offscreen Metal work, not display cadence |
-| When did a real input reach the screen? | Visible native window and presentation timestamps | Observed input-to-presentation latency and gaps between presented frames |
+| When did the response to an event reach the screen? | Visible native window and presentation timestamps | Observed input-to-presentation latency and gaps between presented frames |
 
 From the checkout:
 
@@ -34,13 +34,13 @@ flowchart LR
     D --> E["Presentation timestamp"]
 ```
 
-For native input latency, run the gallery on a visible Mac:
+Run the gallery on a visible Mac to measure synthetic scroll latency.
 
 ```sh
 cargo run --locked --release -p ev-ui --features perf --example gallery -- --latency
 ```
 
-This injects timestamped wheel events into the native view, bypassing
+The [injector] sends timestamped wheel events to the native view, bypassing
 physical input and WindowServer delivery. It measures the oldest routed
 input to known presentation for frames with feedback. “Late frames” uses
 the run's median lag from the refresh target, not gaps between presentations.
@@ -57,18 +57,40 @@ allocations, drawable wait, GPU work, or presentation. Keep I/O and
 unbounded preparation off the UI thread; measure the cost of adopting the
 result as well as creating it.
 
-Targeted probes:
+## Measure resize and window opening
 
-- [Resize]: compare `timer` with a fixed `hold` control. Keep gaps separate
-  from plain CPU work; a held window is not a moving-window sample.
-- [Second window]: compare default opening after a frame with `--direct`.
-  Use `--serials` to inspect which submitted draws reached the display.
-- [Profiler]: use a stack profile to explain where work went; validate
-  the timing change again without sampling overhead.
+On a visible Mac, run the [resize probe] twice. The first run holds the size
+fixed. The second changes it on a timer. Each writes a CSV to stdout and a
+summary to stderr.
 
+```sh
+cargo run --locked --release -p ev-ui --features perf --example resize_present -- hold > hold.csv
+cargo run --locked --release -p ev-ui --features perf --example resize_present -- timer > resize.csv
+```
+
+For a hand drag, use `drag` and move a corner through the sweep. Compare
+presentation rates and the largest gap during motion separately from the
+time the window spent at rest. A timer sweep and a hand drag exercise
+different paths.
+
+Keep both windows visible on a quiet, fixed-refresh display for the
+[second-window probe]. The default waits for the animated window's next
+frame before opening its peer. Compare it with opening from a timer.
+
+```sh
+cargo run --locked --release -p ev-ui --example window_open -- --serials
+cargo run --locked --release -p ev-ui --example window_open -- --direct --serials
+```
+
+Compare the synchronous open cost, the first window's gaps and the delay
+to the second window's first presentation. The serials identify the draws
+that reached the display. Use the [profiler] to find expensive calls, then
+verify the timing again without sampling.
+
+[injector]: ../crates/ev-host/src/mac/synth.rs
 [to-do tests]: ../crates/ev-ui/tests/ui/todo_list.rs
-[Resize]: ../crates/ev-ui/examples/resize_present.rs
-[Second window]: ../crates/ev-ui/examples/window_open.rs
+[resize probe]: ../crates/ev-ui/examples/resize_present.rs
+[second-window probe]: ../crates/ev-ui/examples/window_open.rs
 [Profiler]: ../crates/ev-ui/examples/profiler/README.md
 
 [Platform details](platforms.md) · [Home](../README.md)

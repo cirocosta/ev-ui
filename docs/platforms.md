@@ -5,17 +5,22 @@
 `WindowConfig::run` runs one AppKit window on the main thread and sets up
 CoreText and Metal. Set `WindowConfig::fonts` to register your own fonts;
 [ev-fonts] supplies IBM Plex. Text layout is
-currently left-to-right. Do not assume a complete native accessibility
-tree: the host currently exposes a window-level group, not the widgets
-inside it.
+currently left-to-right. To expose accessible children in the window group,
+provide a snapshot with [`Ui::set_semantics`] and handle `Event::Semantic`.
+The host exposes only the elements the application describes.
 
-If you already own the host loop, use [`WindowConfig::open`] and retain one
-driver per window. Route events by window ID, route frame timers to the
-driver that owns them, and forward host wakes to the drivers. Intercept
-`CloseRequested` so closing one peer does not end the whole process.
-Cancel the driver's frame timer before parking or closing it. Save
-outstanding work before accepting system quit; don't rely on the host
-loop returning to save it afterward.
+If you own the host loop, use [`WindowConfig::open`] and retain one driver
+per window. Route events by window ID and timers by `driver.frame_timer()`.
+Forward process-wide wakes to each driver's `Handler::wake`.
+
+- Intercept `CloseRequested` so closing one window keeps its peers running.
+  Call [`driver.flush_pending_input(host)`] **before** checking for unsaved
+  edits. A text field can still have a keystroke waiting for its next frame.
+  Call `driver.cancel_frame_timer(host)` before parking or closing the window.
+- The default `App::command` accepts `Command::QuitRequested`. If you need
+  to save or ask first, handle quit centrally. Flush each driver's input,
+  check all windows and save before calling `host.quit()`. Omit that call
+  to keep the app running.
 
 Opening a window builds renderer resources synchronously. If an existing
 window is already animating, the [second-window example] shows how to
@@ -54,6 +59,8 @@ every directly used toolkit crate to the matching local checkout, then
 remove the patches and check your lockfile before publishing.
 
 [`WindowConfig::open`]: ../crates/ev-ui/src/mac/mod.rs
+[`Ui::set_semantics`]: ../crates/ev-ui/src/ui.rs
+[`driver.flush_pending_input(host)`]: ../crates/ev-ui/src/driver.rs
 [ev-fonts]: ../crates/ev-fonts/src/lib.rs
 [second-window example]: ../crates/ev-ui/examples/window_open.rs
 [to-do startup code]: ../crates/ev-ui/examples/todo_list.rs
