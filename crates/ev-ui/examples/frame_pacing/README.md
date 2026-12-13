@@ -7,7 +7,7 @@ render calls with the toolkit's optional `perf` measurement hooks.
 ```sh
 cargo build -p ev-ui --locked --release --features perf --example frame_pacing --example profiler
 target/release/examples/frame_pacing miss --trace miss.json --check
-target/release/examples/profiler load miss.json --track 1 --timeline
+target/release/examples/profiler load miss.json --track 3 --timeline
 target/release/examples/frame_pacing idle --trace idle.json --check
 target/release/examples/frame_pacing steady --seconds 10 --lead-us 4000 --drawables 2
 ```
@@ -62,4 +62,14 @@ as `long presentation gap`. These include deliberate pauses and gaps in
 feedback. Check the dispatch marker's `serial`, `target_ns`, `interval_ns`,
 `presented_ns`, `skipped` and `dropped` fields before attributing a gap
 to the renderer. Both timestamps use the first dispatch as their origin.
-Neither track samples CPU usage. All file output happens after collection.
+
+On track 3, **Age at display**, look for runs of `Over budget` frames.
+Each slice starts when a frame reached the display and ends at the next
+presentation. Its color says whether the frame was already 2.1 refreshes
+old at the start of that slice. Its width shows how long it stayed visible.
+A steady display cadence can hide a queue of old frames. Missing receipts,
+duplicate times and unknown refresh intervals leave blanks. Select track 1
+to see the render calls or track 2 to inspect presentation gaps.
+
+These tracks measure elapsed time. They do not sample CPU usage. All file
+output happens after collection.

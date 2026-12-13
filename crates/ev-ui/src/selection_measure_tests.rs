@@ -712,6 +712,74 @@ fn check_trace_feedback(events: &[serde_json::Value]) {
 }
 
 #[test]
+fn display_age_colors_only_unambiguous_intervals() {
+    use serde_json::{Value, json};
+
+    let at = Time::from_nanos;
+    let shown = |serial, now, end, interval| Draw {
+        time: FrameTime::new(at(now), at(now), interval),
+        phases: PhaseTimes::default(),
+        begin: at(now),
+        end: at(now + 20),
+        serial: Some(serial),
+        skipped: false,
+        dropped: false,
+        render_timing: None,
+        highlight: None,
+        presented: Some(at(end)),
+        browser_placement_ns: None,
+        driver_ns: None,
+    };
+    start_draws_with_capacity(WindowId(1), 0);
+    let mut report = stop().unwrap();
+    report.draws = vec![
+        shown(1, 1_000, 3_099, 1_000),
+        shown(2, 2_000, 6_200, 2_000),
+        shown(3, 4_000, 7_200, 1_000),
+    ];
+    let ages = |r: &Report| {
+        let mut bytes = Vec::new();
+        r.write_chrome_trace_with_budget(&mut bytes, 2_100).unwrap();
+        let data: Value = serde_json::from_slice(&bytes).unwrap();
+        let events = data["traceEvents"].as_array().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| e["tid"] == 2 && e["name"] == "presented")
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e["tid"] == 3 && e["args"]["name"] == "Age at display (<2.100 refreshes)")
+        );
+        events
+            .iter()
+            .filter(|e| e["tid"] == 3 && e["ph"] == "X")
+            .map(|e| json!([e["name"], e["ts"], e["dur"], e["args"]]))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ages(&report),
+        [
+            json!(["Within budget", 2.099, 3.101, {"serial": 1, "age_ns": 2099, "interval_ns": 1000}]),
+            json!(["Over budget", 5.200, 1.000, {"serial": 2, "age_ns": 4200, "interval_ns": 2000}]),
+        ]
+    );
+    report.draws[1].presented = None;
+    assert_eq!(ages(&report), Vec::<Value>::new());
+    report.draws[1].dropped = true;
+    assert_eq!(ages(&report)[0][2], 4.101);
+    report.draws[1] = shown(2, 2_000, 3_099, 2_000);
+    assert_eq!(ages(&report), Vec::<Value>::new());
+    report.draws[1] = shown(2, 2_000, 7_800, 2_000);
+    assert_eq!(ages(&report), Vec::<Value>::new());
+    report.draws[1] = shown(2, 2_000, 6_200, 0);
+    assert_eq!(ages(&report).len(), 1);
+    report.draws[0].time.interval = 0;
+    assert_eq!(ages(&report), Vec::<Value>::new());
+}
+
+#[test]
 fn record_limits_preserve_coverage_counts() {
     let window = WindowId(1);
     start(window, SURFACE);

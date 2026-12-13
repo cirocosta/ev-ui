@@ -116,7 +116,7 @@ impl Recording {
             let mut file =
                 BufWriter::new(File::create_new(path).map_err(|e| format!("{path}: {e}"))?);
             report
-                .write_chrome_trace(&mut file)
+                .write_chrome_trace_with_budget(&mut file, super::metrics::AGE_BUDGET)
                 .and_then(|()| file.flush())
                 .map_err(|e| format!("{path}: {e}"))?;
             println!("trace {path}");

@@ -3,7 +3,7 @@
 use std::fmt;
 use std::io::{self, Write};
 
-use super::Report;
+use super::{Draw, Report};
 
 struct Micros(u128);
 
@@ -44,6 +44,83 @@ fn span(
     Ok(())
 }
 
+struct Shown<'a> {
+    at: u128,
+    order: usize,
+    draw: &'a Draw,
+}
+
+fn write_age(
+    out: &mut impl Write,
+    budget: u32,
+    previous: &[Shown<'_>],
+    current: &[Shown<'_>],
+) -> io::Result<()> {
+    // require an unambiguous pair in both display and submission order.
+    let ([a], [b]) = (previous, current) else {
+        return Ok(());
+    };
+    let (Some(serial), Some(next)) = (a.draw.serial, b.draw.serial) else {
+        return Ok(());
+    };
+    let interval = a.draw.time.interval;
+    if interval == 0 || b.order != a.order + 1 || next <= serial {
+        return Ok(());
+    }
+    let age = (a.draw.presented.expect("confirmed display") - a.draw.time.now).as_nanos();
+    let name = if age * 1_000 >= u128::from(budget) * u128::from(interval) {
+        "Over budget"
+    } else {
+        "Within budget"
+    };
+    writeln!(
+        out,
+        concat!(
+            r#",{{"ph":"X","pid":1,"tid":3,"name":"{}","ts":{},"dur":{},"#,
+            r#""args":{{"serial":{},"age_ns":{},"interval_ns":{}}}}}"#,
+        ),
+        name,
+        Micros(a.at),
+        Micros(b.at - a.at),
+        serial,
+        age,
+        interval,
+    )
+}
+
+fn write_display(
+    out: &mut impl Write,
+    shown: &mut [Shown<'_>],
+    budget: Option<u32>,
+) -> io::Result<()> {
+    // repeated timestamps count once. use the slower refresh when
+    // feedback straddles a display change.
+    shown.sort_unstable_by_key(|s| (s.at, std::cmp::Reverse(s.draw.time.interval)));
+    let mut previous: &[Shown<'_>] = &[];
+    for current in shown.chunk_by(|a, b| a.at == b.at) {
+        let at = current[0].at;
+        if let Some(last) = previous.first() {
+            let interval = u128::from(current[0].draw.time.interval.max(last.draw.time.interval));
+            let name = if interval > 0 && 2 * (at - last.at) >= 3 * interval {
+                "long presentation gap"
+            } else {
+                "presentation interval"
+            };
+            span(out, 2, name, last.at, at)?;
+            if let Some(budget) = budget {
+                write_age(out, budget, previous, current)?;
+            }
+        }
+        writeln!(
+            out,
+            r#",{{"ph":"i","s":"t","pid":1,"tid":2,"name":"presented","ts":{}}}"#,
+            Micros(at),
+        )?;
+        previous = current;
+    }
+    Ok(())
+}
+
 impl Report {
     /// Write a Chrome Trace Event file for the profiler. Use a buffered
     /// writer for files. Times are relative to the first frame's dispatch.
@@ -57,7 +134,20 @@ impl Report {
     /// Dispatch arguments preserve submission identity and feedback.
     /// Target and presentation times are in nanoseconds from the same
     /// origin. Dropped and missing reports have no presentation timestamp.
-    pub fn write_chrome_trace(&self, mut out: impl Write) -> io::Result<()> {
+    pub fn write_chrome_trace(&self, out: impl Write) -> io::Result<()> {
+        self.write_trace(out, None)
+    }
+
+    /// Adds a third track for dispatch-to-display age. The budget is in
+    /// thousandths of one refresh, so `2_100` requires age below 2.1 refreshes.
+    /// A slice lasts until the next display. Its color labels the age at
+    /// the start of the slice, using that frame's refresh interval.
+    /// Ambiguous or incomplete pairs leave a gap.
+    pub fn write_chrome_trace_with_budget(&self, out: impl Write, budget: u32) -> io::Result<()> {
+        self.write_trace(out, Some(budget))
+    }
+
+    fn write_trace(&self, mut out: impl Write, budget: Option<u32>) -> io::Result<()> {
         out.write_all(
             br#"{"traceEvents":[
 {"ph":"M","pid":1,"tid":1,"name":"process_name","args":{"name":"ev-ui"}},
@@ -65,9 +155,21 @@ impl Report {
 {"ph":"M","pid":1,"tid":2,"name":"thread_name","args":{"name":"Display"}}
 "#,
         )?;
+        if let Some(limit) = budget {
+            writeln!(
+                out,
+                concat!(
+                    r#",{{"ph":"M","pid":1,"tid":3,"name":"thread_name","#,
+                    r#""args":{{"name":"Age at display (<{}.{:03} refreshes)"}}}}"#,
+                ),
+                limit / 1_000,
+                limit % 1_000,
+            )?;
+        }
         let first = self.draws.first().map_or(0, |d| d.time.now.as_nanos());
         let origin = u128::from(first);
         let mut shown = Vec::new();
+        let mut order = 0;
         for draw in &self.draws {
             let now = u128::from(draw.time.now.as_nanos());
             let begin = u128::from(draw.begin.as_nanos());
@@ -117,31 +219,15 @@ impl Report {
                 }
             }
             if let Some(at) = presented {
-                shown.push((at, draw.time.interval));
+                shown.push(Shown { at, order, draw });
+            }
+            // a confirmed drop or skip cannot interrupt a visible frame.
+            // a missing receipt can, so reserve its place.
+            if presented.is_some() || !(draw.dropped || draw.skipped) {
+                order += 1;
             }
         }
-        // repeated timestamps count once. use the slower refresh when
-        // feedback straddles a display change.
-        shown.sort_unstable_by_key(|&(at, tick)| (at, std::cmp::Reverse(tick)));
-        shown.dedup_by_key(|pair| pair.0);
-        let mut previous = None;
-        for (at, tick) in shown {
-            if let Some((start, last_tick)) = previous {
-                let interval = u128::from(tick.max(last_tick));
-                let name = if interval > 0 && 2 * (at - start) >= 3 * interval {
-                    "long presentation gap"
-                } else {
-                    "presentation interval"
-                };
-                span(&mut out, 2, name, start, at)?;
-            }
-            writeln!(
-                out,
-                r#",{{"ph":"i","s":"t","pid":1,"tid":2,"name":"presented","ts":{}}}"#,
-                Micros(at),
-            )?;
-            previous = Some((at, tick));
-        }
+        write_display(&mut out, &mut shown, budget)?;
         out.write_all(b"]}\n")
     }
 }

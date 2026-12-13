@@ -6,6 +6,9 @@ use std::time::Duration;
 use ev_ui::host::{FrameTime, Time};
 use ev_ui::selection_measure::Draw;
 
+/// Maximum dispatch-to-display age in thousandths of a refresh, exclusive.
+pub(super) const AGE_BUDGET: u32 = 2_100;
+
 fn percentile<T: Ord + Copy>(mut values: Vec<T>, percent: usize) -> Option<T> {
     let n = (values.len() * percent).div_ceil(100);
     n.checked_sub(1).map(|i| *values.select_nth_unstable(i).1)
@@ -170,7 +173,7 @@ pub(super) fn summarize(
         if drops + missing + skipped != 0
             || (shown + 2) as u128 * u128::from(interval) < (end - start).as_nanos()
             || render >= Duration::from_millis(1)
-            || cycles >= 2_100
+            || cycles >= u128::from(AGE_BUDGET)
         {
             return Err("missed the steady redraw budget".into());
         }
