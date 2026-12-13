@@ -256,7 +256,7 @@ fn synthetic_cpu_profile_is_not_billed_as_a_duration() {
 #[test]
 fn reject_malformed_trace_clocks_and_unsupported_json() {
     for input in [
-        r#"{}"#,
+        r"{}",
         r#"{"head":{}}"#,
         r#"{"traceEvents":[{"ph":"C","ts":0}]}"#,
         r#"[{"ph":"X","ts":1}]"#,

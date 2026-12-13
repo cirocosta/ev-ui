@@ -64,7 +64,7 @@ impl Scope {
     }
 }
 
-// Keep the example's file format independent of the toolkit's public types.
+// Keep the profiler's file format independent of the toolkit's public types.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Outcome {
     Submitted,

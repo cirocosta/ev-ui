@@ -1,5 +1,8 @@
 //! A profiler whose workload is drawing its own measurements.
 #![allow(clippy::cast_precision_loss)]
+// test fixtures name a builder, track and stack with one letter each, and
+// check emptiness with assert!, as the toolkit's own tests do.
+#![cfg_attr(test, allow(clippy::many_single_char_names, clippy::assert_is_empty))]
 
 mod bench;
 mod canvas;

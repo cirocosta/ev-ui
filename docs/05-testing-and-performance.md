@@ -63,10 +63,11 @@ Keep the [frame pacing example] visible on macOS to record one minute of
 redraws with one deliberate miss. Use a new trace file for each run.
 
 ```sh
-cargo build --locked --release -p ev-ui --features perf --example frame_pacing --example profiler
+cargo build --locked --release -p ev-ui --features perf --example frame_pacing
+cargo build --locked --release -p ev-profiler
 target/release/examples/frame_pacing miss --check --trace miss.json
-target/release/examples/profiler load miss.json --track 1 --timeline
-target/release/examples/profiler load miss.json --summary
+target/release/profiler load miss.json --track 1 --timeline
+target/release/profiler load miss.json --summary
 ```
 
 The `--summary` section lists the ten longest gaps, each with the draw
@@ -111,6 +112,6 @@ verify the timing again without sampling.
 [frame pacing example]: ../crates/ev-ui/examples/frame_pacing/README.md
 [resize probe]: ../crates/ev-ui/examples/resize_present.rs
 [second-window probe]: ../crates/ev-ui/examples/window_open.rs
-[Profiler]: ../crates/ev-ui/examples/profiler/README.md
+[Profiler]: ../crates/ev-profiler/README.md
 
 [Platform details](platforms.md) · [Home](../README.md)

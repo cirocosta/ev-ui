@@ -5,13 +5,28 @@ with an unprofiled run. [Testing and performance] explains which frame
 measurements can answer which questions. A stack profile is not a
 presentation trace.
 
+## Install
+
+An application that pins ev-ui by revision can install the profiler by
+package name, at the revision it pins. Cargo puts `profiler` in its bin
+directory.
+
+```sh
+cargo install --locked --git https://github.com/cirocosta/ev-ui --rev REV ev-profiler
+```
+
+If cargo fails to authenticate when it downloads a private repository,
+set `CARGO_NET_GIT_FETCH_WITH_CLI=true`, or `net.git-fetch-with-cli` in
+the Cargo configuration. Cargo then fetches with the system `git` and
+its credentials.
+
 ## Record, inspect, compare
 
 From the repository root:
 
 ```sh
-cargo build --locked --release -p ev-ui --example profiler
-profiler="$PWD/target/release/examples/profiler"
+cargo build --locked --release -p ev-profiler
+profiler="$PWD/target/release/profiler"
 "$profiler" --help
 "$profiler" record -- "$profiler" --benchmark --null --frames 24000
 ```
@@ -153,4 +168,4 @@ The null backend isolates CPU work, not GPU completion or presentation.
 The explorer benchmark on an imported profile can exercise zoom, pan and
 scroll; its logs do not support `--compare`.
 
-[Testing and performance]: ../../../../docs/05-testing-and-performance.md
+[Testing and performance]: ../../docs/05-testing-and-performance.md

@@ -5,9 +5,10 @@ test window uncovered. Each run animates a single color and forces real
 render calls with the toolkit's optional `perf` measurement hooks.
 
 ```sh
-cargo build -p ev-ui --locked --release --features perf --example frame_pacing --example profiler
+cargo build -p ev-ui --locked --release --features perf --example frame_pacing
+cargo build -p ev-profiler --locked --release
 target/release/examples/frame_pacing miss --trace miss.json --check
-target/release/examples/profiler load miss.json --track 3 --timeline
+target/release/profiler load miss.json --track 3 --timeline
 target/release/examples/frame_pacing idle --trace idle.json --check
 target/release/examples/frame_pacing steady --seconds 10 --lead-us 4000 --drawables 2
 ```

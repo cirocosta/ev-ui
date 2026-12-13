@@ -333,7 +333,7 @@ fn switching_tracks_and_ranges_reuses_timeline_storage_without_stale_hits() {
             Key::Enter,
             Key::Escape,
         ] {
-            let (_, input) = ev_gauge::measure(|| rig.send(w, key(k)));
+            let ((), input) = ev_gauge::measure(|| rig.send(w, key(k)));
             if pass == 1 {
                 assert_eq!(input.allocs, 0, "input {k:?}");
             }
@@ -343,7 +343,7 @@ fn switching_tracks_and_ranges_reuses_timeline_storage_without_stale_hits() {
                 assert!(timeline.flags.is_empty());
                 assert_eq!(leaf(&rig), None);
             }
-            let (_, cost) = ev_gauge::measure(|| draw(&mut rig, w));
+            let ((), cost) = ev_gauge::measure(|| draw(&mut rig, w));
             if pass == 1 {
                 assert_eq!(cost.allocs, 0, "{k:?}");
             }
