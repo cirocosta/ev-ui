@@ -47,7 +47,7 @@ impl Link {
         shared: Weak<WindowShared>,
         max_rate: f32,
     ) -> Option<Self> {
-        let timer = make_timer(shared.clone())?;
+        let timer = make_timer(shared.clone(), WindowShared::late_fire)?;
         let target = LinkTarget::new(mtm, shared);
         let target_object: &AnyObject = &target;
         // SAFETY: `tick:` is implemented by `LinkTarget` with the one
@@ -106,13 +106,15 @@ impl Link {
     }
 }
 
-/// A repeating timer so that it can be re-armed without allocating: it
-/// starts disarmed and `Link::arm` moves its next fire date.
-fn make_timer(shared: Weak<WindowShared>) -> Option<CFRetained<CFRunLoopTimer>> {
+/// Starts disarmed. Moving the next fire date reuses the same timer.
+pub(super) fn make_timer(
+    shared: Weak<WindowShared>,
+    fire: impl Fn(&WindowShared) + 'static,
+) -> Option<CFRetained<CFRunLoopTimer>> {
     let fire = RcBlock::new(move |_timer: *mut CFRunLoopTimer| {
         guard(|| {
             if let Some(shared) = shared.upgrade() {
-                shared.late_fire();
+                fire(&shared);
             }
         });
     });

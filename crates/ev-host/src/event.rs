@@ -16,10 +16,11 @@ use crate::types::{Appearance, Time};
 pub enum Event {
     /// Draw now.
     Frame(FrameTime),
-    /// The content size or the scale changed. During a live resize it is
-    /// followed at once by a [`FrameKind::Resize`] frame. Other external
-    /// size changes are drawn on the display clock when it is available,
-    /// with a transactional fallback when it cannot deliver a tick.
+    /// The content size or scale changed. On macOS external changes,
+    /// including a live resize, share the next display clock tick.
+    /// When the clock cannot tick, a [`FrameKind::Resize`] frame presents
+    /// in the window transaction. After [`crate::Window::set_size`], call
+    /// [`crate::Window::request_frame`] in response to this event.
     Resized {
         /// Content size in logical pixels.
         size: (f32, f32),
