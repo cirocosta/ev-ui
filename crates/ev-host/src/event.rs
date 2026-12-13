@@ -19,8 +19,8 @@ pub enum Event {
     /// The content size or scale changed. On macOS external changes,
     /// including a live resize, share the next display clock tick.
     /// When the clock cannot tick, a [`FrameKind::Resize`] frame presents
-    /// in the window transaction. When changing your own window's size,
-    /// request a frame in response to this event.
+    /// in the window transaction. After [`crate::Window::set_size`], call
+    /// [`crate::Window::request_frame`] in response to this event.
     Resized {
         /// Content size in logical pixels.
         size: (f32, f32),

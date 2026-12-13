@@ -428,8 +428,10 @@ impl MacWindow {
     /// [`Window::set_size`] calls the drawable can exceed the visible
     /// area. Spare capacity can outlast the resize while recent frames
     /// reach the display. Animation can retain up to 8 MiB per drawable
-    /// until it pauses. Use [`Window::size`] and [`Window::scale`] for the
-    /// viewport at its top left.
+    /// until it pauses. For larger surpluses the host schedules a trim
+    /// within one second of mouse-up or the last programmatic size change.
+    /// Use [`Window::size`] and [`Window::scale`] for the viewport at its
+    /// top left.
     pub fn metal_layer(&self) -> Retained<CAMetalLayer> {
         self.shared.layer.clone()
     }
