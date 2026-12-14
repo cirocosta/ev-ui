@@ -606,6 +606,43 @@ pub fn terminate_later(env: &Env) {
     });
 }
 
+/// The application menu has the items every Mac application has, in
+/// their order, and Quit's key is Cmd-Q.
+pub fn application_menu(env: &Env) {
+    let Some(menu) = env
+        .app
+        .mainMenu()
+        .and_then(|bar| bar.itemAtIndex(0))
+        .and_then(|item| item.submenu())
+    else {
+        fail("no application menu".into());
+        return;
+    };
+    let name = objc2_foundation::NSProcessInfo::processInfo()
+        .processName()
+        .to_string();
+    let items: Vec<(String, String)> = menu
+        .itemArray()
+        .iter()
+        .map(|i| (i.title().to_string(), i.keyEquivalent().to_string()))
+        .collect();
+    let want: Vec<(String, String)> = [
+        (format!("About {name}"), ""),
+        (String::new(), ""),
+        (format!("Hide {name}"), "h"),
+        ("Hide Others".into(), "h"),
+        ("Show All".into(), ""),
+        (String::new(), ""),
+        (format!("Quit {name}"), "q"),
+    ]
+    .into_iter()
+    .map(|(t, k)| (t, k.to_owned()))
+    .collect();
+    check(items == want, || {
+        format!("application menu {items:?}, wanted {want:?}")
+    });
+}
+
 /// Exercise `AppKit`'s termination protocol outside a handler callback,
 /// from Cmd-Q: the application menu's Quit claims the key and sends
 /// `terminate:`, so no `Key` reaches the handler.

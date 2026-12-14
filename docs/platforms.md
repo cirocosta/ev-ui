@@ -19,7 +19,7 @@ Forward process-wide wakes to each driver's `Handler::wake`.
   Call `driver.cancel_frame_timer(host)` before parking or closing the window.
 - Cmd-Q, Quit in the application menu, Quit in the Dock and a logout
   each deliver `Command::QuitRequested`. The host owns the application
-  menu (Hide, Hide Others, Show All, Quit): a menu item of yours on
+  menu (About, Hide, Hide Others, Show All, Quit): a menu item of yours on
   Cmd-Q never runs.
 - The default `App::command` accepts `Command::QuitRequested`. If you need
   to save or ask first, handle quit centrally. Flush each driver's input,

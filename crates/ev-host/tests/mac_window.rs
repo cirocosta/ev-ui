@@ -843,7 +843,10 @@ mod window_test {
                     Self::probe(host, |env| probes::appearance_is_forced(env, false));
                 }
                 27 => {
-                    Self::probe(host, probes::terminate_later);
+                    Self::probe(host, |env| {
+                        probes::application_menu(env);
+                        probes::terminate_later(env);
+                    });
                 }
                 28 => {
                     if self.quit_requests < 1 && self.poll(host) {

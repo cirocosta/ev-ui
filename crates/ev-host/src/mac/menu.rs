@@ -1,7 +1,7 @@
-//! The menu bar: the host's application menu (Hide, Quit) followed by
-//! the handler's menus. Handler items send `menuItemChosen:` to the app
-//! delegate, with the command id in the item's tag. A menu key equivalent
-//! is claimed by `AppKit` before the view sees the key.
+//! The menu bar: the host's application menu (About, Hide, Quit)
+//! followed by the handler's menus. Handler items send `menuItemChosen:`
+//! to the app delegate, with the command id in the item's tag. A menu key
+//! equivalent is claimed by `AppKit` before the view sees the key.
 
 use objc2::MainThreadMarker;
 use objc2::MainThreadOnly;
@@ -95,6 +95,14 @@ fn application_menu(mtm: MainThreadMarker) -> objc2::rc::Retained<NSMenuItem> {
     let name = NSProcessInfo::processInfo().processName().to_string();
     let menu = new_menu(mtm, &name);
     let command = NSEventModifierFlags::Command;
+    let about = system_item(
+        mtm,
+        &format!("About {name}"),
+        Some(sel!(orderFrontStandardAboutPanel:)),
+        "",
+    );
+    menu.addItem(&about);
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
     let hide = system_item(mtm, &format!("Hide {name}"), Some(sel!(hide:)), "h");
     let others = system_item(mtm, "Hide Others", Some(sel!(hideOtherApplications:)), "h");
     others.setKeyEquivalentModifierMask(command | NSEventModifierFlags::Option);
