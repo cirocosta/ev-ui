@@ -958,14 +958,14 @@ mod window_test {
                     });
                     self.wait(host);
                 }
-                37 => Self::probe(host, probes::terminate_app),
+                37 => Self::probe(host, probes::quit_key),
                 38 => {
                     if self.quit_requests < 2 && self.poll(host) {
                         return;
                     }
                     check(self.quit_requests == 2, || {
                         format!(
-                            "AppKit terminate: {} QuitRequested commands, wanted 2",
+                            "Cmd-Q: {} QuitRequested commands, wanted 2",
                             self.quit_requests
                         )
                     });

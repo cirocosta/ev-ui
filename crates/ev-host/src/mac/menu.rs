@@ -12,6 +12,7 @@ use objc2_foundation::{NSProcessInfo, NSString};
 
 use super::app::AppDelegate;
 use super::guard::try_appkit;
+use crate::types::QUIT;
 use crate::{Menu, MenuItem, Modifiers};
 
 /// Replaces the menu bar with the application menu plus `menus`.
@@ -88,6 +89,8 @@ fn system_item(
 
 /// The first menu, named after the process, with the items every Mac
 /// application has. Their actions go to the responder chain, not to us.
+/// Quit's `terminate:` asks the handler (`Command::QuitRequested`), as
+/// the Dock's Quit and a logout do; the scripted host models its key.
 fn application_menu(mtm: MainThreadMarker) -> objc2::rc::Retained<NSMenuItem> {
     let name = NSProcessInfo::processInfo().processName().to_string();
     let menu = new_menu(mtm, &name);
@@ -96,9 +99,13 @@ fn application_menu(mtm: MainThreadMarker) -> objc2::rc::Retained<NSMenuItem> {
     let others = system_item(mtm, "Hide Others", Some(sel!(hideOtherApplications:)), "h");
     others.setKeyEquivalentModifierMask(command | NSEventModifierFlags::Option);
     let all = system_item(mtm, "Show All", Some(sel!(unhideAllApplications:)), "");
-    // no key equivalent: Quit's key is the application's, a rebindable
-    // command whose menu item the handler supplies
-    let quit = system_item(mtm, &format!("Quit {name}"), Some(sel!(terminate:)), "");
+    let quit = system_item(
+        mtm,
+        &format!("Quit {name}"),
+        Some(sel!(terminate:)),
+        &QUIT.key.to_string(),
+    );
+    quit.setKeyEquivalentModifierMask(flags(QUIT.modifiers));
     for item in [&hide, &others, &all] {
         menu.addItem(item);
     }

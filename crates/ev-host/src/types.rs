@@ -238,6 +238,14 @@ pub struct Shortcut {
     pub modifiers: Modifiers,
 }
 
+/// The key of the application menu's Quit, which the host owns: it asks
+/// the handler to quit (`Command::QuitRequested`) before any window or
+/// handler menu sees it.
+pub(crate) const QUIT: Shortcut = Shortcut {
+    key: 'q',
+    modifiers: Modifiers::META,
+};
+
 /// One entry of a menu.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MenuItem {

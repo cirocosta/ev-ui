@@ -606,9 +606,20 @@ pub fn terminate_later(env: &Env) {
     });
 }
 
-/// Exercise `AppKit`'s termination protocol outside a handler callback.
-pub fn terminate_app(env: &Env) {
-    env.app.terminate(None);
+/// Exercise `AppKit`'s termination protocol outside a handler callback,
+/// from Cmd-Q: the application menu's Quit claims the key and sends
+/// `terminate:`, so no `Key` reaches the handler.
+pub fn quit_key(env: &Env) {
+    let mark = log_len();
+    let cmd = NSEventModifierFlags::Command;
+    let event = env.key(true, code::Q, "q", cmd, CACurrentMediaTime());
+    check(env.view.performKeyEquivalent(&event), || {
+        "Cmd-Q was not taken".into()
+    });
+    let got = keys(&since(mark));
+    check(got.is_empty(), || {
+        format!("Cmd-Q reached the handler as {got:?}")
+    });
 }
 
 /// A live resize joins pending geometry without drawing in either callback.

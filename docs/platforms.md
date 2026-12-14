@@ -17,6 +17,10 @@ Forward process-wide wakes to each driver's `Handler::wake`.
   Call [`driver.flush_pending_input(host)`] **before** checking for unsaved
   edits. A text field can still have a keystroke waiting for its next frame.
   Call `driver.cancel_frame_timer(host)` before parking or closing the window.
+- Cmd-Q, Quit in the application menu, Quit in the Dock and a logout
+  each deliver `Command::QuitRequested`. The host owns the application
+  menu (Hide, Hide Others, Show All, Quit): a menu item of yours on
+  Cmd-Q never runs.
 - The default `App::command` accepts `Command::QuitRequested`. If you need
   to save or ask first, handle quit centrally. Flush each driver's input,
   check all windows and save before calling `host.quit()`. Omit that call
