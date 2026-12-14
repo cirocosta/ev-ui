@@ -603,6 +603,50 @@ fn a_menu_key_equivalent_runs_its_command_and_not_the_window() {
     );
 }
 
+/// Cmd-Q is the application menu's Quit: it asks the handler to quit, as
+/// the Dock's Quit does, ahead of a handler item on the same key.
+#[test]
+fn cmd_q_asks_to_quit_before_any_menu_or_window() {
+    let mut script = Script::new(Rec::default());
+    let id = first(&script);
+    script.host_mut().set_menus(&[Menu {
+        title: "File".into(),
+        items: vec![crate::MenuItem::Item {
+            title: "Query".into(),
+            command: 7,
+            shortcut: Some(crate::Shortcut {
+                key: 'q',
+                modifiers: Modifiers::META,
+            }),
+        }],
+    }]);
+    let press = |key: Key, modifiers| {
+        let mut event = KeyEvent::new(KeyState::Down, key);
+        event.modifiers = modifiers;
+        Event::Key(event)
+    };
+    script.send(id, press(Key::char('q'), Modifiers::META));
+    script.send(
+        id,
+        press(Key::char('q'), Modifiers::META | Modifiers::SHIFT),
+    );
+    let log = &script.handler().log;
+    assert_eq!(
+        log.iter()
+            .filter(|l| l.contains("command QuitRequested"))
+            .count(),
+        1,
+        "{log:?}"
+    );
+    assert!(!log.iter().any(|l| l.contains("Menu(7)")), "{log:?}");
+    // Cmd-Shift-Q is nobody's: the window has it
+    assert_eq!(
+        log.iter().filter(|l| l.ends_with(" other")).count(),
+        1,
+        "{log:?}"
+    );
+}
+
 #[test]
 fn commands_and_pointer_events_reach_the_handler() {
     let mut script = Script::new(Rec::default());

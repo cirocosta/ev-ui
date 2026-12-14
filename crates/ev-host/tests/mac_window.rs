@@ -843,7 +843,10 @@ mod window_test {
                     Self::probe(host, |env| probes::appearance_is_forced(env, false));
                 }
                 27 => {
-                    Self::probe(host, probes::terminate_later);
+                    Self::probe(host, |env| {
+                        probes::application_menu(env);
+                        probes::terminate_later(env);
+                    });
                 }
                 28 => {
                     if self.quit_requests < 1 && self.poll(host) {
@@ -958,14 +961,14 @@ mod window_test {
                     });
                     self.wait(host);
                 }
-                37 => Self::probe(host, probes::terminate_app),
+                37 => Self::probe(host, probes::quit_key),
                 38 => {
                     if self.quit_requests < 2 && self.poll(host) {
                         return;
                     }
                     check(self.quit_requests == 2, || {
                         format!(
-                            "AppKit terminate: {} QuitRequested commands, wanted 2",
+                            "Cmd-Q: {} QuitRequested commands, wanted 2",
                             self.quit_requests
                         )
                     });
