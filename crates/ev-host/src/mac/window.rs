@@ -613,7 +613,23 @@ impl Window for MacWindow {
                 let tabs = self
                     .browsers
                     .get_or_insert_with(|| super::browser::Tabs::new(&self.window, &self.view));
-                tabs.open(self.shared.id, id, &url)
+                tabs.open(self.shared.id, id, super::browser::Source::Address(&url))
+            }
+            BrowserCommand::OpenStaticHtml { html } => {
+                if !native_browser_available() {
+                    return Err(BrowserError::Unsupported);
+                }
+                if html.len() > crate::MAX_STATIC_HTML_BYTES {
+                    return Err(BrowserError::InvalidInput);
+                }
+                let tabs = self
+                    .browsers
+                    .get_or_insert_with(|| super::browser::Tabs::new(&self.window, &self.view));
+                tabs.open(
+                    self.shared.id,
+                    id,
+                    super::browser::Source::StaticHtml(&html),
+                )
             }
             BrowserCommand::Close => self
                 .browsers

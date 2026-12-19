@@ -6,6 +6,9 @@ pub const MAX_BROWSER_TABS: usize = 8;
 /// The initial address of a new private tab.
 pub const BROWSER_BLANK_URL: &str = "about:blank";
 
+/// Maximum UTF-8 payload for a static HTML snapshot.
+pub const MAX_STATIC_HTML_BYTES: usize = 512 * 1024;
+
 /// Whether the platform has a supported system `WebKit` implementation.
 pub fn native_browser_available() -> bool {
     #[cfg(target_os = "macos")]
@@ -37,6 +40,8 @@ pub struct BrowserPlacement {
 pub enum BrowserCommand {
     /// Open a fresh tab at a blank or HTTP(S) address.
     Open { url: String },
+    /// Open a script-free, self-contained snapshot. It cannot navigate or reload.
+    OpenStaticHtml { html: String },
     /// Close the view and release its ephemeral store.
     Close,
     /// Move native keyboard focus into the visible page from its tab order.

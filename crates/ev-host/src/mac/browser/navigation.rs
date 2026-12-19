@@ -1,13 +1,43 @@
 //! Navigation policy for viewer-owned browser tabs.
 
+use objc2::AnyThread;
 use objc2::rc::Retained;
-use objc2_foundation::{NSHTTPURLResponse, NSString, NSURL, NSURLRequest};
+use objc2_foundation::{NSData, NSDictionary, NSHTTPURLResponse, NSString, NSURL, NSURLRequest};
 use objc2_web_kit::{
     WKNavigation, WKNavigationAction, WKNavigationResponse, WKNavigationType, WKWebView,
 };
 
 use super::{BrowserHistory, Phase, State, Tab};
 use crate::{BROWSER_BLANK_URL, BrowserError, BrowserEventKind, BrowserNavigation, BrowserNotice};
+
+// The document is synthetic; this address is never loaded as a network request.
+const STATIC_HTML_URL: &str = "https://ev-static-preview.invalid/";
+const STATIC_HTML_CSP: &str = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'";
+
+fn is_static_document(url: Option<Retained<NSURL>>) -> bool {
+    url.and_then(|url| url.absoluteString())
+        .is_some_and(|url| url == NSString::from_str(STATIC_HTML_URL))
+}
+
+pub(super) fn static_html_action(action: &WKNavigationAction) -> bool {
+    // SAFETY: WebKit lends a live action within the policy callback.
+    unsafe {
+        action
+            .targetFrame()
+            .is_some_and(|frame| frame.isMainFrame())
+            && !action.shouldPerformDownload()
+            && is_static_document(action.request().URL())
+    }
+}
+
+pub(super) fn static_html_response(response: &WKNavigationResponse) -> bool {
+    // SAFETY: WebKit lends a live response within the policy callback.
+    unsafe {
+        response.isForMainFrame()
+            && response.canShowMIMEType()
+            && is_static_document(response.response().URL())
+    }
+}
 
 pub(super) fn private_action(action: &WKNavigationAction) -> bool {
     // SAFETY: WebKit lends a live action within the policy callback.
@@ -151,6 +181,40 @@ impl Tab {
         // SAFETY: the view is live and the URL has passed the private policy.
         let nav = unsafe { self.view.loadRequest(&request) };
         self.state.track_navigation(nav)
+    }
+
+    pub(super) fn load_static_html(&self, html: &str) -> Result<(), BrowserError> {
+        let url = NSURL::URLWithString(&NSString::from_str(STATIC_HTML_URL))
+            .ok_or(BrowserError::OpenFailed)?;
+        let headers = NSDictionary::from_slices(
+            &[
+                &*NSString::from_str("Content-Type"),
+                &*NSString::from_str("Content-Security-Policy"),
+                &*NSString::from_str("X-DNS-Prefetch-Control"),
+            ],
+            &[
+                &*NSString::from_str("text/html; charset=utf-8"),
+                &*NSString::from_str(STATIC_HTML_CSP),
+                &*NSString::from_str("off"),
+            ],
+        );
+        let response = NSHTTPURLResponse::initWithURL_statusCode_HTTPVersion_headerFields(
+            NSHTTPURLResponse::alloc(),
+            &url,
+            200,
+            None,
+            Some(&headers),
+        )
+        .ok_or(BrowserError::OpenFailed)?;
+        let request = NSURLRequest::requestWithURL(&url);
+        let bytes = NSData::with_bytes(html.as_bytes());
+        // SAFETY: the main-thread view and response objects are live. The
+        // supplied bytes are this request's whole response, not a file grant.
+        let nav = unsafe {
+            self.view
+                .loadSimulatedRequest_response_responseData(&request, &response, &bytes)
+        };
+        self.state.track_navigation(Some(nav))
     }
 
     pub(super) fn navigate_history(&self, movement: BrowserHistory) -> Result<(), BrowserError> {
