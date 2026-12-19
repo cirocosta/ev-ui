@@ -148,9 +148,14 @@ impl Monitor {
                     }
                     return event.as_ptr();
                 }
-                let Some(shortcut) = shortcut(current) else {
+                // Only Tab traversal and Command/Control shortcuts need the native responder.
+                if current.keyCode() != crate::code::TAB
+                    && !current
+                        .modifierFlags()
+                        .intersects(NSEventModifierFlags::Command | NSEventModifierFlags::Control)
+                {
                     return event.as_ptr();
-                };
+                }
                 if !window.isKeyWindow() {
                     return event.as_ptr();
                 }
@@ -163,10 +168,19 @@ impl Monitor {
                 let Some(browser) = browser_ancestor(responder.clone()) else {
                     return event.as_ptr();
                 };
+                let Some(shortcut) = shortcut(current, browser.ivars().return_to_source.get())
+                else {
+                    return event.as_ptr();
+                };
                 if browser.isHiddenOrHasHiddenAncestor() {
                     return ptr::null_mut();
                 }
                 match shortcut {
+                    Shortcut::ReturnToSource(key) => {
+                        if !current.isARepeat() {
+                            send(&browser, BrowserEventKind::ReturnToSource(key));
+                        }
+                    }
                     Shortcut::Tab => {
                         let host = root.ivars();
                         host.keyboard.tabbing(&host.canvas, &browser);
@@ -286,13 +300,46 @@ pub(in crate::mac) fn canvas_focused(canvas: &EvView) {
 
 enum Shortcut {
     Tab,
+    ReturnToSource(crate::BrowserPreviewKey),
     Toolbar(BrowserShortcut),
     Edit(Sel),
     Undo,
     Redo,
 }
 
-fn shortcut(event: &NSEvent) -> Option<Shortcut> {
+fn matches_preview(binding: crate::BrowserPreviewKey, event: &NSEvent) -> bool {
+    use super::super::input::{key_of, modifiers};
+    let actual = modifiers(event.modifierFlags());
+    let exact = actual == binding.modifiers;
+    let shifted_symbol =
+        !binding.modifiers.shift() && actual == (binding.modifiers | crate::Modifiers::SHIFT);
+    if !exact && !shifted_symbol {
+        return false;
+    }
+    let key = key_of(event);
+    let lowercase = |c: char| {
+        let mut lowered = c.to_lowercase();
+        match (lowered.next(), lowered.next()) {
+            (Some(one), None) => one,
+            _ => c,
+        }
+    };
+    let same_key = match (binding.key, key) {
+        (Key::Char { typed: target, .. }, Key::Char { typed, .. }) => {
+            let typed = lowercase(typed);
+            (exact && (typed == target || binding.physical == Some(event.keyCode())))
+                || (shifted_symbol && !typed.is_alphabetic() && typed == target)
+        }
+        (target, key) => exact && target == key,
+    };
+    same_key
+}
+
+fn shortcut(event: &NSEvent, preview: Option<crate::BrowserPreviewKey>) -> Option<Shortcut> {
+    if let Some(key) = preview.filter(|key| matches_preview(*key, event)) {
+        return Some(Shortcut::ReturnToSource(key));
+    }
+
     let navigation = NSEventModifierFlags::Command
         | NSEventModifierFlags::Control
         | NSEventModifierFlags::Option

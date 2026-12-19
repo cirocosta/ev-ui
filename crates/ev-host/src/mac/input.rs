@@ -148,7 +148,7 @@ fn first_char(text: &NSString) -> Option<char> {
 }
 
 /// The key of a key event: named by code, else a character key.
-fn key_of(event: &NSEvent) -> Key {
+pub(super) fn key_of(event: &NSEvent) -> Key {
     let code = event.keyCode();
     if let Some(key) = key_from_code(code) {
         return key;

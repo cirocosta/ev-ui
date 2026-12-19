@@ -154,6 +154,7 @@ struct State {
     navigation: RefCell<Option<Retained<WKNavigation>>>,
     static_html: bool,
     static_action_pending: Cell<bool>,
+    return_to_source: Cell<Option<crate::BrowserPreviewKey>>,
 }
 
 impl State {
@@ -383,6 +384,7 @@ impl Tab {
             navigation: RefCell::new(None),
             static_html,
             static_action_pending: Cell::new(static_html),
+            return_to_source: Cell::new(None),
         });
         let delegate = Delegate::alloc(mtm).set_ivars(Rc::clone(&state));
         // SAFETY: NSObject's init initializes the allocated, main-thread delegate.
@@ -603,10 +605,15 @@ impl Tabs {
         let bounds = self.root.bounds().size;
         let root = self.root.ivars();
         for (&id, tab) in &mut self.views {
-            let frame = placements
-                .iter()
-                .find(|placement| placement.id == id)
-                .and_then(|placement| frames_in_bounds(placement.rect, placement.clip, bounds));
+            let placement = placements.iter().find(|placement| placement.id == id);
+            let frame = placement.and_then(|p| frames_in_bounds(p.rect, p.clip, bounds));
+            tab.state
+                .return_to_source
+                .set(if tab.state.static_html && frame.is_some() {
+                    placement.and_then(|p| p.return_to_source)
+                } else {
+                    None
+                });
             tab.place(frame, window, &root.canvas);
             if frame.is_none() {
                 root.keyboard.unlink(&root.canvas, id);
