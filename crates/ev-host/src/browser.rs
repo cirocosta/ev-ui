@@ -28,11 +28,23 @@ pub struct BrowserId(pub u64);
 /// Window-space geometry of one visible part of a browser viewport.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BrowserPlacement {
+    /// The single application shortcut allowed to leave a static preview.
+    pub return_to_source: Option<BrowserPreviewKey>,
     pub id: BrowserId,
     /// The full page viewport. Clipping does not change this size.
     pub rect: crate::Rect,
     /// App chrome's effective clipping bounds.
     pub clip: crate::Rect,
+}
+
+/// A configured application shortcut for a static HTML view.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BrowserPreviewKey {
+    /// Named key, or a character with identical base and typed values.
+    pub key: crate::Key,
+    pub modifiers: crate::Modifiers,
+    /// Layout-independent fallback for printable ANSI keys.
+    pub physical: Option<u16>,
 }
 
 /// Commands directed at one browser, independent of its current placement.
@@ -96,6 +108,8 @@ pub enum BrowserEventKind {
     FocusReturned(BrowserFocusDirection),
     /// A toolbar shortcut pressed while the browser had native focus.
     Shortcut(BrowserShortcut),
+    /// The visible static page received its bound Return to Source shortcut.
+    ReturnToSource(BrowserPreviewKey),
 }
 
 /// The direction of keyboard traversal across the browser boundary.
