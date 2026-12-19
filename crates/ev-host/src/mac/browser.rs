@@ -38,7 +38,7 @@ use crate::{
 use self::input::{Keyboard, Monitor};
 pub(super) use self::input::{canvas_focused, focused_from_canvas, restore_canvas};
 pub(super) use self::navigation::address;
-use self::navigation::show_location;
+use self::navigation::{show_location, static_html_action, static_html_response};
 
 static UNDO_MANAGER_KEY: u8 = 0;
 
@@ -152,6 +152,8 @@ struct State {
     id: BrowserId,
     phase: Cell<Phase>,
     navigation: RefCell<Option<Retained<WKNavigation>>>,
+    static_html: bool,
+    static_action_pending: Cell<bool>,
 }
 
 impl State {
@@ -215,8 +217,14 @@ define_class!(
         ) {
             guard(|| {
                 let state = self.ivars();
-                let allowed = navigation::private_action(action);
-                let notice = (!allowed)
+                let allowed = if state.static_html {
+                    state.phase.get() == Phase::Loading
+                        && static_html_action(action)
+                        && state.static_action_pending.replace(false)
+                } else {
+                    navigation::private_action(action)
+                };
+                let notice = (!state.static_html && !allowed)
                     .then(|| navigation::private_action_notice(action))
                     .flatten();
                 decide.call((if allowed {
@@ -238,7 +246,12 @@ define_class!(
             decide: &DynBlock<dyn Fn(WKNavigationResponsePolicy)>,
         ) {
             guard(|| {
-                let allowed = navigation::private_response(response);
+                let state = self.ivars();
+                let allowed = if state.static_html {
+                    state.phase.get() == Phase::Loading && static_html_response(response)
+                } else {
+                    navigation::private_response(response)
+                };
                 decide.call((if allowed {
                     WKNavigationResponsePolicy::Allow
                 } else {
@@ -362,12 +375,14 @@ struct Tab {
 }
 
 impl Tab {
-    fn new(mtm: MainThreadMarker, window: WindowId, id: BrowserId) -> Self {
+    fn new(mtm: MainThreadMarker, window: WindowId, id: BrowserId, static_html: bool) -> Self {
         let state = Rc::new(State {
             window,
             id,
             phase: Cell::new(Phase::Loading),
             navigation: RefCell::new(None),
+            static_html,
+            static_action_pending: Cell::new(static_html),
         });
         let delegate = Delegate::alloc(mtm).set_ivars(Rc::clone(&state));
         // SAFETY: NSObject's init initializes the allocated, main-thread delegate.
@@ -380,6 +395,11 @@ impl Tab {
             config
                 .preferences()
                 .setJavaScriptCanOpenWindowsAutomatically(false);
+            if static_html {
+                config
+                    .defaultWebpagePreferences()
+                    .setAllowsContentJavaScript(false);
+            }
             let this = BrowserView::alloc(mtm).set_ivars(Rc::clone(&state));
             let view: Retained<BrowserView> =
                 msg_send![super(this), initWithFrame: NSRect::ZERO, configuration: &*config];
@@ -463,6 +483,11 @@ impl Drop for Tab {
     }
 }
 
+pub(super) enum Source<'a> {
+    Address(&'a NSURL),
+    StaticHtml(&'a str),
+}
+
 pub(super) struct Tabs {
     root: Retained<BrowserRoot>,
     views: HashMap<BrowserId, Tab>,
@@ -482,7 +507,7 @@ impl Tabs {
         &mut self,
         window: WindowId,
         id: BrowserId,
-        url: &NSURL,
+        source: Source<'_>,
     ) -> Result<(), BrowserError> {
         if self.views.contains_key(&id) {
             return Ok(());
@@ -490,9 +515,17 @@ impl Tabs {
         if self.views.len() >= crate::MAX_BROWSER_TABS {
             return Err(BrowserError::Limit);
         }
-        let tab = Tab::new(self.root.mtm(), window, id);
+        let tab = Tab::new(
+            self.root.mtm(),
+            window,
+            id,
+            matches!(source, Source::StaticHtml(_)),
+        );
+        match source {
+            Source::Address(url) => tab.load(url)?,
+            Source::StaticHtml(html) => tab.load_static_html(html)?,
+        }
         self.root.addSubview(&tab.clip);
-        tab.load(url)?;
         if self.views.is_empty() {
             self.monitor = Monitor::install(&self.root);
         }
@@ -535,6 +568,9 @@ impl Tabs {
         window: &NSWindow,
     ) -> Result<(), BrowserError> {
         let tab = self.views.get(&id).ok_or(BrowserError::Missing)?;
+        if tab.state.static_html && !matches!(command, BrowserCommand::FocusChrome) {
+            return Err(BrowserError::Denied);
+        }
         match command {
             BrowserCommand::FocusChrome => {
                 if !window.makeFirstResponder(Some(&self.root.ivars().canvas)) {
@@ -545,7 +581,10 @@ impl Tabs {
             BrowserCommand::Back => tab.navigate_history(BrowserHistory::Back)?,
             BrowserCommand::Forward => tab.navigate_history(BrowserHistory::Forward)?,
             BrowserCommand::Reload => tab.navigate_history(BrowserHistory::Reload)?,
-            BrowserCommand::Open { .. } | BrowserCommand::Close | BrowserCommand::Focus(_) => {
+            BrowserCommand::Open { .. }
+            | BrowserCommand::OpenStaticHtml { .. }
+            | BrowserCommand::Close
+            | BrowserCommand::Focus(_) => {
                 unreachable!("the window handles browser lifecycle and focus");
             }
         }

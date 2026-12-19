@@ -25,7 +25,7 @@ use std::time::Duration;
 pub use browser::{
     BROWSER_BLANK_URL, BrowserCommand, BrowserError, BrowserEvent, BrowserEventKind,
     BrowserFocusDirection, BrowserId, BrowserNavigation, BrowserNotice, BrowserPlacement,
-    BrowserShortcut, MAX_BROWSER_TABS, native_browser_available,
+    BrowserShortcut, MAX_BROWSER_TABS, MAX_STATIC_HTML_BYTES, native_browser_available,
 };
 pub use event::{
     Button, Event, FrameKind, FrameTime, KeyEvent, KeyState, Magnify, Pointer, PointerKind, Scroll,
