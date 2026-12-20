@@ -2172,12 +2172,12 @@ impl<A: App, P: Presenter> Driver<A, P> {
 
     fn finish_clipboard(&mut self, host: &mut dyn Host) {
         let clipboard = &mut self.core.clipboard;
+        #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+        if let Some(paste) = &mut self.paste {
+            paste.finish_frame(clipboard.pending.as_deref());
+        }
         if let Some(text) = clipboard.pending.take() {
             host.set_clipboard_text(&text);
-            #[cfg(all(target_os = "linux", feature = "linux-preview"))]
-            if let Some(paste) = &mut self.paste {
-                paste.local_copy(&text);
-            }
             clipboard.text = Some(text);
         } else if let Some((_, text)) = clipboard.pastes.pop_back() {
             clipboard.text = text;

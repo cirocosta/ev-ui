@@ -29,10 +29,21 @@ struct Pending {
 }
 
 impl Paste {
+    pub(in crate::linux) fn channel() -> (Self, Receiver<mpsc::Sender<Option<String>>>) {
+        let (requests, rx) = mpsc::sync_channel(1);
+        (
+            Self {
+                requests,
+                pending: None,
+            },
+            rx,
+        )
+    }
+
     pub fn new(wake: SdlWake) -> Result<Self, String> {
         // one active transfer and at most one waiting. never join a
         // misbehaving X server on window close.
-        let (requests, rx) = mpsc::sync_channel::<mpsc::Sender<Option<String>>>(1);
+        let (paste, rx) = Self::channel();
         std::thread::Builder::new()
             .name("ev-paste".into())
             .spawn(move || {
@@ -46,10 +57,7 @@ impl Paste {
                 }
             })
             .map_err(|e| format!("could not start clipboard reader: {e}"))?;
-        Ok(Self {
-            requests,
-            pending: None,
-        })
+        Ok(paste)
     }
 
     pub fn request(&mut self, press: UiEvent, focus: Option<Id>) {
@@ -63,11 +71,18 @@ impl Paste {
         });
     }
 
-    // A copy earlier in the same input batch wins over the external
-    // selection, which may have been sampled before SDL published it.
-    pub fn local_copy(&mut self, text: &str) {
+    pub fn finish_frame(&mut self, copy: Option<&str>) {
         if let Some(pending) = &mut self.pending {
-            pending.local = Some(text.to_owned());
+            // A forwarded opener can target a field that did not exist
+            // until this build. Only that field may receive the reply now.
+            if pending.press.forwarded {
+                pending.focus = pending.press.target;
+            }
+            // A copy earlier in this batch wins over a selection sampled
+            // before SDL published it.
+            if let Some(text) = copy {
+                pending.local = Some(text.to_owned());
+            }
         }
     }
 
