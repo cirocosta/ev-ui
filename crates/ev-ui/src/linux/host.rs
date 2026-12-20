@@ -146,8 +146,24 @@ impl Window for NativeWindow {
         };
         self.graphics.borrow().set_cursor(cursor);
     }
-    fn set_text_input(&mut self, _: Option<TextInput>) {} // SDL delivers committed text.
-    fn end_composition(&mut self) {}
+    #[allow(clippy::cast_possible_truncation)] // round logical coordinates to SDL pixels
+    fn set_text_input(&mut self, input: Option<TextInput>) {
+        // keep SDL text enabled for dead keys and shortcuts outside fields.
+        if let Some(input) = input {
+            let r = input.rect;
+            self.graphics.borrow().set_text_rect([
+                r.x.round() as i32,
+                r.y.round() as i32,
+                r.width.ceil().max(1.0) as i32,
+                r.height.ceil().max(1.0) as i32,
+            ]);
+        } else {
+            self.end_composition();
+        }
+    }
+    fn end_composition(&mut self) {
+        self.graphics.borrow().end_composition();
+    }
     fn set_secure_input(&mut self, _: bool) {}
     fn is_focused(&self) -> bool {
         self.focused

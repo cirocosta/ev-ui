@@ -50,6 +50,9 @@ unsafe extern "C" {
     fn SDL_GL_SwapWindow(window: Handle);
     fn SDL_GetWindowID(window: Handle) -> u32;
     fn SDL_StartTextInput();
+    fn SDL_SetTextInputRect(rect: *const [i32; 4]);
+    fn SDL_SetHintWithPriority(name: *const c_char, value: *const c_char, priority: i32) -> i32;
+    fn SDL_HasEvents(low: u32, high: u32) -> i32;
     fn SDL_CreateSystemCursor(id: i32) -> Handle;
     fn SDL_GetDefaultCursor() -> Handle;
     fn SDL_SetCursor(cursor: Handle);
@@ -187,6 +190,7 @@ pub(super) struct Sdl {
     cursor: Cell<Option<SdlCursor>>,
     wheel: WheelFields,
     input: Cell<QueuedInput>,
+    composing: Cell<bool>,
     events: Option<Events>,
 }
 
@@ -204,6 +208,7 @@ impl Sdl {
             cursor: Cell::default(),
             wheel: WheelFields::from_version(linked_version()),
             input: Cell::default(),
+            composing: Cell::default(),
             events: None,
         };
         // SAFETY: atomic claim owns the subsystem. Output pointers and
@@ -333,6 +338,8 @@ impl Sdl {
         // Keep committed text separate from physical key events. SDL
         // collects XKB/dead-key text on the video owner, not the GL thread.
         unsafe {
+            // request whole preedits on SDL 2.0.22+, respecting caller hints.
+            SDL_SetHintWithPriority(c"SDL_IME_SUPPORT_EXTENDED_TEXT".as_ptr(), c"1".as_ptr(), 0);
             SDL_StartTextInput();
             // Loading a theme cursor may talk to the window server. Do it
             // once before input; a missing shape falls back to the arrow.
@@ -347,6 +354,30 @@ impl Sdl {
             wake: wake.clone(),
         });
         Ok(wake)
+    }
+
+    pub(super) fn text_rect(&self, rect: [i32; 4]) {
+        if self.events.is_some() {
+            // SAFETY: SDL_Rect is four consecutive ints, borrowed for this call.
+            unsafe {
+                SDL_SetTextInputRect(&raw const rect);
+            }
+        }
+    }
+
+    pub(super) fn end_composition(&self) {
+        if !self.composing.replace(false) {
+            return;
+        }
+        // SAFETY: only the video owner pumps SDL. stopping X11 input
+        // resets its IME but can also flush text, so preserve queued
+        // commits and preedits that may already belong to a new owner.
+        unsafe {
+            if SDL_HasEvents(0x302, 0x305) == 0 {
+                SDL_StopTextInput();
+                SDL_StartTextInput();
+            }
+        }
     }
 
     pub(super) fn set_title(&self, title: &str) {
@@ -440,10 +471,19 @@ impl Sdl {
                 let mut address = [0; size_of::<usize>()];
                 address.copy_from_slice(&raw.bytes[at..at + size_of::<usize>()]);
                 let address = usize::from_ne_bytes(address);
-                if address != 0 {
-                    SDL_free(address as Handle);
+                if address == 0 {
+                    return plain(SdlEvent::Other);
                 }
-                return plain(SdlEvent::Other);
+                let event = if kind == 0x305 && raw.u32(8) == events.id {
+                    let start = at + size_of::<Handle>();
+                    let bytes = CStr::from_ptr(address as *const c_char).to_bytes();
+                    preedit(bytes, raw.i32(start), raw.i32(start + 4))
+                } else {
+                    SdlEvent::Other
+                };
+                SDL_free(address as Handle);
+                self.observe_edit(&event);
+                return plain(event);
             }
             if kind == 0x100 {
                 return plain(SdlEvent::Close);
@@ -478,6 +518,14 @@ impl Sdl {
                     modifiers: input.modifiers,
                     repeat: raw.bytes[13] != 0,
                 },
+                0x302 => {
+                    let bytes = &raw.bytes[12..44];
+                    let len = bytes
+                        .iter()
+                        .position(|&byte| byte == 0)
+                        .unwrap_or(bytes.len());
+                    preedit(&bytes[..len], raw.i32(44), raw.i32(48))
+                }
                 0x303 => parse_text(
                     &raw.bytes[12..44],
                     input.modifiers,
@@ -494,11 +542,20 @@ impl Sdl {
                 0x403 => decode_wheel(&raw, self.wheel, input.position),
                 _ => SdlEvent::Other,
             };
+            self.observe_edit(&on);
             Ok(Some(SdlStamped {
                 event: on,
                 modifiers: input.modifiers,
                 time,
             }))
+        }
+    }
+
+    fn observe_edit(&self, event: &SdlEvent) {
+        match event {
+            SdlEvent::Editing { text, .. } => self.composing.set(!text.is_empty()),
+            SdlEvent::Text(_) => self.composing.set(false),
+            _ => {}
         }
     }
 
@@ -642,11 +699,16 @@ fn error() -> String {
 }
 
 /// One SDL window event routed by the preview.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum SdlEvent {
     Other,
     Close,
     Text(SdlText),
+    Editing {
+        text: String,
+        start: i32,
+        length: i32,
+    },
     Key {
         down: bool,
         scancode: i32,
@@ -710,6 +772,14 @@ fn shift_symbol(text: &str, modifiers: u16, pairs: &[(char, char)]) -> Option<ch
     });
     let symbol = symbols.next()?;
     symbols.all(|other| other == symbol).then_some(symbol)
+}
+
+fn preedit(bytes: &[u8], start: i32, length: i32) -> SdlEvent {
+    std::str::from_utf8(bytes).map_or(SdlEvent::Other, |text| SdlEvent::Editing {
+        text: text.to_owned(),
+        start,
+        length,
+    })
 }
 
 fn parse_text(input: &[u8], modifiers: u16, pairs: &[(char, char)]) -> Option<SdlText> {
@@ -872,6 +942,56 @@ mod tests {
         EventClock, QueuedInput, RawEvent, SdlEvent, WheelFields, decode_wheel, keysym_char,
         parse_text,
     };
+
+    #[test]
+    #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
+    fn native_queue_preserves_inline_and_extended_preedits() {
+        unsafe extern "C" {
+            fn SDL_PushEvent(event: *mut RawEvent) -> i32;
+            fn SDL_strdup(text: *const super::c_char) -> *mut super::c_char;
+        }
+
+        // SAFETY: this serial test owns SDL and transfers a string allocated
+        // by SDL to the event consumer, just like SDL_TextEditingExtEvent.
+        unsafe {
+            let (mut window, _checkout) =
+                super::Sdl::new_x11_checkout(420, 360, c"preedit").unwrap();
+            window.enable_events().unwrap();
+            window.text_rect([10, 12, 1, 18]);
+            let id = super::SDL_GetWindowID(window.window);
+            for (kind, value) in [
+                (0x302_u32, c"短い"),
+                (0x305, c"an extended composition longer than 32 bytes"),
+                (0x302, c""),
+            ] {
+                let mut raw = RawEvent::default();
+                raw.bytes[..4].copy_from_slice(&kind.to_ne_bytes());
+                raw.bytes[8..12].copy_from_slice(&id.to_ne_bytes());
+                let offset = if kind == 0x302 {
+                    raw.bytes[12..12 + value.count_bytes()].copy_from_slice(value.to_bytes());
+                    44
+                } else {
+                    let at = 12usize.next_multiple_of(align_of::<usize>());
+                    let pointer = SDL_strdup(value.as_ptr()) as usize;
+                    raw.bytes[at..at + size_of::<usize>()].copy_from_slice(&pointer.to_ne_bytes());
+                    at + size_of::<usize>()
+                };
+                raw.bytes[offset..offset + 4].copy_from_slice(&1i32.to_ne_bytes());
+                raw.bytes[offset + 4..offset + 8].copy_from_slice(&(-1i32).to_ne_bytes());
+                assert_eq!(SDL_PushEvent(&raw mut raw), 1);
+                let editing = (0..64).find_map(|_| match window.event(0).unwrap()?.event {
+                    SdlEvent::Editing {
+                        text,
+                        start: 1,
+                        length: -1,
+                    } => Some(text),
+                    _ => None,
+                });
+                assert_eq!(editing.as_deref(), value.to_str().ok());
+                assert_eq!(window.composing.get(), !value.is_empty());
+            }
+        }
+    }
 
     #[test]
     fn queued_input_keeps_its_age_across_tick_wrap_and_dispatch_delays() {
