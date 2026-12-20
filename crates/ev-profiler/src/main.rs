@@ -11,6 +11,8 @@ mod cli;
 pub mod evidence;
 mod explore;
 pub mod import;
+#[cfg(all(target_os = "linux", feature = "linux-preview"))]
+mod linux;
 #[cfg(target_os = "macos")]
 mod native;
 mod open;
@@ -223,7 +225,25 @@ fn inspect(
     native::run(native::Launch::Replay { history, baseline })
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(target_os = "linux", feature = "linux-preview"))]
+fn inspect(
+    history: History,
+    baseline: Option<stats::Summary>,
+    screenshot: Option<&Path>,
+) -> Result<(), String> {
+    if screenshot.is_some() {
+        return Err("--screenshot requires Metal".into());
+    }
+    linux::open(move |app| {
+        app.view = View::replay(&history, baseline);
+        app.history = history;
+    })
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "linux-preview")
+)))]
 fn inspect(_: History, _: Option<stats::Summary>, screenshot: Option<&Path>) -> Result<(), String> {
     if screenshot.is_some() {
         return Err("--screenshot requires Metal".into());

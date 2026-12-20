@@ -139,7 +139,7 @@ fn stacks(
         .unwrap_or_else(|| profile.primary(time || view.range.is_some()));
     let range = profile.window(&profile.tracks[track], view.range.clone())?;
     if matches!(view.mode, Mode::Summary)
-        || (!cfg!(target_os = "macos") && matches!(view.mode, Mode::Window))
+        || (!crate::cli::VIEWER && matches!(view.mode, Mode::Window))
     {
         if time {
             return Err("--timeline requires a viewer or benchmark".into());
@@ -196,6 +196,8 @@ fn stacks(
         Mode::Screenshot(out) => bench::stack_screenshot(after, out),
         #[cfg(target_os = "macos")]
         Mode::Window => crate::native::run(crate::native::Launch::Explore(after)),
+        #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+        Mode::Window => crate::linux::open(move |app| app.explorer = Some(after)),
         _ => unreachable!("viewer availability checked during argument parsing"),
     }
 }
