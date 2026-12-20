@@ -205,6 +205,14 @@ fn mix(hash: u64, a: u64, b: u64) -> u64 {
 }
 
 impl Frame {
+    #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+    pub(crate) fn reserve_retained(&mut self, count: usize) {
+        self.back.reserve(count);
+        self.fore.reserve(count);
+        self.owners.reserve(count);
+        self.slots.reserve(count);
+    }
+
     // copies only metadata. treat the old ranges as comparison keys unless
     // the caller has reserved their lifetime for a later submission.
     #[cfg(any(
