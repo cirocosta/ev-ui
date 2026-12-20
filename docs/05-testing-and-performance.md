@@ -78,8 +78,27 @@ EV_UI_BASELINE=target/ui-baseline.json target/release/examples/perf \
   ui.frame.rows_cached ui.frame.big_cached ui.frame.cached ui.frame.steady --rounds=5
 ```
 
-Check the node counts and allocations alongside p95. This case uses a null
-renderer. Run `make native` separately to check Linux output pixels.
+A steady list can reuse every part. Measure two changes separately.
+
+```sh
+EV_UI_BASELINE=target/ui-baseline.json target/release/examples/perf \
+  ui.frame.rows_scroll ui.frame.rows_reorder --rounds=5
+```
+
+Both cases use 600 cached rows. The first scrolls six logical pixels per
+frame and reverses every 20 frames. The second swaps adjacent rows near
+the end of the list, outside the viewport. To profile either change,
+replace `ui.frame.rows_cached` in the recording command with that case.
+
+Check p95 and allocations alongside the final frame's counts. `cached`
+counts nodes copied from the previous declaration. `emitted` counts
+instances in rebuilt chunks. `submitted` counts instances sent to the
+renderer, including retained ones. A scroll can submit thousands of
+instances without emitting any. A jump can change which parts are
+visible and require a new index list even when all parts are warm.
+
+These cases use a null renderer. Run `make native` separately to check
+Linux output pixels.
 
 ## Use a frame budget, not just an FPS average
 
