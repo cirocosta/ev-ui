@@ -592,6 +592,8 @@ pub struct Driver<A: App, P: Presenter> {
     frame_wakes: FrameWakes,
     drop_watch: DropWatch,
     pub(crate) atlas_retry: AtlasRetry,
+    #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+    pub(crate) paste: Option<Box<crate::linux::Paste>>,
     pub(crate) draft_pool: Option<Arc<crate::surface::Pool>>,
     size: Size,
     scale: Scale,
@@ -666,6 +668,8 @@ impl<A: App, P: Presenter> Driver<A, P> {
             frame_wakes: FrameWakes::default(),
             drop_watch: DropWatch::default(),
             atlas_retry: AtlasRetry::default(),
+            #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+            paste: None,
             draft_pool: None,
             size: Size::default(),
             scale: Scale::default(),
@@ -1074,6 +1078,18 @@ impl<A: App, P: Presenter> Driver<A, P> {
         self.core.events.push_back_mut(queued)
     }
 
+    #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+    fn defer_release(&mut self) -> bool {
+        if let Some(paste) = &mut self.paste
+            && paste.defer(self.core.events.back().expect("just queued input"))
+        {
+            let up = self.core.events.pop_back().expect("just queued release");
+            self.core.claimed_mark = up.claimed_mark;
+            return true;
+        }
+        false
+    }
+
     fn samples_paste(&self, key: &ev_host::KeyEvent, target: Option<Id>) -> bool {
         use crate::node::ClipboardKeys;
         let paste = crate::text_field::is_paste(key);
@@ -1098,6 +1114,13 @@ impl<A: App, P: Presenter> Driver<A, P> {
     // the oldest paste's share of the budget. forwarding can route text
     // to a new field, but cannot grant it access to the clipboard image.
     fn sample_paste(&mut self, host: &mut dyn Host, order: usize, target: Option<Id>) {
+        #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+        if let Some(paste) = &mut self.paste {
+            let press = self.core.events.pop_back().expect("just queued paste");
+            self.core.claimed_mark = press.claimed_mark;
+            paste.request(press, self.core.inter.focus);
+            return;
+        }
         let clipboard = &mut self.core.clipboard;
         let text = host.clipboard_text();
         if text.is_none()
@@ -1107,6 +1130,27 @@ impl<A: App, P: Presenter> Driver<A, P> {
             clipboard.read_image(order, owner, || host.clipboard_image());
         }
         clipboard.pastes.push_back((order, text));
+    }
+
+    #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+    pub(crate) fn poll_paste(&mut self, host: &mut dyn Host) {
+        let Some((press, release, text)) = self
+            .paste
+            .as_mut()
+            .and_then(|p| p.poll(self.core.inter.focus))
+        else {
+            return;
+        };
+        // pre_input already ran. replay only the widget-facing events.
+        let queued = self.queue(&press.event, press.target, false);
+        queued.forwarded = press.forwarded;
+        let order = queued.order;
+        self.core.clipboard.pastes.push_back((order, text));
+        if let Some(up) = release {
+            self.queue(&up.event, up.target, false).forwarded = up.forwarded;
+        }
+        self.want(host, Cause::of("input"));
+        self.note_input(&press.event);
     }
 
     fn queue_stationary(&mut self, scroll: &Scroll, target: Option<Id>, scroller: Id) {
@@ -1338,6 +1382,10 @@ impl<A: App, P: Presenter> Driver<A, P> {
                     }
                     Routed::ToApp { target } => {
                         self.queue(event, target, false);
+                        #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+                        if self.defer_release() {
+                            return;
+                        }
                         if self.samples_paste(k, target) {
                             self.sample_paste(host, order, target);
                         }
@@ -1410,6 +1458,10 @@ impl<A: App, P: Presenter> Driver<A, P> {
             let queued = self.queue(event, Some(field), false);
             queued.forwarded = true;
             let order = queued.order;
+            #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+            if self.defer_release() {
+                return true;
+            }
             if let Event::Key(key) = event
                 && crate::text_field::is_paste(key)
             {
@@ -2118,6 +2170,24 @@ impl<A: App, P: Presenter> Driver<A, P> {
             })
     }
 
+    fn finish_clipboard(&mut self, host: &mut dyn Host) {
+        let clipboard = &mut self.core.clipboard;
+        if let Some(text) = clipboard.pending.take() {
+            host.set_clipboard_text(&text);
+            #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+            if let Some(paste) = &mut self.paste {
+                paste.local_copy(&text);
+            }
+            clipboard.text = Some(text);
+        } else if let Some((_, text)) = clipboard.pastes.pop_back() {
+            clipboard.text = text;
+        }
+        clipboard.pastes.clear();
+        clipboard.images.clear();
+        std::mem::swap(&mut clipboard.accepted, &mut clipboard.accepting);
+        clipboard.accepting.clear();
+    }
+
     /// What follows a frame that is on its way to the screen: the next
     /// frame and timer, the cursor, the input method, and the events
     /// nobody consumed.
@@ -2128,6 +2198,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         paint_at: Option<(Time, &'static Location<'static>)>,
     ) {
         self.apply_window_requests(host);
+        self.finish_clipboard(host);
         let core = &mut self.core;
         let wake_at = [core.wake_at.take(), paint_at]
             .into_iter()
@@ -2139,17 +2210,6 @@ impl<A: App, P: Presenter> Driver<A, P> {
         let ended = core.text_input_end.take();
         let focus = core.inter.focus;
         let secret_focus = core.secret_focus;
-        if let Some(text) = core.clipboard.pending.take() {
-            host.set_clipboard_text(&text);
-            core.clipboard.text = Some(text);
-        } else if let Some((_, text)) = core.clipboard.pastes.pop_back() {
-            core.clipboard.text = text;
-        }
-        let clipboard = &mut core.clipboard;
-        clipboard.pastes.clear();
-        clipboard.images.clear();
-        std::mem::swap(&mut clipboard.accepted, &mut clipboard.accepting);
-        clipboard.accepting.clear();
         let local_rect = core
             .prev
             .text_claim
@@ -2259,6 +2319,13 @@ impl<A: App, P: Presenter> Handler for Driver<A, P> {
         }
         // an adopted window never passed through `start`
         self.ensure_started(host);
+        #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+        {
+            self.poll_paste(host);
+            if let Some(paste) = &mut self.paste {
+                paste.cancel_on(&event);
+            }
+        }
         let mut selection_scene = None;
         if let Some(guard) = &mut self.scene_guard {
             let had_press = guard.has_press();

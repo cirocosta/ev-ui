@@ -270,12 +270,6 @@ impl GraphicsWorker {
         self.window.set_cursor(cursor);
     }
 
-    /// Reads plain text on the video thread. An external X11 selection
-    /// owner may take time to answer, so query only on paste.
-    pub fn clipboard_text(&self) -> Option<String> {
-        self.window.clipboard_text()
-    }
-
     pub fn publish_copy(&self, text: &str) -> Result<(), String> {
         self.window.publish_copy(text)
     }

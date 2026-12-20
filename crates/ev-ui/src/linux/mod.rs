@@ -3,6 +3,8 @@
 //! the retained rendering worker and the UI never waits on its queue.
 mod host;
 mod input;
+mod paste;
+pub(crate) use paste::Paste;
 
 use std::cell::RefCell;
 use std::ffi::CString;
@@ -187,6 +189,7 @@ impl WindowConfig {
         };
         let wake = graphics.native_events()?;
         let _ = signal.set(wake.clone());
+        let paste = Paste::new(wake.clone())?;
         let pending = Arc::new(AtomicBool::new(false));
         let waker = Waker::new(pending.clone(), Arc::new(move || wake.signal()));
         let image_wake = waker.clone();
@@ -249,6 +252,7 @@ impl WindowConfig {
             options,
             theme(&context),
         );
+        driver.paste = Some(Box::new(paste));
         driver.draft_pool = Some(context.pool);
         driver.adopt_window(WINDOW);
         sized(&mut driver, &mut host);
@@ -329,6 +333,7 @@ fn desktop_loop<A: App>(
         if host.quit {
             return Ok(());
         }
+        driver.poll_paste(host);
         reap(driver, host, graphics)?;
         if pending.swap(false, Ordering::AcqRel) {
             // a process-wide wake can be unrelated to this window.
@@ -385,6 +390,7 @@ fn desktop_loop<A: App>(
             if let Some(error) = &driver.presenter().error {
                 return Err(error.clone());
             }
+            driver.poll_paste(host);
             next_frame = host.window.frames.pending().then_some(target);
         } else if !host.window.frames.pending() || !host.window.visible {
             next_frame = None;

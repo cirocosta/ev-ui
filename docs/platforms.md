@@ -50,8 +50,11 @@ fullscreen. The window manager controls placement. Fullscreen requires
 a display no larger than 4096 pixels on either axis.
 
 Text fields support Ctrl-A/C/X/V, Ctrl-Z and Ctrl-Shift-Z. Copy and paste
-use the system text clipboard. A paste can wait for another X11 client
-to supply its selection. Terminal grids use Ctrl-Shift-C/V
+use the system text clipboard. A worker reads UTF-8 selections up to
+16 MiB with a one-second timeout. New editing input or a focus change
+cancels a pending paste. Use the widget clipboard API. The synchronous
+`Host::clipboard_text` returns `None` on Linux.
+Terminal grids use Ctrl-Shift-C/V
 for copy and paste and still receive plain Ctrl keys.
 
 Committed text, keyboard, pointer, scroll, resize and close work in this

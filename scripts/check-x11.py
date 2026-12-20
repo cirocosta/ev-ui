@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import time
@@ -27,8 +28,8 @@ def check(app, output):
     )
     run("xdotool", "windowfocus", window, "windowmove", window, "0", "0")
 
-    def expect(name, ready, size=(420, 300)):
-        deadline = time.monotonic() + 5
+    def expect(name, ready, size=(420, 300), timeout=5):
+        deadline = time.monotonic() + timeout
         while True:
             if app.poll() is not None:
                 raise RuntimeError(f"to-do exited with {app.returncode}")
@@ -91,6 +92,39 @@ def check(app, output):
         )
 
     expect("checked", checked, (520, 350))
+
+    # freeze an external selection owner. typing and drawing must continue.
+    with subprocess.Popen(
+        ["xclip", "-quiet", "-selection", "clipboard"],
+        stdin=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    ) as owner:
+        try:
+            owner.stdin.write(b"late paste")
+            owner.stdin.close()
+            deadline = time.monotonic() + 5
+            while run("xclip", "-selection", "clipboard", "-o") != "late paste":
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("test owner did not acquire the clipboard")
+            owner.send_signal(signal.SIGSTOP)
+            run("xdotool", "mousemove", "90", "72", "click", "1", "key", "ctrl+v")
+            run("xdotool", "type", "Still responsive")
+            run("xdotool", "key", "Return")
+            expect(
+                "responsive", lambda image: ink(image, 183), (520, 350), timeout=0.45
+            )
+            owner.send_signal(signal.SIGCONT)
+            if run("xclip", "-selection", "clipboard", "-o") != "late paste":
+                raise RuntimeError("paste replaced the external selection")
+            run("xdotool", "type", "Fresh text")
+            run("xdotool", "key", "ctrl+a", "ctrl+c")
+            deadline = time.monotonic() + 5
+            while run("xclip", "-selection", "clipboard", "-o") != "Fresh text":
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("late paste reached a new edit")
+                time.sleep(0.05)
+        finally:
+            owner.kill()
 
 
 if __name__ == "__main__":
