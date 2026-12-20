@@ -460,6 +460,30 @@ fn a_changed_label_allocates_only_what_the_reshape_needs() {
 }
 
 #[test]
+fn expiring_a_hidden_menu_does_not_allocate() {
+    use std::cell::Cell;
+
+    let visible = Rc::new(Cell::new(true));
+    let menu = visible.clone();
+    let mut rig = Rig::new(400.0, 300.0, 1.0, move |ui: &mut Ui| {
+        ui.label(Id::new("title"), "Project", &style(12.0), false);
+        if menu.get() {
+            for i in 0..24 {
+                ui.label(Id::new("item").with(i), "Open", &style(12.0), false);
+            }
+        }
+    });
+    visible.set(false);
+    // settle the changed tree, then keep drawing past the idle timeout.
+    for frame in 0..200 {
+        let count = steady_frame(&mut rig);
+        if frame >= 2 {
+            assert_eq!(count, 0, "frame {frame}");
+        }
+    }
+}
+
+#[test]
 fn returning_to_a_short_menu_needs_no_shaping_or_allocation() {
     use std::cell::Cell;
 

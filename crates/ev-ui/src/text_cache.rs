@@ -540,6 +540,12 @@ impl TextCache {
         } else {
             self.entries.push(fresh);
             self.seen.push(self.epoch);
+            // Grow the queues with the slots. Otherwise an unchanged
+            // frame can allocate just because an idle label expires.
+            // The free list is empty whenever we add a slot.
+            self.free.reserve(self.entries.len());
+            let idle = self.entries.len().min(IDLE_LABELS);
+            self.idle.reserve(idle - self.idle.len());
             u32::try_from(self.entries.len() - 1).unwrap_or(u32::MAX)
         };
         self.map.insert(id, slot);
