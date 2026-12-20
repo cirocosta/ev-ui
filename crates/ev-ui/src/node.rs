@@ -632,8 +632,8 @@ impl Table {
                 let root = unit.root as usize;
                 let u = u32::try_from(u).unwrap_or(NONE);
                 for i in (root..self.end(root)).rev() {
-                    if self.decl[i].unit == u
-                        && takes_input(self.hot[i].flags)
+                    if takes_input(self.hot[i].flags)
+                        && self.decl[i].unit == u
                         && self.clip[i].contains(p)
                         && self.rect(i).contains(p)
                     {
