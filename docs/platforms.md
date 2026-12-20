@@ -52,7 +52,9 @@ The host can hide, activate, minimize, maximize and toggle desktop
 fullscreen. The window manager controls placement. Fullscreen requires
 a display no larger than 4096 pixels on either axis.
 
-Text fields support Ctrl-A/C/X/V, Ctrl-Z and Ctrl-Shift-Z. Copy and paste
+Text fields support Ctrl-A/C/X/V, Ctrl-Z and Ctrl-Shift-Z. Hold Ctrl to
+move or delete by word with the arrow keys, Backspace and Delete.
+Ctrl-Home and Ctrl-End reach the document edges. Copy and paste
 use the system text clipboard. A worker reads UTF-8 selections up to
 16 MiB with a one-second timeout. New editing input or a focus change
 cancels a pending paste. Use the widget clipboard API. The synchronous

@@ -111,6 +111,20 @@ pub(super) fn resolve(k: &KeyEvent, rules: Rules) -> Option<Cmd> {
         forward,
         extend,
     };
+    // Keep raw Ctrl events intact for applications and terminal grids.
+    let control =
+        cfg!(all(target_os = "linux", feature = "linux-preview")) && ctrl && !(alt || meta);
+    if control {
+        match k.key {
+            Key::Left | Key::Right => {
+                return Some(motion(Motion::Word, k.key == Key::Right, shift));
+            }
+            Key::Home | Key::End => return Some(motion(Motion::Doc, k.key == Key::End, shift)),
+            Key::Backspace => return Some(Cmd::DeleteBack(Unit::Word)),
+            Key::Delete => return Some(Cmd::DeleteForward(Unit::Word)),
+            _ => {}
+        }
+    }
     match k.key {
         Key::Left | Key::Right => {
             let forward = k.key == Key::Right;
@@ -155,8 +169,6 @@ pub(super) fn resolve(k: &KeyEvent, rules: Rules) -> Option<Cmd> {
             if ctrl && !(meta || alt || shift) && letter == 'k' {
                 return Some(Cmd::Kill);
             }
-            // keep raw Ctrl events intact for applications and terminal grids.
-            let control = cfg!(all(target_os = "linux", feature = "linux-preview")) && ctrl;
             if alt || meta && ctrl || !(meta || control) {
                 return None;
             }
