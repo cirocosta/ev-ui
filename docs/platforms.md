@@ -62,10 +62,14 @@ cancels a pending paste. Use the widget clipboard API. The synchronous
 Terminal grids use Ctrl-Shift-C/V
 for copy and paste and still receive plain Ctrl keys.
 
+Registered Ctrl and Meta menu shortcuts deliver `Command::Menu` with
+the declared modifiers. Ctrl-Alt stays available for keyboard layouts.
+`Host::open_url` uses `xdg-open` for HTTP, HTTPS and mailto links.
+
 Committed text, keyboard, pointer, scroll, resize and close work in this
 preview. The host forwards SDL preedit and caret rectangles. Use SDL
 2.0.22 or later for long preedits. Clipboard images, accessibility, browser views,
-menus, and multi-window `open` do not. Masked fields do not enable
+a graphical menu bar, and multi-window `open` do not. Masked fields do not enable
 OS-level secure keyboard input. X11/SDL text commits have no originating
 key ID, so a same-character commit immediately after a shortcut can be
 ambiguous. Input timestamps are in milliseconds. The software frame
