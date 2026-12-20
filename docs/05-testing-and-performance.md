@@ -33,7 +33,7 @@ frames, scrolling and sidebar motion. Misses refer to software timer
 intervals. Present time covers submission to the render worker.
 
 ```sh
-SDL_VIDEODRIVER=x11 cargo run --locked --release -p ev-ui --features linux-preview --example gallery -- --auto
+cargo run --locked --release -p ev-ui --features linux-preview --example gallery -- --auto
 ```
 
 The [to-do tests] use a scripted clock to queue multiple events in one

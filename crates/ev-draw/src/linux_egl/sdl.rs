@@ -219,6 +219,14 @@ impl Sdl {
                 return Err(error());
             }
             out.initialized = true;
+            let name = SDL_GetCurrentVideoDriver();
+            if name.is_null() {
+                return Err(error());
+            }
+            if CStr::from_ptr(name) != c"x11" {
+                return Err("SDL context checkout requires SDL_VIDEODRIVER=x11".into());
+            }
+
             out.filter = Some(key_group::Filter::install()?);
             for (attr, value) in [
                 (GL_CONTEXT_MAJOR_VERSION, 4),
@@ -253,14 +261,6 @@ impl Sdl {
                     "SDL drawable size: wanted {w}×{h}, got {real_w}×{real_h}"
                 ));
             }
-            let name = SDL_GetCurrentVideoDriver();
-            if name.is_null() {
-                return Err(error());
-            }
-            let driver = CStr::from_ptr(name).to_string_lossy().into_owned();
-            if driver != "x11" {
-                return Err("SDL context checkout requires x11".into());
-            }
             Ok(out)
         }
     }
@@ -285,8 +285,8 @@ impl Sdl {
         min_size: (i32, i32),
         resizable: bool,
     ) -> Result<(Self, DetachedGl), String> {
-        if std::env::var_os("SDL_VIDEODRIVER").as_deref() != Some(std::ffi::OsStr::new("x11")) {
-            return Err("explicit SDL_VIDEODRIVER=x11 required for GL handoff".into());
+        if std::env::var_os("SDL_VIDEODRIVER").is_some_and(|driver| driver != "x11") {
+            return Err("SDL context checkout requires SDL_VIDEODRIVER=x11".into());
         }
         // SAFETY: this queries SDL's subsystem flags before we start video.
         if unsafe { SDL_WasInit(INIT_VIDEO) } != 0 {
@@ -296,6 +296,10 @@ impl Sdl {
         if unsafe { XInitThreads() } == 0 {
             return Err("X11 did not enable threaded use".into());
         }
+        // SAFETY: the caller owns SDL startup. prefer XWayland on mixed
+        // desktops without mutating the process environment. open checks
+        // the actual backend before creating a window or GL context.
+        unsafe { SDL_SetHintWithPriority(c"SDL_VIDEODRIVER".as_ptr(), c"x11".as_ptr(), 0) };
         let owner = Self::open(w, h, title)?;
         // SAFETY: frontend owns the shown SDL window and its event pump.
         unsafe {

@@ -38,6 +38,9 @@ Enable `linux-preview`. The launcher needs an X11 display, SDL2,
 thread-enabled libX11 and OpenGL 4.3. Use the same app and theme factories
 as the Mac, with this difference: `WindowConfig::run` is unsafe on Linux.
 
+The launcher requests X11, including XWayland on mixed desktops. If
+SDL picks another backend, set `SDL_VIDEODRIVER=x11` before launch.
+
 Call it on the initial process thread **before any Xlib or SDL video use**.
 Until it returns, leave SDL video, its event queue and filter, the native
 window and the GL context exclusively to the launcher, including in

@@ -12,7 +12,7 @@ with text input, Enter to add a task, and click or Space to toggle it.
 cargo run --locked --release -p ev-ui --example todo_list
 
 # Linux with X11 or XWayland, SDL2 and OpenGL 4.3
-SDL_VIDEODRIVER=x11 cargo run --locked --release -p ev-ui --features linux-preview --example todo_list
+cargo run --locked --release -p ev-ui --features linux-preview --example todo_list
 ```
 
 Try `field_demo`, `toggle` or `gallery` in place of `todo_list` on either platform.

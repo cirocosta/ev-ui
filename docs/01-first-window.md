@@ -10,7 +10,7 @@ host. Begin with a complete example, then remove everything but one button.
 cargo run --locked --release -p ev-ui --example todo_list
 
 # Linux/X11 preview (see platform requirements)
-SDL_VIDEODRIVER=x11 cargo run --locked --release -p ev-ui --features linux-preview --example todo_list
+cargo run --locked --release -p ev-ui --features linux-preview --example todo_list
 ```
 
 Click the field, type a task, press Enter, then click the row. Focus a row

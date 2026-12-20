@@ -140,9 +140,11 @@ if __name__ == "__main__":
     )
     output = target / "x11"
     output.mkdir(exist_ok=True)
+    env = dict(os.environ, LIBGL_ALWAYS_SOFTWARE="1")
+    env.pop("SDL_VIDEODRIVER", None)
     with subprocess.Popen(
         [target / "release/examples/todo_list"],
-        env=dict(os.environ, SDL_VIDEODRIVER="x11", LIBGL_ALWAYS_SOFTWARE="1"),
+        env=env,
     ) as app:
         try:
             check(app, output)
