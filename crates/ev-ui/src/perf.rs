@@ -40,6 +40,7 @@ pub const CASES: &[Case] = &[
     Case::new("ui.frame.big", 300, frame_big).zero_alloc(),
     Case::new("ui.frame.big_cached", 30, frame_big_cached).zero_alloc(),
     Case::new("ui.frame.rows_cached", 60, frame_rows_cached).zero_alloc(),
+    Case::new("ui.frame.rows_scroll", 2_000, frame_rows_scroll).zero_alloc(),
     Case::new("ui.frame.rows_reorder", 2_000, frame_rows_reorder).zero_alloc(),
     Case::new("ui.layout", 30, layout_only).zero_alloc(),
     Case::new("ui.field.steady", 20, field::steady).zero_alloc(),
@@ -516,6 +517,10 @@ fn scroll_step(script: &mut Bench, window: WindowId, n: usize) {
     let wheel = Scroll::new((0.0, dy), ScrollUnit::Pixels).with_position((120.0, 350.0));
     script.send(window, Event::Scroll(wheel));
     assert!(script.frame(window));
+}
+
+fn frame_rows_scroll(run: &mut Run) {
+    sample_frames(run, 600, Cache::Rows, scroll_step);
 }
 
 fn frame_scroll(run: &mut Run) {
