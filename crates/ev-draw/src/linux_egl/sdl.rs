@@ -60,7 +60,6 @@ unsafe extern "C" {
     fn SDL_SetCursor(cursor: Handle);
     fn SDL_FreeCursor(cursor: Handle);
     fn SDL_ShowCursor(toggle: i32) -> i32;
-    fn SDL_GetClipboardText() -> *mut c_char;
     fn SDL_SetClipboardText(text: *const c_char) -> i32;
     fn SDL_StopTextInput();
     fn SDL_GetWindowSize(window: Handle, w: *mut i32, h: *mut i32);
@@ -591,28 +590,6 @@ impl Sdl {
                     SDL_ShowCursor(1);
                 }
             }
-        }
-    }
-
-    #[allow(
-        clippy::unused_self,
-        reason = "require a borrow of the SDL video owner"
-    )]
-    pub(super) fn clipboard_text(&self) -> Option<String> {
-        // SAFETY: the video owner reads on the event thread. SDL returns
-        // a new NUL-terminated UTF-8 buffer even for an empty selection.
-        unsafe {
-            let ptr = SDL_GetClipboardText();
-            if ptr.is_null() {
-                return None;
-            }
-            let text = CStr::from_ptr(ptr)
-                .to_str()
-                .ok()
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            SDL_free(ptr.cast());
-            text
         }
     }
 
