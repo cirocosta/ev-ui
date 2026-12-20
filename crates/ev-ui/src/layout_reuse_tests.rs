@@ -130,6 +130,31 @@ const LIST: Id = Id::new("list");
 const ROW: Id = Id::new("row");
 
 #[test]
+fn switching_a_clip_to_scrolling_invalidates_its_local_geometry() {
+    let mut frames = Frames::new();
+    let mut keys = Vec::new();
+    for scroll in [false, true, false] {
+        frames.frame(1.5, true, |ui| {
+            let children = |ui: &mut Ui| {
+                let row = Style::row()
+                    .size(Sizing::GROW, Sizing::Fixed(13.0))
+                    .fill(Paint::indexed(2));
+                ui.container(ROW, &row, |_| {});
+            };
+            let style = Style::column().grow().clip();
+            if scroll {
+                ui.scroll(LIST, &style, children);
+            } else {
+                ui.container(LIST, &style, children);
+            }
+        });
+        keys.push(frames.painter.hashes[1].first);
+    }
+    assert_ne!(keys[0], keys[1]);
+    assert_eq!(keys[0], keys[2]);
+}
+
+#[test]
 fn fractional_scroll_reuses_placement_until_the_hit_boundary_moves() {
     let mut frames = Frames::new();
     for (step, offset) in [0.0, 0.2, 0.3, 0.4].into_iter().enumerate() {

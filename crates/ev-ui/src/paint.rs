@@ -279,11 +279,13 @@ fn mix(hash: u64, v: u64) -> u64 {
     folded
 }
 
+const EXACT_LENGTH: f32 = 131_072.0;
+
 /// a length quantized to 1/64 pixel. above 2^17, adjacent floats are
 /// already at least that far apart. keep the bits so long scrolls
 /// cannot saturate the key and make distinct positions compare equal.
 fn quant(v: f32) -> u64 {
-    let rounded = if v.abs() < 131_072.0 {
+    let rounded = if v.abs() < EXACT_LENGTH {
         (v * 64.0).round() * (1.0 / 64.0)
     } else {
         v
@@ -462,7 +464,9 @@ impl UnitHash {
 fn range_hash(env: &PaintEnv, u: usize, range: Range<usize>) -> u64 {
     let unit = &env.table.units[u];
     let mut h = mix(
-        u64::from(env.scale.to_bits()) << 8 | u64::from(unit.kind == UnitKind::Root),
+        u64::from(env.scale.to_bits()) << 8
+            | u64::from(env.table.has(unit.root as usize, flag::SCROLL)) << 1
+            | u64::from(unit.kind == UnitKind::Root),
         0xA5A5,
     );
     let (ox, oy) = (unit.origin.x, unit.origin.y);
@@ -668,12 +672,28 @@ impl Painter {
             top: f32::INFINITY,
             bottom: f32::NEG_INFINITY,
         };
+        let scale = env.scale;
+        let inverse = scale.recip();
+        // layout snapped both ends and the scroll offset to device
+        // pixels. subtraction in logical units can still move a glyph
+        // baseline across a half pixel when just one part is rebuilt.
+        let scrolling = t.has(root, flag::SCROLL) && !matches!(scale, 1.0 | 2.0);
+        // leave horizontal subpixel phases alone. at large offsets
+        // the key already uses exact lengths, and a round trip through
+        // device pixels can move the origin by multiple logical pixels.
+        let local_y = |v: f32| {
+            if scrolling && v.abs() < EXACT_LENGTH {
+                (v * scale).round() * inverse
+            } else {
+                v
+            }
+        };
         visit(t, u, range, |i, only_decoration| {
             let rect = Rect::new(
                 t.pos[i][0] - o.x,
-                t.pos[i][1] - o.y,
+                local_y(t.pos[i][1] - o.y),
                 t.size[i][0],
-                t.size[i][1],
+                local_y(t.size[i][1]),
             );
             let style = t.style(i);
             if let Some(shadow) = style.shadow {

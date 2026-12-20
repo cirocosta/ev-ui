@@ -470,6 +470,54 @@ fn scrolling_reuses_only_parts_whose_missing_ink_stays_hidden() {
 }
 
 #[test]
+fn fractional_scroll_keeps_the_same_glyph_rows_after_a_round_trip() {
+    for scale in [1.25, 1.5, 1.75] {
+        let (mut list, window) = bench(600, Cache::Rows);
+        let (mut reference, other) = bench(600, Cache::Rows);
+        reference.handler_mut().app_mut().nested = true;
+        for (script, id) in [(&mut list, window), (&mut reference, other)] {
+            script.send(
+                id,
+                Event::Resized {
+                    size: (WIDTH, HEIGHT),
+                    scale,
+                },
+            );
+            settle(script, id);
+        }
+        let glyphs = |script: &Bench| {
+            script
+                .handler()
+                .presenter()
+                .0
+                .resolved()
+                .filter(visible)
+                .filter(|(ins, _)| ins.glyph != 0)
+                .collect::<Vec<_>>()
+        };
+        // return through the top of the list with a different set of
+        // retained chunks. a fractional baseline can land on a half pixel.
+        for i in 0..52 {
+            let dy = if (i / 24) % 2 == 0 { -187.0 } else { 187.0 };
+            for (script, id) in [(&mut list, window), (&mut reference, other)] {
+                let wheel =
+                    Scroll::new((0.0, dy), ScrollUnit::Pixels).with_position((100.0, 100.0));
+                script.send(id, Event::Scroll(wheel));
+                assert!(script.frame(id));
+                settle(script, id);
+            }
+            let actual = glyphs(&list);
+            let expected = glyphs(&reference);
+            assert!(actual.len() > 100);
+            assert_eq!(actual.len(), expected.len(), "scale {scale}, step {i}");
+            for (j, (a, b)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(a, b, "scale {scale}, step {i}, glyph {j}");
+            }
+        }
+    }
+}
+
+#[test]
 fn changed_rows_draw_the_same_instances_as_one_unsplit_layer() {
     let (mut list, window) = bench(600, Cache::Rows);
     let (mut reference, other) = bench(600, Cache::Rows);
