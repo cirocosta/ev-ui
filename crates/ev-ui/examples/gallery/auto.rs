@@ -113,6 +113,7 @@ const PHASES: [Def; 9] = [
 ];
 
 /// Capture tags, in the order they are taken.
+#[cfg(target_os = "macos")]
 pub const SHOTS: [&str; 5] = [
     "01-light",
     "02-dark",
@@ -301,7 +302,11 @@ impl Auto {
             percentile(&mut s.allocs, 50),
             percentile(&mut s.allocs, 100),
             percentile(&mut s.present, 50) / 1000,
-            percentile(&mut s.gpu, 50) / 1000,
+            if s.gpu.is_empty() {
+                "n/a".into()
+            } else {
+                (percentile(&mut s.gpu, 50) / 1000).to_string()
+            },
             mean_max(&s.placeholders),
         );
         self.report.push(line);
@@ -491,6 +496,7 @@ impl Script for Auto {
 }
 
 /// The name of capture `tag`.
+#[cfg(target_os = "macos")]
 pub fn shot_name(tag: u64) -> &'static str {
     SHOTS
         .get(usize::try_from(tag).unwrap_or(usize::MAX))
