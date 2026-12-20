@@ -347,6 +347,17 @@ impl Gallery {
         self.status_at = Some(now);
         let (p50, p95) = self.cpu_percentiles();
         let stats = ui.stats();
+        if cfg!(target_os = "linux") {
+            let (rows, placeholders) = self.feed_counts();
+            self.status.clear();
+            let _ = write!(
+                self.status,
+                "UI {p50:.2}/{p95:.2} ms   render submit {:.2} ms   allocs {}   rows {rows}   placeholders {placeholders}   display timing unavailable",
+                stats.phases.render as f64 / 1e6,
+                self.last_alloc_delta
+            );
+            return;
+        }
         let gpu = stats.gpu_time.map_or(0.0, |d| d.as_secs_f64() * 1e3);
         let latency = ui.latency();
         let (rows, placeholders) = self.feed_counts();
