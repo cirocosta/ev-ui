@@ -250,6 +250,14 @@ impl GraphicsWorker {
         self.window.enable_events()
     }
 
+    pub fn set_text_rect(&self, rect: [i32; 4]) {
+        self.window.text_rect(rect);
+    }
+
+    pub fn end_composition(&self) {
+        self.window.end_composition();
+    }
+
     pub fn set_cursor(&self, cursor: SdlCursor) {
         self.window.set_cursor(cursor);
     }
