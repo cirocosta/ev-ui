@@ -30,35 +30,54 @@ fn expose(
     graphics: &Graphics,
     _: &AtomicBool,
 ) -> Result<(), String> {
-    // keep one real packet unreaped. model a full queue here because a
-    // rejected frame would already have queued a retry, masking a lost
-    // exposure request or a spurious resize cause.
+    // hold both packets by delaying reap, even if GL finishes early.
     drive_frame(driver, host, graphics, None)?;
-    let serial = driver.presenter().serial;
-    assert!(serial > 0);
+    let first = driver.presenter().serial;
+    assert!(first > 0);
+    // a free packet does not override an earlier drawable stall.
     driver.presenter_mut().stalled = true;
-    assert!(!driver.has_frame_cause());
-    assert!(!host.window.frames.pending());
-
     damage(driver, host, graphics)?;
     assert!(driver.presenter().stalled, "exposure cleared the stall");
     drive_frame(driver, host, graphics, None)?;
     assert!(host.window.frames.pending());
+    assert_eq!(driver.presenter().serial, first);
+    driver.presenter_mut().stalled = false;
+    drive_frame(driver, host, graphics, None)?;
+    let serial = driver.presenter().serial;
+    assert_eq!(serial, first + 1);
+    let frames = driver.stats().frames;
+    assert!(!driver.has_frame_cause());
+    assert!(!host.window.frames.pending());
+
+    damage(driver, host, graphics)?;
+    drive_frame(driver, host, graphics, None)?;
+    assert_eq!(
+        driver.stats().frames,
+        frames,
+        "built with both packets busy"
+    );
+    assert!(!driver.has_frame_cause(), "unexpected retry");
+    // additional damage must coalesce without consuming the request.
+    damage(driver, host, graphics)?;
+    drive_frame(driver, host, graphics, None)?;
+    assert_eq!(driver.stats().frames, frames);
+    assert!(host.window.frames.pending());
     assert_eq!(driver.presenter().serial, serial);
 
     let deadline = Instant::now() + Duration::from_secs(5);
-    while driver.presenter().stalled {
+    while !driver.presenter().ready() {
         assert!(Instant::now() < deadline, "no packet returned");
         reap(driver, host, graphics)?;
         std::thread::sleep(Duration::from_millis(1));
     }
     drive_frame(driver, host, graphics, None)?;
     let repaint = driver.presenter().serial;
-    assert!(repaint > serial);
+    assert_eq!(repaint, serial + 1);
+    assert_eq!(driver.stats().frames, frames + 1);
+    assert!(!host.window.frames.pending());
     wait_for_swap(graphics, repaint, deadline)?;
 
-    // presenter_mut forces presentation too. check the idle path without
-    // touching it so only the exposure can invalidate a reusable frame.
+    // check that an idle frame can still reuse the completed scene.
     host.window.frames.request();
     drive_frame(driver, host, graphics, None)?;
     assert_eq!(driver.presenter().serial, repaint, "control did not reuse");

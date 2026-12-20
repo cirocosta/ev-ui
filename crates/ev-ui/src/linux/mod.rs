@@ -49,6 +49,15 @@ struct OpenGl {
     capture: Option<u64>,
 }
 
+impl OpenGl {
+    // Reaping is the only way to free a packet. Keep dispatching input
+    // and timers until the worker wakes us, without consuming a frame
+    // request or waking on a clock deadline we cannot use.
+    fn ready(&self) -> bool {
+        !self.stalled && self.graphics.borrow().has_free_packet()
+    }
+}
+
 impl Presenter for OpenGl {
     fn queue_capture(&mut self, tag: u64) -> bool {
         self.capture = Some(tag);
@@ -387,7 +396,7 @@ fn desktop_loop<A: App>(
         if event.is_none() && !host.quit {
             let deadline = if host.window.visible
                 && host.window.frames.pending()
-                && !driver.presenter().stalled
+                && driver.presenter().ready()
             {
                 next_frame.or(Some(host.now()))
             } else {
@@ -410,7 +419,7 @@ fn drive_frame<A: App>(
         return Ok(None);
     }
     let now = host.now();
-    if driver.presenter().stalled || next_frame.is_some_and(|deadline| now < deadline) {
+    if !driver.presenter().ready() || next_frame.is_some_and(|deadline| now < deadline) {
         return Ok(next_frame);
     }
     let scheduled = driver.has_frame_cause();
