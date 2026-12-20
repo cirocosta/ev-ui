@@ -51,6 +51,11 @@ flowchart LR
     D --> E["Presentation timestamp"]
 ```
 
+For screenshots on Linux, add `--screenshot target/gallery` after
+`--auto`. The GL thread reads the back buffer before swap only on
+request. The UI thread receives the pixels in `App::captured` when
+the worker returns. Run timing comparisons without PNG encoding.
+
 Run the gallery on a visible Mac to measure synthetic scroll latency.
 
 ```sh

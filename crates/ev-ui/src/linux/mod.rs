@@ -44,15 +44,21 @@ struct OpenGl {
     error: Option<String>,
     atlas: Atlas,
     demand: (u64, u32),
+    capture: Option<u64>,
 }
 
 impl Presenter for OpenGl {
+    fn queue_capture(&mut self, tag: u64) -> bool {
+        self.capture = Some(tag);
+        true
+    }
+
     fn retains_output(&self) -> bool {
         true
     }
 
     fn reuse_frame(&mut self, frame: &mut Frame, _: &mut dyn Window) -> bool {
-        self.graphics.borrow().reuse_frame(frame)
+        self.capture.is_none() && self.graphics.borrow().reuse_frame(frame)
     }
 
     fn present(
@@ -62,10 +68,14 @@ impl Presenter for OpenGl {
         _: &mut dyn Window,
         _: &FrameTime,
     ) -> RenderStats {
-        let submitted = self.graphics.borrow_mut().try_submit(frame, palette);
+        let submitted =
+            self.graphics
+                .borrow_mut()
+                .try_submit_with_capture(frame, palette, self.capture);
         self.stalled = matches!(submitted, Ok(None));
         match submitted {
             Ok(Some(serial)) => {
+                self.capture = None;
                 self.serial = serial;
                 self.demand = (self.atlas.epoch(), frame.atlas_slot_limit());
                 RenderStats::default()
@@ -232,6 +242,7 @@ impl WindowConfig {
                 error: None,
                 atlas: atlas.clone(),
                 demand: (0, 0),
+                capture: None,
             },
             shaper,
             atlas,
@@ -430,6 +441,16 @@ fn reap<A: App>(
     while let Some(report) = graphics.try_reap()? {
         returned = true;
         host.window.frames.worker |= driver.atlas_retry.allows(newest, demand, &report);
+        if let Some(pixels) = report.capture {
+            driver.app_mut().captured(
+                pixels.tag,
+                &crate::Capture {
+                    width: pixels.width,
+                    height: pixels.height,
+                    bgra: pixels.bgra,
+                },
+            );
+        }
     }
     // The image-capacity wake may precede the worker return that records
     // its deferred image epoch. Recheck after reclaim, not only on App::wake.
@@ -533,6 +554,7 @@ mod tests {
             discarded: None,
             atlas_upload_pending: false,
             image_upload_pending,
+            capture: None,
         }
     }
 

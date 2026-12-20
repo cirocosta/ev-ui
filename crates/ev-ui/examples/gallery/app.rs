@@ -189,7 +189,6 @@ impl Gallery {
     }
 
     /// Sets where captured frames go.
-    #[cfg(target_os = "macos")]
     pub fn set_sink(&mut self, sink: Sink) {
         self.sink = Some(sink);
     }

@@ -757,9 +757,28 @@ impl RetainedGl {
         }))
     }
 
-    /// Read the drawable before swapping in a native renderer test.
+    /// Read before swap on the GL thread. GL starts at the bottom left.
+    pub(super) fn capture_bgra(&self) -> Result<Vec<u8>, String> {
+        #[allow(clippy::cast_sign_loss)] // configured drawable dimensions are 1..=4096
+        let (stride, rows) = (self.width as usize * 4, self.height as usize);
+        let mut pixels = vec![0; stride * rows];
+        self.read_pixels(glow::BGRA, &mut pixels)?;
+        let (top, bottom) = pixels.split_at_mut(stride * (rows / 2));
+        for (a, b) in top
+            .chunks_exact_mut(stride)
+            .zip(bottom.rchunks_exact_mut(stride))
+        {
+            a.swap_with_slice(b);
+        }
+        Ok(pixels)
+    }
+
     #[cfg(test)]
     pub(super) fn read_rgba(&self, out: &mut [u8]) -> Result<(), String> {
+        self.read_pixels(glow::RGBA, out)
+    }
+
+    fn read_pixels(&self, format: u32, out: &mut [u8]) -> Result<(), String> {
         #[allow(clippy::cast_sign_loss)] // dimensions belong to an initialized drawable
         if out.len() != self.width as usize * self.height as usize * 4 {
             return Err("wrong readback length".into());
@@ -772,10 +791,13 @@ impl RetainedGl {
                 0,
                 self.width,
                 self.height,
-                glow::RGBA,
+                format,
                 glow::UNSIGNED_BYTE,
                 glow::PixelPackData::Slice(Some(out)),
             );
+            if self.context.gl.get_error() != glow::NO_ERROR {
+                return Err("OpenGL readback failed".into());
+            }
         }
         Ok(())
     }

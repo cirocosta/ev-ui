@@ -1845,6 +1845,11 @@ impl<A: App, P: Presenter> Driver<A, P> {
             if !visible {
                 revision = None;
             }
+            if let Some(tag) = self.core.capture
+                && presenter.queue_capture(tag)
+            {
+                self.core.capture = None;
+            }
             let watch = visible && self.drop_watch.eligible(self.pending);
             // a draw trace needs the presenter's actual outcome and timing
             // even when the window could keep showing the same pixels.

@@ -149,6 +149,12 @@ pub trait Presenter {
         None
     }
 
+    /// Accept a capture before submission for asynchronous delivery by
+    /// the native event loop. On true, retain the tag through retries.
+    fn queue_capture(&mut self, _tag: u64) -> bool {
+        false
+    }
+
     /// Draws into a window-sized offscreen target and waits for readback.
     /// Return `None` if unsupported or no pixels are ready. After a
     /// covered attempt the driver may try again on the next requested

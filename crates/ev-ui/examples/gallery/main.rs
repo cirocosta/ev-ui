@@ -57,10 +57,16 @@ static ALLOC: Counting = Counting;
 
 /// The frame lead the gallery uses unless `--lead-ms` says otherwise: none.
 /// With real wheel events (`--latency`), no lead had the tightest spread.
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "linux-preview")
+))]
 const DEFAULT_LEAD: Option<std::time::Duration> = None;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "linux-preview")
+))]
 fn write_png(dir: &std::path::Path, name: &str, capture: &ev_ui::Capture) -> std::io::Result<()> {
     use std::io::BufWriter;
     let file = std::fs::File::create(dir.join(format!("{name}.png")))?;
@@ -79,13 +85,24 @@ fn write_png(dir: &std::path::Path, name: &str, capture: &ev_ui::Capture) -> std
         .map_err(std::io::Error::other)
 }
 
-#[cfg(target_os = "macos")]
-fn main() {
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "linux-preview")
+))]
+fn main() -> Result<(), String> {
     use ev_host::WindowOptions;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let auto = args.iter().any(|a| a == "--auto");
     let latency = args.iter().any(|a| a == "--latency");
+    #[cfg(target_os = "linux")]
+    if latency
+        || args
+            .iter()
+            .any(|a| a.starts_with("--lead-ms=") || a.starts_with("--drawables="))
+    {
+        return Err("latency injection and Metal pacing options require macOS".into());
+    }
     let flag = |name: &str| {
         args.iter()
             .find_map(|a| a.strip_prefix(name).map(str::to_owned))
@@ -114,61 +131,48 @@ fn main() {
         drawable_count: drawables,
         ..WindowOptions::default()
     };
+    #[cfg(target_os = "macos")]
     let label = format!(
         "lead {} ms, {drawables} drawables",
         lead.map_or("none".into(), |l| l.as_millis().to_string())
     );
 
     let screenshots = shots.is_some();
-    ev_ui::run(
-        move |cx| {
-            let mut gallery = app::Gallery::new(cx);
-            // made here, after the application exists
-            if let Some(run) = latency.then(|| latency::LatencyRun::new(label)).flatten() {
-                gallery.set_script(Box::new(run));
-            } else if auto {
-                gallery.set_script(Box::new(auto::Auto::new(screenshots)));
-            }
-            if let Some(dir) = shots {
-                gallery.set_sink(Box::new(move |tag, capture| {
-                    let name = auto::shot_name(tag);
-                    if let Err(e) = write_png(&dir, name, capture) {
-                        eprintln!("gallery: cannot write {name}: {e}");
-                    }
-                }));
-            }
-            gallery
-        },
-        options,
-        |cx| app::make_theme(cx, cx.appearance == ev_host::Appearance::Dark),
-    )
-}
-
-#[cfg(all(target_os = "linux", feature = "linux-preview"))]
-#[allow(unsafe_code)]
-fn main() -> Result<(), String> {
-    let mut auto = false;
-    for arg in std::env::args().skip(1) {
-        if arg != "--auto" {
-            return Err(format!("unsupported Linux gallery argument {arg}"));
+    let app = move |cx: &ev_ui::Context| {
+        let mut gallery = app::Gallery::new(cx);
+        if auto {
+            gallery.set_script(Box::new(auto::Auto::new(screenshots)));
         }
-        auto = true;
+        // made here, after the application exists
+        #[cfg(target_os = "macos")]
+        if let Some(run) = latency.then(|| latency::LatencyRun::new(label)).flatten() {
+            gallery.set_script(Box::new(run));
+        }
+        if let Some(dir) = shots {
+            gallery.set_sink(Box::new(move |tag, capture| {
+                let name = auto::shot_name(tag);
+                if let Err(e) = write_png(&dir, name, capture) {
+                    eprintln!("gallery: cannot write {name}: {e}");
+                }
+            }));
+        }
+        gallery
+    };
+    let theme =
+        |cx: &ev_ui::Context| app::make_theme(cx, cx.appearance == ev_host::Appearance::Dark);
+    let config = ev_ui::WindowConfig {
+        options,
+        ..Default::default()
+    };
+    #[cfg(target_os = "macos")]
+    {
+        config.run(app, theme)
     }
-    let mut window = ev_ui::WindowConfig::default();
-    window.options.title = "ev-ui gallery".into();
-    window.options.size = (1400.0, 900.0);
+    #[cfg(target_os = "linux")]
+    #[allow(unsafe_code)]
     // SAFETY: main leaves Xlib, SDL video and GL to the launcher from startup.
     unsafe {
-        window.run(
-            move |cx| {
-                let mut gallery = app::Gallery::new(cx);
-                if auto {
-                    gallery.set_script(Box::new(auto::Auto::new(false)));
-                }
-                gallery
-            },
-            |cx| app::make_theme(cx, cx.appearance == ev_host::Appearance::Dark),
-        )
+        config.run(app, theme)
     }
 }
 
