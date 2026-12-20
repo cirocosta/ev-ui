@@ -206,6 +206,7 @@ pub fn shape(shaper: &dyn Shaper, text: &str, runs: &[StyleRun]) -> Shaped {
 
     let mut flags = Vec::with_capacity(glyphs.len());
     let mut splits = Vec::new();
+    let mut starts = Vec::new();
     let mut width = 0.0f32;
     for p in &paragraphs {
         let line: f32 = glyphs[p.glyphs.start as usize..p.glyphs.end as usize]
@@ -213,7 +214,7 @@ pub fn shape(shaper: &dyn Shaper, text: &str, runs: &[StyleRun]) -> Shaped {
             .map(|g| g.advance)
             .sum();
         width = width.max(line);
-        classify(text, p, &glyphs, &mut flags, &mut splits);
+        classify(text, p, &glyphs, &mut flags, &mut splits, &mut starts);
     }
     Shaped {
         glyphs,
@@ -304,6 +305,7 @@ fn classify(
     glyphs: &[ShapedGlyph],
     flags: &mut Vec<u8>,
     splits: &mut Vec<Split>,
+    starts: &mut Vec<u8>,
 ) {
     let base = p.glyphs.start as usize;
     let mine = &glyphs[base..p.glyphs.end as usize];
@@ -311,7 +313,8 @@ fn classify(
         .get(p.bytes.start as usize..p.bytes.end as usize)
         .unwrap_or("");
     // grapheme starts matter only where a mark can start its own cluster
-    let starts: Vec<u32> = if body.is_ascii() {
+    starts.clear();
+    if body.is_ascii() {
         // with one glyph at every byte, each unit is exactly one byte.
         // matching counts alone would miss ligatures and repeated clusters.
         if mine.iter().map(|g| g.cluster).eq(p.bytes.clone()) {
@@ -323,15 +326,18 @@ fn classify(
             }));
             return;
         }
-        Vec::new()
     } else {
-        body.grapheme_indices(true)
-            .map(|(i, _)| i as u32 + p.bytes.start)
-            .collect()
-    };
+        // normalized clusters are character offsets, but may repeat or
+        // run backwards. mark each boundary once for direct lookup.
+        starts.resize(body.len(), 0);
+        for (i, _) in body.grapheme_indices(true) {
+            starts[i] = 1;
+        }
+    }
     for (k, g) in mine.iter().enumerate() {
         let same = k > 0 && mine[k - 1].cluster == g.cluster;
-        let inside = !starts.is_empty() && starts.binary_search(&g.cluster).is_err();
+        let at = (g.cluster - p.bytes.start) as usize;
+        let inside = !starts.is_empty() && starts[at] == 0;
         flags.push(if same || inside { JOINED } else { 0 });
     }
     let mut k = 0;
@@ -464,6 +470,36 @@ mod tests {
     }
 
     #[test]
+    fn grapheme_joins_follow_clusters_in_any_order() {
+        let text = "l’école\nab\u{301}c\nאבג\n👩‍💻🇨🇦e\u{301}\nffi\n\nabcde\nx\u{301}y";
+        let mut s = shaped(text);
+        let mut starts = Vec::new();
+        for backwards in [false, true] {
+            let mut flags = Vec::new();
+            let mut splits = Vec::new();
+            for p in &s.paragraphs {
+                let base = p.glyphs.start as usize;
+                let end = p.glyphs.end as usize;
+                if backwards {
+                    s.glyphs[base..end].reverse();
+                }
+                if end - base >= 3 {
+                    s.glyphs[base + 1].cluster = s.glyphs[base].cluster;
+                }
+                classify(text, p, &s.glyphs, &mut flags, &mut splits, &mut starts);
+                let body = &text[p.bytes.start as usize..p.bytes.end as usize];
+                for (i, flag) in flags.iter().enumerate().skip(base) {
+                    let cluster = s.glyphs[i].cluster;
+                    let offset = (cluster - p.bytes.start) as usize;
+                    let same = i > base && s.glyphs[i - 1].cluster == cluster;
+                    let inside = body.grapheme_indices(true).all(|(b, _)| b != offset);
+                    assert_eq!(flag & JOINED != 0, same || inside, "{body} at {offset}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn equal_byte_and_glyph_counts_can_still_have_ligatures() {
         let text = "ffi- ";
         let mut s = shaped(text);
@@ -471,7 +507,15 @@ mod tests {
         s.glyphs[2].cluster = 0;
         let mut flags = Vec::new();
         let mut splits = Vec::new();
-        classify(text, &s.paragraphs[0], &s.glyphs, &mut flags, &mut splits);
+        let mut starts = Vec::new();
+        classify(
+            text,
+            &s.paragraphs[0],
+            &s.glyphs,
+            &mut flags,
+            &mut splits,
+            &mut starts,
+        );
         assert_eq!(
             flags,
             [SPLIT, JOINED, JOINED, BREAK_AFTER, SPACE | BREAK_AFTER]
