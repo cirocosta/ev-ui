@@ -45,8 +45,12 @@ callbacks and other threads. It rejects an existing filter, and setting
 its own filter clears queued SDL events. Runtime checks cannot prove
 that no Xlib call already happened. See the [to-do startup code].
 
+Text fields support Ctrl-A/C/X/V, Ctrl-Z and Ctrl-Shift-Z. Copy and paste
+use the system text clipboard. A paste can wait for another X11 client
+to supply its selection. Terminal grids still receive raw Ctrl keys.
+
 Committed text, keyboard, pointer, scroll, resize and close work in this
-preview. IME preedit, system clipboard, accessibility, browser views,
+preview. IME preedit, clipboard images, accessibility, browser views,
 menus, and multi-window `open` do not. Masked fields do not enable
 OS-level secure keyboard input. X11/SDL text commits have no originating
 key ID, so a same-character commit immediately after a shortcut can be

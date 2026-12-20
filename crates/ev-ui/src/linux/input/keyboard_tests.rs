@@ -434,3 +434,24 @@ fn repeats_and_modifier_keys_pair_only_delivered_presses() {
         assert!(input.event(stroke(false, 32, 44, 0), now, false).is_none());
     }
 }
+
+#[test]
+fn control_shortcuts_edit_fields_without_inserting_the_shortcut_letter() {
+    let mut script = script(|_, _| Search {
+        open: true,
+        ..Search::default()
+    });
+    let window = script.windows()[0];
+    let mut input = Input::default();
+    script.host_mut().clipboard = Some("café".into());
+    for (symbol, scan) in [('v', 25), ('a', 4), ('x', 27)] {
+        for event in press(&mut input, symbol, scan, CTRL, &symbol.to_string(), true) {
+            script.send(window, event);
+        }
+        assert!(script.frame(window));
+        let expected = if symbol == 'x' { "" } else { "café" };
+        assert_eq!(script.handler().app().query.text(), expected);
+    }
+    assert_eq!(script.host().clipboard_writes(), 1);
+    assert_eq!(script.host().clipboard.as_deref(), Some("café"));
+}
