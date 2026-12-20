@@ -99,6 +99,8 @@ struct Chrome {
     status_rev: u64,
     #[cfg(test)]
     activated: Option<Id>,
+    #[cfg(test)]
+    nested: bool,
 }
 
 impl Chrome {
@@ -109,6 +111,8 @@ impl Chrome {
             status_rev: 0,
             #[cfg(test)]
             activated: None,
+            #[cfg(test)]
+            nested: false,
             tabs: (0..12).map(|i| format!("Session {i}")).collect(),
             titles: (0..items).map(|i| format!("Refactor module {i}")).collect(),
             subtitles: (0..items).map(|i| format!("claude  {i}m ago")).collect(),
@@ -166,6 +170,14 @@ impl Chrome {
                 } else {
                     self.item(ui, i);
                 }
+            }
+            #[cfg(test)]
+            if self.nested {
+                // an empty child layer forces one unsplit sidebar chunk.
+                let layer = Style::row()
+                    .size(Sizing::Fixed(0.0), Sizing::Fixed(0.0))
+                    .layer();
+                ui.container(Id::new("layer"), &layer, |_| {});
             }
         });
     }
@@ -401,6 +413,56 @@ fn changing_the_tail_keeps_the_copied_rows_in_order() {
         }
         assert!(rows.next().is_none());
         assert_eq!(driver.stats().nodes_cached, 3039);
+        let emitted = driver.stats().instances_emitted;
+        assert!(emitted < 4096, "tail swap emitted {emitted} instances");
+    }
+}
+
+#[test]
+fn changed_rows_draw_the_same_instances_as_one_unsplit_layer() {
+    let (mut list, window) = bench(600, Cache::Rows);
+    let (mut reference, other) = bench(600, Cache::Rows);
+    reference.handler_mut().app_mut().nested = true;
+    // warm all subpixel variants, then change visible and offscreen
+    // labels, cross part boundaries, shrink below the split and regrow.
+    for (count, a, b, height, scale) in [
+        (600, 0, 1, 28_000.0, 1.5),
+        (600, 1, 512, HEIGHT, 1.5),
+        (600, 50, 51, HEIGHT, 1.5),
+        (600, 598, 599, 28_000.0, 2.0),
+        (600, 598, 599, HEIGHT, 2.0),
+        (100, 0, 99, HEIGHT, 2.0),
+        (103, 2, 102, HEIGHT, 2.0),
+        (600, 0, 550, HEIGHT, 2.0),
+    ] {
+        for (script, id) in [(&mut list, window), (&mut reference, other)] {
+            let order = &mut script.handler_mut().app_mut().row_order;
+            *order = (0..count).collect();
+            order.swap(a, b);
+            script.send(
+                id,
+                Event::Resized {
+                    size: (WIDTH, height),
+                    scale,
+                },
+            );
+            nudge(script, id);
+            settle(script, id);
+        }
+        let draws = |script: &Bench| {
+            script
+                .handler()
+                .presenter()
+                .0
+                .resolved()
+                .collect::<Vec<_>>()
+        };
+        let actual = draws(&list);
+        let expected = draws(&reference);
+        assert_eq!(actual.len(), expected.len(), "swap {a}, {b}");
+        for (i, pair) in actual.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(pair.0, pair.1, "swap {a}, {b}, instance {i}");
+        }
     }
 }
 
@@ -424,6 +486,10 @@ fn sample_frames(
     phases.note(run);
     run.note("nodes", f64::from(script.handler().stats().nodes));
     run.note("cached", f64::from(script.handler().stats().nodes_cached));
+    run.note(
+        "emitted",
+        f64::from(script.handler().stats().instances_emitted),
+    );
 }
 
 fn hover_step(script: &mut Bench, window: WindowId, n: usize) {

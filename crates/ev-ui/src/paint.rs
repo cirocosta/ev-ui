@@ -1,8 +1,9 @@
 //! Retained painting: units, chunks, hashes, transients.
 //!
 //! a **unit** shares one origin and clip. long paragraphs and tall clipped
-//! fields retain chunks by visible line block (see `field`). for other units
-//! the subtree paints into one retained `ev_draw::Chunk`. units are the
+//! fields retain chunks by visible line block (see `field`). large, flat
+//! clipping units retain ordered chunks of nodes so a local change does
+//! not repaint the entire list. other units retain a single chunk. units are the
 //! root, every `floating` layer, every `Style::layer` container, and every
 //! clipping container (including scroll containers). After layout each
 //! unit gets a 64-bit hash of everything that determines its instances;
@@ -51,6 +52,7 @@ mod field;
 mod field_test;
 mod recovery;
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use ev_draw::arena::Arena;
@@ -81,10 +83,35 @@ mod layout_reuse;
 const SKIPPED: SlotId = SlotId(u32::MAX);
 
 struct ChunkEntry {
+    hash: u64,
+    seen: u64,
+    parts: Vec<Part>,
+}
+
+struct Part {
     hash: Option<u64>,
     clip: Option<Rect>,
-    seen: u64,
     chunk: Chunk,
+}
+
+impl Part {
+    fn current(&self, unit: &Unit, atlas: &Atlas) -> bool {
+        self.hash.is_some()
+            && self.clip.is_none_or(|clip| clip == local_clip(unit))
+            && !self.chunk.is_stale(atlas)
+    }
+}
+
+fn nodes(table: &Table, u: usize) -> Range<usize> {
+    let root = table.units[u].root as usize;
+    root..table.end(root)
+}
+
+fn flat(table: &Table, u: usize, end: usize) -> bool {
+    table
+        .units
+        .get(u + 1)
+        .is_none_or(|next| next.root as usize >= end)
 }
 
 fn local_clip(unit: &Unit) -> Rect {
@@ -231,12 +258,11 @@ fn decorated(table: &Table, i: usize) -> bool {
 /// Calls `f(node, decoration_only)` for what unit `u` paints, in paint
 /// order. A clipping child unit's own decoration is painted here; its
 /// subtree is not.
-fn visit(table: &Table, u: usize, mut f: impl FnMut(usize, bool)) {
+fn visit(table: &Table, u: usize, range: Range<usize>, mut f: impl FnMut(usize, bool)) {
     let units = &table.units;
     let root = units[u].root as usize;
-    let end = table.end(root);
-    let mut i = root;
-    while i < end {
+    let mut i = range.start;
+    while i < range.end {
         let unit = table.decl[i].unit as usize;
         if unit == u {
             // a clipping root's own decoration is its parent's
@@ -268,11 +294,7 @@ fn same_geometry(table: &Table, prev: &Table, u: usize, source: usize) -> bool {
     // snapped local edges directly before visiting individual decorations.
     let root = unit.root as usize;
     let end = table.end(root);
-    if table
-        .units
-        .get(u + 1)
-        .is_none_or(|next| next.root as usize >= end)
-    {
+    if flat(table, u, end) {
         let skip = usize::from(unit.kind == UnitKind::Clip);
         let current = root + skip..end;
         let start = old.root as usize + skip;
@@ -297,7 +319,7 @@ fn same_geometry(table: &Table, prev: &Table, u: usize, source: usize) -> bool {
         }
     }
     let mut same = true;
-    visit(table, u, |i, only_decoration| {
+    visit(table, u, nodes(table, u), |i, only_decoration| {
         // a copied unit may have moved to a different node and unit index
         let j = old.root as usize + (i - unit.root as usize);
         let local = [
@@ -340,8 +362,12 @@ pub(crate) fn keep_scroll_hashes(table: &mut Table, prev: &Table) -> bool {
     all
 }
 
-#[allow(clippy::many_single_char_names)] // the hash chain reads best with short names
 fn unit_hash(env: &PaintEnv, u: usize) -> u64 {
+    range_hash(env, u, nodes(env.table, u))
+}
+
+#[allow(clippy::many_single_char_names)] // the hash chain reads best with short names
+fn range_hash(env: &PaintEnv, u: usize, range: Range<usize>) -> u64 {
     let unit = &env.table.units[u];
     let mut h = mix(
         u64::from(env.scale.to_bits()) << 8 | u64::from(unit.kind == UnitKind::Root),
@@ -349,7 +375,7 @@ fn unit_hash(env: &PaintEnv, u: usize) -> u64 {
     );
     let (ox, oy) = (unit.origin.x, unit.origin.y);
     let t = env.table;
-    visit(t, u, |i, only_decoration| {
+    visit(t, u, range, |i, only_decoration| {
         let has_text = t.has(i, flag::TEXT) && !only_decoration;
         if !decorated(t, i) && !has_text {
             return;
@@ -480,6 +506,7 @@ impl Painter {
     }
 
     fn build_units(&mut self, env: &PaintEnv) {
+        const PART: usize = 256;
         for (u, unit) in env.table.units.iter().enumerate() {
             if unit.clip.is_empty() {
                 continue;
@@ -492,21 +519,63 @@ impl Painter {
             if let Some(entry) = self.chunks.get_mut(&unit.id) {
                 entry.seen = self.epoch;
                 // a stale chunk has glyphs of an atlas epoch that is gone
-                if entry.hash == Some(hash)
-                    && entry.clip.is_none_or(|clip| clip == local_clip(unit))
-                    && !entry.chunk.is_stale(env.atlas)
+                if entry.hash == hash
+                    && entry.parts.iter().all(|part| part.current(unit, env.atlas))
                 {
                     continue;
                 }
             }
-            let entry = self.paint_unit(env, u);
+            // split only flat clipping units. an arbitrary boundary in
+            // a nested unit could start inside a skipped subtree.
+            let all = nodes(env.table, u);
+            let step = if unit.kind == UnitKind::Clip
+                && all.len() >= 2 * PART
+                && flat(env.table, u, all.end)
+            {
+                PART
+            } else {
+                all.len()
+            };
+            let count = all.len().div_ceil(step);
+            let mut parts = self
+                .chunks
+                .remove(&unit.id)
+                .map_or_else(|| Vec::with_capacity(count), |entry| entry.parts);
+            parts.truncate(count);
+            for (index, start) in all.clone().step_by(step).enumerate() {
+                let range = start..all.end.min(start + step);
+                let key = if count == 1 {
+                    hash
+                } else {
+                    range_hash(env, u, range.clone())
+                };
+                if let Some(part) = parts.get(index)
+                    && part.hash == Some(key)
+                    && part.current(unit, env.atlas)
+                {
+                    continue;
+                }
+                let part = self.paint_part(env, u, range, key);
+                self.emitted += part.chunk.instance_count();
+                if let Some(old) = parts.get_mut(index) {
+                    *old = part;
+                } else {
+                    parts.push(part);
+                }
+            }
             self.rebuilt += 1;
-            self.emitted += entry.chunk.instance_count();
-            self.chunks.insert(unit.id, entry);
+            self.chunks.insert(
+                unit.id,
+                ChunkEntry {
+                    hash,
+                    seen: self.epoch,
+                    parts,
+                },
+            );
         }
     }
 
-    fn paint_unit(&mut self, env: &PaintEnv, u: usize) -> ChunkEntry {
+    fn paint_part(&mut self, env: &PaintEnv, u: usize, range: Range<usize>, hash: u64) -> Part {
         let t = env.table;
         let unit = &t.units[u];
         let root = unit.root as usize;
@@ -515,7 +584,7 @@ impl Painter {
         let mut omitted = false;
         let o = unit.origin;
         let clip = local_clip(unit);
-        visit(t, u, |i, only_decoration| {
+        visit(t, u, range, |i, only_decoration| {
             let rect = Rect::new(
                 t.pos[i][0] - o.x,
                 t.pos[i][1] - o.y,
@@ -563,10 +632,9 @@ impl Painter {
                 }
             }
         });
-        ChunkEntry {
-            hash: complete.then_some(self.hashes[u]),
+        Part {
+            hash: complete.then_some(hash),
             clip: omitted.then_some(clip),
-            seen: self.epoch,
             chunk: b.finish(Size::new(t.size[root][0], t.size[root][1]), env.arena),
         }
     }
@@ -618,7 +686,9 @@ impl Painter {
             if field::uses_blocks(env.table, unit) {
                 self.draw_field(env.table, unit, frame, slot);
             } else if let Some(entry) = self.chunks.get(&unit.id) {
-                frame.draw(&entry.chunk, slot);
+                for part in &entry.parts {
+                    frame.draw(&part.chunk, slot);
+                }
             }
         }
         // Only our own chunks count. A worker can finish a visible glyph
