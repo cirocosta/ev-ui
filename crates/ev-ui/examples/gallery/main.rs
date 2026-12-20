@@ -19,21 +19,39 @@
     clippy::too_many_lines
 )]
 
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "linux-preview")
+))]
 mod app;
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "linux-preview")
+))]
 mod auto;
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "linux-preview")
+))]
 mod content;
 #[cfg(target_os = "macos")]
 mod latency;
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "linux-preview")
+))]
 mod rows;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "linux-preview")
+))]
 use ev_gauge::alloc::Counting;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "linux-preview")
+))]
 #[global_allocator]
 static ALLOC: Counting = Counting;
 
@@ -126,7 +144,38 @@ fn main() {
     )
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(target_os = "linux", feature = "linux-preview"))]
+#[allow(unsafe_code)]
+fn main() -> Result<(), String> {
+    let mut auto = false;
+    for arg in std::env::args().skip(1) {
+        if arg != "--auto" {
+            return Err(format!("unsupported Linux gallery argument {arg}"));
+        }
+        auto = true;
+    }
+    let mut window = ev_ui::WindowConfig::default();
+    window.options.title = "ev-ui gallery".into();
+    window.options.size = (1400.0, 900.0);
+    // SAFETY: main leaves Xlib, SDL video and GL to the launcher from startup.
+    unsafe {
+        window.run(
+            move |cx| {
+                let mut gallery = app::Gallery::new(cx);
+                if auto {
+                    gallery.set_script(Box::new(auto::Auto::new(false)));
+                }
+                gallery
+            },
+            |cx| app::make_theme(cx, cx.appearance == ev_host::Appearance::Dark),
+        )
+    }
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "linux-preview")
+)))]
 fn main() {
-    eprintln!("the gallery needs macOS");
+    eprintln!("run on macOS, or enable linux-preview on X11");
 }

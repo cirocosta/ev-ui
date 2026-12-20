@@ -27,6 +27,15 @@ checks visible window pixels before and after a click and resize.
 Look in `target/x11/` for the PNGs. This verifies software rendering,
 not hardware performance or physical presentation.
 
+For Linux UI thread timings, run the same gallery workload on X11.
+The script checks idle redraws and counts UI allocations during steady
+frames, scrolling and sidebar motion. Misses refer to software timer
+intervals. Present time covers submission to the render worker.
+
+```sh
+SDL_VIDEODRIVER=x11 cargo run --locked --release -p ev-ui --features linux-preview --example gallery -- --auto
+```
+
 The [to-do tests] use a scripted clock to queue multiple events in one
 frame. Use the same style to check focus, overflow, or an input arriving
 during a pending update. Pixels or a screenshot complement those state

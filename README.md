@@ -8,9 +8,14 @@ Start with the [to-do app](crates/ev-ui/examples/todo_list.rs): one source file,
 with text input, Enter to add a task, and click or Space to toggle it.
 
 ```sh
-# From this checkout, on macOS
+# macOS
 cargo run --locked --release -p ev-ui --example todo_list
+
+# Linux with X11 or XWayland, SDL2 and OpenGL 4.3
+SDL_VIDEODRIVER=x11 cargo run --locked --release -p ev-ui --features linux-preview --example todo_list
 ```
+
+Try `field_demo`, `toggle` or `gallery` in place of `todo_list` on either platform.
 
 [Watch the same app on Linux/X11](https://github.com/cirocosta/ev-ui/blob/0687f88f72369eac1cf2b452ca66341000d65462/x11-todo-final/selection-33b83273.gif).
 That recording uses SDL2, Xvfb and software OpenGL. It shows interaction, not
