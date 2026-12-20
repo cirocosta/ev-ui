@@ -18,6 +18,7 @@ pub(super) struct Input {
     left: bool,
     // one bit per SDL scancode, for downs the driver actually received.
     held: [u64; 8],
+    menu: [u64; 8],
 }
 
 #[allow(clippy::cast_precision_loss)] // Window pixels fit in f32 exactly.
@@ -27,12 +28,17 @@ impl Input {
         let word = self.held.get_mut(scan / 64)?;
         let bit = 1_u64 << (scan % 64);
         if event.state == KeyState::Up {
+            self.menu[scan / 64] &= !bit;
             if *word & bit == 0 {
                 return None;
             }
             *word &= !bit;
         } else {
             const KMOD_MODE: u16 = 0x4000;
+            if event.repeat && self.menu[scan / 64] & bit != 0 {
+                return None;
+            }
+            self.menu[scan / 64] &= !bit;
             let alt_gr = raw & KMOD_MODE != 0;
             let m = event.modifiers;
             let shortcut = m.meta() || !alt_gr && (m.ctrl() || m.alt());
@@ -52,7 +58,7 @@ impl Input {
         shortcuts: &[(ev_host::Shortcut, u32)],
     ) -> Option<u32> {
         let m = key.modifiers;
-        if shortcuts.is_empty() || !(m.ctrl() || m.meta()) || (m.ctrl() && m.alt()) {
+        if key.repeat || shortcuts.is_empty() || !(m.ctrl() || m.meta()) || (m.ctrl() && m.alt()) {
             return None;
         }
         let base = key.key.base_char()?;
@@ -61,7 +67,9 @@ impl Input {
             .find(|(s, _)| s.modifiers == m && s.key.to_lowercase().eq(base.to_lowercase()))?;
         // The menu owns this press, including its matching release.
         let scan = usize::try_from(scancode).ok()?;
-        *self.held.get_mut(scan / 64)? &= !(1 << (scan % 64));
+        let bit = 1 << (scan % 64);
+        *self.held.get_mut(scan / 64)? &= !bit;
+        self.menu[scan / 64] |= bit;
         Some(*id)
     }
 
