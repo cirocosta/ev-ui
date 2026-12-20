@@ -223,7 +223,7 @@ impl WindowConfig {
             waker,
         };
         let actual = graphics.borrow().native_dimensions();
-        if !host.window.resized(actual)? {
+        if !host.window.resized(actual)?.valid {
             return Err("X11 has no initial drawable".into());
         }
         let context = Context {
@@ -485,11 +485,14 @@ fn dispatch<A: App>(
     host: &mut Desktop,
     graphics: &Graphics,
 ) -> Result<(), String> {
+    let was_visible = host.window.visible;
     let size = match sdl.event {
         SdlEvent::Hide => {
             host.window.visible = false;
             host.window.focused = false;
-            graphics.borrow_mut().native_configure(None)?;
+            if graphics.borrow_mut().native_configure(None)? {
+                driver.presenter_mut().stalled = false;
+            }
             driver.event(host, WINDOW, Event::Focus(false));
             None
         }
@@ -497,6 +500,7 @@ fn dispatch<A: App>(
             host.window.visible = true;
             Some(graphics.borrow().native_dimensions())
         }
+        SdlEvent::Expose if was_visible => Some(graphics.borrow().native_dimensions()),
         SdlEvent::DisplayChanged => {
             host.window.interval_ns = interval_ns(graphics.borrow().refresh_rate());
             Some(graphics.borrow().native_dimensions())
@@ -509,13 +513,25 @@ fn dispatch<A: App>(
         _ => None,
     };
     if let Some(size) = size {
-        if host.window.resized(size)? {
-            sized(driver, host);
+        let update = host.window.resized(size)?;
+        if update.drawable_changed {
+            // only a new drawable makes an earlier admission miss obsolete.
+            driver.presenter_mut().stalled = false;
         }
-        // A new drawable makes an earlier admission miss obsolete, even
-        // if there is no in-flight worker packet left to wake the host.
-        let presenter = driver.presenter_mut();
-        presenter.stalled = false;
+        if update.geometry_changed {
+            sized(driver, host);
+        } else if host.window.visible
+            && update.valid
+            && (update.drawable_changed || matches!(sdl.event, SdlEvent::Expose))
+        {
+            // damage needs a swap even when the scene is unchanged. keep
+            // the current submission and its drop watch until then.
+            driver.force_present();
+            host.window.frames.request();
+        }
+        if was_visible && matches!(sdl.event, SdlEvent::Reveal) {
+            return Ok(());
+        }
     }
     let press = match sdl.event {
         SdlEvent::Key {

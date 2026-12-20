@@ -614,8 +614,10 @@ mod tests {
         let second = worker.try_submit(&f, &p);
         f.begin(size, Scale(1.0), color(0x0000_33ff));
         let saturated = worker.try_submit(&f, &p);
+        let duplicate = worker.native_configure(Some((32, 24)));
         // Always release the held renderer before ordinary assertions.
         release.send(()).unwrap();
+        assert!(!duplicate.unwrap());
         assert_ne!(queued_range, pressure.range(), "queued range was reusable");
         assert_eq!(first.unwrap(), Some(1));
         assert_eq!(second.unwrap(), Some(2));
