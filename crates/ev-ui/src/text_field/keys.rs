@@ -1,4 +1,4 @@
-//! Keys to commands, the macOS way.
+//! Text field keys to commands.
 //!
 //! A `Key` event reaches a field when the input method did not take the
 //! key. This module resolves commands. The field handles any key text
@@ -152,10 +152,12 @@ pub(super) fn resolve(k: &KeyEvent, rules: Rules) -> Option<Cmd> {
         Key::Escape if !(meta || alt || ctrl) => Some(Cmd::Escape),
         _ => {
             let letter = letter(k)?;
-            if ctrl && !(meta || alt || shift) {
-                return (letter == 'k').then_some(Cmd::Kill);
+            if ctrl && !(meta || alt || shift) && letter == 'k' {
+                return Some(Cmd::Kill);
             }
-            if !meta || alt || ctrl {
+            // keep raw Ctrl events intact for applications and terminal grids.
+            let control = cfg!(all(target_os = "linux", feature = "linux-preview")) && ctrl;
+            if alt || meta && ctrl || !(meta || control) {
                 return None;
             }
             match (letter, shift) {

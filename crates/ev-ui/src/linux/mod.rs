@@ -100,7 +100,7 @@ impl WindowConfig {
     /// Committed text, pointer, keyboard, scroll, resize and close are
     /// supported. Secret fields mask text by default, but the preview
     /// does not enable OS-level secure keyboard input. It also lacks native
-    /// IME preedit, system clipboard, accessibility, browser, menus and
+    /// IME preedit, clipboard images, accessibility, browser, menus and
     /// multi-window support.
     ///
     /// The launcher ignores `transparent_titlebar`, `frame_lead`,

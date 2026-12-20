@@ -43,9 +43,13 @@ impl Host for Desktop {
         self.timers.retain(|&(_, id)| id != token);
     }
     fn clipboard_text(&mut self) -> Option<String> {
-        None
+        self.window.graphics.borrow().clipboard_text()
     }
-    fn set_clipboard_text(&mut self, _: &str) {}
+    fn set_clipboard_text(&mut self, text: &str) {
+        if let Err(error) = self.window.graphics.borrow().publish_copy(text) {
+            eprintln!("ev-ui: could not copy text: {error}");
+        }
+    }
     fn clipboard_image(&mut self) -> Option<ClipboardImage> {
         None
     }
