@@ -452,6 +452,17 @@ mod tests {
     }
 
     #[test]
+    fn clipping_saturates_global_indices_after_the_first_paragraph() {
+        let style = *shaped("x").style(0);
+        let mut runs = vec![StyleRun { len: 0, style }; usize::from(u16::MAX) + 2];
+        runs[0].len = 2;
+        runs.last_mut().unwrap().len = 1;
+        let layout = shape(&FixedShaper, "x\ny", &runs);
+        let [x, y] = layout.glyphs() else { panic!() };
+        assert_eq!((x.run, y.run), (0, u16::MAX));
+    }
+
+    #[test]
     fn ascii_break_flags_match_the_grapheme_path() {
         // the non-ASCII prefix forces full grapheme classification on each
         // paragraph. the run boundary falls between CR and LF.
