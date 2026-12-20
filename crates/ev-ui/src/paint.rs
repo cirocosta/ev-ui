@@ -92,6 +92,7 @@ struct ChunkEntry {
 struct Part {
     hash: Option<u64>,
     omitted: Option<OmittedInk>,
+    bounds: Option<(f32, f32)>,
     chunk: Chunk,
 }
 
@@ -126,6 +127,21 @@ impl OmittedInk {
 }
 
 impl Part {
+    fn visible(&self, unit: &Unit, scale: f32) -> bool {
+        let Some((top, bottom)) = self.bounds else {
+            return true;
+        };
+        // both shaders snap the slot and glyphs separately. allow for
+        // antialiasing, the one-pixel minimum shadow blur, and rounding
+        // large coordinates before or after adding the clip extent.
+        let y = unit.origin.y;
+        let start = unit.clip.y;
+        let end = start + unit.clip.h;
+        let magnitude = top.abs().max(bottom.abs()) + y.abs() + start.abs().max(end.abs());
+        let slack = 4.0 / scale + 16.0 * f32::EPSILON * magnitude;
+        !(bottom + y < start - slack || top + y > end + slack)
+    }
+
     fn current(&self, hash: u64, unit: &Unit, env: &PaintEnv, split: bool) -> bool {
         self.hash == Some(hash)
             && !self.chunk.is_stale(env.atlas)
@@ -610,8 +626,15 @@ impl Painter {
                     range.start += index * PART_NODES;
                     range.end = range.end.min(range.start + PART_NODES);
                 }
-                let part =
-                    Self::paint_part(&mut self.builder, &mut self.glyphs, env, u, range, hash);
+                let part = Self::paint_part(
+                    &mut self.builder,
+                    &mut self.glyphs,
+                    env,
+                    u,
+                    range,
+                    hash,
+                    !keys.rest.is_empty(),
+                );
                 changed = true;
                 self.emitted += part.chunk.instance_count();
                 if let Some(old) = parts.get_mut(index) {
@@ -631,6 +654,7 @@ impl Painter {
         u: usize,
         range: Range<usize>,
         hash: u64,
+        split: bool,
     ) -> Part {
         let t = env.table;
         let unit = &t.units[u];
@@ -696,6 +720,7 @@ impl Painter {
         Part {
             hash: complete.then_some(hash),
             omitted: omitted.then_some(ink),
+            bounds: if split { b.vertical_bounds() } else { None },
             chunk: b.finish(Size::new(t.size[root][0], t.size[root][1]), env.arena),
         }
     }
@@ -748,7 +773,9 @@ impl Painter {
                 self.draw_field(env.table, unit, frame, slot);
             } else if let Some(entry) = self.chunks.get(&unit.id) {
                 for part in &entry.parts {
-                    frame.draw(&part.chunk, slot);
+                    if part.visible(unit, env.scale) {
+                        frame.draw(&part.chunk, slot);
+                    }
                 }
             }
         }

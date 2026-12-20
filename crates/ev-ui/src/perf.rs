@@ -419,24 +419,27 @@ fn changing_the_tail_keeps_the_copied_rows_in_order() {
     }
 }
 
+#[cfg(test)]
+fn visible((ins, slot): &(ev_draw::instance::Instance, ev_draw::frame::Slot)) -> bool {
+    let [x, y, w, h] = slot.clip;
+    let rect = ins.rect().translate(slot.offset[0], slot.offset[1]);
+    // keep a margin for glyph snapping, shadow and edge coverage.
+    let clip = ev_draw::geom::Rect::new(x, y, w, h).inset(-ins.blur() - 1.0);
+    w <= 0.0 || h <= 0.0 || !rect.intersect(clip).is_empty()
+}
+
 #[test]
 fn scrolling_reuses_only_parts_whose_missing_ink_stays_hidden() {
-    use ev_draw::geom::Rect;
-
     let (mut list, window) = bench(600, Cache::Rows);
     let (mut reference, other) = bench(600, Cache::Rows);
     reference.handler_mut().app_mut().nested = true;
-    let visible = |script: &Bench| {
+    let draws = |script: &Bench| {
         script
             .handler()
             .presenter()
             .0
             .resolved()
-            .filter(|(ins, slot)| {
-                let [x, y, w, h] = slot.clip;
-                let rect = ins.rect().translate(slot.offset[0], slot.offset[1]);
-                w <= 0.0 || h <= 0.0 || !rect.intersect(Rect::new(x, y, w, h)).is_empty()
-            })
+            .filter(visible)
             .collect::<Vec<_>>()
     };
     let mut most = 0;
@@ -450,12 +453,17 @@ fn scrolling_reuses_only_parts_whose_missing_ink_stays_hidden() {
             assert!(script.frame(id));
             settle(script, id);
         }
-        let actual = visible(&list);
-        let expected = visible(&reference);
+        let actual = draws(&list);
+        let expected = draws(&reference);
         assert_eq!(actual.len(), expected.len(), "scroll {dy}");
         for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
             assert_eq!(a, b, "scroll {dy}, instance {i}");
         }
+        let submitted = list.handler().stats().render.instances;
+        assert!(
+            submitted < 6000,
+            "scroll {dy} submitted {submitted} instances"
+        );
         most = most.max(list.handler().stats().instances_emitted);
     }
     assert!(most < 6000, "scroll emitted {most} instances");
@@ -498,6 +506,8 @@ fn changed_rows_draw_the_same_instances_as_one_unsplit_layer() {
                 .presenter()
                 .0
                 .resolved()
+                // compare every instance for the fully exposed list.
+                .filter(|pair| height > HEIGHT || visible(pair))
                 .collect::<Vec<_>>()
         };
         let actual = draws(&list);
@@ -529,6 +539,10 @@ fn sample_frames(
     phases.note(run);
     run.note("nodes", f64::from(script.handler().stats().nodes));
     run.note("cached", f64::from(script.handler().stats().nodes_cached));
+    run.note(
+        "submitted",
+        f64::from(script.handler().stats().render.instances),
+    );
     run.note(
         "emitted",
         f64::from(script.handler().stats().instances_emitted),
@@ -690,7 +704,10 @@ fn large_sidebar_scrolls_to_the_last_item() {
         let driver = script.handler();
         if warm {
             assert_eq!(driver.stats().layers_rebuilt, 0);
-            assert!(driver.stats().render.index_list_reused);
+            // jumping across the whole list replaces the submitted
+            // spans, while the cached instances themselves stay put.
+            assert!(!driver.stats().render.index_list_reused);
+            assert!(driver.stats().render.instances < 6000);
         } else {
             assert_eq!(driver.stats().layers_rebuilt, 1);
             assert!(driver.stats().render.atlas_bytes > 0);
@@ -722,6 +739,12 @@ fn large_sidebar_scrolls_to_the_last_item() {
         assert_eq!(glyphs, expected);
     }
 
+    // a scroll inside the same set of parts still reuses the index list.
+    let small = Scroll::new((0.0, 6.0), ScrollUnit::Pixels).with_position((100.0, 100.0));
+    script.send(window, Event::Scroll(small));
+    assert!(script.frame(window));
+    assert_eq!(script.handler().stats().layers_rebuilt, 0);
+    assert!(script.handler().stats().render.index_list_reused);
     let row = script.handler().geometry().get(id).unwrap();
     let point = (100.0, row.rect().y + 20.0);
     for kind in [PointerKind::Down, PointerKind::Up] {

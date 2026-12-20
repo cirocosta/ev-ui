@@ -77,6 +77,76 @@ fn a_cold_child_arms_only_after_a_scroll_reveals_it() {
 }
 
 #[test]
+fn a_shadow_reaching_past_the_last_box_keeps_the_part_visible() {
+    for scale in [1.0, 1.25, 1.75, 2.0] {
+        let mut rig = Rig::new(200.0, 100.0, scale, |ui| {
+            ui.scroll(Id::new("clip"), &panel(), |ui| {
+                for _ in 0..254 {
+                    ui.spacer(Sizing::Fixed(1.0), Sizing::Fixed(1.0));
+                }
+                let style = Style::row()
+                    .size(Sizing::Fixed(40.0), Sizing::Fixed(10.0))
+                    .shadow(ev_ui::Shadow {
+                        paint: ev_draw::color::Paint::indexed(2),
+                        blur: 12.0,
+                        y: 0.0,
+                    });
+                ui.container(Id::new("shadow"), &style, |_| {});
+                for _ in 0..300 {
+                    ui.spacer(Sizing::Fixed(1.0), Sizing::Fixed(1.0));
+                }
+            });
+        });
+        let submitted = |rig: &Rig| {
+            rig.driver()
+                .presenter()
+                .0
+                .resolved()
+                .any(|(ins, _)| ins.blur() > 0.0)
+        };
+        // the box ends at 264, but its shadow reaches 276.
+        rig.send(scroll(4.0, 4.0, 0.0, -270.0));
+        rig.settle();
+        assert!(submitted(&rig));
+        rig.send(scroll(4.0, 4.0, 0.0, -30.0));
+        rig.settle();
+        assert!(!submitted(&rig));
+    }
+}
+
+#[test]
+fn a_culled_part_reveals_fresh_glyphs_after_an_atlas_reset() {
+    let atlas = Atlas::with_page_limit(32, 1);
+    let mut rig = Rig::with_atlas(200.0, 100.0, 1.0, atlas.clone(), |ui| {
+        ui.scroll(Id::new("clip"), &panel(), |ui| {
+            ui.label(Id::new("label"), "k", &text(), false);
+            for _ in 0..520 {
+                ui.spacer(Sizing::Fixed(1.0), Sizing::Fixed(1.0));
+            }
+        });
+    });
+    assert_eq!(drawn(&rig).len(), 1);
+    rig.send(scroll(4.0, 4.0, 0.0, -400.0));
+    rig.settle();
+    assert_eq!(drawn(&rig), []);
+    for _ in 0..2 {
+        atlas.image(32, 32, &[0; 32 * 32 * 4]);
+    }
+    assert_eq!(atlas.epoch(), 1);
+    let release = hold(&atlas, 'k', 40);
+    rig.send(Event::Visibility(true));
+    rig.settle();
+    assert_eq!(drawn(&rig), []);
+    rig.send(scroll(4.0, 4.0, 0.0, 400.0));
+    rig.settle();
+    assert_eq!(drawn(&rig), []);
+    let fresh = release();
+    assert!(rig.script.wake_pending());
+    rig.settle();
+    assert_eq!(drawn(&rig), [fresh]);
+}
+
+#[test]
 fn a_distant_part_rearms_when_its_overhang_reaches_the_viewport() {
     let atlas = Atlas::default();
     let release = hold(&atlas, 'k', 40);
