@@ -348,9 +348,11 @@ impl Table {
         self.hot.len()
     }
 
+    #[inline]
     pub fn cache_position(&self) -> CachePosition {
         CachePosition {
             node: u32::try_from(self.len()).expect("node index"),
+            label: u32::try_from(self.labels.len()).expect("label index"),
             unit: u32::try_from(self.units.len()).expect("unit index"),
             float: u32::try_from(self.floats.len()).expect("float index"),
             scroll: u32::try_from(self.scrolls.len()).expect("scroll index"),
@@ -425,6 +427,12 @@ impl Table {
                 ..*b
             };
         }
+    }
+
+    /// An identical range in this table's index needs no insertions.
+    #[inline]
+    pub fn indexed(&self, prev: &Self, range: std::ops::Range<usize>) -> bool {
+        self.order.get(range.clone()) == Some(&prev.order[range])
     }
 
     /// Makes room for `more` nodes in the arrays and in the id map.
@@ -767,7 +775,13 @@ impl CachedRanges {
         }
     }
 
-    pub fn find(&self, key: CacheKey) -> Option<&CachedRec> {
+    pub fn find(&self, key: CacheKey, hint: usize) -> Option<&CachedRec> {
+        if self.variants.is_empty()
+            && let Some(rec) = self.records.get(hint)
+            && rec.key == key
+        {
+            return Some(rec);
+        }
         let first = self.first(key.id)?;
         if first.key == key {
             Some(first)
@@ -781,6 +795,7 @@ impl CachedRanges {
 /// A nested range records its own pair of positions inside its parent's.
 #[derive(Copy, Clone)]
 pub(crate) struct CachePosition {
+    pub label: u32,
     pub node: u32,
     pub unit: u32,
     pub float: u32,

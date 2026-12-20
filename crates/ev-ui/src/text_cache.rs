@@ -794,6 +794,7 @@ impl TextCache {
 
     /// Marks an entry as used this frame, for a label that was copied
     /// rather than declared.
+    #[inline]
     pub fn touch(&mut self, slot: u32) {
         if self.entries.get(slot as usize).is_some_and(|e| e.live) {
             self.mark(slot);
