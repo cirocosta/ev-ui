@@ -282,6 +282,9 @@ pub(crate) struct Table {
     /// The window region each node can show in: ancestors' clips, and its
     /// own rectangle when it clips.
     pub clip: Vec<Rect>,
+    // The map can outlive the current declaration prefix. Keep its keys
+    // in order so unchanged nodes need no hash lookup or random write.
+    order: Vec<u64>,
     map: IdMap,
 }
 
@@ -311,6 +314,7 @@ impl Table {
             xsize: Vec::new(),
             pos: Vec::new(),
             clip: Vec::new(),
+            order: Vec::new(),
             map: IdMap::new(),
         }
     }
@@ -333,7 +337,11 @@ impl Table {
         self.cached.clear();
         self.absolute_claims.clear();
         self.spans.clear();
-        self.map.clear();
+        // An unfinished duplicate repair cannot seed the next frame.
+        if self.map.len != self.order.len() {
+            self.map.clear();
+            self.order.clear();
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -375,7 +383,7 @@ impl Table {
             })
             // ids matter (anchors, unit ids); the rest of a declaration
             // follows from the structure or does not reach layout or paint
-            && self.decl.iter().zip(&other.decl).all(|(a, b)| a.id == b.id)
+            && self.order[..self.len()] == other.order[..other.len()]
             && self.styles == other.styles
             && self.labels.len() == other.labels.len()
             && self.floats == other.floats
@@ -423,7 +431,9 @@ impl Table {
     pub fn reserve(&mut self, more: usize) {
         self.hot.reserve(more);
         self.decl.reserve(more);
-        self.map.reserve(more);
+        let end = self.len() + more;
+        self.order.reserve(end.saturating_sub(self.order.len()));
+        self.map.reserve(end.saturating_sub(self.map.len));
     }
 
     /// Stores a node's declaration; returns its index and the index of an
@@ -443,25 +453,51 @@ impl Table {
     fn push_node<const RESERVED: bool>(&mut self, hot: Hot, decl: Decl) -> (usize, Option<usize>) {
         let at = self.hot.len();
         let index = u32::try_from(at).unwrap_or(u32::MAX - 1);
-        let first = if RESERVED {
-            self.map.insert_reserved(decl.id.raw(), index)
+        let key = decl.id.raw();
+        let first = if self.order.get(at) == Some(&key) {
+            None
         } else {
-            self.map.insert(decl.id.raw(), index)
+            if at < self.order.len() {
+                self.rebuild_prefix(at);
+            }
+            self.order.push(key);
+            if RESERVED {
+                self.map.insert_reserved(key, index)
+            } else {
+                self.map.insert(key, index)
+            }
         };
         self.hot.push(hot);
         self.decl.push(decl);
         (at, first.map(|f| f as usize))
     }
 
-    /// Maps `id` to node `index` unless another node has it; returns
-    /// whether it did.
-    pub fn map_insert(&mut self, id: Id, index: u32) -> bool {
-        self.map.insert(id.raw(), index).is_none()
+    // The first change removes every stale suffix key before the
+    // duplicate check. The old map already has room for this prefix.
+    fn rebuild_prefix(&mut self, len: usize) {
+        self.order.truncate(len);
+        self.map.clear();
+        for (index, &key) in self.order.iter().enumerate() {
+            self.map
+                .insert_reserved(key, u32::try_from(index).expect("node index"));
+        }
+    }
+
+    pub fn repair_duplicate(&mut self, id: Id, index: u32) -> bool {
+        if self.map.insert(id.raw(), index).is_some() {
+            return false;
+        }
+        self.order[index as usize] = id.raw();
+        self.decl[index as usize].id = id;
+        true
     }
 
     /// The index of `id`.
     pub fn find(&self, id: Id) -> Option<usize> {
-        self.map.get(id.raw()).map(|i| i as usize)
+        self.map
+            .get(id.raw())
+            .map(|i| i as usize)
+            .filter(|&i| i < self.len())
     }
 
     /// The index of `id`, trying `hint` first.
@@ -884,6 +920,30 @@ mod tests {
             }
             assert_eq!(t.find(Id::new("n").with(5000)), None);
         }
+    }
+
+    #[test]
+    fn retained_ids_follow_the_live_prefix_and_duplicate_repair() {
+        let mut t = table(&[("a", 0), ("b", 0), ("c", 0)]);
+        let hot = t.hot[0];
+        let (a, b, c) = (t.decl[0], t.decl[1], t.decl[2]);
+        t.clear();
+        assert_eq!(t.find(a.id), None);
+        t.push(hot, a);
+        assert_eq!(t.find(b.id), None);
+        t.clear();
+        for decl in [a, c, b] {
+            assert_eq!(t.push(hot, decl).1, None);
+        }
+        assert_eq!(t.find(c.id), Some(1));
+        t.clear();
+        t.push(hot, a);
+        assert_eq!(t.push(hot, a).1, Some(0));
+        assert!(t.repair_duplicate(b.id, 1));
+        t.clear();
+        assert_eq!(t.push(hot, a).1, None);
+        assert_eq!(t.push(hot, b).1, None);
+        assert_eq!(t.find(b.id), Some(1));
     }
 
     #[test]

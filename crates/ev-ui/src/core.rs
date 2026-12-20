@@ -918,8 +918,7 @@ impl Core {
         loop {
             let derived = id.with(occurrence);
             let index = u32::try_from(at).unwrap_or(u32::MAX - 1);
-            if table.map_insert(derived, index) {
-                table.decl[at].id = derived;
+            if table.repair_duplicate(derived, index) {
                 return derived;
             }
             occurrence += 1;
