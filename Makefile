@@ -13,8 +13,15 @@ test:
 	cargo test --locked --all-features -p ev-host --lib
 	cargo test --locked --all-features -p ev-ui --example window_open --example frame_pacing
 
+ifeq ($(shell uname -s),Linux)
+native:
+	SDL_VIDEODRIVER=x11 LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a cargo test --locked -p ev-draw --features linux-preview --lib linux_egl:: -- --ignored --test-threads=1
+	cargo build --locked --release -p ev-ui --features linux-preview --example todo_list
+	python3 scripts/check-x11.py
+else
 native:
 	cargo test --locked -p ev-host --all-features --test mac_window
+endif
 
 perf:
 	EV_UI_BASELINE=target/ui-baseline.json cargo run --locked --release -p ev-ui --features perf --example perf
