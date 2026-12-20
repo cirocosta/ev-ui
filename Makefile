@@ -24,5 +24,11 @@ native:
 endif
 
 perf:
+ifeq ($(shell uname -s),Linux)
+	EV_UI_BASELINE=target/ui-baseline.json cargo run --locked --release -p ev-ui --features perf,linux-preview --example perf
+	cargo build --locked --release -p ev-ui --features linux-preview --example gallery
+	LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 1600x1000x24' target/release/examples/gallery --auto
+else
 	EV_UI_BASELINE=target/ui-baseline.json cargo run --locked --release -p ev-ui --features perf --example perf
 	EV_UI_WINDOW_BASELINE=target/window-baseline.json cargo run --locked --release -p ev-ui --features perf --example perf_window
+endif

@@ -16,7 +16,7 @@ From the checkout:
 cargo test --locked -p ev-ui --test ui todo_list
 make check                # formatting, lints, rustdoc and tests
 make native               # Linux on Xvfb or macOS visible and unlocked
-make perf                 # macOS, headless/offscreen measurements
+make perf                 # headless cases plus Xvfb gallery or Metal
 ```
 
 On Linux, install Xvfb, xauth, xrandr, xdotool, xclip, Mesa software OpenGL,
@@ -27,7 +27,9 @@ checks visible window pixels before and after a click and resize.
 Look in `target/x11/` for the PNGs. This verifies software rendering,
 not hardware performance or physical presentation.
 
-For Linux UI thread timings, run the same gallery workload on X11.
+On Linux, `make perf` checks the headless CPU and allocation budgets,
+then runs the release gallery on a private Xvfb display. To measure
+the UI thread on your own X11 display, run the gallery directly.
 The script checks idle redraws and counts UI allocations during steady
 frames, scrolling and sidebar motion. Callback gaps refer to software timer
 intervals. Render submit covers submission to the render worker.
