@@ -1331,7 +1331,7 @@ impl Ui<'_> {
     ) -> usize {
         let single = style.single_line;
         outer.height = Sizing::Fixed(height + outer.padding.top + outer.padding.bottom);
-        self.core.open(&Spec {
+        let editor = self.core.open(&Spec {
             id,
             // a screen reader is told it is secure text, and no value
             role: if state.secret {
@@ -1350,6 +1350,7 @@ impl Ui<'_> {
             modal: false,
             clip_to: None,
         });
+        self.core.table.decl[editor].clipboard_keys = crate::node::ClipboardKeys::Field;
         let inner = Style {
             width: Sizing::GROW,
             height: Sizing::Fixed(height),
