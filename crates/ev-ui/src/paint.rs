@@ -14,7 +14,8 @@
 //! unit has no reusable hash. visible misses subscribe the current frame
 //! to publication. only absent keys spend the window's cold glyph budget.
 //! a clipped label retains ready glyphs for scrolling. if it
-//! omits cold ink, reuse the chunk only under the same local clip.
+//! omits cold ink, reuse the chunk only under the same local clip or
+//! while the ink remains entirely above or below the new viewport.
 //!
 //! What the hash covers, for each node the unit paints, in paint order:
 //! the node's rectangle relative to the unit's origin (quantized to 1/64
@@ -90,15 +91,47 @@ struct ChunkEntry {
 
 struct Part {
     hash: Option<u64>,
-    clip: Option<Rect>,
+    omitted: Option<OmittedInk>,
     chunk: Chunk,
 }
 
+// Most parts of a long list lie entirely above or below the viewport.
+// Keep the outer edges directly to avoid rounding an extent inward.
+struct OmittedInk {
+    clip: Rect,
+    top: f32,
+    bottom: f32,
+}
+
+impl OmittedInk {
+    fn include(&mut self, bounds: Rect) {
+        let bottom = bounds.max().y;
+        if bounds.y.is_finite() && bottom.is_finite() && bounds.h > 0.0 {
+            self.top = self.top.min(bounds.y);
+            self.bottom = self.bottom.max(bottom);
+        } else {
+            self.top = f32::NEG_INFINITY;
+            self.bottom = f32::INFINITY;
+        }
+    }
+
+    fn hidden(&self, unit: &Unit, scale: f32) -> bool {
+        let clip = device_clip(unit, scale);
+        let end = clip.max().y;
+        // Allow the pen to round across a pixel boundary within the
+        // hash's 1/64 logical pixel and the shader's resnapping slack.
+        let slack = 1.0 + scale / 64.0 + 4.0 * f32::EPSILON * clip.y.abs().max(end.abs());
+        self.bottom < clip.y - slack || self.top > end + slack
+    }
+}
+
 impl Part {
-    fn current(&self, hash: u64, unit: &Unit, atlas: &Atlas) -> bool {
+    fn current(&self, hash: u64, unit: &Unit, env: &PaintEnv, split: bool) -> bool {
         self.hash == Some(hash)
-            && self.clip.is_none_or(|clip| clip == local_clip(unit))
-            && !self.chunk.is_stale(atlas)
+            && !self.chunk.is_stale(env.atlas)
+            && self.omitted.as_ref().is_none_or(|ink| {
+                ink.clip == local_clip(unit) || (split && ink.hidden(unit, env.scale))
+            })
     }
 }
 
@@ -230,10 +263,26 @@ fn mix(hash: u64, v: u64) -> u64 {
     folded
 }
 
-/// A length quantized to 1/64 pixel, as bits. Saturating, NaN-safe.
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // quantizing is the point
+/// a length quantized to 1/64 pixel. above 2^17, adjacent floats are
+/// already at least that far apart. keep the bits so long scrolls
+/// cannot saturate the key and make distinct positions compare equal.
 fn quant(v: f32) -> u64 {
-    u64::from((v * 64.0).round() as i32 as u32)
+    let rounded = if v.abs() < 131_072.0 {
+        (v * 64.0).round() * (1.0 / 64.0)
+    } else {
+        v
+    };
+    u64::from((rounded + 0.0).to_bits()) // fold negative zero
+}
+
+#[test]
+fn packed_lengths_preserve_long_scrolls_and_subpixel_rounding() {
+    assert_eq!(quant(-0.001), quant(0.0));
+    assert_eq!(quant(-0.0), quant(0.0));
+    assert_eq!(quant(-1.0 / 128.0), quant(-1.0 / 64.0));
+    assert_eq!(quant(131_072.0 - 1.0 / 128.0), quant(131_072.0));
+    assert_ne!(quant(-40_000_000.0), quant(-50_000_000.0));
+    assert_ne!(quant(f32::MAX), quant(f32::MAX / 2.0));
 }
 
 fn pack(a: f32, b: f32) -> u64 {
@@ -552,7 +601,7 @@ impl Painter {
             let mut changed = false;
             for (index, &hash) in std::iter::once(&keys.first).chain(&keys.rest).enumerate() {
                 if let Some(part) = parts.get(index)
-                    && part.current(hash, unit, env.atlas)
+                    && part.current(hash, unit, env, !keys.rest.is_empty())
                 {
                     continue;
                 }
@@ -590,6 +639,11 @@ impl Painter {
         let mut omitted = false;
         let o = unit.origin;
         let clip = local_clip(unit);
+        let mut ink = OmittedInk {
+            clip,
+            top: f32::INFINITY,
+            bottom: f32::NEG_INFINITY,
+        };
         visit(t, u, range, |i, only_decoration| {
             let rect = Rect::new(
                 t.pos[i][0] - o.x,
@@ -620,7 +674,7 @@ impl Painter {
             }
             if t.has(i, flag::TEXT) && !only_decoration {
                 let (shaped, lines) = env.texts.parts(t.labels[t.decl[i].label as usize].slot);
-                match b.try_text_block_device_clip(
+                match b.try_text_block_with_omissions(
                     Point::new(rect.x, rect.y),
                     shaped,
                     [PaintLines::Whole(&lines.lines)],
@@ -629,6 +683,7 @@ impl Painter {
                     Scale(env.scale),
                     &mut glyphs.remaining,
                     text_clip(rect, lines.size, clip).map(|_| device_clip(unit, env.scale)),
+                    |bounds| ink.include(bounds),
                 ) {
                     Ok(retained) => omitted |= !retained,
                     Err(miss) => {
@@ -640,7 +695,7 @@ impl Painter {
         });
         Part {
             hash: complete.then_some(hash),
-            clip: omitted.then_some(clip),
+            omitted: omitted.then_some(ink),
             chunk: b.finish(Size::new(t.size[root][0], t.size[root][1]), env.arena),
         }
     }

@@ -77,6 +77,70 @@ fn a_cold_child_arms_only_after_a_scroll_reveals_it() {
 }
 
 #[test]
+fn a_distant_part_rearms_when_its_overhang_reaches_the_viewport() {
+    let atlas = Atlas::default();
+    let release = hold(&atlas, 'k', 40);
+    let mut rig = Rig::with_atlas(200.0, 100.0, 1.0, atlas, |ui| {
+        let mut tight = text();
+        tight.line_height = 2.0;
+        ui.scroll(Id::new("clip"), &panel(), |ui| {
+            for _ in 0..520 {
+                ui.spacer(Sizing::Fixed(1.0), Sizing::Fixed(1.0));
+            }
+            ui.label(Id::new("overhang"), "k", &tight, false);
+            ui.spacer(Sizing::Fixed(1.0), Sizing::Fixed(100.0));
+        });
+    });
+    rig.send(scroll(4.0, 4.0, 0.0, -4.0));
+    assert_eq!(rig.settle(), 1);
+    assert_eq!(rig.stats().layers_rebuilt, 0);
+    // the line starts just outside the viewport but its ink extends up.
+    rig.send(scroll(4.0, 4.0, 0.0, -504.0));
+    assert_eq!(rig.settle(), 1);
+    assert_eq!(drawn(&rig), []);
+    let slot = release();
+    assert!(rig.script.wake_pending());
+    assert_eq!(rig.settle(), 1);
+    assert_eq!(drawn(&rig), [slot]);
+}
+
+#[test]
+fn moving_a_cold_label_above_the_old_hash_limit_reveals_it() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let moved = Rc::new(Cell::new(false));
+    let change = Rc::clone(&moved);
+    let mut rig = Rig::new(200.0, 100.0, 1.0, move |ui| {
+        let id = Id::new("clip");
+        let moved = moved.get();
+        ui.set_scroll_offset(id, if moved { 40_000_000.0 } else { 0.0 });
+        ui.scroll(id, &Style::column().grow(), |ui| {
+            // keep the total height fixed while moving the label from
+            // 50 to 40 million pixels. both exceed i32::MAX / 64.
+            for _ in 0..500 {
+                ui.spacer(
+                    Sizing::Fixed(1.0),
+                    Sizing::Fixed(if moved { 80_000.0 } else { 100_000.0 }),
+                );
+            }
+            ui.label(Id::new("label"), "k", &text(), false);
+            for _ in 0..20 {
+                ui.spacer(
+                    Sizing::Fixed(1.0),
+                    Sizing::Fixed(if moved { 600_000.0 } else { 100_000.0 }),
+                );
+            }
+        });
+    });
+    assert_eq!(drawn(&rig), []);
+    change.set(true);
+    rig.send(Event::Visibility(true));
+    rig.settle();
+    assert_eq!(drawn(&rig).len(), 1);
+}
+
+#[test]
 fn overhanging_ink_outside_the_line_box_still_arms_and_paints() {
     let atlas = Atlas::default();
     let release = hold(&atlas, 'k', 40);

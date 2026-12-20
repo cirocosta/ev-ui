@@ -729,6 +729,36 @@ impl ChunkBuilder {
         remaining: &mut usize,
         clip: Option<Rect>,
     ) -> Result<bool, GlyphMiss> {
+        self.try_text_block_with_omissions(
+            origin,
+            shaped,
+            lines,
+            backend,
+            atlas,
+            scale,
+            remaining,
+            clip,
+            |_| {},
+        )
+    }
+
+    /// Like [`Self::try_text_block_device_clip`], reporting conservative
+    /// bounds of skipped ink in chunk-local device pixels. A caller
+    /// retaining a clipped block can use these to rule out exposure on
+    /// scroll. The callback may also see bounds from a discarded pass.
+    #[allow(clippy::too_many_arguments)] // same inputs plus the observer
+    pub fn try_text_block_with_omissions<'a>(
+        &mut self,
+        origin: Point,
+        shaped: &Shaped,
+        lines: impl IntoIterator<Item = PaintLines<'a>, IntoIter: Clone>,
+        backend: &dyn Shaper,
+        atlas: &Atlas,
+        scale: Scale,
+        remaining: &mut usize,
+        clip: Option<Rect>,
+        mut skipped: impl FnMut(Rect),
+    ) -> Result<bool, GlyphMiss> {
         let (back, fore, epoch) = (self.back.len(), self.fore.len(), self.epoch);
         let lines = lines.into_iter();
         self.use_atlas(atlas);
@@ -768,6 +798,7 @@ impl ChunkBuilder {
                         let bounds = backend.glyph_bounds(key.size_q).translate(pen.x, pen.y);
                         let visible = bounds.intersect(broad);
                         if visible.is_empty() {
+                            skipped(bounds);
                             omitted.get_or_insert(key);
                             return Ok(None);
                         }
@@ -789,6 +820,10 @@ impl ChunkBuilder {
                             }
                             // keep empty glyphs on the ordinary lookup path.
                             if !ink.is_empty() && placed.intersect(clip).is_empty() {
+                                skipped(bounds);
+                                if resnap {
+                                    skipped(placed);
+                                }
                                 omitted.get_or_insert(key);
                                 return Ok(None);
                             }

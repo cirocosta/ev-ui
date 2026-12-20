@@ -420,6 +420,48 @@ fn changing_the_tail_keeps_the_copied_rows_in_order() {
 }
 
 #[test]
+fn scrolling_reuses_only_parts_whose_missing_ink_stays_hidden() {
+    use ev_draw::geom::Rect;
+
+    let (mut list, window) = bench(600, Cache::Rows);
+    let (mut reference, other) = bench(600, Cache::Rows);
+    reference.handler_mut().app_mut().nested = true;
+    let visible = |script: &Bench| {
+        script
+            .handler()
+            .presenter()
+            .0
+            .resolved()
+            .filter(|(ins, slot)| {
+                let [x, y, w, h] = slot.clip;
+                let rect = ins.rect().translate(slot.offset[0], slot.offset[1]);
+                w <= 0.0 || h <= 0.0 || !rect.intersect(Rect::new(x, y, w, h)).is_empty()
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut most = 0;
+    // cross several part boundaries with cold labels in both directions.
+    for dy in [
+        -6.0, -97.0, -2210.0, -6800.0, -4000.0, 120.0, 7800.0, 7000.0,
+    ] {
+        for (script, id) in [(&mut list, window), (&mut reference, other)] {
+            let wheel = Scroll::new((0.0, dy), ScrollUnit::Pixels).with_position((120.0, 350.0));
+            script.send(id, Event::Scroll(wheel));
+            assert!(script.frame(id));
+            settle(script, id);
+        }
+        let actual = visible(&list);
+        let expected = visible(&reference);
+        assert_eq!(actual.len(), expected.len(), "scroll {dy}");
+        for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
+            assert_eq!(a, b, "scroll {dy}, instance {i}");
+        }
+        most = most.max(list.handler().stats().instances_emitted);
+    }
+    assert!(most < 6000, "scroll emitted {most} instances");
+}
+
+#[test]
 fn changed_rows_draw_the_same_instances_as_one_unsplit_layer() {
     let (mut list, window) = bench(600, Cache::Rows);
     let (mut reference, other) = bench(600, Cache::Rows);
