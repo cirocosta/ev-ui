@@ -89,6 +89,7 @@ use crate::node::flag;
 use crate::paint::{PaintCx, PaintEnv, Painter, Scope};
 use crate::present::{Capture, Presentation, Presenter};
 use crate::scene_guard::SelectionHit;
+use crate::signpost;
 use crate::theme::Theme;
 use crate::ui::Ui;
 
@@ -356,7 +357,9 @@ impl EventCx<'_> {
     }
 }
 
-/// How long each phase of the last frame took, in nanoseconds.
+/// How long each phase of the last frame took, in nanoseconds. Every
+/// phase but `input`, which runs as events arrive, is also a signpost
+/// interval of the same name over the same stretch (see `signpost`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct PhaseTimes {
     /// Pointer, wheel, pinch and key routing, including hit testing and interception.
@@ -412,7 +415,9 @@ pub struct FrameStats {
     /// Why this frame was drawn. It is known when the frame starts, so
     /// unlike the other fields the frame being built reads its own.
     pub cause: Cause,
-    /// Frames built so far, including those the presenter reused.
+    /// Frames built so far, including those the presenter reused. The
+    /// frame being built is number `frames + 1`: the `serial` of its
+    /// signpost.
     pub frames: u64,
     /// Nodes declared, the implicit root included.
     pub nodes: u32,
@@ -1510,6 +1515,10 @@ impl<A: App, P: Presenter> Driver<A, P> {
                 return;
             }
         }
+        // declared before everything of the frame, so it ends after it
+        // on every way out, a panic included. a retry skipped above was
+        // no frame: it has no interval and takes no number.
+        let _frame = signpost::frame(self.stats.frames + 1);
         self.painter.begin(&self.atlas);
         let frame_wake = self.frame_wakes.begin(host.waker());
         self.core.window_visible = self.frame_wakes.visible();
@@ -1520,6 +1529,10 @@ impl<A: App, P: Presenter> Driver<A, P> {
             input: std::mem::take(&mut self.input_nanos),
             ..PhaseTimes::default()
         };
+        // each phase's interval opens before its clock starts and ends
+        // after the clock is read: `PhaseTimes` never holds the cost of a
+        // signpost, and a recording shows the same stretches.
+        let span = signpost::interval(c"build");
         let t = Instant::now();
         let frame_start = t;
         // resolve crossed callbacks before deciding which fields a
@@ -1556,7 +1569,9 @@ impl<A: App, P: Presenter> Driver<A, P> {
         self.core.finish_build();
         self.core.inter.end_frame();
         phases.build = nanos(t);
+        drop(span);
 
+        let span = signpost::interval(c"layout");
         let t = Instant::now();
         let env = Env {
             window: self.size,
@@ -1603,7 +1618,9 @@ impl<A: App, P: Presenter> Driver<A, P> {
         // hover follows the new layout before anything is painted
         let moved = core.inter.refresh(&mut core.table, &core.input);
         phases.layout = nanos(t);
+        drop(span);
 
+        let span = signpost::interval(c"hash");
         let t = Instant::now();
         let paint_env = PaintEnv {
             frame_wake: &frame_wake,
@@ -1618,7 +1635,9 @@ impl<A: App, P: Presenter> Driver<A, P> {
             self.painter.hash(&paint_env);
         }
         phases.hash = nanos(t);
+        drop(span);
 
+        let span = signpost::interval(c"paint");
         let t = Instant::now();
         let label_progress = self.painter.build(&paint_env);
         let mut row_progress = false;
@@ -1707,6 +1726,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         self.stats.instances_emitted = self.painter.emitted;
         core.commit();
         phases.paint = nanos(t);
+        drop(span);
 
         // a watched row can arrive after begin retired the worker wake.
         // give that receipt the same upload allowance as a delivered wake.
@@ -1727,6 +1747,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         {
             self.supersede_retry();
         }
+        let span = signpost::interval(c"render");
         let t = Instant::now();
         self.present(
             host,
@@ -1736,6 +1757,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             phases,
         );
         phases.render = nanos(t);
+        drop(span);
         if matches!(
             self.last_presentation,
             Some(Presentation::Submitted | Presentation::Deferred)
