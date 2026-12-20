@@ -251,6 +251,10 @@ impl Frame {
     }
 
     pub fn new() -> Self {
+        // A reusable submission packet can see its first overlay well
+        // into a scroll, even after another packet has drawn the same UI.
+        let mut starts = Vec::with_capacity(2);
+        starts.push(Start::default());
         Self {
             reclaims: FrameReclaims::default(),
             size: Size::default(),
@@ -266,7 +270,7 @@ impl Frame {
             mid: Vec::new(),
             over: Vec::new(),
             images: Vec::new(),
-            starts: vec![Start::default()],
+            starts,
             signature: SEED,
             slot_limit: 0,
             #[cfg(all(target_os = "linux", feature = "linux-preview"))]
@@ -899,6 +903,23 @@ mod tests {
         frame.begin(Size::new(10.0, 10.0), Scale(1.0), Rgba::TRANSPARENT);
         assert_eq!(frame.spans_signature(), plain);
         assert_eq!(frame.layers().len(), 1);
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", feature = "linux-preview")
+    ))]
+    #[test]
+    fn a_second_packet_can_receive_its_first_overlay_without_growing() {
+        let mut frame = Frame::new();
+        let mut packet = Frame::new();
+        frame.begin(Size::new(10.0, 10.0), Scale(1.0), Rgba::TRANSPARENT);
+        packet.copy_submission_from(&frame);
+        let capacity = packet.starts.capacity();
+        frame.layer();
+        packet.copy_submission_from(&frame);
+        assert_eq!(packet.layers().len(), 2);
+        assert_eq!(packet.starts.capacity(), capacity);
     }
 
     #[test]
