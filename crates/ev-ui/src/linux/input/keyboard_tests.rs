@@ -469,3 +469,23 @@ fn control_shortcuts_edit_fields_without_inserting_the_shortcut_letter() {
     assert_eq!(script.host().clipboard_writes(), 1);
     assert_eq!(script.host().clipboard.as_deref(), Some("café"));
 }
+
+#[test]
+fn a_forwarded_paste_can_arrive_after_the_search_field_takes_focus() {
+    let mut script = script(|_, _| Search::default());
+    let window = script.windows()[0];
+    let (paste, requests) = crate::linux::Paste::channel();
+    script.handler_mut().paste = Some(Box::new(paste));
+    let mut input = Input::default();
+    for (key, scan, mask) in [('/', 56, 0), ('v', 25, CTRL)] {
+        for event in press(&mut input, key, scan, mask, &key.to_string(), false) {
+            script.send(window, event);
+        }
+    }
+    let reply = requests.try_recv().unwrap();
+    assert!(script.frame(window));
+    assert_eq!(script.handler().focused_node_id(), Some(FIND));
+    reply.send(Some("selection".into())).unwrap();
+    assert!(script.frame_now(window));
+    assert_eq!(script.handler().app().query.text(), "selection");
+}
