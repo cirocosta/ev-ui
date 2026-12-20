@@ -23,6 +23,35 @@
 //! `serial` of the `perf` draw trace is another number: the presenter's
 //! submission, which a frame that was reused or not submitted lacks.
 //!
+//! Six phases do not say which part of an application's own work is
+//! slow. [`interval`] opens one more, under a name of the application,
+//! for as long as its guard lives:
+//!
+//! ```
+//! # use ev_ui::Ui;
+//! # fn declare_rows(_: &mut Ui) {}
+//! # fn declare_status(_: &mut Ui) {}
+//! fn build(ui: &mut Ui) {
+//!     let rows = ev_ui::signpost::interval(c"rows");
+//!     declare_rows(ui);
+//!     drop(rows);
+//!     declare_status(ui);
+//! }
+//! ```
+//!
+//! Rules for a name:
+//!
+//! - it is a C string literal (`c"rows"`): the system records where the
+//!   name sits in the binary, not its bytes, so a string made at run time
+//!   reads as an empty name in the recording;
+//! - `frame`, `build`, `layout`, `hash`, `paint` and `render` are the
+//!   driver's;
+//! - intervals of one name on one thread must nest: one that opens
+//!   inside another ends before it. Guards that drop in scope order do.
+//!
+//! An interval belongs to the thread that opened it; drop its guard
+//! there. Any thread may open one, not only the one that runs the frame.
+//!
 //! Cost while on: no interval allocates, and each costs its two
 //! emissions, a fraction of a microsecond (`ev_host::mac::signpost` has
 //! the measurement); a frame pays for six. The system takes them whether
@@ -37,7 +66,7 @@ const FRAME: &CStr = c"frame";
 /// An open interval. It ends when dropped, so a return or a panic
 /// between its two ends still closes it.
 #[must_use = "the interval ends when this is dropped"]
-pub(crate) struct Interval {
+pub struct Interval {
     open: Option<signpost::Open>,
     #[cfg(test)]
     name: &'static CStr,
@@ -53,8 +82,9 @@ impl Drop for Interval {
     }
 }
 
-/// Opens an interval called `name` on the calling thread.
-pub(crate) fn interval(name: &'static CStr) -> Interval {
+/// Opens an interval called `name` on the calling thread, until the
+/// guard drops. See the [module](self) for what a name must be.
+pub fn interval(name: &'static CStr) -> Interval {
     #[cfg(test)]
     recorded::push(recorded::Mark::Begin(name, None));
     Interval {
@@ -126,7 +156,7 @@ mod tests {
 
     use super::recorded::{Mark, during};
     use super::*;
-    use crate::{App, Driver, Presenter, Theme, Ui};
+    use crate::{App, Driver, PaintCx, Presenter, Theme, Ui};
 
     /// Panics in `build` while the flag is set.
     struct Probe(Rc<Cell<bool>>);
@@ -134,6 +164,20 @@ mod tests {
     impl App for Probe {
         fn build(&mut self, _: &mut Ui) {
             assert!(!self.0.get(), "the build was told to fail");
+        }
+    }
+
+    /// Opens intervals of its own, as an application would.
+    struct Named;
+
+    impl App for Named {
+        fn build(&mut self, _: &mut Ui) {
+            let _rows = interval(c"rows");
+            drop(interval(c"row"));
+        }
+
+        fn paint(&mut self, _: &mut PaintCx) {
+            let _ink = interval(c"ink");
         }
     }
 
@@ -184,8 +228,13 @@ mod tests {
 
     fn rig() -> Rig {
         let fail = Rc::new(Cell::new(false));
+        let (script, window) = script(Probe(fail.clone()));
+        (script, window, fail)
+    }
+
+    fn script<A: App>(app: A) -> (Script<Driver<A, Watched>>, WindowId) {
         let script = Script::new(Driver::new(
-            Probe(fail.clone()),
+            app,
             Watched::default(),
             Arc::new(FixedShaper),
             Atlas::default(),
@@ -194,7 +243,7 @@ mod tests {
             Theme::dark(&FixedShaper),
         ));
         let window = script.windows()[0];
-        (script, window, fail)
+        (script, window)
     }
 
     /// What one whole frame emits: its phases in order, one after the
@@ -218,6 +267,30 @@ mod tests {
             assert_eq!(script.handler().stats().frames, serial);
             script.send(window, Event::Visibility(true));
         }
+    }
+
+    #[test]
+    fn an_applications_intervals_sit_inside_the_phase_that_ran_them() {
+        let (mut script, window) = script(Named);
+        let (marks, drawn) = during(|| script.frame(window));
+        assert_eq!(drawn.ok(), Some(true));
+        let mut expected = whole_frame(1);
+        // inside build: `row` opens and ends while `rows` is open
+        expected.splice(
+            2..2,
+            [
+                Mark::Begin(c"rows", None),
+                Mark::Begin(c"row", None),
+                Mark::End(c"row"),
+                Mark::End(c"rows"),
+            ],
+        );
+        let paint = expected
+            .iter()
+            .position(|mark| *mark == Mark::End(c"paint"))
+            .unwrap();
+        expected.splice(paint..paint, [Mark::Begin(c"ink", None), Mark::End(c"ink")]);
+        assert_eq!(marks, expected);
     }
 
     #[test]

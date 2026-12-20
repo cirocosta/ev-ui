@@ -203,6 +203,24 @@ fn a_steady_frame_allocates_nothing() {
     }
 }
 
+#[test]
+fn a_frame_with_the_applications_own_intervals_allocates_nothing() {
+    let (_, chrome) = chrome_rig();
+    let mut rig = Rig::new(1280.0, 800.0, 2.0, move |ui: &mut Ui| {
+        let _chrome = ev_ui::signpost::interval(c"chrome");
+        build(ui, &chrome);
+    });
+    rig.app().paint = Some(Box::new(|_| {
+        drop(ev_ui::signpost::interval(c"ink"));
+    }));
+    for _ in 0..5 {
+        steady_frame(&mut rig); // warm-up
+    }
+    for n in 0..50 {
+        assert_eq!(steady_frame(&mut rig), 0, "steady frame {n}");
+    }
+}
+
 #[cfg(feature = "perf")]
 #[test]
 fn a_traced_animating_frame_allocates_nothing() {

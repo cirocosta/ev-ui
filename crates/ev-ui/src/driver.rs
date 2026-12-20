@@ -359,7 +359,8 @@ impl EventCx<'_> {
 
 /// How long each phase of the last frame took, in nanoseconds. Every
 /// phase but `input`, which runs as events arrive, is also a signpost
-/// interval of the same name over the same stretch (see `signpost`).
+/// interval of the same name over the same stretch (see
+/// [`signpost`](crate::signpost)).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct PhaseTimes {
     /// Pointer, wheel, pinch and key routing, including hit testing and interception.

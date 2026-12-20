@@ -63,7 +63,7 @@ mod present;
 mod scene_guard;
 #[cfg(feature = "perf")]
 pub mod selection_measure;
-mod signpost;
+pub mod signpost;
 mod state;
 mod style;
 pub mod surface;
