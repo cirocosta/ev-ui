@@ -24,7 +24,16 @@ struct Packet {
     serial: u64,
     configure: Configure,
     report: Option<Result<SubmissionReport, String>>,
+    capture: Option<u64>,
     deferred_at: Option<u64>,
+}
+
+/// A requested window frame in top-to-bottom BGRA order.
+pub struct Readback {
+    pub tag: u64,
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
 }
 
 /// GL completion and resource retirement, not display presentation.
@@ -34,6 +43,7 @@ pub struct SubmissionReport {
     /// an atlas discard made progress. submit the newest scene again.
     pub atlas_upload_pending: bool,
     pub image_upload_pending: bool,
+    pub capture: Option<Readback>,
     #[cfg(test)]
     pixel_size: (i32, i32),
     #[cfg(test)]
@@ -53,6 +63,7 @@ impl SubmissionReport {
             discarded: None,
             atlas_upload_pending: false,
             image_upload_pending: false,
+            capture: None,
             #[cfg(test)]
             pixel_size: packet.configure.pixels().expect("admitted with a drawable"),
             #[cfg(test)]
@@ -191,10 +202,14 @@ impl GraphicsWorker {
                 if boot.send(Ok(())).is_err() {
                     return;
                 }
+                // carry the latest request across discarded frames, including
+                // a retry already queued before the UI reaps the discard.
+                let mut capture = None;
                 while let Ok(mut packet) = incoming.recv() {
                     #[cfg(test)]
                     before_draw();
-                    let result = draw(&mut renderer, &published, &mut packet);
+                    capture = packet.capture.take().or(capture);
+                    let result = draw(&mut renderer, &published, &mut packet, &mut capture);
                     let failed = result.is_err();
                     packet.report = Some(result);
                     // Only two packets exist; there is room to return this one.
@@ -274,6 +289,17 @@ impl GraphicsWorker {
     /// Leave the newest frame wanted if both slots are occupied; retry
     /// after reaping the completed packet on a worker wake.
     pub fn try_submit(&mut self, frame: &Frame, palette: &Palette) -> Result<Option<u64>, String> {
+        self.try_submit_with_capture(frame, palette, None)
+    }
+
+    /// As with [`Self::try_submit`], a busy queue consumes nothing.
+    /// An accepted tag follows the next complete frame until superseded.
+    pub fn try_submit_with_capture(
+        &mut self,
+        frame: &Frame,
+        palette: &Palette,
+        capture: Option<u64>,
+    ) -> Result<Option<u64>, String> {
         let configure = self.surface.current();
         let Some((w, h)) = configure.pixels() else {
             return Ok(None);
@@ -292,6 +318,7 @@ impl GraphicsWorker {
         let serial = self.arena.begin_submission(frame).map_err(str::to_owned)?;
         let mut packet = slot.take().expect("checked free packet");
         packet.serial = serial;
+        packet.capture = capture;
         packet.configure = configure;
         packet.frame.copy_submission_from(frame);
         packet.palette.clone_from(palette);
@@ -359,6 +386,7 @@ fn draw(
     renderer: &mut RetainedGl,
     surface: &Surface,
     packet: &mut Packet,
+    capture: &mut Option<u64>,
 ) -> Result<SubmissionReport, String> {
     packet.deferred_at = None;
     let mut report = SubmissionReport::for_packet(packet);
@@ -399,6 +427,24 @@ fn draw(
         let mut pixels = vec![0; size.0 as usize * size.1 as usize * 4];
         renderer.read_rgba(&mut pixels)?;
         report.pixels = Some(pixels);
+    }
+    if !report.image_upload_pending
+        && let Some(tag) = *capture
+    {
+        #[allow(clippy::cast_sign_loss)] // checked positive by Surface
+        let (width, height) = (size.0 as u32, size.1 as u32);
+        let bgra = renderer.capture_bgra()?;
+        if surface.current() != packet.configure {
+            report.discarded = Some(DiscardCause::Surface);
+            return Ok(report);
+        }
+        *capture = None;
+        report.capture = Some(Readback {
+            tag,
+            width,
+            height,
+            bgra,
+        });
     }
     renderer.swap_window()?;
     Ok(report)
@@ -631,6 +677,7 @@ mod tests {
         let mut worker = start_held(blocks, arena.clone(), atlas, (16, 16), || {}, || {}).unwrap();
         let size = Size::new(16.0, 16.0);
         let mut frame = Frame::new();
+        let mut request = Some(42);
         for (glyph, expected) in [
             (large, None),
             (small, Some(blue)),
@@ -648,10 +695,22 @@ mod tests {
             );
             let chunk = builder.finish(size, &arena);
             frame.draw(&chunk, slot);
-            let submitted = worker.try_submit(&frame, &Palette::default()).unwrap();
+            let submitted = worker
+                .try_submit_with_capture(&frame, &Palette::default(), request.take())
+                .unwrap();
             let packet = worker.rx.recv_timeout(Duration::from_secs(2)).unwrap();
             let report = worker.reclaim(packet).unwrap();
             assert_eq!(submitted, Some(report.serial));
+            if report.serial == 2 {
+                let readback = report.capture.unwrap();
+                assert_eq!(
+                    (readback.tag, readback.width, readback.height),
+                    (42, 16, 16)
+                );
+                assert_eq!(readback.bgra, [255, 0, 0, 255].repeat(16 * 16));
+            } else {
+                assert!(report.capture.is_none());
+            }
             assert_eq!(report.atlas_upload_pending, expected.is_none());
             if let Some(color) = expected {
                 assert_eq!(report.discarded, None);

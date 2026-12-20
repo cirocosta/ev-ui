@@ -113,7 +113,6 @@ const PHASES: [Def; 9] = [
 ];
 
 /// Capture tags, in the order they are taken.
-#[cfg(target_os = "macos")]
 pub const SHOTS: [&str; 5] = [
     "01-light",
     "02-dark",
@@ -496,7 +495,6 @@ impl Script for Auto {
 }
 
 /// The name of capture `tag`.
-#[cfg(target_os = "macos")]
 pub fn shot_name(tag: u64) -> &'static str {
     SHOTS
         .get(usize::try_from(tag).unwrap_or(usize::MAX))
