@@ -15,9 +15,17 @@ From the checkout:
 ```sh
 cargo test --locked -p ev-ui --test ui todo_list
 make check                # formatting, lints, rustdoc and tests
-make native               # macOS, visible and unlocked
+make native               # Linux on Xvfb or macOS visible and unlocked
 make perf                 # macOS, headless/offscreen measurements
 ```
+
+On Linux, install Xvfb, xauth, xdotool, xclip, Mesa software OpenGL,
+SDL2 and Python 3 with Pillow's XCB support. `make native` runs the
+OpenGL pixel tests serially, then drives the release to-do example on
+a private display. It checks the clipboard against another process and
+checks visible window pixels before and after a click and resize.
+Look in `target/x11/` for the PNGs. This verifies software rendering,
+not hardware performance or physical presentation.
 
 The [to-do tests] use a scripted clock to queue multiple events in one
 frame. Use the same style to check focus, overflow, or an input arriving
