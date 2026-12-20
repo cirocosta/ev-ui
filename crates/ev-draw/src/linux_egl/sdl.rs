@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 mod key_group;
+mod window;
+pub use window::WindowAction;
 
 type Handle = *mut c_void;
 
@@ -506,6 +508,8 @@ impl Sdl {
                     1 | 3 | 9 => SdlEvent::Reveal,
                     2 | 7 => SdlEvent::Hide,
                     6 => SdlEvent::Resize(self.dimensions()),
+                    11 => SdlEvent::Leave,
+                    18 => SdlEvent::DisplayChanged,
                     12 => SdlEvent::Focus(true),
                     13 => SdlEvent::Focus(false),
                     14 => SdlEvent::Close,
@@ -718,6 +722,8 @@ pub enum SdlEvent {
     },
     Reveal,
     Hide,
+    Leave,
+    DisplayChanged,
     Resize(SdlSize),
     Focus(bool),
     Motion(i32, i32),

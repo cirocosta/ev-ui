@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use ev_draw::linux_egl::{GraphicsWorker, SdlCursor, SdlSize};
+use ev_draw::linux_egl::{GraphicsWorker, SdlCursor, SdlSize, WindowAction};
 use ev_host::{
     Appearance, ClipboardImage, Cursor, Host, Menu, TextInput, Time, Waker, Window, WindowId,
     WindowOptions,
@@ -55,7 +55,9 @@ impl Host for Desktop {
     }
     fn set_menus(&mut self, _: &[Menu]) {}
     fn open_url(&mut self, _: &str) {}
-    fn activate(&mut self) {}
+    fn activate(&mut self) {
+        self.window.action(WindowAction::Activate);
+    }
     fn appearance(&self) -> Appearance {
         Appearance::Dark
     }
@@ -95,9 +97,16 @@ pub(super) struct NativeWindow {
     pub visible: bool,
     pub focused: bool,
     pub frames: FrameRequests,
+    pub interval_ns: u64,
 }
 
 impl NativeWindow {
+    fn action(&self, action: WindowAction) {
+        if let Err(error) = self.graphics.borrow().window_action(action) {
+            eprintln!("ev-ui: {error}");
+        }
+    }
+
     #[allow(clippy::cast_precision_loss)] // SDL window pixels are small.
     pub(super) fn resized(&mut self, size: SdlSize) -> Result<bool, String> {
         let (w, h) = size.logical;
@@ -171,11 +180,19 @@ impl Window for NativeWindow {
     fn is_visible(&self) -> bool {
         self.visible
     }
-    fn hide(&mut self) {}
-    fn minimize(&mut self) {}
-    fn toggle_fullscreen(&mut self) {}
+    fn hide(&mut self) {
+        self.action(WindowAction::Hide);
+    }
+    fn minimize(&mut self) {
+        self.action(WindowAction::Minimize);
+    }
+    fn toggle_fullscreen(&mut self) {
+        self.action(WindowAction::ToggleFullscreen);
+    }
     fn start_drag(&mut self) {}
-    fn titlebar_double_click(&mut self) {}
+    fn titlebar_double_click(&mut self) {
+        self.action(WindowAction::ToggleMaximize);
+    }
     fn set_traffic_lights(&mut self, _: (f32, f32)) {}
     fn set_appearance(&mut self, _: Appearance) {}
     fn as_any(&mut self) -> &mut dyn std::any::Any {

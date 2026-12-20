@@ -13,7 +13,7 @@ pub use blocks::RetainedBlocks;
 mod draw;
 mod glyph_pages;
 
-pub use sdl::{SdlCursor, SdlEvent, SdlSize, SdlStamped, SdlWake};
+pub use sdl::{SdlCursor, SdlEvent, SdlSize, SdlStamped, SdlWake, WindowAction};
 
 mod worker;
 pub use worker::{DiscardCause, GraphicsConfig, GraphicsWorker, Readback, SubmissionReport};
