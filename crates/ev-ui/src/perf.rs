@@ -40,6 +40,7 @@ pub const CASES: &[Case] = &[
     Case::new("ui.frame.big", 300, frame_big).zero_alloc(),
     Case::new("ui.frame.big_cached", 30, frame_big_cached).zero_alloc(),
     Case::new("ui.frame.rows_cached", 60, frame_rows_cached).zero_alloc(),
+    Case::new("ui.frame.rows_reorder", 2_000, frame_rows_reorder).zero_alloc(),
     Case::new("ui.layout", 30, layout_only).zero_alloc(),
     Case::new("ui.field.steady", 20, field::steady).zero_alloc(),
     Case::new("ui.field.caret", 20, field::caret),
@@ -93,6 +94,7 @@ struct Chrome {
     status: String,
     paragraph: String,
     cache: Cache,
+    row_order: Vec<usize>,
     /// The key of the status bar: bumped when its text changes.
     status_rev: u64,
     #[cfg(test)]
@@ -103,6 +105,7 @@ impl Chrome {
     fn new(items: usize, cache: Cache) -> Self {
         Self {
             cache,
+            row_order: (0..items).collect(),
             status_rev: 0,
             #[cfg(test)]
             activated: None,
@@ -157,7 +160,7 @@ impl Chrome {
             .size(Sizing::Fixed(240.0), Sizing::GROW)
             .fill(Paint::indexed(1));
         ui.scroll(Id::new("sidebar"), &sidebar, |ui| {
-            for i in 0..self.titles.len() {
+            for &i in &self.row_order {
                 if self.cache == Cache::Rows {
                     ui.cached(Id::new("row").with(i as u64), 0, |ui| self.item(ui, i));
                 } else {
@@ -369,12 +372,53 @@ fn frame_rows_cached(run: &mut Run) {
     cached_frame(run, 600, Cache::Rows);
 }
 
+// Swap one pair among the last four offscreen rows. Alternating pairs
+// gives four orders, so neither of the two frame buffers stays in order.
+fn reorder(script: &mut Bench, window: WindowId, n: usize) {
+    let order = &mut script.handler_mut().app_mut().row_order;
+    let at = order.len() - 2 - (n % 2) * 2;
+    order.swap(at, at + 1);
+    nudge(script, window);
+}
+
+fn frame_rows_reorder(run: &mut Run) {
+    sample_frames(run, 600, Cache::Rows, reorder);
+}
+
+#[test]
+fn changing_the_tail_keeps_the_copied_rows_in_order() {
+    let (mut script, window) = bench(600, Cache::Rows);
+    for n in 0..8 {
+        reorder(&mut script, window, n);
+        let driver = script.handler();
+        let geometry = driver.geometry();
+        let mut rows = geometry.iter().filter(|node| node.role() == Role::ListItem);
+        for (position, &index) in driver.app().row_order.iter().enumerate() {
+            let row = rows.next().unwrap();
+            assert_eq!(row.label(), driver.app().titles[index]);
+            let expected = 32.0 + position as f32 * 44.0;
+            assert!((row.rect().y - expected).abs() < f32::EPSILON);
+        }
+        assert!(rows.next().is_none());
+        assert_eq!(driver.stats().nodes_cached, 3039);
+    }
+}
+
 fn cached_frame(run: &mut Run, items: usize, cache: Cache) {
+    sample_frames(run, items, cache, |s, w, _| nudge(s, w));
+}
+
+fn sample_frames(
+    run: &mut Run,
+    items: usize,
+    cache: Cache,
+    mut frame: impl FnMut(&mut Bench, WindowId, usize),
+) {
     let (mut script, window) = bench(items, cache);
-    warm(&mut script, window, |s, w, _| nudge(s, w));
+    warm(&mut script, window, &mut frame);
     let mut phases = Phases::default();
-    for _ in 0..SAMPLES {
-        run.sample(|| nudge(&mut script, window));
+    for n in 0..SAMPLES {
+        run.sample(|| frame(&mut script, window, n));
         phases.add(&script);
     }
     phases.note(run);
