@@ -10,6 +10,7 @@ name = "profiler"
 path = "src/main.rs"
 
 [features]
+linux-preview = ["ev-ui/linux-preview"]
 # the round-trip test reads a trace from the toolkit's own writer.
 perf = ["ev-ui/perf"]
 

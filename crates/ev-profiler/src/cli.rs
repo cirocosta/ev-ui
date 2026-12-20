@@ -3,6 +3,11 @@ use std::{ffi::OsString, ops::Range, path::PathBuf};
 
 use crate::{profile::MAX_TRACKS, trace};
 
+pub const VIEWER: bool = cfg!(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "linux-preview")
+));
+
 pub const HELP: &str = "\
 profiler record [--output FILE] [--duration SECONDS] [view options] [--] COMMAND [ARGS...]
 profiler [load] FILE [view options]
@@ -12,7 +17,7 @@ profiler --benchmark [--frames N | --stress] [--null | --screenshot FILE.png] [-
 
 record runs a program once, saves its profile and opens it. Put all profiler
 options before COMMAND. Defaults to a new profile in the current directory.
-macOS uses Xcode Time Profiler (.trace), Linux uses perf (.perf) and prints a summary.
+macOS uses Xcode Time Profiler (.trace), Linux uses perf (.perf).
 --duration limits recording on macOS. It does not limit the program's runtime.
 
 View options
@@ -23,7 +28,7 @@ View options
 With no arguments, open the live inspector on macOS or run the CPU benchmark elsewhere.
 --live saves up to the last 16384 frames on close. Use new paths for all outputs.
 --stress collects 81920 measured callbacks. --frames accepts 1 through 131072.
-load, --open or a filename opens a recording on macOS. --summary prints it without a window.
+load, --open or a filename opens a recording on macOS or Linux with linux-preview. --summary prints it without a window.
 --timeline opens the time view of a timestamped stack profile.
 --track selects a thread or event lane by its 1-based number in the stack report.
 List non-overlapping sample tracks in time order to combine their weights.
@@ -396,7 +401,7 @@ impl Options {
             if self.output.compare.is_some() && self.report.is_none() {
                 return Err("compare stack profiles with --report DIR --compare BEFORE".into());
             }
-            if self.view.timeline && !cfg!(target_os = "macos") && self.report.is_none() {
+            if self.view.timeline && !VIEWER && self.report.is_none() {
                 return Err("--timeline requires a viewer or report".into());
             }
         }
@@ -481,10 +486,7 @@ mod tests {
         }
         assert!(args("record echo --open --help --").is_ok());
         assert!(args("record --report run --compare before x").is_ok());
-        assert_eq!(
-            args("record --timeline x").is_ok(),
-            cfg!(target_os = "macos")
-        );
+        assert_eq!(args("record --timeline x").is_ok(), VIEWER);
         assert!(args("record --timeline --report run x").is_ok());
         let tokens = [
             "record",
