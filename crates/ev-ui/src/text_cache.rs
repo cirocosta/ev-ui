@@ -428,6 +428,7 @@ impl TextCache {
         }
     }
 
+    #[inline]
     fn slot(&mut self, id: Id, hint: Option<u32>) -> u32 {
         if let Some(slot) = hint
             && self
@@ -444,6 +445,7 @@ impl TextCache {
             .unwrap_or_else(|| self.insert(id))
     }
 
+    #[inline(never)]
     fn insert(&mut self, id: Id) -> u32 {
         let fresh = Entry {
             id,
