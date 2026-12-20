@@ -73,6 +73,14 @@ pub(crate) struct Hot {
     pub style: u16,
 }
 
+impl Hot {
+    // compare one word per node without relying on the struct layout.
+    fn bits(self) -> u64 {
+        let Self { end, flags, style } = self;
+        u64::from(end) | (u64::from(flags) << 32) | (u64::from(style) << 48)
+    }
+}
+
 /// A terminal grid and an editor share a text role but use different
 /// clipboard shortcuts. Keep this with the node across cached builds.
 #[derive(Copy, Clone, PartialEq)]
@@ -382,14 +390,28 @@ impl Table {
 
     #[inline]
     pub fn cache_position(&self) -> CachePosition {
+        let lengths = [
+            self.len(),
+            self.labels.len(),
+            self.units.len(),
+            self.floats.len(),
+            self.scrolls.len(),
+            self.flow_overlays.len(),
+            self.absolute_claims.len(),
+        ];
+        // check all seven lengths together. any high bit survives the OR.
+        let combined = lengths.into_iter().fold(0, |a, b| a | b);
+        assert!(u32::try_from(combined).is_ok(), "cached range index");
+        #[allow(clippy::cast_possible_truncation)] // checked above
+        let [node, label, unit, float, scroll, overlay, claim] = lengths.map(|len| len as u32);
         CachePosition {
-            node: u32::try_from(self.len()).expect("node index"),
-            label: u32::try_from(self.labels.len()).expect("label index"),
-            unit: u32::try_from(self.units.len()).expect("unit index"),
-            float: u32::try_from(self.floats.len()).expect("float index"),
-            scroll: u32::try_from(self.scrolls.len()).expect("scroll index"),
-            overlay: u32::try_from(self.flow_overlays.len()).expect("overlay index"),
-            claim: u32::try_from(self.absolute_claims.len()).expect("identity claim index"),
+            label,
+            node,
+            unit,
+            float,
+            scroll,
+            overlay,
+            claim,
         }
     }
 
@@ -406,7 +428,8 @@ impl Table {
     /// labels and scroll offsets
     pub fn same_tree(&self, other: &Table) -> bool {
         let (left, right) = (self.flows.active(), other.flows.active());
-        self.hot == other.hot
+        self.hot.len() == other.hot.len()
+            && self.hot.iter().zip(&other.hot).all(|(a, b)| a.bits() == b.bits())
             && left.len() == right.len()
             && left.iter().zip(right).all(|(a, b)| {
                 a.root == b.root
@@ -911,6 +934,26 @@ mod tests {
             root.end = u32::try_from(ids.len()).unwrap_or(0);
         }
         t
+    }
+
+    #[test]
+    fn tree_reuse_compares_every_bit_of_each_hot_node() {
+        let ids = [("first", 0), ("last", 0)];
+        let original = table(&ids);
+        let mut next = table(&ids);
+        assert!(original.same_tree(&next));
+        for bit in 0..64 {
+            let mut hot = original.hot[1];
+            match bit {
+                0..32 => hot.end ^= 1 << bit,
+                32..48 => hot.flags ^= 1 << (bit - 32),
+                _ => hot.style ^= 1 << (bit - 48),
+            }
+            next.hot[1] = hot;
+            assert!(!original.same_tree(&next), "missed bit {bit}");
+        }
+        next.hot.pop();
+        assert!(!original.same_tree(&next));
     }
 
     #[test]
