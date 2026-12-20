@@ -746,52 +746,79 @@ mod native_text {
         run.note("glyphs", out.len() as f64);
     }
 
-    /// Rasterizing one glyph at 26 px that no earlier sample drew.
-    pub fn raster(run: &mut Run) {
-        let shaper = NativeShaper::new();
-        let font = shaper.font("system-ui", 400, false);
-        // one 26 px glyph is under 32 x 32 pixels; the buffer is warm
-        let mut bitmap = Bitmap::default();
-        bitmap.data.reserve(4096);
-        // the font at this size is sized once, on first use
-        shaper.rasterize(
-            GlyphKey {
-                font,
-                glyph: 19,
-                size_q: 104,
-                subpixel: 0,
-            },
-            &mut bitmap,
-        );
-        // exercise a fixed range of glyph IDs in each font
-        for n in 0..300u32 {
-            let key = GlyphKey {
-                font,
-                glyph: 20 + n,
-                size_q: 104,
-                subpixel: u8::try_from(n % 4).unwrap_or(0),
-            };
-            run.sample(|| shaper.rasterize(key, &mut bitmap));
+    // Glyph IDs are local to a face. Shape the same printable ASCII on
+    // both platforms, then visit each quarter-pixel placement once.
+    fn raster_keys(shaper: &NativeShaper) -> Vec<GlyphKey> {
+        let text: String = ('!'..='~').collect();
+        let mut s = style(26.0);
+        s.font = shaper.font("system-ui", 400, false);
+        let runs = [StyleRun {
+            len: u32::try_from(text.len()).unwrap(),
+            style: s,
+        }];
+        let mut glyphs = Vec::new();
+        shaper.shape(&text, &runs, &mut glyphs);
+        assert_eq!(glyphs.len(), text.len());
+        let mut seen = std::collections::HashSet::new();
+        let mut keys = Vec::new();
+        for g in glyphs {
+            assert_ne!(g.glyph, 0, "missing glyph at byte {}", g.cluster);
+            for subpixel in 0..4 {
+                let key = GlyphKey {
+                    font: g.font,
+                    glyph: g.glyph,
+                    size_q: 104,
+                    subpixel,
+                };
+                if seen.insert(key) {
+                    keys.push(key);
+                }
+            }
         }
+        keys
     }
 
-    /// one admitted 26 px glyph, including atlas placement.
+    /// Rasterizing one glyph at 26 px with a warm output buffer.
+    pub fn raster(run: &mut Run) {
+        let shaper = NativeShaper::new();
+        let keys = raster_keys(&shaper);
+        let mut bitmap = Bitmap::default();
+        bitmap.data.reserve(4096);
+        let (warm, keys) = keys.split_first().expect("printable ASCII");
+        shaper.rasterize(*warm, &mut bitmap);
+        let mut pixels = 0.0;
+        for &key in keys {
+            run.sample(|| shaper.rasterize(key, &mut bitmap));
+            assert!(bitmap.width > 0 && bitmap.height > 0);
+            assert!(bitmap.data.iter().any(|&v| v != 0));
+            pixels += f64::from(bitmap.width) * f64::from(bitmap.height);
+        }
+        run.note("bitmaps", keys.len() as f64);
+        run.note("pixels", pixels);
+    }
+
+    /// One admitted 26 px glyph, including atlas placement.
     pub fn atlas_cold(run: &mut Run) {
         let atlas = Atlas::default();
         let shaper = NativeShaper::new();
-        let font = shaper.font("system-ui", 400, false);
-        for glyph in 20..320 {
-            let key = GlyphKey {
-                font,
-                glyph,
-                size_q: 104,
-                subpixel: 0,
-            };
+        let keys = raster_keys(&shaper);
+        let mut pixels = 0.0;
+        for &key in &keys {
+            let mut remaining = 1;
             let result = run.sample(|| {
-                atlas.try_glyph_entry(key, &mut 1, &mut |bitmap| shaper.rasterize(key, bitmap))
+                atlas.try_glyph_entry(key, &mut remaining, &mut |bitmap| {
+                    shaper.rasterize(key, bitmap);
+                })
             });
-            assert!(result.is_ok());
+            let Ok((_, entry)) = result else {
+                panic!("cold glyph admission failed")
+            };
+            assert_eq!(remaining, 0, "expected a cold key");
+            assert!(entry.w > 0 && entry.h > 0);
+            pixels += f64::from(entry.w) * f64::from(entry.h);
         }
+        run.note("bitmaps", keys.len() as f64);
+        run.note("pixels", pixels);
     }
 
     /// `wrap`, `ChunkBuilder::text` and `finish` for a 12-line paragraph.
