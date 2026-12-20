@@ -81,6 +81,7 @@ mod secure;
 #[cfg(feature = "perf")]
 mod selection_input;
 mod semantics;
+pub mod signpost;
 mod synth;
 mod timers;
 mod usage;

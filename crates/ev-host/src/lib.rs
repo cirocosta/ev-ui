@@ -16,6 +16,7 @@ mod keys;
 pub mod mac;
 mod script;
 mod semantics;
+pub mod signpost;
 mod types;
 mod waker;
 
