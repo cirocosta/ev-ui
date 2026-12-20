@@ -34,6 +34,8 @@ pub const CASES: &[Case] = &[
     Case::new("draw.chunk.build", 200, chunk_build),
     Case::new("draw.chunk.rebuild", 100, chunk_rebuild).zero_alloc(),
     Case::new("draw.text.shape", 500, text_shape),
+    Case::new("draw.text.styled_lines", 0, styled_lines).report_only(),
+    Case::new("draw.text.unicode", 0, unicode).report_only(),
     Case::new("draw.text.wrap", 100, text_wrap).zero_alloc(),
     Case::new("draw.atlas.hit", 20, atlas_hit::<false>).zero_alloc(),
     Case::new("draw.atlas.foreground.hit", 20, atlas_hit::<true>).zero_alloc(),
@@ -362,6 +364,42 @@ fn text_shape(run: &mut Run) {
         run.sample(|| shape(&FixedShaper, &text, &runs));
     }
     run.note("glyphs", 4096.0);
+}
+
+// a styled log with one run per field. keep backend work fixed so
+// clipping the styles to each paragraph shows up in the measurement.
+fn styled_lines(run: &mut Run) {
+    const LINES: usize = 1024;
+    let mut text = String::new();
+    let mut runs = Vec::new();
+    for _ in 0..LINES {
+        for (field, size) in [
+            ("info: ", 10.0),
+            ("Loading ", 12.0),
+            ("src/main.rs", 14.0),
+            ("...\n", 10.0),
+        ] {
+            text.push_str(field);
+            runs.push(StyleRun {
+                len: field.len() as u32,
+                style: style(size),
+            });
+        }
+    }
+    for _ in 0..100 {
+        run.sample(|| shape(&FixedShaper, &text, &runs));
+    }
+    run.note("lines", LINES as f64);
+    run.note("runs", runs.len() as f64);
+}
+
+fn unicode(run: &mut Run) {
+    let text = "Cafe\u{301} ありがとう。Привет 🧑‍💻 ".repeat(512);
+    let runs = single_run(&text);
+    for _ in 0..100 {
+        run.sample(|| shape(&FixedShaper, &text, &runs));
+    }
+    run.note("bytes", text.len() as f64);
 }
 
 fn text_wrap(run: &mut Run) {
