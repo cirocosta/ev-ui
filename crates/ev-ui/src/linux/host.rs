@@ -15,6 +15,7 @@ pub(super) struct Desktop {
     pub window: NativeWindow,
     pub quit: bool,
     pub timers: Vec<(Time, u64)>,
+    pub shortcuts: Vec<(ev_host::Shortcut, u32)>,
     pub started: Instant,
     pub waker: Waker,
 }
@@ -54,8 +55,36 @@ impl Host for Desktop {
     fn clipboard_image(&mut self) -> Option<ClipboardImage> {
         None
     }
-    fn set_menus(&mut self, _: &[Menu]) {}
-    fn open_url(&mut self, _: &str) {}
+    fn set_menus(&mut self, menus: &[Menu]) {
+        self.shortcuts.clear();
+        for item in menus.iter().flat_map(|menu| &menu.items) {
+            if let ev_host::MenuItem::Item {
+                command,
+                shortcut: Some(key),
+                ..
+            } = item
+            {
+                self.shortcuts.push((*key, *command));
+            }
+        }
+    }
+
+    fn open_url(&mut self, url: &str) {
+        let Some(mut opener) = url_command(url) else {
+            return;
+        };
+        // Desktop handlers can wait for the application to exit.
+        if let Err(error) = std::thread::Builder::new()
+            .name("ev-open".into())
+            .spawn(move || match opener.status() {
+                Ok(status) if status.success() => {}
+                Ok(status) => eprintln!("ev-ui: xdg-open exited with {status}"),
+                Err(error) => eprintln!("ev-ui: could not run xdg-open: {error}"),
+            })
+        {
+            eprintln!("ev-ui: could not start URL opener: {error}");
+        }
+    }
     fn activate(&mut self) {
         self.window.action(WindowAction::Activate);
     }
@@ -65,6 +94,25 @@ impl Host for Desktop {
     fn quit(&mut self) {
         self.quit = true;
     }
+}
+
+// Only hand web and email URLs to the desktop. xdg-open also accepts
+// file names and options, which this API should never interpret.
+fn url_command(url: &str) -> Option<std::process::Command> {
+    let (scheme, rest) = url.split_once(':')?;
+    if rest.is_empty() || url.chars().any(char::is_control) {
+        return None;
+    }
+    if !scheme.eq_ignore_ascii_case("mailto")
+        && !((scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+            && rest.starts_with("//")
+            && rest.len() > 2)
+    {
+        return None;
+    }
+    let mut command = std::process::Command::new("xdg-open");
+    command.arg(url).stdin(std::process::Stdio::null());
+    Some(command)
 }
 
 /// a worker retry can join a window request in either order. only
@@ -198,5 +246,24 @@ impl Window for NativeWindow {
     fn set_appearance(&mut self, _: Appearance) {}
     fn as_any(&mut self) -> &mut dyn std::any::Any {
         self
+    }
+}
+
+#[test]
+fn urls_are_single_arguments_and_never_local_paths_or_options() {
+    for url in ["https://example.org/a?b=1&c=2", "mailto:test@example.org"] {
+        assert_eq!(
+            url_command(url).unwrap().get_args().collect::<Vec<_>>(),
+            [url]
+        );
+    }
+    for url in [
+        "--version",
+        "/tmp/file",
+        "file:///tmp/file",
+        "http:",
+        "https://foo\n",
+    ] {
+        assert!(url_command(url).is_none());
     }
 }

@@ -118,7 +118,7 @@ impl WindowConfig {
     /// Committed text, pointer, keyboard, scroll, resize and close are
     /// supported. Secret fields mask text by default, but the preview
     /// does not enable OS-level secure keyboard input. It also lacks native
-    /// clipboard images, accessibility, browser, menus and
+    /// clipboard images, accessibility, browser views, a menu bar and
     /// multi-window support.
     ///
     /// The launcher ignores `transparent_titlebar`, `frame_lead`,
@@ -218,6 +218,7 @@ impl WindowConfig {
             },
             quit: false,
             timers: Vec::new(),
+            shortcuts: Vec::new(),
             started,
             waker,
         };
@@ -516,8 +517,15 @@ fn dispatch<A: App>(
         let presenter = driver.presenter_mut();
         presenter.stalled = false;
     }
-    let text_focus =
-        matches!(sdl.event, SdlEvent::Key { down: true, .. }) && input::text_focus(driver);
+    let press = match sdl.event {
+        SdlEvent::Key {
+            down: true,
+            scancode,
+            ..
+        } => Some(scancode),
+        _ => None,
+    };
+    let text_focus = press.is_some() && input::text_focus(driver);
     let time = Time::default() + sdl.time.saturating_duration_since(host.started);
     if let Some(mut event) = input.event(sdl, time, text_focus) {
         if let Event::Key(key) = &mut event
@@ -528,7 +536,16 @@ fn dispatch<A: App>(
             // the paired text still counts against the raw event budget.
             next.event = SdlEvent::Other;
         }
-        driver.event(host, WINDOW, event);
+        if let (Some(scan), Event::Key(key)) = (press, &event)
+            && let Some(id) = input.menu_command(scan, key, &host.shortcuts)
+        {
+            if let Some(paste) = &mut driver.paste {
+                paste.cancel_on(&event);
+            }
+            driver.command(host, Command::Menu(id));
+        } else {
+            driver.event(host, WINDOW, event);
+        }
     }
     Ok(())
 }

@@ -45,6 +45,26 @@ impl Input {
         Some(Event::Key(event))
     }
 
+    pub(super) fn menu_command(
+        &mut self,
+        scancode: i32,
+        key: &KeyEvent,
+        shortcuts: &[(ev_host::Shortcut, u32)],
+    ) -> Option<u32> {
+        let m = key.modifiers;
+        if shortcuts.is_empty() || !(m.ctrl() || m.meta()) || (m.ctrl() && m.alt()) {
+            return None;
+        }
+        let base = key.key.base_char()?;
+        let (_, id) = shortcuts
+            .iter()
+            .find(|(s, _)| s.modifiers == m && s.key.to_lowercase().eq(base.to_lowercase()))?;
+        // The menu owns this press, including its matching release.
+        let scan = usize::try_from(scancode).ok()?;
+        *self.held.get_mut(scan / 64)? &= !(1 << (scan % 64));
+        Some(*id)
+    }
+
     pub(super) fn event(
         &mut self,
         SdlStamped {

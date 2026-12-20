@@ -489,3 +489,27 @@ fn a_forwarded_paste_can_arrive_after_the_search_field_takes_focus() {
     assert!(script.frame_now(window));
     assert_eq!(script.handler().app().query.text(), "selection");
 }
+
+#[test]
+fn only_the_registered_menu_chord_claims_the_press_and_release() {
+    let mut input = Input::default();
+    let shortcuts = [(
+        ev_host::Shortcut {
+            key: 's',
+            modifiers: Modifiers::CTRL,
+        },
+        17,
+    )];
+    for mask in [CTRL, CTRL | SHIFT, CTRL | RALT] {
+        let event = |down| stroke(down, 's' as i32, 22, mask);
+        let Some(Event::Key(key)) = input.event(event(true), Time::default(), true) else {
+            panic!()
+        };
+        let command = input.menu_command(22, &key, &shortcuts);
+        assert_eq!(command, (mask == CTRL).then_some(17));
+        assert_eq!(
+            input.event(event(false), Time::default(), true).is_some(),
+            mask != CTRL
+        );
+    }
+}
