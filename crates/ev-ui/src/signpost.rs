@@ -49,15 +49,22 @@
 //! - intervals of one name on one thread must nest: one that opens
 //!   inside another ends before it. Guards that drop in scope order do.
 //!
-//! An interval belongs to the thread that opened it; drop its guard
-//! there. Any thread may open one, not only the one that runs the frame.
+//! An interval belongs to the thread that opened it: its guard is not
+//! `Send`, so it drops there. Any thread may open one, not only the one
+//! that runs the frame.
+//!
+//! Input is not marked. It is handled between frames, and an interval
+//! for each event would emit while a window is idle.
 //!
 //! Cost while on: no interval allocates, and each costs its two
-//! emissions, a fraction of a microsecond (`ev_host::mac::signpost` has
-//! the measurement); a frame pays for six. The system takes them whether
-//! or not a tool records, which is why they wait for the variable.
+//! emissions. A frame pays for six: about 2 us at the median and 10 us
+//! at the 95th percentile when frames come 8.3 ms apart
+//! (`ev_host::mac::signpost` has the measurement). The system takes them
+//! whether or not a tool records, which is why they wait for the
+//! variable.
 
 use std::ffi::CStr;
+use std::marker::PhantomData;
 
 use ev_host::signpost;
 
@@ -65,11 +72,23 @@ const FRAME: &CStr = c"frame";
 
 /// An open interval. It ends when dropped, so a return or a panic
 /// between its two ends still closes it.
+///
+/// A recording puts an interval on the thread that began it, and reads
+/// an end from another thread as the end of another interval. The guard
+/// therefore stays on its thread:
+///
+/// ```compile_fail
+/// let guard = ev_ui::signpost::interval(c"rows");
+/// std::thread::spawn(move || drop(guard));
+/// ```
 #[must_use = "the interval ends when this is dropped"]
 pub struct Interval {
     open: Option<signpost::Open>,
     #[cfg(test)]
     name: &'static CStr,
+    /// A raw pointer is neither `Send` nor `Sync`, and so is what
+    /// holds one.
+    on_its_thread: PhantomData<*const ()>,
 }
 
 impl Drop for Interval {
@@ -91,6 +110,7 @@ pub fn interval(name: &'static CStr) -> Interval {
         open: signpost::begin(name),
         #[cfg(test)]
         name,
+        on_its_thread: PhantomData,
     }
 }
 
@@ -102,6 +122,7 @@ pub(crate) fn frame(serial: u64) -> Interval {
         open: signpost::begin_serial(FRAME, serial),
         #[cfg(test)]
         name: FRAME,
+        on_its_thread: PhantomData,
     }
 }
 

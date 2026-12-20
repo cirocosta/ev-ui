@@ -70,8 +70,14 @@ variable. The intervals appear as points of interest, on the clock and
 the thread of the samples.
 
 ```sh
-xcrun xctrace record --template 'Time Profiler' --env EV_UI_SIGNPOSTS=1 --output app.trace --launch -- target/release/your-app
+xcrun xctrace record --template 'Time Profiler' --env EV_UI_SIGNPOSTS=1 --time-limit 30s --output app.trace --launch -- target/release/your-app
 ```
+
+`--output` must name a bundle that does not exist yet. Without
+`--time-limit` the recording runs until the application quits. Where
+`xcrun` finds only the command line tools (`unable to find utility
+"xctrace"`), point it at Xcode:
+`DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`.
 
 A process started without the variable shows no intervals when a tool
 attaches to it later.
@@ -82,8 +88,13 @@ where the time went over every paint longer than 4 ms. The standalone
 samples by interval.
 
 ```sh
+ev-profiler spans app.trace
 ev-profiler top app.trace --during paint --longer 4ms
 ```
+
+`spans` lists the intervals that the recording holds, and how long each
+took: an empty list means the variable did not reach the process. The
+bundle is read through `xctrace export`, which takes a few seconds.
 
 `N` counts the frames of one driver from 1 and equals `FrameStats::frames`
 once the frame is done. The `serial` of the `perf` draw trace is another
@@ -102,9 +113,10 @@ drop(rows);
 Name it with a C string literal and not with one of the driver's six
 names. An interval that opens inside another of the same name must end
 first. An idle window emits nothing. Without the variable an interval
-costs one atomic load. With it, the six of a frame cost a typical frame
-about a third of a microsecond, and one frame in twenty a few
-microseconds, whether or not a tool records. See the [signpost module].
+costs one atomic load. With it, the six of a frame cost about 2 us at
+the median and 10 us for one frame in twenty, whether or not a tool
+records. An interval's guard stays on the thread that opened it. See
+the [signpost module].
 
 ## Follow a missed refresh
 

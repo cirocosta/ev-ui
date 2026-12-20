@@ -25,10 +25,13 @@
 //! system takes every signpost into its own log (`log stream --signpost`
 //! shows them with no profiler attached), so `os_signpost_enabled` alone
 //! would charge every process for them. The cost while on, measured on
-//! macOS 27.2 on Apple silicon with no tool recording, a million
-//! intervals in a loop: one interval, begin and end, takes 0.14 us at
-//! the median and 0.34 us on average; one in a thousand takes about
-//! 85 us. The categories that are off until a tool asks
+//! macOS 27.2 on Apple silicon with no tool recording: in a loop of two
+//! million, one interval, begin and end, takes 0.35 us on average. The
+//! six of a frame take 0.5 us at the median in a loop, and 2 us at the
+//! median, 10 us at the 95th percentile and 14 us at the 99th when the
+//! frames come 8.3 ms apart, as a display paces them: the code and the
+//! log are cold by then. While off, an interval takes 1.5 ns. The
+//! categories that are off until a tool asks
 //! (`DynamicTracing`) stay off under the Time Profiler template, so they
 //! cannot stand in for the variable.
 //!
@@ -166,6 +169,14 @@ fn emit<const N: usize>(
     let Ok(size) = u32::try_from(N) else {
         return;
     };
+    #[cfg(test)]
+    emitted::push(emitted::Emission {
+        kind,
+        id,
+        name,
+        format,
+        arguments: arguments.0.to_vec(),
+    });
     // SAFETY: the dso is the address of this image's header. The log is a
     // live handle. The name and the format are NUL-terminated and live as
     // long as the process. The buffer is on this stack, holds `size`
@@ -212,16 +223,26 @@ fn open_in<const N: usize>(
     Some(Open { log, name, id })
 }
 
-fn open<const N: usize>(
+/// Begins an interval if `on`, which is what the variable said.
+fn open_if<const N: usize>(
+    on: bool,
     name: &'static CStr,
     format: &'static CStr,
     arguments: Arguments<N>,
 ) -> Option<Open> {
     // first, and alone when off: no log is created and no call is made.
-    if !switched_on() {
+    if !on {
         return None;
     }
     open_in(log()?, name, format, arguments)
+}
+
+fn open<const N: usize>(
+    name: &'static CStr,
+    format: &'static CStr,
+    arguments: Arguments<N>,
+) -> Option<Open> {
+    open_if(switched_on(), name, format, arguments)
 }
 
 /// Begins an interval called `name` on the calling thread. `None`, at
@@ -245,6 +266,36 @@ impl Open {
             let Self { log, name, id } = self;
             emit(log, INTERVAL_END, id, name, PLAIN, no_arguments());
         }
+    }
+}
+
+/// What this thread handed to the system, for the tests.
+#[cfg(test)]
+mod emitted {
+    use std::cell::RefCell;
+    use std::ffi::CStr;
+    use std::num::NonZeroU64;
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) struct Emission {
+        pub(super) kind: u8,
+        pub(super) id: NonZeroU64,
+        pub(super) name: &'static CStr,
+        pub(super) format: &'static CStr,
+        pub(super) arguments: Vec<u8>,
+    }
+
+    thread_local! {
+        static EMITTED: RefCell<Vec<Emission>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn push(emission: Emission) {
+        EMITTED.with_borrow_mut(|emitted| emitted.push(emission));
+    }
+
+    /// What was emitted on this thread since the last call.
+    pub(super) fn take() -> Vec<Emission> {
+        EMITTED.take()
     }
 }
 
@@ -294,13 +345,64 @@ mod tests {
         }
     }
 
-    // the tests do not set the variable, so this checks whichever way the
-    // run was started; an ordinary run has it unset.
     #[test]
-    fn nothing_begins_while_the_switch_is_off() {
+    fn nothing_begins_and_nothing_is_emitted_while_the_switch_is_off() {
+        drop(emitted::take());
+        assert!(open_if(false, c"test", PLAIN, no_arguments()).is_none());
+        assert!(open_if(false, c"test", SERIAL, one_u64(7)).is_none());
+        assert_eq!(emitted::take(), []);
+        // the public calls go by the variable, which an ordinary run of
+        // the tests has unset.
         if !switched_on() {
             assert!(begin(c"test").is_none());
             assert!(begin_serial(c"test", 7).is_none());
+            assert_eq!(emitted::take(), []);
+        }
+    }
+
+    // `os_signpost_type_t` in `os/signpost.h`. A recording pairs a
+    // begin with an end by these values, so they are stated twice.
+    #[test]
+    fn the_kinds_are_the_ones_of_the_system_header() {
+        assert_eq!((INTERVAL_BEGIN, INTERVAL_END), (1, 2));
+    }
+
+    // what reaches the system for one labelled interval: a begin with
+    // the label, then an end with the same name and id and no label.
+    #[test]
+    fn an_interval_is_a_begin_and_an_end_with_one_name_and_one_id() {
+        let log = log().expect("os_log_create always returns a handle");
+        drop(emitted::take());
+        let Some(open) = open_in(log, c"frame", SERIAL, one_u64(7)) else {
+            assert!(!enabled(log), "an enabled log begins the interval");
+            assert_eq!(emitted::take(), []);
+            return;
+        };
+        let id = open.id;
+        open.end();
+        let emitted = emitted::take();
+        // the log can go off between the two; then only the begin is there.
+        assert_eq!(
+            emitted.first(),
+            Some(&emitted::Emission {
+                kind: INTERVAL_BEGIN,
+                id,
+                name: c"frame",
+                format: c"serial=%llu",
+                arguments: vec![0, 1, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0],
+            })
+        );
+        if enabled(log) {
+            assert_eq!(
+                emitted[1..],
+                [emitted::Emission {
+                    kind: INTERVAL_END,
+                    id,
+                    name: c"frame",
+                    format: c"",
+                    arguments: vec![0, 0],
+                }]
+            );
         }
     }
 
