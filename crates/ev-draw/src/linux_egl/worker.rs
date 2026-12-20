@@ -254,6 +254,11 @@ impl GraphicsWorker {
         self.window.window_action(action)
     }
 
+    /// Current `RandR` mode period in nanoseconds, sampled off-thread.
+    pub fn refresh_interval(&self) -> Option<u64> {
+        self.window.refresh_interval()
+    }
+
     pub fn refresh_rate(&self) -> Option<u32> {
         self.window.refresh_rate()
     }

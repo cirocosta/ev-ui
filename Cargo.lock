@@ -123,6 +123,7 @@ dependencies = [
  "rustybuzz",
  "tiny-skia",
  "unicode-segmentation",
+ "x11rb",
 ]
 
 [[package]]

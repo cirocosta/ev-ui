@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 mod key_group;
+mod refresh;
 mod window;
 pub use window::WindowAction;
 
@@ -337,7 +338,7 @@ impl Sdl {
             return Err(error());
         }
         // SAFETY: the SDL window owner retains the display through the loop.
-        let display = unsafe { super::x11_wait::display(self.window)? };
+        let (display, xid) = unsafe { super::x11_wait::display(self.window)? };
         let (wait, signal) = unsafe { super::x11_wait::Wait::new(display)? };
         let wake = SdlWake(signal);
         // Keep committed text separate from physical key events. SDL
@@ -351,6 +352,7 @@ impl Sdl {
             self.cursors = SYSTEM_CURSORS.map(|(shape, id)| (shape, SDL_CreateSystemCursor(id)));
         }
         self.events = Some(Events {
+            refresh: refresh::watch(xid),
             id,
             display,
             clock: EventClock::default(),
@@ -359,6 +361,11 @@ impl Sdl {
             wake: wake.clone(),
         });
         Ok(wake)
+    }
+
+    pub(super) fn refresh_interval(&self) -> Option<u64> {
+        let ns = self.events.as_ref()?.refresh.load(Ordering::Relaxed);
+        (ns != 0).then_some(ns)
     }
 
     pub(super) fn text_rect(&self, rect: [i32; 4]) {
@@ -1173,6 +1180,7 @@ pub struct SdlSize {
 }
 
 struct Events {
+    refresh: std::sync::Arc<std::sync::atomic::AtomicU64>,
     id: u32,
     display: Handle,
     clock: EventClock,
