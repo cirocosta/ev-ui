@@ -153,7 +153,9 @@ pub fn shape(shaper: &dyn Shaper, text: &str, runs: &[StyleRun]) -> Shaped {
         })
         .collect();
 
-    let mut glyphs = Vec::with_capacity(text.len());
+    // Most scalars produce one glyph. Reserving by byte can retain
+    // three or four times the space on cached non-ASCII layouts.
+    let mut glyphs = Vec::with_capacity(text.chars().count());
     let mut paragraphs = Vec::new();
     let mut next_run = 0;
     let mut clipped = Vec::new();
