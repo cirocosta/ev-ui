@@ -49,6 +49,19 @@
 //! Limits: left-to-right text; a cluster has at most four glyphs; the
 //! composition of an input method is not drawn.
 
+/// Linux terminals reserve plain Ctrl keys for the application.
+pub(crate) fn clipboard_key(key: &ev_host::KeyEvent) -> Option<char> {
+    use ev_host::{KeyState, Modifiers};
+    if cfg!(all(target_os = "linux", feature = "linux-preview"))
+        && key.state == KeyState::Down
+        && key.modifiers == Modifiers::CTRL | Modifiers::SHIFT
+    {
+        key.key.base_char().filter(|ch| matches!(ch, 'c' | 'v'))
+    } else {
+        None
+    }
+}
+
 mod faces;
 mod lines;
 mod select;

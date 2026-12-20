@@ -73,11 +73,21 @@ pub(crate) struct Hot {
     pub style: u16,
 }
 
+/// A terminal grid and an editor share a text role but use different
+/// clipboard shortcuts. Keep this with the node across cached builds.
+#[derive(Copy, Clone, PartialEq)]
+pub(crate) enum ClipboardKeys {
+    App,
+    Field,
+    Grid,
+}
+
 /// The declaration fields only paint, input and the geometry table read.
 #[derive(Copy, Clone, PartialEq)]
 pub(crate) struct Decl {
     pub id: Id,
     pub role: Role,
+    pub clipboard_keys: ClipboardKeys,
     /// Pointer presses keep their click owner but focus this full node id.
     pub pointer_focus: Option<Id>,
     /// The declaring parent, `NONE` for the root.
@@ -809,6 +819,7 @@ mod tests {
                 label: NONE,
                 text: (0, 0),
                 pointer_focus: None,
+                clipboard_keys: crate::node::ClipboardKeys::App,
             };
             t.push(hot, decl);
             t.size.push([10.0, 10.0]);
@@ -859,6 +870,7 @@ mod tests {
                     label: NONE,
                     text: (0, 0),
                     pointer_focus: None,
+                    clipboard_keys: crate::node::ClipboardKeys::App,
                 };
                 let hot = Hot {
                     end: 0,
@@ -885,6 +897,7 @@ mod tests {
             label: NONE,
             text: (0, 0),
             pointer_focus: None,
+            clipboard_keys: crate::node::ClipboardKeys::App,
         };
         let hot = t.hot[0];
         assert_eq!(t.push(hot, decl).1, Some(0));

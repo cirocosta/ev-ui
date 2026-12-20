@@ -495,6 +495,7 @@ impl Core {
                 id,
                 role: spec.role,
                 pointer_focus: None,
+                clipboard_keys: crate::node::ClipboardKeys::App,
                 parent,
                 unit: NONE,
                 label: NONE,

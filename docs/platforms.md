@@ -47,7 +47,8 @@ that no Xlib call already happened. See the [to-do startup code].
 
 Text fields support Ctrl-A/C/X/V, Ctrl-Z and Ctrl-Shift-Z. Copy and paste
 use the system text clipboard. A paste can wait for another X11 client
-to supply its selection. Terminal grids still receive raw Ctrl keys.
+to supply its selection. Terminal grids use Ctrl-Shift-C/V
+for copy and paste and still receive plain Ctrl keys.
 
 Committed text, keyboard, pointer, scroll, resize and close work in this
 preview. IME preedit, clipboard images, accessibility, browser views,

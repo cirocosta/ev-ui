@@ -1074,6 +1074,26 @@ impl<A: App, P: Presenter> Driver<A, P> {
         self.core.events.push_back_mut(queued)
     }
 
+    fn samples_paste(&self, key: &ev_host::KeyEvent, target: Option<Id>) -> bool {
+        use crate::node::ClipboardKeys;
+        let paste = crate::text_field::is_paste(key);
+        if !key.modifiers.ctrl() {
+            return paste;
+        }
+        let grid_paste = crate::grid::clipboard_key(key) == Some('v');
+        if !paste && !grid_paste {
+            return false;
+        }
+        let keys = target
+            .and_then(|id| self.core.prev.find(id))
+            .map(|i| self.core.prev.decl[i].clipboard_keys);
+        match keys {
+            Some(ClipboardKeys::Field) => paste,
+            Some(ClipboardKeys::Grid) => grid_paste,
+            _ => false,
+        }
+    }
+
     // sample before the host changes, after queue eviction has released
     // the oldest paste's share of the budget. forwarding can route text
     // to a new field, but cannot grant it access to the clipboard image.
@@ -1318,7 +1338,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
                     }
                     Routed::ToApp { target } => {
                         self.queue(event, target, false);
-                        if crate::text_field::is_paste(k) {
+                        if self.samples_paste(k, target) {
                             self.sample_paste(host, order, target);
                         }
                         wanted = true;

@@ -126,6 +126,7 @@ fn focused_grid_receives_each_printable_press_or_shortcut_once() {
         (' ', 44, 0, " "),
         ('q', 20, MODE, "@"),
         ('e', 8, RALT | MODE, "€"),
+        ('v', 25, CTRL, "v"),
         ('c', 6, CTRL, "c"),
         ('f', 9, ALT, "f"),
         ('b', 5, RALT, "b"),
@@ -139,6 +140,13 @@ fn focused_grid_receives_each_printable_press_or_shortcut_once() {
         }
     }
     assert!(script.frame(window));
+    assert_eq!(script.host().clipboard_text_reads, 0);
+    script.host_mut().clipboard = Some("pasted".into());
+    for event in press(&mut input, 'v', 25, CTRL | SHIFT, "V", true) {
+        script.send(window, event);
+    }
+    assert!(script.frame(window));
+    assert_eq!(script.host().clipboard_text_reads, 1);
     let events: Vec<_> = script.handler_mut().app_mut().0.take_events().collect();
     assert_eq!(
         events,
@@ -148,6 +156,11 @@ fn focused_grid_receives_each_printable_press_or_shortcut_once() {
             GridEvent::Text(" ".into()),
             GridEvent::Text("@".into()),
             GridEvent::Text("€".into()),
+            GridEvent::Key {
+                name: "v".into(),
+                text: String::new(),
+                modifiers: 4
+            },
             GridEvent::Key {
                 name: "c".into(),
                 text: String::new(),
@@ -168,6 +181,7 @@ fn focused_grid_receives_each_printable_press_or_shortcut_once() {
                 text: String::new(),
                 modifiers: 3
             },
+            GridEvent::Paste("pasted".into()),
         ]
     );
 }
