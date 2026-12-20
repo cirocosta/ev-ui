@@ -112,7 +112,7 @@ pub(super) fn pixel_size((w, h): (f32, f32)) -> Option<(i32, i32)> {
 
 impl WindowConfig {
     /// Run one experimental SDL2/X11 window on Linux. Use the same app
-    /// and theme factories as macOS. Requires `SDL_VIDEODRIVER=x11` and
+    /// and theme factories as macOS. Requires X11 or XWayland and
     /// a thread-enabled libX11.
     ///
     /// Committed text, pointer, keyboard, scroll, resize and close are
