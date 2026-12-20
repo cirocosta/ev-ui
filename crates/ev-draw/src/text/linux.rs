@@ -4,6 +4,7 @@
 
 use rustybuzz::ttf_parser::{GlyphId, OutlineBuilder};
 use rustybuzz::{Direction, Face, GlyphBuffer, ShapePlan, UnicodeBuffer, script};
+use std::cell::Cell;
 use std::sync::OnceLock;
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
 
@@ -18,6 +19,13 @@ struct Mask {
     height: u16,
     scale: f32,
     shift: f32,
+}
+
+// keep one scratch buffer per shaping thread. long runs never take it,
+// so a large paste cannot replace the buffer used for short labels.
+const SCRATCH_LIMIT: usize = 1024;
+thread_local! {
+    static SCRATCH: Cell<Option<UnicodeBuffer>> = const { Cell::new(None) };
 }
 
 struct BundledFace {
@@ -171,11 +179,20 @@ impl Shaper for LinuxShaper {
                 break;
             };
             if !span.is_empty() {
-                let face = self.bundled(run.style.font);
-                let unit = run.style.size / face.face.units_per_em() as f32;
-                let mut buffer = UnicodeBuffer::new();
+                let font = self.bundled(run.style.font);
+                let unit = run.style.size / font.face.units_per_em() as f32;
+                let short = span.len() <= SCRATCH_LIMIT;
+                let mut buffer = if short {
+                    SCRATCH
+                        .try_with(Cell::take)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default()
+                } else {
+                    UnicodeBuffer::new()
+                };
                 buffer.push_str(span);
-                let result = face.shape(buffer);
+                let result = font.shape(buffer);
                 out.extend(
                     result
                         .glyph_infos()
@@ -191,6 +208,9 @@ impl Shaper for LinuxShaper {
                             run: run_no,
                         }),
                 );
+                if short && result.len() <= SCRATCH_LIMIT {
+                    let _ = SCRATCH.try_with(|slot| slot.set(Some(result.clear())));
+                }
             }
             start = end;
         }
@@ -357,6 +377,23 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn scratch_handles_size_boundaries_and_resets_direction() {
+        let shaper = LinuxShaper::new();
+        let exact = "8".repeat(SCRATCH_LIMIT);
+        let long = "W".repeat(SCRATCH_LIMIT + 1);
+        SCRATCH.take();
+        check_runs(&shaper, &[&long], 0);
+        assert!(SCRATCH.take().is_none());
+        check_runs(&shaper, &[&exact], 0);
+        assert!(SCRATCH.take().is_some());
+        check_runs(
+            &shaper,
+            &["AV", &long, "مرحبا", "fi", "אב", "123", &exact, "x"],
+            0,
+        );
     }
 
     #[test]
