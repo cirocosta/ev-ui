@@ -67,8 +67,9 @@ menus, and multi-window `open` do not. Masked fields do not enable
 OS-level secure keyboard input. X11/SDL text commits have no originating
 key ID, so a same-character commit immediately after a shortcut can be
 ambiguous. Input timestamps are in milliseconds. The software frame
-timer uses the display refresh rate reported by SDL, or 60 Hz when
-unknown. Use it to check interaction. It cannot report physical FPS.
+timer follows the XRandR mode at the window center. It falls back to
+SDL's refresh rate or 60 Hz when the mode has no timing. Use it to
+check interaction. It cannot report physical FPS.
 
 ## Use one toolkit revision per application
 

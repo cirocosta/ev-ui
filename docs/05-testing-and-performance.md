@@ -19,9 +19,9 @@ make native               # Linux on Xvfb or macOS visible and unlocked
 make perf                 # macOS, headless/offscreen measurements
 ```
 
-On Linux, install Xvfb, xauth, xdotool, xclip, Mesa software OpenGL,
+On Linux, install Xvfb, xauth, xrandr, xdotool, xclip, Mesa software OpenGL,
 SDL2 and Python 3 with Pillow's XCB support. `make native` runs the
-OpenGL pixel tests serially, then drives the release to-do example on
+OpenGL pixel tests and a 60/120 Hz mode switch serially, then drives the release to-do example on
 a private display. It checks the clipboard against another process and
 checks visible window pixels before and after a click and resize.
 Look in `target/x11/` for the PNGs. This verifies software rendering,
@@ -29,8 +29,8 @@ not hardware performance or physical presentation.
 
 For Linux UI thread timings, run the same gallery workload on X11.
 The script checks idle redraws and counts UI allocations during steady
-frames, scrolling and sidebar motion. Misses refer to software timer
-intervals. Present time covers submission to the render worker.
+frames, scrolling and sidebar motion. Callback gaps refer to software timer
+intervals. Render submit covers submission to the render worker.
 
 ```sh
 cargo run --locked --release -p ev-ui --features linux-preview --example gallery -- --auto

@@ -56,7 +56,7 @@ pub(super) struct Ready {
 }
 
 /// SAFETY: the caller owns the SDL window through use of the display.
-pub(super) unsafe fn display(window: *mut c_void) -> Result<*mut c_void, String> {
+pub(super) unsafe fn display(window: *mut c_void) -> Result<(*mut c_void, u32), String> {
     let mut info = WmInfo {
         version: super::sdl::linked_version(),
         subsystem: 0,
@@ -69,7 +69,8 @@ pub(super) unsafe fn display(window: *mut c_void) -> Result<*mut c_void, String>
     {
         return Err("explicit native wait requires an SDL2 X11 display".into());
     }
-    Ok(info.payload[0] as *mut c_void)
+    let xid = u32::try_from(info.payload[1]).map_err(|_| "invalid X11 window ID")?;
+    Ok((info.payload[0] as *mut c_void, xid))
 }
 
 impl Wait {
