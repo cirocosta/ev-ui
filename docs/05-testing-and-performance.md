@@ -43,6 +43,44 @@ frame. Use the same style to check focus, overflow, or an input arriving
 during a pending update. Pixels or a screenshot complement those state
 assertions, not replace them.
 
+## Profile cached frames on Linux
+
+Use the [standalone ev-profiler](https://github.com/cirocosta/ev-profiler)
+on your PATH. The workspace also builds an older tool named `profiler`.
+For a user-space CPU recording, install gperftools (`libprofiler.so.0`),
+Go and binutils. Build with debug information so `go tool pprof` can
+resolve Rust functions against the exact executable that ran.
+
+```sh
+CARGO_PROFILE_RELEASE_DEBUG=1 cargo build --locked --release \
+  -p ev-ui --features perf,linux-preview --example perf
+mkdir -p target/profile
+cp target/release/examples/perf target/profile/ui-symbols
+EV_UI_BASELINE=target/ui-baseline.json LD_PRELOAD=libprofiler.so.0 \
+  CPUPROFILE_FREQUENCY=500 CPUPROFILE=target/profile/rows.cpu \
+  target/profile/ui-symbols ui.frame.rows_cached --rounds=80
+go tool pprof -proto -output=target/profile/rows.pb.gz \
+  target/profile/ui-symbols target/profile/rows.cpu
+ev-profiler target/profile/rows.pb.gz
+ev-profiler top target/profile/rows.pb.gz --focus sample --limit 10
+ev-profiler tree target/profile/rows.pb.gz --min 5
+```
+
+Check the summary for unresolved addresses. The recording includes setup
+and warmup. In the tree, look for the benchmark's `sample` stack before
+using `--focus sample`, which matches names by substring. The weights
+estimate CPU work across frames. To compare latency, rebuild without the
+debug override and run the same cases without the sampler on both revisions.
+
+```sh
+cargo build --locked --release -p ev-ui --features perf,linux-preview --example perf
+EV_UI_BASELINE=target/ui-baseline.json target/release/examples/perf \
+  ui.frame.rows_cached ui.frame.big_cached ui.frame.cached ui.frame.steady --rounds=5
+```
+
+Check the node counts and allocations alongside p95. This case uses a null
+renderer. Run `make native` separately to check Linux output pixels.
+
 ## Use a frame budget, not just an FPS average
 
 ```mermaid
