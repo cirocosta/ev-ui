@@ -4,6 +4,8 @@
 mod host;
 mod input;
 mod paste;
+#[cfg(feature = "probe")]
+mod probe;
 pub(crate) use paste::Paste;
 
 use std::cell::RefCell;
@@ -136,15 +138,32 @@ impl WindowConfig {
     /// and other threads) may use SDL video, the SDL event queue or filter,
     /// the native window or its GL context. Startup checks cannot detect
     /// prior Xlib calls or concurrent SDL users.
+    #[allow(unsafe_code)]
+    pub unsafe fn run<A: App + 'static>(
+        self,
+        app: impl FnOnce(&Context) -> A + 'static,
+        theme: impl FnOnce(&Context) -> Theme + 'static,
+    ) -> Result<(), String> {
+        // SAFETY: the caller guarantees fresh, exclusive video startup.
+        unsafe { self.run_with(app, theme, desktop_loop) }
+    }
+
+    // Safety: the caller and loop must uphold the video contract of run.
     #[allow(
         unsafe_code,
         clippy::too_many_lines,
         reason = "keep native startup and its ownership handoff together"
     )]
-    pub unsafe fn run<A: App + 'static>(
+    unsafe fn run_with<A: App + 'static>(
         self,
         app: impl FnOnce(&Context) -> A + 'static,
         theme: impl FnOnce(&Context) -> Theme + 'static,
+        run_loop: impl FnOnce(
+            &mut Driver<A, OpenGl>,
+            &mut Desktop,
+            &Graphics,
+            &AtomicBool,
+        ) -> Result<(), String>,
     ) -> Result<(), String> {
         check_initial_thread()?;
         let Self {
@@ -258,7 +277,7 @@ impl WindowConfig {
         driver.adopt_window(WINDOW);
         sized(&mut driver, &mut host);
         images.set_waker(Arc::new(move || image_wake.wake()));
-        let result = desktop_loop(&mut driver, &mut host, &graphics, &pending);
+        let result = run_loop(&mut driver, &mut host, &graphics, &pending);
         images.set_waker(Arc::new(|| {}));
         result
     }
@@ -363,42 +382,7 @@ fn desktop_loop<A: App>(
             return Ok(());
         }
 
-        let now = host.now();
-        let ready =
-            host.window.visible && host.window.frames.pending() && !driver.presenter().stalled;
-        if ready && next_frame.is_none_or(|deadline| now >= deadline) {
-            let scheduled = driver.has_frame_cause();
-            if host.window.frames.take_owner_request(scheduled) {
-                driver.renew_retries();
-            }
-            let kind = if next_frame.is_none() {
-                FrameKind::Immediate
-            } else {
-                FrameKind::Clock
-            };
-            let interval = graphics
-                .borrow()
-                .refresh_interval()
-                .unwrap_or(host.window.interval_ns);
-            let target = next_target(next_frame, now, interval);
-            driver.event(
-                host,
-                WINDOW,
-                Event::Frame(FrameTime {
-                    now,
-                    target,
-                    interval,
-                    kind,
-                }),
-            );
-            if let Some(error) = &driver.presenter().error {
-                return Err(error.clone());
-            }
-            driver.poll_paste(host);
-            next_frame = host.window.frames.pending().then_some(target);
-        } else if !host.window.frames.pending() || !host.window.visible {
-            next_frame = None;
-        }
+        next_frame = drive_frame(driver, host, graphics, next_frame)?;
 
         if event.is_none() && !host.quit {
             let deadline = if host.window.visible
@@ -414,6 +398,50 @@ fn desktop_loop<A: App>(
         }
     }
     Ok(())
+}
+
+fn drive_frame<A: App>(
+    driver: &mut Driver<A, OpenGl>,
+    host: &mut Desktop,
+    graphics: &Graphics,
+    next_frame: Option<Time>,
+) -> Result<Option<Time>, String> {
+    if !host.window.visible || !host.window.frames.pending() {
+        return Ok(None);
+    }
+    let now = host.now();
+    if driver.presenter().stalled || next_frame.is_some_and(|deadline| now < deadline) {
+        return Ok(next_frame);
+    }
+    let scheduled = driver.has_frame_cause();
+    if host.window.frames.take_owner_request(scheduled) {
+        driver.renew_retries();
+    }
+    let kind = if next_frame.is_none() {
+        FrameKind::Immediate
+    } else {
+        FrameKind::Clock
+    };
+    let interval = graphics
+        .borrow()
+        .refresh_interval()
+        .unwrap_or(host.window.interval_ns);
+    let target = next_target(next_frame, now, interval);
+    driver.event(
+        host,
+        WINDOW,
+        Event::Frame(FrameTime {
+            now,
+            target,
+            interval,
+            kind,
+        }),
+    );
+    if let Some(error) = &driver.presenter().error {
+        return Err(error.clone());
+    }
+    driver.poll_paste(host);
+    Ok(host.window.frames.pending().then_some(target))
 }
 
 // retry one stale scene per request. a successful redraw ends that
