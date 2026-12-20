@@ -9,7 +9,7 @@ use super::{
     sdl::{Sdl, SdlCursor, SdlSize, SdlStamped, SdlWake},
     surface::{Configure, Surface},
 };
-use crate::arena::{Arena, RendererClaim};
+use crate::arena::{Arena, Completed, RendererClaim};
 use crate::atlas::Atlas;
 use crate::color::Palette;
 use crate::frame::Frame;
@@ -77,6 +77,7 @@ pub struct GraphicsWorker {
     window: Sdl,
     images: ImageStore,
     newest: u64,
+    swapped: Option<Configure>,
     deferred_at: Option<u64>,
 }
 
@@ -218,6 +219,7 @@ impl GraphicsWorker {
                 window,
                 images: image_store,
                 newest: 0,
+                swapped: None,
                 deferred_at: None,
                 free: std::array::from_fn(|_| Some(Box::default())),
             }),
@@ -299,8 +301,22 @@ impl GraphicsWorker {
             .try_send(packet)
             .map_err(|_| "graphics worker unavailable".to_owned())?;
         self.newest = serial;
+        self.swapped = None;
         self.deferred_at = None;
         Ok(Some(serial))
+    }
+
+    /// Release an identical unsubmitted frame after the newest swap.
+    /// The driver checks commands, palette, atlas and exposure. Image
+    /// resolution can change independently, so always redraw images.
+    pub fn reuse_frame(&self, frame: &mut Frame) -> bool {
+        if self.swapped != Some(self.surface.current()) || !frame.image_draws().is_empty() {
+            return false;
+        }
+        frame.clear_draws();
+        self.arena
+            .collect_after_discard(Completed::new(self.newest), &frame.reclaims);
+        true
     }
 
     /// after reaping, check whether the newest scene needs a redraw for
@@ -326,6 +342,9 @@ impl GraphicsWorker {
             && done.serial == self.newest
         {
             self.deferred_at = packet.deferred_at.take();
+            if done.discarded.is_none() && !done.image_upload_pending {
+                self.swapped = Some(packet.configure);
+            }
         }
         *self
             .free
@@ -573,6 +592,30 @@ mod tests {
         );
         drop(worker);
         assert_eq!(wakes.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
+    fn reuse_requires_a_completed_swap_on_the_same_drawable() {
+        let blocks = Arc::new(RetainedBlocks::default());
+        let arena = Arena::new(blocks.clone(), 256);
+        let mut worker =
+            start_held(blocks, arena, Atlas::default(), (16, 16), || {}, || {}).unwrap();
+        let mut frame = Frame::new();
+        frame.begin(Size::new(16.0, 16.0), Scale(1.0), Rgba::hex(0x0000_00ff));
+        assert!(!worker.reuse_frame(&mut frame));
+        assert_eq!(
+            worker.try_submit(&frame, &Palette::default()).unwrap(),
+            Some(1)
+        );
+        assert!(!worker.reuse_frame(&mut frame));
+        let packet = worker.rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        worker.reclaim(packet).unwrap();
+        assert!(worker.reuse_frame(&mut frame));
+        assert!(worker.reuse_frame(&mut frame));
+        worker.native_configure(None).unwrap();
+        worker.native_configure(Some((16, 16))).unwrap();
+        assert!(!worker.reuse_frame(&mut frame));
     }
 
     #[test]

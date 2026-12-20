@@ -47,6 +47,14 @@ struct OpenGl {
 }
 
 impl Presenter for OpenGl {
+    fn retains_output(&self) -> bool {
+        true
+    }
+
+    fn reuse_frame(&mut self, frame: &mut Frame, _: &mut dyn Window) -> bool {
+        self.graphics.borrow().reuse_frame(frame)
+    }
+
     fn present(
         &mut self,
         frame: &Frame,
@@ -362,8 +370,8 @@ fn desktop_loop<A: App>(
                     kind,
                 }),
             );
-            if let Some(error) = driver.presenter_mut().error.take() {
-                return Err(error);
+            if let Some(error) = &driver.presenter().error {
+                return Err(error.clone());
             }
             next_frame = host.window.frames.pending().then_some(now + FRAME_INTERVAL);
         } else if !host.window.frames.pending() || !host.window.visible {
@@ -426,9 +434,8 @@ fn reap<A: App>(
     // The image-capacity wake may precede the worker return that records
     // its deferred image epoch. Recheck after reclaim, not only on App::wake.
     if returned {
-        let presenter = driver.presenter_mut();
-        if presenter.stalled {
-            presenter.stalled = false;
+        if driver.presenter().stalled {
+            driver.presenter_mut().stalled = false;
             host.window.frames.worker = true;
         }
         if host.window.visible && graphics.images_need_retry() {

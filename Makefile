@@ -15,7 +15,7 @@ test:
 
 ifeq ($(shell uname -s),Linux)
 native:
-	SDL_VIDEODRIVER=x11 LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a cargo test --locked -p ev-draw --features linux-preview --lib linux_egl:: -- --ignored --test-threads=1
+	SDL_VIDEODRIVER=x11 LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-noreset -screen 0 1280x1024x24' cargo test --locked -p ev-draw --features linux-preview --lib linux_egl:: -- --ignored --test-threads=1
 	cargo build --locked --release -p ev-ui --features linux-preview --example todo_list
 	python3 scripts/check-x11.py
 else

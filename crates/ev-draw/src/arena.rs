@@ -832,7 +832,11 @@ impl Arena {
 
     /// The CPU frame can no longer read its ranges. Collect releases tagged
     /// for that unsubmitted frame once all submitted readers have finished.
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", feature = "linux-preview"),
+        test
+    ))]
     pub(crate) fn collect_after_discard(&self, done: Completed, frame: &FrameReclaims) {
         self.collect_released(done, frame, true);
     }
