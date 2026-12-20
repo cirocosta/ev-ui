@@ -513,3 +513,33 @@ fn only_the_registered_menu_chord_claims_the_press_and_release() {
         );
     }
 }
+
+#[test]
+fn a_menu_repeat_cannot_take_the_release_of_an_app_press() {
+    let mut input = Input::default();
+    let now = Time::default();
+    let shortcuts = [(
+        ev_host::Shortcut {
+            key: 's',
+            modifiers: Modifiers::CTRL,
+        },
+        17,
+    )];
+    assert!(
+        input
+            .event(stroke(true, 's' as i32, 22, 0), now, false)
+            .is_some()
+    );
+    let repeat = KeyEvent::new(KeyState::Down, Key::char('s'))
+        .with_modifiers(Modifiers::CTRL)
+        .with_repeat();
+    let Some(Event::Key(key)) = input.key(repeat, 22, CTRL, false) else {
+        panic!()
+    };
+    assert_eq!(input.menu_command(22, &key, &shortcuts), None);
+    assert!(
+        input
+            .event(stroke(false, 's' as i32, 22, CTRL), now, false)
+            .is_some()
+    );
+}
