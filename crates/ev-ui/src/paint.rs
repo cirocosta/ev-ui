@@ -82,8 +82,8 @@ mod layout_reuse;
 /// The slot of a unit that was not drawn.
 const SKIPPED: SlotId = SlotId(u32::MAX);
 
+#[derive(Default)]
 struct ChunkEntry {
-    hash: u64,
     seen: u64,
     parts: Vec<Part>,
 }
@@ -95,8 +95,8 @@ struct Part {
 }
 
 impl Part {
-    fn current(&self, unit: &Unit, atlas: &Atlas) -> bool {
-        self.hash.is_some()
+    fn current(&self, hash: u64, unit: &Unit, atlas: &Atlas) -> bool {
+        self.hash == Some(hash)
             && self.clip.is_none_or(|clip| clip == local_clip(unit))
             && !self.chunk.is_stale(atlas)
     }
@@ -211,8 +211,8 @@ pub(crate) struct Painter {
     builder: ChunkBuilder,
     glyphs: Glyphs,
     recovery: Option<Recovery>,
-    hashes: Vec<u64>,
-    spare: Vec<u64>,
+    hashes: Vec<UnitHash>,
+    spare: Vec<UnitHash>,
     slots: Vec<SlotId>,
     /// The float each unit belongs to; `NONE` for the tree's units.
     owner: Vec<u32>,
@@ -362,8 +362,35 @@ pub(crate) fn keep_scroll_hashes(table: &mut Table, prev: &Table) -> bool {
     all
 }
 
-fn unit_hash(env: &PaintEnv, u: usize) -> u64 {
-    range_hash(env, u, nodes(env.table, u))
+const PART_NODES: usize = 256;
+
+// keep the common single hash inline. a long list needs only the
+// individual hashes, including when repairing after an atlas reset.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct UnitHash {
+    first: u64,
+    rest: Vec<u64>,
+}
+
+impl UnitHash {
+    fn compute(&mut self, env: &PaintEnv, u: usize) {
+        self.rest.clear();
+        let all = nodes(env.table, u);
+        // a boundary inside a nested unit could land in a skipped subtree.
+        if env.table.units[u].kind != UnitKind::Clip
+            || all.len() < 2 * PART_NODES
+            || !flat(env.table, u, all.end)
+        {
+            self.first = range_hash(env, u, all);
+            return;
+        }
+        let next = all.start + PART_NODES;
+        self.first = range_hash(env, u, all.start..next);
+        for start in (next..all.end).step_by(PART_NODES) {
+            self.rest
+                .push(range_hash(env, u, start..all.end.min(start + PART_NODES)));
+        }
+    }
 }
 
 #[allow(clippy::many_single_char_names)] // the hash chain reads best with short names
@@ -439,11 +466,14 @@ impl Painter {
     /// Hashes every unit.
     pub fn hash(&mut self, env: &PaintEnv) {
         let mut fresh = std::mem::take(&mut self.spare);
-        fresh.clear();
+        fresh.resize_with(env.table.units.len(), UnitHash::default);
         for (u, unit) in env.table.units.iter().enumerate() {
-            // a unit copied unchanged from the frame on screen keeps its hash
-            let kept = self.hashes.get(unit.reuse as usize).copied();
-            fresh.push(kept.unwrap_or_else(|| unit_hash(env, u)));
+            if let Some(kept) = self.hashes.get(unit.reuse as usize) {
+                fresh[u].first = kept.first;
+                fresh[u].rest.clone_from(&kept.rest);
+            } else {
+                fresh[u].compute(env, u);
+            }
         }
         self.spare = std::mem::replace(&mut self.hashes, fresh);
     }
@@ -506,7 +536,6 @@ impl Painter {
     }
 
     fn build_units(&mut self, env: &PaintEnv) {
-        const PART: usize = 256;
         for (u, unit) in env.table.units.iter().enumerate() {
             if unit.clip.is_empty() {
                 continue;
@@ -515,47 +544,26 @@ impl Painter {
                 self.build_field(env, unit);
                 continue;
             }
-            let hash = self.hashes[u];
-            if let Some(entry) = self.chunks.get_mut(&unit.id) {
-                entry.seen = self.epoch;
-                // a stale chunk has glyphs of an atlas epoch that is gone
-                if entry.hash == hash
-                    && entry.parts.iter().all(|part| part.current(unit, env.atlas))
-                {
-                    continue;
-                }
-            }
-            // split only flat clipping units. an arbitrary boundary in
-            // a nested unit could start inside a skipped subtree.
-            let all = nodes(env.table, u);
-            let step = if unit.kind == UnitKind::Clip
-                && all.len() >= 2 * PART
-                && flat(env.table, u, all.end)
-            {
-                PART
-            } else {
-                all.len()
-            };
-            let count = all.len().div_ceil(step);
-            let mut parts = self
-                .chunks
-                .remove(&unit.id)
-                .map_or_else(|| Vec::with_capacity(count), |entry| entry.parts);
-            parts.truncate(count);
-            for (index, start) in all.clone().step_by(step).enumerate() {
-                let range = start..all.end.min(start + step);
-                let key = if count == 1 {
-                    hash
-                } else {
-                    range_hash(env, u, range.clone())
-                };
+            let keys = &self.hashes[u];
+            let entry = self.chunks.entry(unit.id).or_default();
+            entry.seen = self.epoch;
+            let parts = &mut entry.parts;
+            parts.truncate(keys.rest.len() + 1);
+            let mut changed = false;
+            for (index, &hash) in std::iter::once(&keys.first).chain(&keys.rest).enumerate() {
                 if let Some(part) = parts.get(index)
-                    && part.hash == Some(key)
-                    && part.current(unit, env.atlas)
+                    && part.current(hash, unit, env.atlas)
                 {
                     continue;
                 }
-                let part = self.paint_part(env, u, range, key);
+                let mut range = nodes(env.table, u);
+                if !keys.rest.is_empty() {
+                    range.start += index * PART_NODES;
+                    range.end = range.end.min(range.start + PART_NODES);
+                }
+                let part =
+                    Self::paint_part(&mut self.builder, &mut self.glyphs, env, u, range, hash);
+                changed = true;
                 self.emitted += part.chunk.instance_count();
                 if let Some(old) = parts.get_mut(index) {
                     *old = part;
@@ -563,23 +571,21 @@ impl Painter {
                     parts.push(part);
                 }
             }
-            self.rebuilt += 1;
-            self.chunks.insert(
-                unit.id,
-                ChunkEntry {
-                    hash,
-                    seen: self.epoch,
-                    parts,
-                },
-            );
+            self.rebuilt += u32::from(changed);
         }
     }
 
-    fn paint_part(&mut self, env: &PaintEnv, u: usize, range: Range<usize>, hash: u64) -> Part {
+    fn paint_part(
+        b: &mut ChunkBuilder,
+        glyphs: &mut Glyphs,
+        env: &PaintEnv,
+        u: usize,
+        range: Range<usize>,
+        hash: u64,
+    ) -> Part {
         let t = env.table;
         let unit = &t.units[u];
         let root = unit.root as usize;
-        let b = &mut self.builder;
         let mut complete = true;
         let mut omitted = false;
         let o = unit.origin;
@@ -621,13 +627,13 @@ impl Painter {
                     env.shaper,
                     env.atlas,
                     Scale(env.scale),
-                    &mut self.glyphs.remaining,
+                    &mut glyphs.remaining,
                     text_clip(rect, lines.size, clip).map(|_| device_clip(unit, env.scale)),
                 ) {
                     Ok(retained) => omitted |= !retained,
                     Err(miss) => {
                         complete = false;
-                        self.glyphs.defer(miss, env);
+                        glyphs.defer(miss, env);
                     }
                 }
             }

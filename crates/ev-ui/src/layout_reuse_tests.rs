@@ -75,7 +75,9 @@ impl Frames {
             };
             if full {
                 for i in 0..core.table.units.len() {
-                    assert_eq!(self.painter.hashes[i], unit_hash(&paint, i), "unit {i}");
+                    let mut expected = UnitHash::default();
+                    expected.compute(&paint, i);
+                    assert_eq!(self.painter.hashes[i], expected, "unit {i}");
                 }
             } else {
                 kept = same;
