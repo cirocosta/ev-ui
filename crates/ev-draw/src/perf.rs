@@ -56,8 +56,11 @@ pub const CASES: &[Case] = &[
         interests::windows::<false, true>,
     )
     .report_only(),
-    #[cfg(target_os = "macos")]
-    Case::new("draw.atlas.foreground.cold", 0, coretext::atlas_cold).report_only(),
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", feature = "linux-preview")
+    ))]
+    Case::new("draw.atlas.foreground.cold", 0, native_text::atlas_cold).report_only(),
     Case::new("draw.atlas.hit_mt", 400, atlas_hit_mt),
     Case::new("draw.text.cache_hit", 1, text_cache_hit).zero_alloc(),
     Case::new("draw.arena.churn", 5, arena_churn),
@@ -132,13 +135,21 @@ pub const CASES: &[Case] = &[
     #[cfg(target_os = "macos")]
     Case::new("draw.metal.cards", 150, crate::perf_metal::cards).zero_alloc(),
     #[cfg(target_os = "macos")]
-    Case::new("draw.coretext.shape", 1500, coretext::shape).zero_alloc(),
+    Case::new("draw.coretext.shape", 1500, native_text::shape).zero_alloc(),
     #[cfg(target_os = "macos")]
-    Case::new("draw.coretext.shape_short", 30, coretext::shape_short).zero_alloc(),
+    Case::new("draw.coretext.shape_short", 30, native_text::shape_short).zero_alloc(),
     #[cfg(target_os = "macos")]
-    Case::new("draw.coretext.raster", 100, coretext::raster),
+    Case::new("draw.coretext.raster", 100, native_text::raster),
     #[cfg(target_os = "macos")]
-    Case::new("draw.coretext.chunk", 300, coretext::chunk),
+    Case::new("draw.coretext.chunk", 300, native_text::chunk),
+    #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+    Case::new("draw.linux.shape", 0, native_text::shape).report_only(),
+    #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+    Case::new("draw.linux.shape_short", 0, native_text::shape_short).report_only(),
+    #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+    Case::new("draw.linux.raster", 0, native_text::raster).report_only(),
+    #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+    Case::new("draw.linux.chunk", 0, native_text::chunk).report_only(),
 ];
 
 const CHUNKS: usize = 5_000;
@@ -632,9 +643,12 @@ fn arena_churn(run: &mut Run) {
     run.note("free_ranges", holes as f64);
 }
 
-/// Cases for the CoreText backend, which exist on macOS only.
-#[cfg(target_os = "macos")]
-mod coretext {
+/// The same inputs exercise the platform shaper on macOS and Linux.
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "linux-preview")
+))]
+mod native_text {
     use std::sync::Arc;
     use std::time::Instant;
 
@@ -645,11 +659,15 @@ mod coretext {
     use crate::atlas::{Atlas, Bitmap, GlyphKey};
     use crate::chunk::ChunkBuilder;
     use crate::geom::{Point, Scale, Size};
-    use crate::text::{CoreTextShaper, Lines, Shaper, StyleRun, shape as shape_text};
+    #[cfg(target_os = "macos")]
+    use crate::text::CoreTextShaper as NativeShaper;
+    #[cfg(target_os = "linux")]
+    use crate::text::LinuxShaper as NativeShaper;
+    use crate::text::{Lines, Shaper, StyleRun, shape as shape_text};
 
     const WORDS: &[&str] = &["session", "branch", "running", "tool", "output", "waiting"];
 
-    fn runs_of(shaper: &CoreTextShaper, total: usize, parts: usize) -> Vec<StyleRun> {
+    fn runs_of(shaper: &NativeShaper, total: usize, parts: usize) -> Vec<StyleRun> {
         let font = shaper.font("system-ui", 400, false);
         let bold = shaper.font("system-ui", 700, false);
         (0..parts)
@@ -666,7 +684,7 @@ mod coretext {
 
     /// `shape` of a 4 KiB paragraph in 8 style runs.
     pub fn shape(run: &mut Run) {
-        let shaper = CoreTextShaper::new();
+        let shaper = NativeShaper::new();
         let text = sample_text(4096);
         let runs = runs_of(&shaper, 4096, 8);
         let mut out = Vec::with_capacity(4096);
@@ -689,7 +707,7 @@ mod coretext {
 
     /// `shape` of a 40-character label: chrome and tool lines.
     pub fn shape_short(run: &mut Run) {
-        let shaper = CoreTextShaper::new();
+        let shaper = NativeShaper::new();
         let font = shaper.font("system-ui", 400, false);
         let labels: Vec<String> = (0..64usize)
             .map(|i| {
@@ -717,6 +735,7 @@ mod coretext {
             .collect();
         let mut out = Vec::with_capacity(64);
         for (l, r) in labels.iter().zip(&runs) {
+            out.clear();
             shaper.shape(l, r, &mut out);
         }
         for n in 0..2000 {
@@ -729,7 +748,7 @@ mod coretext {
 
     /// Rasterizing one glyph at 26 px that no earlier sample drew.
     pub fn raster(run: &mut Run) {
-        let shaper = CoreTextShaper::new();
+        let shaper = NativeShaper::new();
         let font = shaper.font("system-ui", 400, false);
         // one 26 px glyph is under 32 x 32 pixels; the buffer is warm
         let mut bitmap = Bitmap::default();
@@ -744,7 +763,7 @@ mod coretext {
             },
             &mut bitmap,
         );
-        // glyph ids in the Latin block of the system font
+        // exercise a fixed range of glyph IDs in each font
         for n in 0..300u32 {
             let key = GlyphKey {
                 font,
@@ -756,10 +775,10 @@ mod coretext {
         }
     }
 
-    /// one admitted 26 px CoreText glyph, including atlas placement.
+    /// one admitted 26 px glyph, including atlas placement.
     pub fn atlas_cold(run: &mut Run) {
         let atlas = Atlas::default();
-        let shaper = CoreTextShaper::new();
+        let shaper = NativeShaper::new();
         let font = shaper.font("system-ui", 400, false);
         for glyph in 20..320 {
             let key = GlyphKey {
@@ -777,7 +796,7 @@ mod coretext {
 
     /// `wrap`, `ChunkBuilder::text` and `finish` for a 12-line paragraph.
     pub fn chunk(run: &mut Run) {
-        let shaper = CoreTextShaper::new();
+        let shaper = NativeShaper::new();
         let text = sample_text(900);
         let runs = runs_of(&shaper, text.len(), 1);
         let layout = Arc::new(shape_text(&shaper, &text, &runs));
