@@ -155,7 +155,9 @@ pub fn shape(shaper: &dyn Shaper, text: &str, runs: &[StyleRun]) -> Shaped {
 
     let mut glyphs = Vec::with_capacity(text.len());
     let mut paragraphs = Vec::new();
-    let mut scratch = (Vec::new(), Vec::new());
+    let mut next_run = 0;
+    let mut clipped = Vec::new();
+    let mut ids = Vec::new();
     let mut offset = 0;
     let mut left_overhang = 0.0_f32;
     let mut y_offsets = (0.0_f32, 0.0_f32);
@@ -166,9 +168,14 @@ pub fn shape(shaper: &dyn Shaper, text: &str, runs: &[StyleRun]) -> Shaped {
             shaper.shape(paragraph, runs, &mut glyphs);
             normalize(paragraph, &mut glyphs[first..]);
         } else {
-            let (clipped, ids): &mut (Vec<StyleRun>, Vec<u16>) = &mut scratch;
-            clip_runs(&infos, offset as u32..end as u32, clipped, ids);
-            shaper.shape(paragraph, clipped, &mut glyphs);
+            clip_runs(
+                &infos,
+                offset as u32..end as u32,
+                &mut next_run,
+                &mut clipped,
+                &mut ids,
+            );
+            shaper.shape(paragraph, &clipped, &mut glyphs);
             normalize(paragraph, &mut glyphs[first..]);
             for glyph in &mut glyphs[first..] {
                 glyph.cluster += offset as u32;
@@ -245,12 +252,27 @@ fn normalize(paragraph: &str, glyphs: &mut [ShapedGlyph]) {
 }
 
 /// The part of each run inside `bytes`, with the global index of each.
-fn clip_runs(runs: &[RunInfo], bytes: Range<u32>, out: &mut Vec<StyleRun>, ids: &mut Vec<u16>) {
+fn clip_runs(
+    runs: &[RunInfo],
+    bytes: Range<u32>,
+    next: &mut usize,
+    out: &mut Vec<StyleRun>,
+    ids: &mut Vec<u16>,
+) {
     out.clear();
     ids.clear();
-    for (i, run) in runs.iter().enumerate() {
+    // paragraphs arrive in byte order. revisit only a run that crosses
+    // the paragraph end, and keep the original indices for the glyphs.
+    for (i, run) in runs.iter().enumerate().skip(*next) {
+        if run.start >= bytes.end {
+            break;
+        }
+        let end = run.start + run.len;
+        if end <= bytes.end {
+            *next = i + 1;
+        }
         let lo = run.start.max(bytes.start);
-        let hi = (run.start + run.len).min(bytes.end);
+        let hi = end.min(bytes.end);
         if lo < hi {
             out.push(StyleRun {
                 len: hi - lo,
@@ -389,6 +411,38 @@ mod tests {
                 },
             ],
         )
+    }
+
+    #[test]
+    fn paragraph_clips_keep_the_original_style_indices() {
+        let base = *shaped("ab").style(0);
+        let text = "\n\nαb\n\ncdef\ng\nh界\n";
+        let bounds: Vec<_> = text
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain([text.len()])
+            .collect();
+        for &a in &bounds {
+            for &b in bounds.iter().filter(|&&b| b >= a) {
+                let runs = [a, b - a, text.len() - b].map(|bytes| StyleRun {
+                    len: u32::try_from(bytes).unwrap(),
+                    style: base,
+                });
+                let shaped = shape(&FixedShaper, text, &runs);
+                let mut glyphs = shaped.glyphs().iter();
+                for (at, c) in text.char_indices().filter(|&(_, c)| c != '\n') {
+                    let g = glyphs.next().unwrap();
+                    assert_eq!(g.glyph, u32::from(c));
+                    assert_eq!(g.cluster as usize, at);
+                    assert_eq!(
+                        g.run,
+                        u16::from(at >= a) + u16::from(at >= b),
+                        "{a}, {b}, {at}"
+                    );
+                }
+                assert!(glyphs.next().is_none());
+            }
+        }
     }
 
     #[test]
