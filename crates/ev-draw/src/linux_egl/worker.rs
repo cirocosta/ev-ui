@@ -250,6 +250,14 @@ impl GraphicsWorker {
         self.window.enable_events()
     }
 
+    pub fn window_action(&self, action: super::WindowAction) -> Result<(), String> {
+        self.window.window_action(action)
+    }
+
+    pub fn refresh_rate(&self) -> Option<u32> {
+        self.window.refresh_rate()
+    }
+
     pub fn set_text_rect(&self, rect: [i32; 4]) {
         self.window.text_rect(rect);
     }

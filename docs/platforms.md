@@ -45,6 +45,10 @@ callbacks and other threads. It rejects an existing filter, and setting
 its own filter clears queued SDL events. Runtime checks cannot prove
 that no Xlib call already happened. See the [to-do startup code].
 
+The host can hide, activate, minimize, maximize and toggle desktop
+fullscreen. The window manager controls placement. Fullscreen requires
+a display no larger than 4096 pixels on either axis.
+
 Text fields support Ctrl-A/C/X/V, Ctrl-Z and Ctrl-Shift-Z. Copy and paste
 use the system text clipboard. A paste can wait for another X11 client
 to supply its selection. Terminal grids use Ctrl-Shift-C/V
@@ -56,9 +60,9 @@ preview. The host forwards SDL preedit and caret rectangles. Use SDL
 menus, and multi-window `open` do not. Masked fields do not enable
 OS-level secure keyboard input. X11/SDL text commits have no originating
 key ID, so a same-character commit immediately after a shortcut can be
-ambiguous. Input timestamps are in milliseconds. Its software frame
-timer does not report actual display presentation; use it to check
-interaction, not physical FPS.
+ambiguous. Input timestamps are in milliseconds. The software frame
+timer uses the display refresh rate reported by SDL, or 60 Hz when
+unknown. Use it to check interaction. It cannot report physical FPS.
 
 ## Use one toolkit revision per application
 

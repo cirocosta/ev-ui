@@ -84,6 +84,12 @@ impl Input {
                 }
                 Event::Focus(focused)
             }
+            SdlEvent::Leave => {
+                let mut event = Pointer::new(PointerKind::Left, (0.0, 0.0));
+                event.modifiers = modifiers;
+                event.time = time;
+                Event::Pointer(event)
+            }
             SdlEvent::Motion(x, y) => {
                 let mut event = Pointer::new(PointerKind::Moved, (x as f32, y as f32));
                 event.button = self.left.then_some(Button::Left);

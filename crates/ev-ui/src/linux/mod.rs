@@ -33,8 +33,6 @@ use crate::{App, Context, Driver, Presenter, Theme, WindowConfig};
 use host::{Desktop, Graphics, NativeWindow, WINDOW};
 use input::Input;
 
-const FRAME_NS: u64 = 1_000_000_000 / 60;
-const FRAME_INTERVAL: Duration = Duration::from_nanos(FRAME_NS);
 const INPUT_BATCH: usize = 64;
 
 struct OpenGl {
@@ -213,6 +211,7 @@ impl WindowConfig {
                 visible: true,
                 focused: false,
                 frames: host::FrameRequests::default(),
+                interval_ns: interval_ns(graphics.borrow().refresh_rate()),
             },
             quit: false,
             timers: Vec::new(),
@@ -371,20 +370,22 @@ fn desktop_loop<A: App>(
             } else {
                 FrameKind::Clock
             };
+            let interval = host.window.interval_ns;
+            let target = next_target(next_frame, now, interval);
             driver.event(
                 host,
                 WINDOW,
                 Event::Frame(FrameTime {
                     now,
-                    target: now + FRAME_INTERVAL,
-                    interval: FRAME_NS,
+                    target,
+                    interval,
                     kind,
                 }),
             );
             if let Some(error) = &driver.presenter().error {
                 return Err(error.clone());
             }
-            next_frame = host.window.frames.pending().then_some(now + FRAME_INTERVAL);
+            next_frame = host.window.frames.pending().then_some(target);
         } else if !host.window.frames.pending() || !host.window.visible {
             next_frame = None;
         }
@@ -486,6 +487,10 @@ fn dispatch<A: App>(
             host.window.visible = true;
             Some(graphics.borrow().native_dimensions())
         }
+        SdlEvent::DisplayChanged => {
+            host.window.interval_ns = interval_ns(graphics.borrow().refresh_rate());
+            Some(graphics.borrow().native_dimensions())
+        }
         SdlEvent::Resize(size) => Some(size),
         SdlEvent::Focus(focused) => {
             host.window.focused = focused;
@@ -519,6 +524,19 @@ fn dispatch<A: App>(
     Ok(())
 }
 
+fn interval_ns(refresh: Option<u32>) -> u64 {
+    let hz = refresh.filter(|hz| (1..=1000).contains(hz)).unwrap_or(60);
+    1_000_000_000 / u64::from(hz)
+}
+
+// poll rounds deadlines up to milliseconds. absorb that overshoot
+// instead of accumulating it every frame. never replay missed ticks.
+fn next_target(previous: Option<Time>, now: Time, interval: u64) -> Time {
+    let step = Duration::from_nanos(interval);
+    let target = previous.unwrap_or(now) + step;
+    if target <= now { now + step } else { target }
+}
+
 fn wait_ms(now: Time, frame: Option<Time>, timer: Option<Time>) -> i32 {
     frame
         .into_iter()
@@ -533,11 +551,28 @@ fn wait_ms(now: Time, frame: Option<Time>, timer: Option<Time>) -> i32 {
 mod tests {
     use super::*;
     #[test]
+    fn software_clock_tracks_refresh_without_accumulating_poll_rounding() {
+        assert_eq!(interval_ns(None), 16_666_666);
+        assert_eq!(interval_ns(Some(0)), interval_ns(None));
+        let step = interval_ns(Some(144));
+        assert_eq!(step, 6_944_444);
+        let first = next_target(None, Time::default(), step);
+        let late = first + Duration::from_micros(800);
+        assert_eq!(next_target(Some(first), late, step).as_nanos(), step * 2);
+        let stall = Time::from_nanos(step * 10);
+        assert_eq!(next_target(Some(first), stall, step).as_nanos(), step * 11);
+    }
+
+    #[test]
     fn wait_is_idle_without_timers_or_frames_and_rounds_short_waits_up() {
         let now = Time::from_nanos(9);
         assert_eq!(wait_ms(now, None, None), i32::MAX);
         assert_eq!(
-            wait_ms(now, Some(now + FRAME_INTERVAL), Some(Time::from_nanos(10))),
+            wait_ms(
+                now,
+                Some(now + Duration::from_millis(16)),
+                Some(Time::from_nanos(10))
+            ),
             1
         );
         assert_eq!(wait_ms(now, Some(Time::from_nanos(8)), None), 0);
