@@ -35,6 +35,8 @@ pub const CASES: &[Case] = &[
     Case::new("draw.chunk.rebuild", 100, chunk_rebuild).zero_alloc(),
     Case::new("draw.text.shape", 500, text_shape),
     Case::new("draw.text.styled_lines", 0, styled_lines).report_only(),
+    #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+    Case::new("draw.text.linux_styled_lines_4096", 0, linux_styled_lines).report_only(),
     Case::new("draw.text.unicode", 0, unicode).report_only(),
     Case::new("draw.text.wrap", 100, text_wrap).zero_alloc(),
     Case::new("draw.atlas.hit", 20, atlas_hit::<false>).zero_alloc(),
@@ -366,31 +368,54 @@ fn text_shape(run: &mut Run) {
     run.note("glyphs", 4096.0);
 }
 
+fn log_lines(lines: usize, field_style: impl Fn(usize) -> TextStyle) -> (String, Vec<StyleRun>) {
+    let mut text = String::new();
+    let mut runs = Vec::new();
+    for _ in 0..lines {
+        for field in ["info: ", "Loading ", "src/main.rs", "...\n"] {
+            text.push_str(field);
+            runs.push(StyleRun {
+                len: field.len() as u32,
+                style: field_style(runs.len()),
+            });
+        }
+    }
+    (text, runs)
+}
+
 // a styled log with one run per field. keep backend work fixed so
 // clipping the styles to each paragraph shows up in the measurement.
 fn styled_lines(run: &mut Run) {
     const LINES: usize = 1024;
-    let mut text = String::new();
-    let mut runs = Vec::new();
-    for _ in 0..LINES {
-        for (field, size) in [
-            ("info: ", 10.0),
-            ("Loading ", 12.0),
-            ("src/main.rs", 14.0),
-            ("...\n", 10.0),
-        ] {
-            text.push_str(field);
-            runs.push(StyleRun {
-                len: field.len() as u32,
-                style: style(size),
-            });
-        }
-    }
+    let (text, runs) = log_lines(LINES, |i| style([10.0, 12.0, 14.0, 10.0][i % 4]));
     for _ in 0..100 {
         run.sample(|| shape(&FixedShaper, &text, &runs));
     }
     run.note("lines", LINES as f64);
     run.note("runs", runs.len() as f64);
+}
+
+// the Linux log probe rotates fonts across lines as well as fields.
+// warm the backend once and time complete shapes, including clipping.
+#[cfg(all(target_os = "linux", feature = "linux-preview"))]
+fn linux_styled_lines(run: &mut Run) {
+    const LINES: usize = 4096;
+    let (text, runs) = log_lines(LINES, |i| TextStyle {
+        font: FontId((i % 6) as u16),
+        line_height: 20.0,
+        paint: Paint::indexed((i % 20) as u8),
+        ..style(12.0 + (i % 4) as f32)
+    });
+    let shaper = crate::text::LinuxShaper::new();
+    let glyphs = shape(&shaper, &text, &runs).glyphs().len();
+    assert_eq!(glyphs, 114_688);
+    for _ in 0..10 {
+        let result = run.sample(|| shape(&shaper, &text, &runs));
+        assert_eq!(result.glyphs().len(), glyphs);
+    }
+    run.note("lines", LINES as f64);
+    run.note("runs", runs.len() as f64);
+    run.note("glyphs", glyphs as f64);
 }
 
 fn unicode(run: &mut Run) {
