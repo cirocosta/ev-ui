@@ -293,6 +293,11 @@ pub fn semantic_snapshot() -> ev_host::Semantics {
                 vec![SemanticAction::Edit, SemanticAction::Remove],
             ),
             node(3, SemanticRole::Button, None, "Start", vec![]),
+            node(4, SemanticRole::StaticText, None, "A1", vec![]),
+            SemanticNode {
+                value: "long cell ".repeat(50),
+                ..node(5, SemanticRole::StaticText, None, "B1", vec![])
+            },
         ],
         announcement: "Attached core".into(),
     }
@@ -428,9 +433,20 @@ pub fn semantic_elements(env: &Env) {
                 ("AXTextArea".into(), "New session message".into()),
                 ("AXList".into(), "Attached sources".into()),
                 ("AXButton".into(), "Start".into()),
+                ("AXStaticText".into(), "A1".into()),
+                ("AXStaticText".into(), "B1".into()),
             ],
             || format!("top-level elements: {top:?}"),
         );
+        for (index, expected) in [(3, String::new()), (4, "long cell ".repeat(50))] {
+            let cell = children.objectAtIndex(index);
+            let value: Option<Retained<NSString>> = objc2::msg_send![&*cell, accessibilityValue];
+            check(value.is_some_and(|s| s.to_string() == expected), || {
+                format!("static text at {index} must expose its entire value")
+            });
+            let pressed: bool = objc2::msg_send![&*cell, accessibilityPerformPress];
+            check(!pressed, || "static text accepted a press".into());
+        }
         // where (20, 30, 200, 40) of the flipped view is on the screen
         let expected = env.window.convertRectToScreen(env.view.convertRect_toView(
             NSRect::new(
