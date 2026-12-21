@@ -112,7 +112,7 @@ enum Request {
 
 impl Request {
     fn resolve(self, node: &SemanticNode) -> Option<SemanticAction> {
-        if !node.enabled {
+        if !node.enabled || node.role == SemanticRole::StaticText {
             return None;
         }
         match self {
@@ -170,6 +170,7 @@ define_class!(
 fn role_name(role: SemanticRole) -> &'static str {
     match role {
         SemanticRole::TextArea => "AXTextArea",
+        SemanticRole::StaticText => "AXStaticText",
         SemanticRole::List => "AXList",
         // an attachment is pressed to edit it, and offers its other
         // actions by name
@@ -272,12 +273,18 @@ fn element(
         if old.is_none_or(|prior| prior.enabled != node.enabled) {
             let _: () = msg_send![&*element, setAccessibilityEnabled: node.enabled];
         }
-        if old.map_or("", |prior| &prior.value) != node.value {
-            let value = (!node.value.is_empty()).then(|| NSString::from_str(&node.value));
+        if old.map_or(
+            node.role == SemanticRole::StaticText || !node.value.is_empty(),
+            |prior| prior.value != node.value,
+        ) {
+            let value = (node.role == SemanticRole::StaticText || !node.value.is_empty())
+                .then(|| NSString::from_str(&node.value));
             let _: () = msg_send![&*element, setAccessibilityValue: value.as_deref()];
         }
     }
-    if old.map_or(&[][..], |prior| &prior.actions) != node.actions {
+    if node.role != SemanticRole::StaticText
+        && old.map_or(&[][..], |prior| &prior.actions) != node.actions
+    {
         let actions: Vec<Retained<NSAccessibilityCustomAction>> = node
             .actions
             .iter()
@@ -424,6 +431,18 @@ mod tests {
         node.role = SemanticRole::TextArea;
         assert_eq!(Request::Press.resolve(&node), None);
         assert_eq!(Request::Focus.resolve(&node), Some(SemanticAction::Focus));
+    }
+
+    #[test]
+    fn static_text_is_readable_without_button_actions() {
+        let node = SemanticNode {
+            role: SemanticRole::StaticText,
+            ..item()
+        };
+        assert_eq!(role_name(node.role), "AXStaticText");
+        assert_eq!(Request::Press.resolve(&node), None);
+        assert_eq!(Request::Focus.resolve(&node), None);
+        assert_eq!(Request::Named(SemanticAction::Remove).resolve(&node), None);
     }
 
     #[test]
