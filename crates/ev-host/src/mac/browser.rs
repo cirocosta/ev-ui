@@ -485,6 +485,7 @@ impl Drop for Tab {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Source<'a> {
     Address(&'a NSURL),
     StaticHtml(&'a str),

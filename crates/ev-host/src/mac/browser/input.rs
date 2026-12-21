@@ -324,15 +324,14 @@ fn matches_preview(binding: crate::BrowserPreviewKey, event: &NSEvent) -> bool {
             _ => c,
         }
     };
-    let same_key = match (binding.key, key) {
+    match (binding.key, key) {
         (Key::Char { typed: target, .. }, Key::Char { typed, .. }) => {
             let typed = lowercase(typed);
             (exact && (typed == target || binding.physical == Some(event.keyCode())))
                 || (shifted_symbol && !typed.is_alphabetic() && typed == target)
         }
         (target, key) => exact && target == key,
-    };
-    same_key
+    }
 }
 
 fn shortcut(event: &NSEvent, preview: Option<crate::BrowserPreviewKey>) -> Option<Shortcut> {
