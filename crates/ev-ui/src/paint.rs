@@ -1028,6 +1028,7 @@ pub struct PaintCx<'f> {
     /// The earliest time asked for, and the call that asked.
     pub(crate) request_at: &'f mut Option<(ev_host::Time, &'static std::panic::Location<'static>)>,
     pub(crate) capture: &'f mut Option<u64>,
+    pub(crate) semantics: &'f mut crate::core::PendingSemantics,
     /// Where surfaces report their rows; `None` unless tracing is on.
     pub(crate) trace: Option<&'f mut crate::trace::Trace>,
     pub(crate) scene: Option<&'f mut crate::scene_guard::SceneGuard>,
@@ -1038,6 +1039,13 @@ pub struct PaintCx<'f> {
 }
 
 impl PaintCx<'_> {
+    /// Stage the window's accessibility snapshot using this frame's layout.
+    /// Replaces any earlier update from build or paint. The driver retains
+    /// the update across missed presentations, like [`crate::Ui::set_semantics`].
+    pub fn set_semantics(&mut self, semantics: Option<std::sync::Arc<ev_host::Semantics>>) {
+        *self.semantics = Some(semantics);
+    }
+
     /// The geometry being painted, after this frame's layout.
     pub fn geometry(&self) -> crate::Geometry<'_> {
         crate::Geometry::new(self.table)

@@ -1740,6 +1740,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             request: &mut paint_request,
             request_at: &mut paint_at,
             capture: &mut core.capture,
+            semantics: &mut core.semantics,
             trace: core.trace.on.then_some(&mut core.trace),
             scene: self.scene_guard.as_deref_mut(),
             window,
@@ -1764,6 +1765,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
                     request: &mut paint_request,
                     request_at: &mut paint_at,
                     capture: &mut core.capture,
+                    semantics: &mut core.semantics,
                     trace: None,
                     // Proof is limited to main-tree SurfaceViews.
                     scene: None,
