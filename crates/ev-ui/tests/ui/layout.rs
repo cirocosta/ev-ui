@@ -383,6 +383,25 @@ fn a_word_too_long_for_its_column_breaks() {
 }
 
 #[test]
+fn a_long_word_breaks_at_a_columns_greatest_width_but_not_at_none() {
+    let build = |width: Sizing| {
+        move |ui: &mut Ui| {
+            ui.container(BOX, &Style::column().width(width), |ui| {
+                ui.label(A, "aaaaaaaaaaaa bb", &text(), true);
+            });
+        }
+    };
+    let most = rig(build(Sizing::Fit {
+        min: 0.0,
+        max: 30.0,
+    }));
+    assert_rect(&most, A, [0.0, 0.0, 30.0, 36.0]);
+    // a collapsed column does not become a line for each glyph
+    let none = rig(build(Sizing::Fixed(0.0)));
+    assert_rect(&none, A, [0.0, 0.0, 72.0, 24.0]);
+}
+
+#[test]
 fn a_label_that_does_not_wrap_overflows() {
     let rig = rig(|ui| {
         ui.container(BOX, &fixed(20.0, 20.0), |ui| {
