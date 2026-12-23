@@ -403,13 +403,13 @@ fn a_long_word_breaks_at_a_columns_greatest_width_but_not_at_none() {
 
 #[test]
 fn a_columns_fractional_padding_can_consume_all_of_its_width() {
-    let build = |width: f32| {
+    let build = |width: f32, left: f32, right: f32| {
         move |ui: &mut Ui| {
             ui.container(
                 BOX,
                 &Style::column().width(Sizing::Fixed(width)).padding(Edges {
-                    left: 5.1,
-                    right: 5.2,
+                    left,
+                    right,
                     top: 0.0,
                     bottom: 0.0,
                 }),
@@ -426,14 +426,17 @@ fn a_columns_fractional_padding_can_consume_all_of_its_width() {
     };
     // In logical points, 5.1 + 5.2 consumes 10.3. An f32 subtraction
     // leaves a positive rounding residue even though no content fits.
-    let closed = rig(build(10.3));
+    let closed = rig(build(10.3, 5.1, 5.2));
     assert_rect(&closed, BOX, [0.0, 0.0, 10.0, 12.0]);
-    let retina = Rig::new(400.0, 300.0, 2.0, build(10.3));
+    let retina = Rig::new(400.0, 300.0, 2.0, build(10.3, 5.1, 5.2));
     assert_rect(&retina, BOX, [0.0, 0.0, 10.5, 12.0]);
+    // A large column's cancellation residue exceeds even layout's EPS.
+    let large = Rig::new(2400.0, 300.0, 1.0, build(2048.1, 921.6, 1126.5));
+    assert_rect(&large, BOX, [0.0, 0.0, 2048.0, 12.0]);
     // Keep existing breaking behavior for real room, even one point.
-    let one = rig(build(11.3));
+    let one = rig(build(11.3, 5.1, 5.2));
     assert_rect(&one, BOX, [0.0, 0.0, 11.0, 576.0]);
-    let open = rig(build(41.3));
+    let open = rig(build(41.3, 5.1, 5.2));
     assert_rect(&open, BOX, [0.0, 0.0, 41.0, 120.0]);
 }
 
