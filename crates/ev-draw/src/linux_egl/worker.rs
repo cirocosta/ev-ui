@@ -28,6 +28,18 @@ struct Packet {
     deferred_at: Option<u64>,
 }
 
+impl Packet {
+    fn new() -> Self {
+        let mut packet = Self::default();
+        // The two packets see different subsets of the scene. Leave
+        // room for a small viewport to gain rows during a scroll, even
+        // if this packet has only seen the first partial layout.
+        // 48 pairs of spans, owners and slots cost 3 KiB per packet.
+        packet.frame.reserve_retained(48);
+        packet
+    }
+}
+
 /// A requested window frame in top-to-bottom BGRA order.
 pub struct Readback {
     pub tag: u64,
@@ -236,7 +248,7 @@ impl GraphicsWorker {
                 newest: 0,
                 swapped: None,
                 deferred_at: None,
-                free: std::array::from_fn(|_| Some(Box::default())),
+                free: std::array::from_fn(|_| Some(Box::new(Packet::new()))),
             }),
             result => {
                 let _ = thread.join();
@@ -484,6 +496,39 @@ mod tests {
     use crate::instance::Instance;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+
+    #[test]
+    fn scroll_does_not_grow_a_partly_warmed_packet() {
+        let arena = Arena::new(Arc::new(crate::arena::HeapBlocks::new()), 64);
+        let mut builder = ChunkBuilder::new();
+        let quad = Instance::quad(
+            Rect::new(0.0, 0.0, 1.0, 1.0),
+            crate::color::Paint::indexed(1),
+        );
+        builder.back(quad);
+        builder.fore(quad);
+        let chunk = builder.finish(Size::new(1.0, 1.0), &arena);
+        let mut scene = Frame::new();
+        let mut packet = Packet::new();
+        // replay a packet that missed the intervening gallery frames.
+        for rows in [17, 25, 35, 80] {
+            scene.begin(Size::new(420.0, 360.0), Scale(1.0), Rgba::TRANSPARENT);
+            for _ in 0..rows {
+                let slot = scene.slot(Slot::new(Point::default(), Rect::default(), 1.0));
+                scene.draw(&chunk, slot);
+            }
+            let before = ev_gauge::alloc::thread_counts().0;
+            packet.frame.copy_submission_from(&scene);
+            let allocs = ev_gauge::alloc::thread_counts().0 - before;
+            assert_eq!(packet.frame.back(), scene.back());
+            assert_eq!(packet.frame.fore(), scene.fore());
+            assert_eq!(packet.frame.owners.len(), rows);
+            assert_eq!(packet.frame.slots().len(), rows);
+            if rows <= 35 {
+                assert_eq!(allocs, 0);
+            }
+        }
+    }
 
     fn start_held(
         blocks: Arc<RetainedBlocks>,

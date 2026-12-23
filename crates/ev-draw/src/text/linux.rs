@@ -3,7 +3,9 @@
 //! to later integration work. No filesystem scan or system font mutation.
 
 use rustybuzz::ttf_parser::{GlyphId, OutlineBuilder};
-use rustybuzz::{Face, UnicodeBuffer};
+use rustybuzz::{Direction, Face, GlyphBuffer, ShapePlan, UnicodeBuffer, script};
+use std::cell::Cell;
+use std::sync::OnceLock;
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
 
 use super::{FontError, FontId, FontMetrics, ShapedGlyph, Shaper, StyleRun};
@@ -19,9 +21,43 @@ struct Mask {
     shift: f32,
 }
 
+// keep one scratch buffer per shaping thread. long runs never take it,
+// so a large paste cannot replace the buffer used for short labels.
+const SCRATCH_LIMIT: usize = 1024;
+thread_local! {
+    static SCRATCH: Cell<Option<UnicodeBuffer>> = const { Cell::new(None) };
+}
+
+struct BundledFace {
+    face: Face<'static>,
+    latin: OnceLock<ShapePlan>,
+    neutral: OnceLock<ShapePlan>,
+    greek: OnceLock<ShapePlan>,
+    cyrillic: OnceLock<ShapePlan>,
+}
+
+impl BundledFace {
+    fn shape(&self, mut buffer: UnicodeBuffer) -> GlyphBuffer {
+        buffer.guess_segment_properties();
+        // cache the scripts in the bundled Plex layout tables. these
+        // buffers have no language or features. guessing leaves
+        // the script unset for digits, punctuation and symbols.
+        let (slot, script) = match (buffer.direction(), buffer.script()) {
+            (Direction::LeftToRight, script::LATIN) => (&self.latin, Some(script::LATIN)),
+            (Direction::LeftToRight, script::GREEK) => (&self.greek, Some(script::GREEK)),
+            (Direction::LeftToRight, script::CYRILLIC) => (&self.cyrillic, Some(script::CYRILLIC)),
+            (Direction::LeftToRight, script::UNKNOWN) => (&self.neutral, None),
+            _ => return rustybuzz::shape(&self.face, &[], buffer),
+        };
+        let plan =
+            slot.get_or_init(|| ShapePlan::new(&self.face, buffer.direction(), script, None, &[]));
+        rustybuzz::shape_with_plan(&self.face, plan, buffer)
+    }
+}
+
 /// Bundled text backend for the Linux preview.
 pub struct LinuxShaper {
-    faces: Vec<Face<'static>>,
+    faces: Vec<BundledFace>,
 }
 
 impl Default for LinuxShaper {
@@ -36,12 +72,22 @@ impl LinuxShaper {
         Self {
             faces: ev_fonts::all()
                 .iter()
-                .map(|font| Face::from_slice(font.data, 0).expect("invalid bundled Plex face"))
+                .map(|font| BundledFace {
+                    face: Face::from_slice(font.data, 0).expect("invalid bundled Plex face"),
+                    latin: OnceLock::new(),
+                    neutral: OnceLock::new(),
+                    greek: OnceLock::new(),
+                    cyrillic: OnceLock::new(),
+                })
                 .collect(),
         }
     }
 
     fn face(&self, id: FontId) -> &Face<'static> {
+        &self.bundled(id).face
+    }
+
+    fn bundled(&self, id: FontId) -> &BundledFace {
         self.faces.get(usize::from(id.0)).unwrap_or(&self.faces[0])
     }
 
@@ -133,11 +179,20 @@ impl Shaper for LinuxShaper {
                 break;
             };
             if !span.is_empty() {
-                let face = self.face(run.style.font);
-                let unit = run.style.size / face.units_per_em() as f32;
-                let mut buffer = UnicodeBuffer::new();
+                let font = self.bundled(run.style.font);
+                let unit = run.style.size / font.face.units_per_em() as f32;
+                let short = span.len() <= SCRATCH_LIMIT;
+                let mut buffer = if short {
+                    SCRATCH
+                        .try_with(Cell::take)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default()
+                } else {
+                    UnicodeBuffer::new()
+                };
                 buffer.push_str(span);
-                let result = rustybuzz::shape(face, &[], buffer);
+                let result = font.shape(buffer);
                 out.extend(
                     result
                         .glyph_infos()
@@ -153,6 +208,9 @@ impl Shaper for LinuxShaper {
                             run: run_no,
                         }),
                 );
+                if short && result.len() <= SCRATCH_LIMIT {
+                    let _ = SCRATCH.try_with(|slot| slot.set(Some(result.clear())));
+                }
             }
             start = end;
         }
@@ -236,6 +294,108 @@ mod tests {
     use crate::color::Rgba;
     use crate::text::TextStyle;
 
+    fn style(font: FontId) -> TextStyle {
+        TextStyle {
+            font,
+            size: 16.0,
+            line_height: 22.0,
+            paint: Rgba::hex(0xffff_ffff).into(),
+            underline: false,
+            strike: false,
+            background: None,
+        }
+    }
+
+    // use a fresh buffer and Rustybuzz's uncached plan for each span.
+    // compare complete glyph records, including cluster offsets across runs.
+    #[allow(clippy::cast_precision_loss)]
+    fn check_runs(shaper: &LinuxShaper, spans: &[&str], first: usize) {
+        let mut runs = Vec::new();
+        let mut expected = Vec::new();
+        let mut text = String::new();
+        for (i, span) in spans.iter().enumerate() {
+            let index = (first + i) % (ev_fonts::all().len() + 1);
+            let font = FontId(u16::try_from(index).unwrap());
+            let style = TextStyle {
+                size: if i % 2 == 0 { 13.25 } else { 17.0 },
+                ..style(font)
+            };
+            let base = u32::try_from(text.len()).unwrap();
+            text.push_str(span);
+            runs.push(StyleRun {
+                len: u32::try_from(span.len()).unwrap(),
+                style,
+            });
+            let face = shaper.face(font);
+            let unit = style.size / face.units_per_em() as f32;
+            let mut input = UnicodeBuffer::new();
+            input.push_str(span);
+            let direct = rustybuzz::shape(face, &[], input);
+            for (glyph, pos) in direct.glyph_infos().iter().zip(direct.glyph_positions()) {
+                expected.push(ShapedGlyph {
+                    glyph: glyph.glyph_id,
+                    font,
+                    cluster: base + glyph.cluster,
+                    advance: pos.x_advance as f32 * unit,
+                    x_offset: pos.x_offset as f32 * unit,
+                    y_offset: -(pos.y_offset as f32) * unit,
+                    run: u16::try_from(i).unwrap(),
+                });
+            }
+        }
+        let mut actual = Vec::new();
+        shaper.shape(&text, &runs, &mut actual);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn shared_shaper_matches_fresh_plans_across_faces_and_scripts() {
+        let shaper = LinuxShaper::new();
+        let spans = [
+            "AV office é",
+            "123:45.6",
+            "Ελληνικά",
+            "Привет",
+            "",
+            "مرحبا",
+            "…",
+            "e\u{301}",
+            "אבג",
+            "中文",
+            "👩‍💻",
+            " 42 aЖ",
+            "👋🏻",
+            "A\u{30a}",
+            "99",
+        ];
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for start in 0..=ev_fonts::all().len() {
+                        check_runs(&shaper, &spans, start);
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn scratch_handles_size_boundaries_and_resets_direction() {
+        let shaper = LinuxShaper::new();
+        let exact = "8".repeat(SCRATCH_LIMIT);
+        let long = "W".repeat(SCRATCH_LIMIT + 1);
+        SCRATCH.take();
+        check_runs(&shaper, &[&long], 0);
+        assert!(SCRATCH.take().is_none());
+        check_runs(&shaper, &[&exact], 0);
+        assert!(SCRATCH.take().is_some());
+        check_runs(
+            &shaper,
+            &["AV", &long, "مرحبا", "fi", "אב", "123", &exact, "x"],
+            0,
+        );
+    }
+
     #[test]
     fn ink_bounds_match_empty_and_visible_plex_masks() {
         let shaper = LinuxShaper::new();
@@ -280,15 +440,7 @@ mod tests {
         assert_ne!(sans, mono);
         assert_ne!(sans, shaper.font(ev_fonts::SANS, 400, true));
         assert!(shaper.metrics(sans).ascent > 0.5);
-        let style = TextStyle {
-            font: sans,
-            size: 16.0,
-            line_height: 22.0,
-            paint: Rgba::hex(0xffff_ffff).into(),
-            underline: false,
-            strike: false,
-            background: None,
-        };
+        let style = style(sans);
         let text = "Widé here";
         let mut glyphs = Vec::new();
         shaper.shape(

@@ -78,6 +78,7 @@ unsafe extern "C" {
 #[link(name = "libX11.so.6", kind = "dylib", modifiers = "+verbatim")]
 unsafe extern "C" {
     fn XInitThreads() -> i32;
+    fn XFlush(display: Handle) -> i32;
     fn XkbKeycodeToKeysym(display: Handle, key: u8, group: i32, level: i32) -> c_ulong;
 }
 
@@ -605,19 +606,24 @@ impl Sdl {
         }
     }
 
-    #[allow(
-        clippy::unused_self,
-        reason = "require a borrow of the SDL video owner"
-    )]
     pub(super) fn publish_copy(&self, text: &str) -> Result<(), String> {
         let text = CString::new(text).map_err(|_| "clipboard text contains a NUL byte")?;
         // SAFETY: SDL video/event owner thread; SDL copies the UTF-8
         // string before returning. No synchronous clipboard read.
-        if unsafe { SDL_SetClipboardText(text.as_ptr()) } == 0 {
-            Ok(())
-        } else {
-            Err(error())
+        if unsafe { SDL_SetClipboardText(text.as_ptr()) } != 0 {
+            return Err(error());
         }
+        // SDL can leave the ownership change buffered in Xlib. polling
+        // the connection for input won't flush it while the app is idle.
+        // SAFETY: the window owner keeps the display alive. a copy can
+        // also precede native_events, which caches the display handle.
+        let display = match &self.events {
+            Some(events) => events.display,
+            None => unsafe { super::x11_wait::display(self.window)?.0 },
+        };
+        // SAFETY: owner thread and live display as above. no round trip.
+        unsafe { XFlush(display) };
+        Ok(())
     }
 }
 
@@ -968,6 +974,73 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
+    fn copy_reaches_another_client_before_the_next_event_pump()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::{ConnectionExt, CreateWindowAux, WindowClass};
+        use x11rb::{COPY_FROM_PARENT, CURRENT_TIME};
+
+        assert_eq!(std::env::var("EV_UI_TEST_XVFB").as_deref(), Ok("1"));
+        // SAFETY: this serial test owns SDL on a private X11 display.
+        let (mut window, _checkout) = unsafe { super::Sdl::new_x11_checkout(420, 360, c"copy")? };
+        let (client, screen) = x11rb::connect(None)?;
+        let requestor = client.generate_id()?;
+        client
+            .create_window(
+                0,
+                requestor,
+                client.setup().roots[screen].root,
+                0,
+                0,
+                1,
+                1,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                COPY_FROM_PARENT,
+                &CreateWindowAux::new(),
+            )?
+            .check()?;
+        let clipboard = client.intern_atom(false, b"CLIPBOARD")?.reply()?.atom;
+        let utf8 = client.intern_atom(false, b"UTF8_STRING")?.reply()?.atom;
+        let owner = || -> Result<_, Box<dyn std::error::Error>> {
+            Ok(client.get_selection_owner(clipboard)?.reply()?.owner)
+        };
+        for value in ["first", "café 東京"] {
+            client
+                .set_selection_owner(requestor, clipboard, CURRENT_TIME)?
+                .check()?;
+            assert_eq!(owner()?, requestor);
+            window.publish_copy(value)?;
+            // only the other client talks to X until it sees the change.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while owner()? == requestor {
+                assert!(Instant::now() < deadline, "copy still buffered");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_ne!(owner()?, 0);
+            window.enable_events()?;
+            client.convert_selection(requestor, clipboard, utf8, utf8, CURRENT_TIME)?;
+            client.flush()?;
+            loop {
+                assert!(Instant::now() < deadline, "missing clipboard reply");
+                window.event(5)?;
+                if let Some(x11rb::protocol::Event::SelectionNotify(reply)) =
+                    client.poll_for_event()?
+                {
+                    assert_eq!(reply.property, utf8);
+                    break;
+                }
+            }
+            let data = client
+                .get_property(true, requestor, utf8, utf8, 0, 64)?
+                .reply()?;
+            assert_eq!(data.value, value.as_bytes());
+        }
+        Ok(())
     }
 
     #[test]

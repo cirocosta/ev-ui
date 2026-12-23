@@ -282,19 +282,21 @@ fn a_changed_style_reshapes_and_an_unchanged_one_does_not() {
 }
 
 #[test]
-fn a_label_that_disappears_is_forgotten_and_shaped_again_when_it_returns() {
-    let shown = Rc::new(Cell::new(true));
-    let flag = shown.clone();
-    let mut rig = Rig::new(400.0, 300.0, 1.0, move |ui: &mut Ui| {
-        if flag.get() {
-            ui.label(Id::new("a"), "here", &text(), false);
-        }
-    });
-    shown.set(false);
-    again(&mut rig);
-    shown.set(true);
-    again(&mut rig);
-    assert_eq!(rig.stats().texts_shaped, 1);
+fn only_small_labels_keep_their_shaping_across_a_short_absence() {
+    for (label, reshapes) in [(String::from("here"), 0), ("x".repeat(512), 1)] {
+        let shown = Rc::new(Cell::new(true));
+        let flag = shown.clone();
+        let mut rig = Rig::new(400.0, 300.0, 1.0, move |ui: &mut Ui| {
+            if flag.get() {
+                ui.label(Id::new("a"), &label, &text(), false);
+            }
+        });
+        shown.set(false);
+        again(&mut rig);
+        shown.set(true);
+        again(&mut rig);
+        assert_eq!(rig.stats().texts_shaped, reshapes);
+    }
 }
 
 #[test]

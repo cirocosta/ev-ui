@@ -73,6 +73,14 @@ pub(crate) struct Hot {
     pub style: u16,
 }
 
+impl Hot {
+    // compare one word per node without relying on the struct layout.
+    fn bits(self) -> u64 {
+        let Self { end, flags, style } = self;
+        u64::from(end) | (u64::from(flags) << 32) | (u64::from(style) << 48)
+    }
+}
+
 /// A terminal grid and an editor share a text role but use different
 /// clipboard shortcuts. Keep this with the node across cached builds.
 #[derive(Copy, Clone, PartialEq)]
@@ -223,6 +231,51 @@ impl IdMap {
         }
     }
 
+    // Reuse a matching prefix without hashing. every node of every frame
+    // asks this, so the answer belongs at the caller: out of line, it
+    // costs a steady frame 3% more instructions.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // measured by ui.frame.steady
+    fn insert_ordered<const RESERVED: bool>(
+        &mut self,
+        order: &mut Vec<u64>,
+        key: u64,
+        index: u32,
+    ) -> Option<u32> {
+        if order.get(index as usize) == Some(&key) {
+            return None;
+        }
+        self.insert_changed::<RESERVED>(order, key, index)
+    }
+
+    // At the first change, remove every stale suffix key before checking
+    // for duplicates.
+    fn insert_changed<const RESERVED: bool>(
+        &mut self,
+        order: &mut Vec<u64>,
+        key: u64,
+        index: u32,
+    ) -> Option<u32> {
+        let at = index as usize;
+        if at < order.len() {
+            self.rebuild_prefix(order, at);
+        }
+        order.push(key);
+        if RESERVED {
+            self.insert_reserved(key, index)
+        } else {
+            self.insert(key, index)
+        }
+    }
+
+    fn rebuild_prefix(&mut self, order: &mut Vec<u64>, len: usize) {
+        order.truncate(len);
+        self.clear();
+        for (index, &key) in order.iter().enumerate() {
+            self.insert_reserved(key, u32::try_from(index).expect("id index"));
+        }
+    }
+
     /// Grows the table once so that `more` inserts fit.
     fn reserve(&mut self, more: usize) {
         while (self.len + more) * 2 > self.slots.len() {
@@ -350,14 +403,28 @@ impl Table {
 
     #[inline]
     pub fn cache_position(&self) -> CachePosition {
+        let lengths = [
+            self.len(),
+            self.labels.len(),
+            self.units.len(),
+            self.floats.len(),
+            self.scrolls.len(),
+            self.flow_overlays.len(),
+            self.absolute_claims.len(),
+        ];
+        // check all seven lengths together. any high bit survives the OR.
+        let combined = lengths.into_iter().fold(0, |a, b| a | b);
+        assert!(u32::try_from(combined).is_ok(), "cached range index");
+        #[allow(clippy::cast_possible_truncation)] // checked above
+        let [node, label, unit, float, scroll, overlay, claim] = lengths.map(|len| len as u32);
         CachePosition {
-            node: u32::try_from(self.len()).expect("node index"),
-            label: u32::try_from(self.labels.len()).expect("label index"),
-            unit: u32::try_from(self.units.len()).expect("unit index"),
-            float: u32::try_from(self.floats.len()).expect("float index"),
-            scroll: u32::try_from(self.scrolls.len()).expect("scroll index"),
-            overlay: u32::try_from(self.flow_overlays.len()).expect("overlay index"),
-            claim: u32::try_from(self.absolute_claims.len()).expect("identity claim index"),
+            label,
+            node,
+            unit,
+            float,
+            scroll,
+            overlay,
+            claim,
         }
     }
 
@@ -374,7 +441,8 @@ impl Table {
     /// labels and scroll offsets
     pub fn same_tree(&self, other: &Table) -> bool {
         let (left, right) = (self.flows.active(), other.flows.active());
-        self.hot == other.hot
+        self.hot.len() == other.hot.len()
+            && self.hot.iter().zip(&other.hot).all(|(a, b)| a.bits() == b.bits())
             && left.len() == right.len()
             && left.iter().zip(right).all(|(a, b)| {
                 a.root == b.root
@@ -461,34 +529,12 @@ impl Table {
     fn push_node<const RESERVED: bool>(&mut self, hot: Hot, decl: Decl) -> (usize, Option<usize>) {
         let at = self.hot.len();
         let index = u32::try_from(at).unwrap_or(u32::MAX - 1);
-        let key = decl.id.raw();
-        let first = if self.order.get(at) == Some(&key) {
-            None
-        } else {
-            if at < self.order.len() {
-                self.rebuild_prefix(at);
-            }
-            self.order.push(key);
-            if RESERVED {
-                self.map.insert_reserved(key, index)
-            } else {
-                self.map.insert(key, index)
-            }
-        };
+        let first = self
+            .map
+            .insert_ordered::<RESERVED>(&mut self.order, decl.id.raw(), index);
         self.hot.push(hot);
         self.decl.push(decl);
         (at, first.map(|f| f as usize))
-    }
-
-    // The first change removes every stale suffix key before the
-    // duplicate check. The old map already has room for this prefix.
-    fn rebuild_prefix(&mut self, len: usize) {
-        self.order.truncate(len);
-        self.map.clear();
-        for (index, &key) in self.order.iter().enumerate() {
-            self.map
-                .insert_reserved(key, u32::try_from(index).expect("node index"));
-        }
     }
 
     pub fn repair_duplicate(&mut self, id: Id, index: u32) -> bool {
@@ -599,8 +645,8 @@ impl Table {
                 let root = unit.root as usize;
                 let u = u32::try_from(u).unwrap_or(NONE);
                 for i in (root..self.end(root)).rev() {
-                    if self.decl[i].unit == u
-                        && takes_input(self.hot[i].flags)
+                    if takes_input(self.hot[i].flags)
+                        && self.decl[i].unit == u
                         && self.clip[i].contains(p)
                         && self.rect(i).contains(p)
                     {
@@ -724,6 +770,7 @@ pub(crate) struct CachedRanges {
     /// width. sorted after layout, before the next frame can copy a range.
     pub pending_fields: Vec<usize>,
     first: IdMap,
+    order: Vec<u64>,
     variants: FxHashMap<CacheKey, u32>,
 }
 
@@ -734,6 +781,7 @@ impl CachedRanges {
             duplicate_nodes: false,
             pending_fields: Vec::new(),
             first: IdMap::new(),
+            order: Vec::new(),
             variants: FxHashMap::default(),
         }
     }
@@ -742,20 +790,29 @@ impl CachedRanges {
         self.records.clear();
         self.duplicate_nodes = false;
         self.pending_fields.clear();
-        self.first.clear();
-        self.variants.clear();
+        // Only a unique id sequence can reuse its first-record index.
+        // Variants depend on the full key, which can change every frame.
+        if !self.variants.is_empty() {
+            self.first.clear();
+            self.order.clear();
+            self.variants.clear();
+        }
     }
 
     pub fn push(&mut self, rec: CachedRec) {
         let at = u32::try_from(self.records.len()).expect("cached range index");
-        if self.first.insert(rec.key.id.raw(), at).is_some() {
+        if self
+            .first
+            .insert_ordered::<false>(&mut self.order, rec.key.id.raw(), at)
+            .is_some()
+        {
             self.variants.entry(rec.key).or_insert(at);
         }
         self.records.push(rec);
     }
 
     pub fn first(&self, id: Id) -> Option<&CachedRec> {
-        Some(&self.records[self.first.get(id.raw())? as usize])
+        self.records.get(self.first.get(id.raw())? as usize)
     }
 
     pub fn finish_fields(&mut self) {
@@ -893,6 +950,26 @@ mod tests {
     }
 
     #[test]
+    fn tree_reuse_compares_every_bit_of_each_hot_node() {
+        let ids = [("first", 0), ("last", 0)];
+        let original = table(&ids);
+        let mut next = table(&ids);
+        assert!(original.same_tree(&next));
+        for bit in 0..64 {
+            let mut hot = original.hot[1];
+            match bit {
+                0..32 => hot.end ^= 1 << bit,
+                32..48 => hot.flags ^= 1 << (bit - 32),
+                _ => hot.style ^= 1 << (bit - 48),
+            }
+            next.hot[1] = hot;
+            assert!(!original.same_tree(&next), "missed bit {bit}");
+        }
+        next.hot.pop();
+        assert!(!original.same_tree(&next));
+    }
+
+    #[test]
     fn find_uses_the_map_and_the_hint() {
         let t = table(&[("a", 0), ("b", 0), ("c", 0), ("d", 0)]);
         assert_eq!(t.find(Id::new("c")), Some(2));
@@ -935,6 +1012,50 @@ mod tests {
             }
             assert_eq!(t.find(Id::new("n").with(5000)), None);
         }
+    }
+
+    #[test]
+    fn cached_ranges_retain_only_live_ids_and_the_first_variant() {
+        let position = Table::new().cache_position();
+        let mut ranges = CachedRanges::new();
+        let (a, b) = (Id::new("a"), Id::new("b"));
+        let record = |id, key, from| CachedRec {
+            key: CacheKey {
+                id,
+                key,
+                window: [0; 2],
+                scale: 0,
+                in_float: false,
+                presentation_visible: true,
+            },
+            start: position,
+            end: position,
+            pending: false,
+            copied: true,
+            from,
+        };
+
+        ranges.push(record(a, 1, 0));
+        ranges.push(record(b, 1, 1));
+        ranges.clear();
+        assert!(ranges.first(a).is_none());
+        ranges.push(record(a, 2, 0));
+        assert!(ranges.first(b).is_none());
+        assert!(ranges.find(record(a, 1, 0).key, 0).is_none());
+        ranges.push(record(a, 3, 1));
+        ranges.push(record(a, 3, 2));
+        assert_eq!(ranges.first(a).unwrap().from, 0);
+        assert_eq!(ranges.find(record(a, 3, 0).key, 2).unwrap().from, 1);
+
+        ranges.clear();
+        ranges.push(record(a, 1, 0));
+        ranges.push(record(b, 1, 1));
+        assert!(ranges.find(record(a, 3, 0).key, 2).is_none());
+        ranges.clear();
+        ranges.push(record(b, 1, 0));
+        ranges.push(record(a, 1, 1));
+        assert_eq!(ranges.first(a).unwrap().from, 1);
+        assert_eq!(ranges.first(b).unwrap().from, 0);
     }
 
     #[test]

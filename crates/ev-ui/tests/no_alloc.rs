@@ -203,6 +203,24 @@ fn a_steady_frame_allocates_nothing() {
     }
 }
 
+#[test]
+fn a_frame_with_the_applications_own_intervals_allocates_nothing() {
+    let (_, chrome) = chrome_rig();
+    let mut rig = Rig::new(1280.0, 800.0, 2.0, move |ui: &mut Ui| {
+        let _chrome = ev_ui::signpost::interval(c"chrome");
+        build(ui, &chrome);
+    });
+    rig.app().paint = Some(Box::new(|_| {
+        drop(ev_ui::signpost::interval(c"ink"));
+    }));
+    for _ in 0..5 {
+        steady_frame(&mut rig); // warm-up
+    }
+    for n in 0..50 {
+        assert_eq!(steady_frame(&mut rig), 0, "steady frame {n}");
+    }
+}
+
 #[cfg(feature = "perf")]
 #[test]
 fn a_traced_animating_frame_allocates_nothing() {
@@ -457,6 +475,56 @@ fn a_changed_label_allocates_only_what_the_reshape_needs() {
         seen.iter().all(|&c| c == RESHAPE),
         "allocations per re-shape: {seen:?}, expected {RESHAPE}"
     );
+}
+
+#[test]
+fn expiring_a_hidden_menu_does_not_allocate() {
+    use std::cell::Cell;
+
+    let visible = Rc::new(Cell::new(true));
+    let menu = visible.clone();
+    let mut rig = Rig::new(400.0, 300.0, 1.0, move |ui: &mut Ui| {
+        ui.label(Id::new("title"), "Project", &style(12.0), false);
+        if menu.get() {
+            for i in 0..24 {
+                ui.label(Id::new("item").with(i), "Open", &style(12.0), false);
+            }
+        }
+    });
+    visible.set(false);
+    // settle the changed tree, then keep drawing past the idle timeout.
+    for frame in 0..200 {
+        let count = steady_frame(&mut rig);
+        if frame >= 2 {
+            assert_eq!(count, 0, "frame {frame}");
+        }
+    }
+}
+
+#[test]
+fn returning_to_a_short_menu_needs_no_shaping_or_allocation() {
+    use std::cell::Cell;
+
+    let page = Rc::new(Cell::new(0));
+    let current = page.clone();
+    let mut rig = Rig::new(400.0, 300.0, 1.0, move |ui: &mut Ui| {
+        let menu = Id::new("menu").with(current.get());
+        for item in 0..24 {
+            ui.label(menu.with(item), "Open project", &style(12.0), false);
+        }
+    });
+    for i in 0..256 {
+        page.set(i % 4);
+        let count = steady_frame(&mut rig);
+        if i >= 12 {
+            assert_eq!(
+                rig.stats().texts_shaped,
+                0,
+                "frame {i}, {count} allocations"
+            );
+            assert_eq!(count, 0, "frame {i}");
+        }
+    }
 }
 
 #[test]
@@ -793,5 +861,28 @@ fn warm_cached_rows_allocate_nothing_in_either_order() {
         rig.driver_mut().clear_caches();
         steady_frame(&mut rig);
         assert_eq!(rig.stats().nodes_cached, 0);
+    }
+}
+
+#[test]
+fn a_layer_that_comes_into_view_allocates_nothing_when_warm() {
+    // rows with a clip or a layer of their own do this on every scroll.
+    let mut turn = 0_u64;
+    let mut rig = Rig::new(400.0, 800.0, 1.0, move |ui: &mut Ui| {
+        turn += 1;
+        for row in turn..turn + 8 {
+            let style = Style::column()
+                .layer()
+                .size(Sizing::GROW, Sizing::Fixed(20.0))
+                .fill(Paint::indexed(1));
+            ui.container(Id::new("row").with(row), &style, |_| {});
+        }
+    });
+    for _ in 0..40 {
+        steady_frame(&mut rig);
+    }
+    for n in 0..40 {
+        assert_eq!(steady_frame(&mut rig), 0, "frame {n}");
+        assert_ne!(rig.stats().layers_rebuilt, 0, "a new layer is painted");
     }
 }

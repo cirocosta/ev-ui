@@ -205,6 +205,14 @@ fn mix(hash: u64, a: u64, b: u64) -> u64 {
 }
 
 impl Frame {
+    #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+    pub(crate) fn reserve_retained(&mut self, count: usize) {
+        self.back.reserve(count);
+        self.fore.reserve(count);
+        self.owners.reserve(count);
+        self.slots.reserve(count);
+    }
+
     // copies only metadata. treat the old ranges as comparison keys unless
     // the caller has reserved their lifetime for a later submission.
     #[cfg(any(
@@ -251,6 +259,11 @@ impl Frame {
     }
 
     pub fn new() -> Self {
+        // A reusable submission packet can see its first overlay well
+        // into a scroll, even after another packet has drawn the same UI.
+        // a menu with a tooltip over it needs a third and a fourth.
+        let mut starts = Vec::with_capacity(4);
+        starts.push(Start::default());
         Self {
             reclaims: FrameReclaims::default(),
             size: Size::default(),
@@ -266,7 +279,7 @@ impl Frame {
             mid: Vec::new(),
             over: Vec::new(),
             images: Vec::new(),
-            starts: vec![Start::default()],
+            starts,
             signature: SEED,
             slot_limit: 0,
             #[cfg(all(target_os = "linux", feature = "linux-preview"))]
@@ -899,6 +912,25 @@ mod tests {
         frame.begin(Size::new(10.0, 10.0), Scale(1.0), Rgba::TRANSPARENT);
         assert_eq!(frame.spans_signature(), plain);
         assert_eq!(frame.layers().len(), 1);
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", feature = "linux-preview")
+    ))]
+    #[test]
+    fn a_second_packet_can_receive_its_first_overlays_without_growing() {
+        let mut frame = Frame::new();
+        let mut packet = Frame::new();
+        frame.begin(Size::new(10.0, 10.0), Scale(1.0), Rgba::TRANSPARENT);
+        packet.copy_submission_from(&frame);
+        let capacity = packet.starts.capacity();
+        for layers in 2..=4 {
+            frame.layer();
+            packet.copy_submission_from(&frame);
+            assert_eq!(packet.layers().len(), layers);
+            assert_eq!(packet.starts.capacity(), capacity);
+        }
     }
 
     #[test]

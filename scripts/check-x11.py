@@ -2,11 +2,11 @@
 
 import json
 import os
-from pathlib import Path
 import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 from PIL import ImageGrab
 
@@ -43,6 +43,18 @@ def check(app, output):
                 raise RuntimeError(f"missing {name} pixels")
             time.sleep(0.05)
 
+    def expect_copy(expected, size):
+        deadline = time.monotonic() + 5
+        while (actual := run("xclip", "-selection", "clipboard", "-o")) != expected:
+            if time.monotonic() >= deadline:
+                # a stale selection need not mean the edit itself changed.
+                path = output / "failure.png"
+                ImageGrab.grab((0, 0, *size), xdisplay=os.environ["DISPLAY"]).save(path)
+                raise RuntimeError(
+                    f"expected clipboard {expected!r}, got {actual!r}. See {path}"
+                )
+            time.sleep(0.05)
+
     # look for light glyphs inside each row, away from borders and focus rings.
     def ink(image, y):
         return (
@@ -59,11 +71,7 @@ def check(app, output):
         stderr=subprocess.DEVNULL,
     )
     run("xdotool", "key", "ctrl+v", "ctrl+a", "ctrl+c")
-    deadline = time.monotonic() + 5
-    while run("xclip", "-selection", "clipboard", "-o") != "Check Linux clipboard":
-        if time.monotonic() >= deadline:
-            raise RuntimeError("clipboard round trip failed")
-        time.sleep(0.05)
+    expect_copy("Check Linux clipboard", (420, 300))
     run("xdotool", "key", "Return")
     run("xdotool", "type", "Verify rendered pixels")
     run("xdotool", "key", "Return")
@@ -118,11 +126,7 @@ def check(app, output):
                 raise RuntimeError("paste replaced the external selection")
             run("xdotool", "type", "Fresh text")
             run("xdotool", "key", "ctrl+a", "ctrl+c")
-            deadline = time.monotonic() + 5
-            while run("xclip", "-selection", "clipboard", "-o") != "Fresh text":
-                if time.monotonic() >= deadline:
-                    raise RuntimeError("late paste reached a new edit")
-                time.sleep(0.05)
+            expect_copy("Fresh text", (520, 350))
         finally:
             owner.kill()
 
