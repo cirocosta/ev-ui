@@ -402,6 +402,42 @@ fn a_long_word_breaks_at_a_columns_greatest_width_but_not_at_none() {
 }
 
 #[test]
+fn a_columns_fractional_padding_can_consume_all_of_its_width() {
+    let build = |width: f32| {
+        move |ui: &mut Ui| {
+            ui.container(
+                BOX,
+                &Style::column().width(Sizing::Fixed(width)).padding(Edges {
+                    left: 5.1,
+                    right: 5.2,
+                    top: 0.0,
+                    bottom: 0.0,
+                }),
+                |ui| {
+                    ui.label(
+                        A,
+                        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        &text(),
+                        true,
+                    );
+                },
+            );
+        }
+    };
+    // In logical points, 5.1 + 5.2 consumes 10.3. An f32 subtraction
+    // leaves a positive rounding residue even though no content fits.
+    let closed = rig(build(10.3));
+    assert_rect(&closed, BOX, [0.0, 0.0, 10.0, 12.0]);
+    let retina = Rig::new(400.0, 300.0, 2.0, build(10.3));
+    assert_rect(&retina, BOX, [0.0, 0.0, 10.5, 12.0]);
+    // Keep existing breaking behavior for real room, even one point.
+    let one = rig(build(11.3));
+    assert_rect(&one, BOX, [0.0, 0.0, 11.0, 576.0]);
+    let open = rig(build(41.3));
+    assert_rect(&open, BOX, [0.0, 0.0, 41.0, 120.0]);
+}
+
+#[test]
 fn a_label_that_does_not_wrap_overflows() {
     let rig = rig(|ui| {
         ui.container(BOX, &fixed(20.0, 20.0), |ui| {

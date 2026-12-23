@@ -324,7 +324,9 @@ fn place(t: &mut Table, frozen: &mut [bool], i: usize, a: usize) {
     if !main {
         while let Some(c) = kids.advance(t) {
             t.size[c][a] = cross_size(t.style(c).sizing(a), avail).unwrap_or_else(|| {
-                let least = if a == 0 && avail > 0.0 && wraps(t, c) {
+                // Padding may leave a positive f32 rounding residue.
+                // Treat it like zero room rather than a line per glyph.
+                let least = if a == 0 && avail > EPS && wraps(t, c) {
                     0.0
                 } else {
                     t.min[c][a]
