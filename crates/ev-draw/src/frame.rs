@@ -261,7 +261,8 @@ impl Frame {
     pub fn new() -> Self {
         // A reusable submission packet can see its first overlay well
         // into a scroll, even after another packet has drawn the same UI.
-        let mut starts = Vec::with_capacity(2);
+        // a menu with a tooltip over it needs a third and a fourth.
+        let mut starts = Vec::with_capacity(4);
         starts.push(Start::default());
         Self {
             reclaims: FrameReclaims::default(),
@@ -918,16 +919,18 @@ mod tests {
         all(target_os = "linux", feature = "linux-preview")
     ))]
     #[test]
-    fn a_second_packet_can_receive_its_first_overlay_without_growing() {
+    fn a_second_packet_can_receive_its_first_overlays_without_growing() {
         let mut frame = Frame::new();
         let mut packet = Frame::new();
         frame.begin(Size::new(10.0, 10.0), Scale(1.0), Rgba::TRANSPARENT);
         packet.copy_submission_from(&frame);
         let capacity = packet.starts.capacity();
-        frame.layer();
-        packet.copy_submission_from(&frame);
-        assert_eq!(packet.layers().len(), 2);
-        assert_eq!(packet.starts.capacity(), capacity);
+        for layers in 2..=4 {
+            frame.layer();
+            packet.copy_submission_from(&frame);
+            assert_eq!(packet.layers().len(), layers);
+            assert_eq!(packet.starts.capacity(), capacity);
+        }
     }
 
     #[test]
