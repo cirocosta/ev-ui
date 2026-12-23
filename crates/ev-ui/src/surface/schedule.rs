@@ -498,7 +498,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
                 if remaining == 0 || (self.wanted >= JOBS && !track_failures) || !(up || dn) {
                     return;
                 }
-                let at = if favored == down {
+                let (at, entry) = if favored == down {
                     dn = dn
                         && bottom < reach.end
                         && self.index.next_positive(&mut below)
@@ -506,8 +506,9 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
                     if !dn {
                         continue;
                     }
-                    bottom += f64::from(self.index.row(&below).height);
-                    &below
+                    let row = self.index.row(&below);
+                    bottom += f64::from(row.height);
+                    (&below, row.data)
                 } else {
                     up = up
                         && top > reach.start
@@ -516,11 +517,15 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
                     if !up {
                         continue;
                     }
-                    top -= f64::from(self.index.row(&above).height);
-                    &above
+                    let row = self.index.row(&above);
+                    top -= f64::from(row.height);
+                    (&above, row.data)
                 };
-                self.consider(at, base + 1 + ring(k, favored));
                 remaining -= 1;
+                // a warm scroll finds hundreds of ready rows each frame.
+                if !entry.ready(self.width, self.scale, self.epoch) {
+                    self.consider(at, base + 1 + ring(k, favored));
+                }
             }
         }
     }
