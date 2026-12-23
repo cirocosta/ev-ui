@@ -119,7 +119,10 @@ A report made with `--report` carries the same section above its
 selection, also for the whole recording.
 
 The rows count draws that were late, dropped, missing a report, or never
-submitted, and the distinct display times. A run of late draws ends only
+submitted, and the distinct display times. The `Repeated` row counts
+draws eligible for the driver reuse gate, not skipped submissions: measured
+draws still reach the presenter. The row is omitted if any draw lacks the
+flag (for example, in an older trace). A run of late draws ends only
 at an on-time draw. The host resets its own late state at a missing or
 dropped receipt, because it acts only on adjacent late receipts. The
 summary is for diagnosis: a draw that was not shown does not show that

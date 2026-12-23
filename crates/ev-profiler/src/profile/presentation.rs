@@ -15,6 +15,8 @@ pub struct Draw {
     pub presented: Option<i64>,
     pub render_end: Option<i64>,
     pub skipped: bool,
+    /// driver reuse eligibility, not a skipped presentation; unknown in older traces.
+    pub repeats: Option<bool>,
     pub dropped: bool,
     /// whether the draw asked for the next frame. unknown in traces
     /// written before the writer said.
@@ -282,6 +284,17 @@ pub(super) fn summary(out: &mut String, draws: &[Draw]) {
     row(out, "Dropped", count[2], "dropped: true");
     row(out, "Missing", count[3], "serial set, presented_ns null");
     row(out, "Unsubmitted", count[4], "serial null or skipped: true");
+    if let Some(repeats) = draws
+        .iter()
+        .try_fold(0, |n, draw| Some(n + u64::from(draw.repeats?)))
+    {
+        row(
+            out,
+            "Repeated",
+            repeats,
+            "driver reuse eligible; measured draw still attempted",
+        );
+    }
     // a synchronous flush draws with interval 0. rare, so only when present.
     if count[5] > 0 {
         let note = "shown, interval_ns 0: no refresh to judge by";
@@ -363,6 +376,7 @@ mod tests {
             presented,
             render_end: None,
             skipped: false,
+            repeats: None,
             dropped: false,
             next: None,
         }

@@ -77,6 +77,7 @@ fn a_draw_trace_report_leads_with_the_summary_verdict() {
         presented: Some(2000),
         render_end: Some(300),
         skipped: false,
+        repeats: None,
         dropped: false,
         next: None,
     }];

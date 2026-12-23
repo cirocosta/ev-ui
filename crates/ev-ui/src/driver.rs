@@ -575,6 +575,23 @@ struct LastSubmission {
     elided: u64,
 }
 
+impl LastSubmission {
+    fn can_reuse(
+        &self,
+        current: Revision,
+        kind: FrameKind,
+        frame: &Frame,
+        palette: &Palette,
+        atlas: &Atlas,
+    ) -> bool {
+        self.revision == Some(current)
+            && kind != FrameKind::Resize
+            && frame.same_draws(&self.frame)
+            && *palette == self.palette
+            && atlas.can_reuse(current.epoch, frame.atlas_slot_limit())
+    }
+}
+
 /// Joins a host window, a presenter and an application.
 pub struct Driver<A: App, P: Presenter> {
     app: A,
@@ -1935,6 +1952,8 @@ impl<A: App, P: Presenter> Driver<A, P> {
         let mut armed = false;
         #[cfg(feature = "perf")]
         let mut render_timing = None;
+        #[cfg(feature = "perf")]
+        let mut repeats = false;
         let stats = host.window(window).map(|w| {
             // even a successful draw while hidden (such as a resize)
             // cannot stand in for the next visible submission.
@@ -1948,23 +1967,20 @@ impl<A: App, P: Presenter> Driver<A, P> {
                 self.core.capture = None;
             }
             let watch = visible && self.drop_watch.eligible(self.pending);
-            // a draw trace needs the presenter's actual outcome and timing
-            // even when the window could keep showing the same pixels.
+            // Evaluate the same driver gate for measured and ordinary
+            // frames. A trace records eligibility but still attempts a draw.
+            let reuse = self.last.as_mut().zip(revision).filter(|(last, current)| {
+                last.can_reuse(*current, time.kind, &self.frame, palette, &self.atlas)
+            });
             #[cfg(feature = "perf")]
             if measure_begin.is_some() {
+                repeats = reuse.is_some();
                 armed = self.drop_watch.arm(presenter, watch);
                 let (stats, timing) = presenter.present_measured(&self.frame, palette, w, time);
                 render_timing = timing;
                 return stats;
             }
-            if let (Some(last), Some(current)) = (&mut self.last, revision)
-                && last.revision == Some(current)
-                && time.kind != FrameKind::Resize
-                && self.frame.same_draws(&last.frame)
-                && *palette == last.palette
-                && self
-                    .atlas
-                    .can_reuse(current.epoch, self.frame.atlas_slot_limit())
+            if let Some((last, _)) = reuse
                 && presenter.reuse_frame(&mut self.frame, w)
             {
                 last.elided += 1;
@@ -2006,7 +2022,14 @@ impl<A: App, P: Presenter> Driver<A, P> {
         }
         #[cfg(feature = "perf")]
         if let Some(begin) = measure_begin {
-            let draw = self.measured(time, phases, (begin, host.now()), submitted, render_timing);
+            let draw = self.measured(
+                time,
+                phases,
+                (begin, host.now()),
+                submitted,
+                render_timing,
+                repeats,
+            );
             crate::selection_measure::draw(window, draw);
         }
         self.account_frame(host, window, disposition, submitted, accepted || elided);
@@ -2021,6 +2044,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         (begin, end): (Time, Time),
         serial: Option<u64>,
         render_timing: Option<ev_draw::render::RenderTiming>,
+        repeats: bool,
     ) -> crate::selection_measure::Draw {
         crate::selection_measure::Draw {
             time: *time,
@@ -2029,6 +2053,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             end,
             serial,
             skipped: self.stats.render.skipped,
+            repeats,
             render_timing,
             highlight: None,
             presented: None,

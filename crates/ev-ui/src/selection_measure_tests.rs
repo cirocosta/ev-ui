@@ -36,6 +36,7 @@ struct Tracking {
     serial: u64,
     calls: u64,
     measured_calls: usize,
+    reuse_calls: Option<usize>,
     skip: bool,
     available: Vec<(u64, Time)>,
     dropped: u64,
@@ -44,6 +45,14 @@ struct Tracking {
 impl Presenter for Tracking {
     fn retains_output(&self) -> bool {
         true
+    }
+
+    fn reuse_frame(&mut self, frame: &mut Frame, _: &mut dyn Window) -> bool {
+        if let Some(calls) = &mut self.reuse_calls {
+            *calls += 1;
+        }
+        // Preserve the default Presenter reuse policy.
+        frame.image_draws().is_empty()
     }
 
     fn present(
@@ -96,11 +105,15 @@ impl Presenter for Tracking {
 }
 
 fn tracking_script() -> Script<Driver<AppWithSelection, Tracking>> {
+    tracking_script_with(Tracking::default())
+}
+
+fn tracking_script_with(presenter: Tracking) -> Script<Driver<AppWithSelection, Tracking>> {
     let shaper = Arc::new(FixedShaper);
     let theme = Theme::dark(&*shaper);
     let mut script = Script::new(Driver::new(
         AppWithSelection { visible: true },
-        Tracking::default(),
+        presenter,
         shaper,
         Atlas::default(),
         Arena::new(Arc::new(HeapBlocks::new()), 1 << 14),
@@ -210,6 +223,70 @@ fn a_draw_only_trace_joins_a_serial_without_selection_or_idle_work() {
     assert_eq!(draw.phases.render, script.handler().stats().phases.render);
     assert_eq!(draw.render_timing.unwrap().atlas_uploaded_bytes, 1);
     assert_eq!(draw.presented, Some(at));
+}
+
+#[test]
+fn a_measured_repeat_records_reuse_eligibility_without_reusing() {
+    let mut script = tracking_script_with(Tracking {
+        reuse_calls: Some(0),
+        ..Tracking::default()
+    });
+    let window = script.windows()[0];
+    // Verify this unchanged content is actually elided without a trace.
+    let before = script.handler().presenter().calls;
+    script.host_mut().window(window).unwrap().request_frame();
+    assert!(script.frame_now(window));
+    assert!(script.handler().stats().render.skipped);
+    assert_eq!(script.handler().presenter().calls, before);
+    let reuse_calls = script.handler().presenter().reuse_calls;
+    assert!(reuse_calls.is_some_and(|calls| calls > 0));
+
+    start_draws(window);
+    // Recording still submits even when the driver's reuse gate passes.
+    for _ in 0..2 {
+        script.host_mut().window(window).unwrap().request_frame();
+        assert!(script.frame_now(window));
+        assert!(!script.handler().stats().render.skipped);
+    }
+    // Resize is never eligible; subsequent identical frames are again.
+    assert!(script.resize(window, (800.0, 600.0), 1.0));
+    script.host_mut().window(window).unwrap().request_frame();
+    assert!(script.frame_now(window));
+
+    script.handler_mut().set_theme(Theme::light(&FixedShaper));
+    script.host_mut().window(window).unwrap().request_frame();
+    assert!(script.frame_now(window));
+    script.host_mut().window(window).unwrap().request_frame();
+    assert!(script.frame_now(window));
+
+    let report = stop().unwrap();
+    assert_eq!(report.draws.len(), 6);
+    assert_eq!(script.handler().presenter().calls, before + 6);
+    assert_eq!(script.handler().presenter().reuse_calls, reuse_calls);
+    assert!(
+        report
+            .draws
+            .iter()
+            .all(|draw| !draw.skipped && draw.serial.is_some())
+    );
+    let mut trace = Vec::new();
+    report.write_chrome_trace(&mut trace).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&trace).unwrap();
+    let repeats: Vec<_> = json["traceEvents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| {
+            event["name"]
+                .as_str()
+                .is_some_and(|name| name.ends_with(" dispatch"))
+        })
+        .map(|event| event["args"]["repeats"].clone())
+        .collect();
+    assert_eq!(
+        repeats,
+        [true, true, false, true, false, true].map(serde_json::Value::Bool)
+    );
 }
 
 #[test]
@@ -644,6 +721,7 @@ fn trace_preserves_submicrosecond_stages_and_real_presentation_gaps() {
         end: at(n + 2_016),
         serial: Some(n + 1),
         skipped: false,
+        repeats: false,
         dropped: false,
         render_timing: None,
         highlight: None,
@@ -788,7 +866,7 @@ fn check_trace_feedback(events: &[serde_json::Value]) {
     assert_eq!(
         args[0],
         &json!({"serial": 1, "target_ns": -13, "interval_ns": 10_000,
-                "presented_ns": 12_999, "skipped": false, "dropped": false,
+                "presented_ns": 12_999, "skipped": false, "dropped": false, "repeats": false,
                 "cause": "input", "next": "build", "input_ns": 5,
                 "annotations": {"version": 7}})
     );
@@ -823,6 +901,7 @@ fn display_age_colors_only_unambiguous_intervals() {
         end: at(now + 20),
         serial: Some(serial),
         skipped: false,
+        repeats: false,
         dropped: false,
         render_timing: None,
         highlight: None,
@@ -896,6 +975,7 @@ fn record_limits_preserve_coverage_counts() {
         end: stamp(0),
         serial: serial.map(|n| stamp(n).as_nanos()),
         skipped: false,
+        repeats: false,
         render_timing: None,
         highlight: None,
         presented: None,

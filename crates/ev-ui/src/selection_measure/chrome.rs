@@ -274,7 +274,7 @@ impl Report {
                 concat!(
                     r#",{{"ph":"i","s":"t","pid":1,"tid":1,"name":"{:?} dispatch","ts":{},"#,
                     r#""args":{{"target_ns":{},"interval_ns":{},"serial":{},"#,
-                    r#""presented_ns":{},"skipped":{},"dropped":{},"#,
+                    r#""presented_ns":{},"skipped":{},"dropped":{},"repeats":{},"#,
                     r#""cause":"{}","next":{},"input_ns":{},"annotations":{{{}}}}}}}"#,
                 ),
                 draw.time.kind,
@@ -285,6 +285,7 @@ impl Report {
                 Optional(presented),
                 draw.skipped,
                 draw.dropped,
+                draw.repeats,
                 draw.cause.kind,
                 Kind(draw.next),
                 draw.phases.input,

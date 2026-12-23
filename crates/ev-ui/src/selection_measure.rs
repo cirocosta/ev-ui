@@ -55,6 +55,9 @@ pub struct Draw {
     pub end: Time,
     pub serial: Option<u64>,
     pub skipped: bool,
+    /// The driver would have tried to reuse the previous submission.
+    /// The presenter is not consulted for reuse while tracing.
+    pub repeats: bool,
     pub render_timing: Option<RenderTiming>,
     pub highlight: Option<Highlight>,
     pub presented: Option<Time>,
