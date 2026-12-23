@@ -35,8 +35,11 @@
 //! clips or scrolls has minimum zero. Heights never shrink: a text's
 //! height follows from its wrapped width.
 //!
-//! Text that wraps has no minimum width across a column: with less
-//! room than its longest word the word breaks, as no sibling can give way.
+//! Text that wraps and stands directly in a column has no minimum width
+//! there: with less room than its longest word the word breaks, as no
+//! sibling can give way. A `Fit` container around it keeps the word whole,
+//! and so does a column with no room at all, where every glyph would get a
+//! line.
 //!
 //! Overflow: a child that still does not fit overflows its parent, from
 //! the start edge whatever the alignment, and is clipped when a clipping
@@ -321,7 +324,7 @@ fn place(t: &mut Table, frozen: &mut [bool], i: usize, a: usize) {
     if !main {
         while let Some(c) = kids.advance(t) {
             t.size[c][a] = cross_size(t.style(c).sizing(a), avail).unwrap_or_else(|| {
-                let least = if a == 0 && wraps(t, c) {
+                let least = if a == 0 && avail > 0.0 && wraps(t, c) {
                     0.0
                 } else {
                     t.min[c][a]
