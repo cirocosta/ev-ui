@@ -478,6 +478,56 @@ fn a_changed_label_allocates_only_what_the_reshape_needs() {
 }
 
 #[test]
+fn expiring_a_hidden_menu_does_not_allocate() {
+    use std::cell::Cell;
+
+    let visible = Rc::new(Cell::new(true));
+    let menu = visible.clone();
+    let mut rig = Rig::new(400.0, 300.0, 1.0, move |ui: &mut Ui| {
+        ui.label(Id::new("title"), "Project", &style(12.0), false);
+        if menu.get() {
+            for i in 0..24 {
+                ui.label(Id::new("item").with(i), "Open", &style(12.0), false);
+            }
+        }
+    });
+    visible.set(false);
+    // settle the changed tree, then keep drawing past the idle timeout.
+    for frame in 0..200 {
+        let count = steady_frame(&mut rig);
+        if frame >= 2 {
+            assert_eq!(count, 0, "frame {frame}");
+        }
+    }
+}
+
+#[test]
+fn returning_to_a_short_menu_needs_no_shaping_or_allocation() {
+    use std::cell::Cell;
+
+    let page = Rc::new(Cell::new(0));
+    let current = page.clone();
+    let mut rig = Rig::new(400.0, 300.0, 1.0, move |ui: &mut Ui| {
+        let menu = Id::new("menu").with(current.get());
+        for item in 0..24 {
+            ui.label(menu.with(item), "Open project", &style(12.0), false);
+        }
+    });
+    for i in 0..256 {
+        page.set(i % 4);
+        let count = steady_frame(&mut rig);
+        if i >= 12 {
+            assert_eq!(
+                rig.stats().texts_shaped,
+                0,
+                "frame {i}, {count} allocations"
+            );
+            assert_eq!(count, 0, "frame {i}");
+        }
+    }
+}
+
+#[test]
 fn a_resize_shapes_nothing() {
     // texts here do not wrap, so a resize changes rectangles and rebuilds
     // chunks but must not shape anything

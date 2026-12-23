@@ -16,7 +16,8 @@
 //! index had last frame) before the id map, so a steady frame does no
 //! hashing.
 //!
-//! An entry that no label touched for a whole frame is dropped at commit.
+//! A bounded queue keeps small, ordinary labels across short absences
+//! such as switching menus. Other entries retire at the first omission.
 //! Every shape or wrap stamps the entry with a fresh revision number, the
 //! text identity that a paint unit's hash includes.
 //!
@@ -33,6 +34,7 @@
 //! Limits: text is left to right; the minimum width is computed from the
 //! same break rules as `ev_draw::text` (whitespace, hyphen, CJK).
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use ev_draw::geom::Size;
@@ -97,6 +99,35 @@ struct Entry {
     /// For an entry whose shaped text and lines come from the owner (a
     /// text field's paragraphs): the owner's number for them.
     external: Option<u64>,
+}
+
+// Bound the extra slots and their payloads independently. Age counts
+// built frames, so an idle window holds at most the same bounded set.
+const IDLE_LABELS: usize = 192;
+const IDLE_FRAMES: u64 = 180;
+const IDLE_BYTES: usize = 2048;
+
+impl Entry {
+    fn small_label(&self) -> bool {
+        if self.external.is_some()
+            || self.truncate != Truncate::None
+            || self.cuts.is_some()
+            || self.marks.capacity() != 0
+            || self.mark_styles.capacity() != 0
+            || self.text.capacity() > 128
+            || self.shaped.glyphs().len() > 128
+        {
+            return false;
+        }
+        self.text.capacity()
+            + self.shown.capacity()
+            + size_of::<Shaped>()
+            + self.shaped.heap_bytes()
+            + size_of::<Lines>()
+            + self.lines.lines.capacity() * size_of::<Line>()
+            + 4 * size_of::<usize>() // two Arc headers
+            <= IDLE_BYTES
+    }
 }
 
 /// What a label needs from its entry to take part in layout.
@@ -167,10 +198,14 @@ fn split(style: &TextStyle) -> (ShapeFields, PaintFields) {
 pub(crate) struct TextCache {
     map: FxHashMap<Id, u32>,
     entries: Vec<Entry>,
-    // one stamp per slot, zero for vacant slots. copying a cached range
+    // one stamp per slot, zero for idle or vacant slots. copying a cached range
     // touches only these stamps, without loading each label's payload.
     seen: Vec<u64>,
     free: Vec<u32>,
+    // still in the id map but invisible to slot hints and cached touches.
+    // a return marks the slot live again. compact once before eviction.
+    idle: VecDeque<(u32, u64)>,
+    returned: usize,
     /// The payload of a slot that holds nothing, shared by all of them.
     empty: (Arc<Shaped>, Arc<Lines>),
     epoch: u64,
@@ -226,6 +261,8 @@ impl TextCache {
             entries: Vec::new(),
             seen: Vec::new(),
             free: Vec::new(),
+            idle: VecDeque::new(),
+            returned: 0,
             empty: (
                 Arc::new(shape(&NoShaper, "", &[])),
                 Arc::new(Lines::default()),
@@ -242,7 +279,7 @@ impl TextCache {
     /// Starts a frame: resets the counters.
     pub fn begin(&mut self) {
         self.epoch = self.epoch.checked_add(1).expect("text cache epoch");
-        self.unseen = self.map.len();
+        self.unseen = self.map.len() - self.idle.len() + self.returned;
         self.shaped = 0;
         self.wrapped = 0;
     }
@@ -324,7 +361,13 @@ impl TextCache {
                 && (e.mark != *marked.style
                     || e.mark_styles != marked.styles
                     || held_paint != paint_now));
-        if e.text != text || held_shape != shape_now || e.truncate != truncate || marks_moved {
+        if e.external.is_some()
+            || e.text != text
+            || held_shape != shape_now
+            || e.truncate != truncate
+            || marks_moved
+        {
+            e.external = None;
             e.text.clear();
             e.text.push_str(text);
             e.style = *style;
@@ -439,10 +482,16 @@ impl TextCache {
         {
             return slot;
         }
-        self.map
-            .get(&id)
-            .copied()
-            .unwrap_or_else(|| self.insert(id))
+        let Some(&slot) = self.map.get(&id) else {
+            return self.insert(id);
+        };
+        if self.seen[slot as usize] == 0 {
+            // only a map lookup can reactivate an omitted label.
+            // it did not count toward unseen at the start of the frame.
+            self.seen[slot as usize] = self.epoch;
+            self.returned += 1;
+        }
+        slot
     }
 
     #[inline(never)]
@@ -491,6 +540,12 @@ impl TextCache {
         } else {
             self.entries.push(fresh);
             self.seen.push(self.epoch);
+            // Grow the queues with the slots. Otherwise an unchanged
+            // frame can allocate just because an idle label expires.
+            // The free list is empty whenever we add a slot.
+            self.free.reserve(self.entries.len());
+            let idle = self.entries.len().min(IDLE_LABELS);
+            self.idle.reserve(idle - self.idle.len());
             u32::try_from(self.entries.len() - 1).unwrap_or(u32::MAX)
         };
         self.map.insert(id, slot);
@@ -818,31 +873,54 @@ impl TextCache {
             .collect()
     }
 
-    /// Drops the entries no label touched this frame. A freed slot keeps
-    /// its place in the table but not its payload: the glyphs and lines
-    /// of a large label go as soon as the retained chunks that draw them
-    /// do, not when another label takes the slot.
+    fn retire(&mut self, slot: u32) {
+        let e = &mut self.entries[slot as usize];
+        self.map.remove(&e.id);
+        e.text = String::new();
+        e.shown = String::new();
+        e.cuts = None;
+        e.marks = Vec::new();
+        e.mark_styles = Vec::new();
+        e.shaped = Arc::clone(&self.empty.0);
+        e.lines = Arc::clone(&self.empty.1);
+        e.external = None;
+        self.free.push(slot);
+    }
+
+    // reclaim stale reservations before evicting the oldest absences.
+    // expiration must run even if every live label was seen.
     pub fn sweep(&mut self) {
+        if std::mem::take(&mut self.returned) != 0 {
+            self.idle.retain(|&(slot, _)| self.seen[slot as usize] == 0);
+        }
+        while let Some(&(slot, last)) = self.idle.front() {
+            if self.epoch - last < IDLE_FRAMES {
+                break;
+            }
+            self.idle.pop_front();
+            self.retire(slot);
+        }
         // stable frames need no pass over the cache's high-water mark.
         if self.unseen == 0 {
             return;
         }
-        for (slot, stamp) in self.seen.iter_mut().enumerate() {
-            if *stamp != 0 && *stamp != self.epoch {
-                *stamp = 0;
-                let e = &mut self.entries[slot];
-                e.text = String::new();
-                e.shown = String::new();
-                e.cuts = None;
-                e.shaped = Arc::clone(&self.empty.0);
-                e.lines = Arc::clone(&self.empty.1);
-                e.external = None;
-                self.free.push(u32::try_from(slot).unwrap_or(u32::MAX));
+        for index in 0..self.seen.len() {
+            let last = self.seen[index];
+            if last != 0 && last != self.epoch {
+                self.seen[index] = 0;
+                let slot = u32::try_from(index).unwrap_or(u32::MAX);
+                if self.entries[index].small_label() {
+                    if self.idle.len() == IDLE_LABELS {
+                        let (oldest, _) = self.idle.pop_front().unwrap();
+                        self.retire(oldest);
+                    }
+                    self.idle.push_back((slot, last));
+                } else {
+                    self.retire(slot);
+                }
             }
         }
         self.unseen = 0;
-        self.map
-            .retain(|_, &mut slot| self.seen[slot as usize] != 0);
     }
 }
 
@@ -1046,11 +1124,157 @@ mod tests {
     }
 
     #[test]
-    fn untouched_entries_are_swept_and_their_slots_reused() {
+    fn an_idle_label_can_return_then_expire_without_a_table_sweep() {
+        let mut cache = TextCache::new();
+        let id = Id::new("return");
+        cache.begin();
+        let original = cache.label(&FixedShaper, id, None, "menu", &style(), false);
+        let (shaped, lines) = cache.payloads().pop().unwrap();
+        cache.sweep();
+        cache.begin();
+        cache.sweep();
+        cache.begin();
+        cache.touch(original.slot);
+        assert_eq!(cache.unseen, 0);
+        assert!(cache.payloads().is_empty());
+        let again = cache.label(
+            &FixedShaper,
+            id,
+            Some(original.slot),
+            "menu",
+            &style(),
+            false,
+        );
+        assert_eq!(again.rev, original.rev);
+        assert_eq!(cache.shaped, 0);
+        cache.sweep();
+        assert!(cache.idle.is_empty());
+        for _ in 1..IDLE_FRAMES {
+            cache.begin();
+            cache.sweep();
+        }
+        assert!(shaped.upgrade().is_some() && lines.upgrade().is_some());
+        cache.begin();
+        cache.sweep();
+        assert!(shaped.upgrade().is_none() && lines.upgrade().is_none());
+        assert!(cache.map.is_empty());
+    }
+
+    #[test]
+    fn pressure_evicts_the_oldest_absent_label_and_reuses_only_its_slot() {
+        let mut cache = TextCache::new();
+        let label = |cache: &mut TextCache, index| {
+            cache.label(
+                &FixedShaper,
+                Id::new("item").with(index),
+                None,
+                "item",
+                &style(),
+                false,
+            )
+        };
+        cache.begin();
+        let first = label(&mut cache, 0);
+        let second = label(&mut cache, 1);
+        cache.sweep();
+        cache.begin();
+        for i in 0..IDLE_LABELS {
+            label(&mut cache, i as u64 + 2);
+        }
+        cache.sweep();
+        cache.begin();
+        assert_eq!(label(&mut cache, 0).rev, first.rev);
+        cache.sweep();
+        assert_eq!(cache.idle.len(), IDLE_LABELS);
+        assert!(!cache.map.contains_key(&Id::new("item").with(1)));
+        cache.begin();
+        assert_eq!(label(&mut cache, u64::MAX).slot, second.slot);
+        cache.touch(first.slot);
+        cache.sweep();
+        assert_eq!(cache.free.len(), 0);
+        assert_eq!(cache.entries.len(), IDLE_LABELS + 2);
+    }
+
+    #[test]
+    fn marked_truncated_and_external_text_retire_on_the_first_omission() {
+        let mut cache = TextCache::new();
+        cache.begin();
+        let truncated = cache.label_truncating(
+            &FixedShaper,
+            Id::new("cut"),
+            None,
+            "file",
+            &style(),
+            false,
+            Truncate::End,
+        );
+        let mark = Marked {
+            ranges: &[0..1, 2..3],
+            style: &style(),
+            styles: &[],
+        };
+        cache.label_marked(
+            &FixedShaper,
+            (Id::new("marked"), None),
+            ("file", &style(), false),
+            Truncate::None,
+            &mark,
+        );
+        let (shaped, lines) = cache.parts(truncated.slot);
+        let parts = (shaped.clone(), lines.clone());
+        cache.external(Id::new("field"), None, &parts.0, &parts.1, 1);
+        drop(parts);
+        let weak = cache.payloads();
+        cache.sweep();
+        cache.begin();
+        cache.sweep();
+        assert!(cache.map.is_empty());
+        assert!(
+            weak.iter()
+                .all(|(s, l)| s.strong_count() == 0 && l.strong_count() == 0)
+        );
+    }
+
+    #[test]
+    fn an_empty_label_cannot_reuse_an_external_paragraph() {
+        let mut cache = TextCache::new();
+        let id = Id::new("same");
+        cache.begin();
+        cache.label(&FixedShaper, id, None, "label", &style(), false);
+        let slot = cache
+            .label(
+                &FixedShaper,
+                Id::new("owner"),
+                None,
+                "paragraph",
+                &style(),
+                false,
+            )
+            .slot;
+        let (shaped, lines) = cache.parts(slot);
+        let parts = (shaped.clone(), lines.clone());
+        cache.sweep();
+        cache.begin();
+        cache.external(id, None, &parts.0, &parts.1, 1);
+        cache.sweep();
+        cache.begin();
+        let empty = cache.label(&FixedShaper, id, None, "", &style(), false);
+        assert_eq!(cache.parts(empty.slot).0.glyphs(), []);
+    }
+
+    #[test]
+    fn oversized_entries_are_swept_and_their_slots_reused() {
         let mut cache = TextCache::new();
         cache.begin();
         let a = cache
-            .label(&FixedShaper, Id::new("a"), None, "x", &style(), false)
+            .label(
+                &FixedShaper,
+                Id::new("a"),
+                None,
+                &"x".repeat(512),
+                &style(),
+                false,
+            )
             .slot;
         cache.label(&FixedShaper, Id::new("b"), None, "y", &style(), false);
         cache.sweep();
@@ -1076,7 +1300,7 @@ mod tests {
         let id = Id::new("label");
         cache.begin();
         let slot = cache
-            .label(&FixedShaper, id, None, "x", &style(), false)
+            .label(&FixedShaper, id, None, &"x".repeat(512), &style(), false)
             .slot;
         let (shaped, lines) = cache.parts(slot);
         let (shaped, lines) = (shaped.clone(), lines.clone());
