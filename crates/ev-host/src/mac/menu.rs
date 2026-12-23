@@ -16,15 +16,15 @@ use crate::types::QUIT;
 use crate::{Menu, MenuItem, Modifiers};
 
 /// Replaces the menu bar with the application menu plus `menus`.
-pub(super) fn install(mtm: MainThreadMarker, target: &AppDelegate, menus: &[Menu]) {
+pub(super) fn install(mtm: MainThreadMarker, target: &AppDelegate, menus: &[Menu], quit_key: bool) {
     // titles and key equivalents come from the application: a bad one
     // keeps the old menu bar rather than end the process.
-    try_appkit("menu construction", || build(mtm, target, menus));
+    try_appkit("menu construction", || build(mtm, target, menus, quit_key));
 }
 
-fn build(mtm: MainThreadMarker, target: &AppDelegate, menus: &[Menu]) {
+fn build(mtm: MainThreadMarker, target: &AppDelegate, menus: &[Menu], quit_key: bool) {
     let bar = NSMenu::new(mtm);
-    bar.addItem(&application_menu(mtm));
+    bar.addItem(&application_menu(mtm, quit_key));
     for menu in menus {
         let item = NSMenuItem::new(mtm);
         let submenu = new_menu(mtm, &menu.title);
@@ -91,7 +91,7 @@ fn system_item(
 /// application has. Their actions go to the responder chain, not to us.
 /// Quit's `terminate:` asks the handler (`Command::QuitRequested`), as
 /// the Dock's Quit and a logout do; the scripted host models its key.
-fn application_menu(mtm: MainThreadMarker) -> objc2::rc::Retained<NSMenuItem> {
+fn application_menu(mtm: MainThreadMarker, quit_key: bool) -> objc2::rc::Retained<NSMenuItem> {
     let name = NSProcessInfo::processInfo().processName().to_string();
     let menu = new_menu(mtm, &name);
     let command = NSEventModifierFlags::Command;
@@ -107,12 +107,12 @@ fn application_menu(mtm: MainThreadMarker) -> objc2::rc::Retained<NSMenuItem> {
     let others = system_item(mtm, "Hide Others", Some(sel!(hideOtherApplications:)), "h");
     others.setKeyEquivalentModifierMask(command | NSEventModifierFlags::Option);
     let all = system_item(mtm, "Show All", Some(sel!(unhideAllApplications:)), "");
-    let quit = system_item(
-        mtm,
-        &format!("Quit {name}"),
-        Some(sel!(terminate:)),
-        &QUIT.key.to_string(),
-    );
+    let key = if quit_key {
+        QUIT.key.to_string()
+    } else {
+        String::new()
+    };
+    let quit = system_item(mtm, &format!("Quit {name}"), Some(sel!(terminate:)), &key);
     quit.setKeyEquivalentModifierMask(flags(QUIT.modifiers));
     for item in [&hide, &others, &all] {
         menu.addItem(item);

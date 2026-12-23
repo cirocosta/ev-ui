@@ -34,6 +34,7 @@ pub(super) struct MacHost {
     pub(super) timers: Timers<Retained<NSTimer>>,
     target: Retained<AppDelegate>,
     waker: Waker,
+    quit_key: bool,
 }
 
 impl MacHost {
@@ -45,6 +46,7 @@ impl MacHost {
             timers: Timers::new(),
             target,
             waker,
+            quit_key: true,
         }
     }
 }
@@ -133,7 +135,11 @@ impl Host for MacHost {
     }
 
     fn set_menus(&mut self, menus: &[Menu]) {
-        menu::install(self.mtm, &self.target, menus);
+        menu::install(self.mtm, &self.target, menus, self.quit_key);
+    }
+
+    fn set_quit_key(&mut self, on: bool) {
+        self.quit_key = on;
     }
 
     fn open_url(&mut self, url: &str) {

@@ -17,6 +17,8 @@ use crate::types::Rect;
 pub enum SemanticRole {
     /// An editable text: its value is the text.
     TextArea,
+    /// Read-only content with no actions, including an empty text value.
+    StaticText,
     /// A list of the elements whose `parent` is this one.
     List,
     /// One entry of a list.

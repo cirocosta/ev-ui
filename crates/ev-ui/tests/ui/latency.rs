@@ -1107,6 +1107,27 @@ fn scene(label: Option<&'static str>) -> common::Build {
 }
 
 #[test]
+fn paint_semantics_replace_build_and_wait_for_a_visible_scene() {
+    let mut script = script();
+    let window = script.windows()[0];
+    script.handler_mut().app_mut().build = scene(Some("build"));
+    let mut update = Some(semantic_button("paint", "ready"));
+    script.handler_mut().app_mut().paint = Some(Box::new(move |cx| {
+        if let Some(snapshot) = update.take() {
+            cx.set_semantics(Some(snapshot));
+        }
+    }));
+    script.handler_mut().presenter_mut().next = Presentation::Unavailable;
+    assert!(script.frame(window));
+    assert!(script.window(window).unwrap().semantics().is_none());
+    assert!(script.frame(window));
+    let host = script.window(window).unwrap();
+    assert_eq!(host.semantics().unwrap().nodes[0].label, "paint");
+    assert_eq!(host.announcements(), ["ready"]);
+    assert_eq!(host.semantics_updates(), 1);
+}
+
+#[test]
 fn semantics_supersede_a_missed_scene_without_announcing_it() {
     let mut script = script();
     let window = script.windows()[0];

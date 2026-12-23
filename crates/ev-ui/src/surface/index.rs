@@ -113,31 +113,38 @@ impl<T> Chunk<T> {
     fn refresh(&mut self) {
         self.expire_failures();
         let (mut sum, mut vis, mut mind, mut held) = (0.0, 0, u8::MAX, 0);
-        self.measured = (0, 0);
-        self.tallest = 0.0;
-        self.min_exponent = u8::MAX;
-        self.failed = false;
+        // every adopted row comes here: the fields are written once, after
+        // the loop, so that it stays in registers.
+        let (mut tallest, mut least, mut tried) = (0.0_f32, f32::INFINITY, 0);
+        let (mut measured, mut mixed) = ((0, 0), false);
         for r in &self.core {
             mind = mind.min(r.depth);
             held += u32::from(r.held);
             if r.cover == 0 {
                 sum += f64::from(r.h);
-                self.tallest = self.tallest.max(r.h);
-                if r.h > 0.0 {
-                    #[allow(clippy::cast_possible_truncation)]
-                    // positive heights have a zero sign bit
-                    let exponent = (r.h.to_bits() >> 23) as u8;
-                    self.min_exponent = self.min_exponent.min(exponent);
-                }
-                self.failed |= r.failed();
+                tallest = tallest.max(r.h);
+                least = least.min(if r.h > 0.0 { r.h } else { f32::INFINITY });
+                tried |= r.measured.0;
                 if vis == 0 {
-                    self.measured = r.measurement();
-                } else if r.measurement() != self.measured {
-                    self.measured = (0, 0);
+                    measured = r.measurement();
                 }
+                mixed |= r.measurement() != measured;
                 vis += 1;
             }
         }
+        self.tallest = tallest;
+        // the smallest height has the smallest exponent.
+        self.min_exponent = if least < f32::INFINITY {
+            #[allow(clippy::cast_possible_truncation)]
+            // positive heights have a zero sign bit
+            {
+                (least.to_bits() >> 23) as u8
+            }
+        } else {
+            u8::MAX
+        };
+        self.failed = tried & FAILED != 0;
+        self.measured = if mixed { (0, 0) } else { measured };
         (self.sum0, self.vis0, self.mind, self.held) = (sum, vis, mind, held);
     }
 
@@ -670,11 +677,29 @@ impl<T> HeightIndex<T> {
         false
     }
 
+    #[inline]
     fn next(&self, cursor: &mut Cursor, walk: Walk) -> bool {
         self.next_with_prefix(cursor, walk, |_| {})
     }
 
+    // a frame walks every row in view and past it, and the adjacent row
+    // is nearly always the one it wants: ask that before the search.
+    #[inline]
     fn next_with_prefix(&self, cursor: &mut Cursor, walk: Walk, enter: impl FnOnce(f64)) -> bool {
+        let chunk = &self.chunks[cursor.chunk];
+        if chunk.tag == 0
+            && let Some(row) = chunk.core.get(cursor.at + 1)
+            && walk.accepts(row, chunk.retry)
+        {
+            cursor.index += 1;
+            cursor.at += 1;
+            return true;
+        }
+        self.next_apart(cursor, walk, enter)
+    }
+
+    #[inline(never)]
+    fn next_apart(&self, cursor: &mut Cursor, walk: Walk, enter: impl FnOnce(f64)) -> bool {
         let chunk = &self.chunks[cursor.chunk];
         if chunk.tag == 0
             && let Some(k) = (cursor.at + 1..chunk.core.len())
@@ -718,7 +743,22 @@ impl<T> HeightIndex<T> {
         self.previous(cursor, Walk::Reaches { start, y })
     }
 
+    #[inline]
     fn previous(&self, cursor: &mut Cursor, walk: Walk) -> bool {
+        let chunk = &self.chunks[cursor.chunk];
+        if chunk.tag == 0
+            && let Some(at) = cursor.at.checked_sub(1)
+            && walk.accepts(&chunk.core[at], chunk.retry)
+        {
+            cursor.index -= 1;
+            cursor.at = at;
+            return true;
+        }
+        self.previous_apart(cursor, walk)
+    }
+
+    #[inline(never)]
+    fn previous_apart(&self, cursor: &mut Cursor, walk: Walk) -> bool {
         let chunk = &self.chunks[cursor.chunk];
         if chunk.tag == 0
             && let Some(k) = (0..cursor.at)

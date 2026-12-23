@@ -174,6 +174,14 @@ impl Clipboard {
     }
 }
 
+/// latest screen reader update awaiting submission. `Some(None)`
+/// clears the host's snapshot. a retry can leave this untouched.
+#[allow(
+    clippy::option_option,
+    reason = "unset, cleared and replaced are three different requests"
+)]
+pub(crate) type PendingSemantics = Option<Option<std::sync::Arc<ev_host::Semantics>>>;
+
 #[allow(clippy::struct_excessive_bools)] // independent frame and input flags
 pub(crate) struct Core {
     /// The frame being built.
@@ -228,13 +236,7 @@ pub(crate) struct Core {
     // the previous declaration that must observe a pending text edit
     // even when its cache key has no visible input to track.
     text_edit_node: Option<usize>,
-    /// latest screen reader update awaiting submission. `Some(None)`
-    /// clears the host's snapshot. a retry can leave this untouched.
-    #[allow(
-        clippy::option_option,
-        reason = "unset, cleared and replaced are three different requests"
-    )]
-    pub semantics: Option<Option<std::sync::Arc<ev_host::Semantics>>>,
+    pub semantics: PendingSemantics,
     /// A node says its published input method description is the same as
     /// the one before.
     pub text_input_keep: Option<Id>,

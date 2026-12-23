@@ -89,6 +89,11 @@ pub trait Host {
     /// Replaces the application menus that follow the host's own
     /// application menu.
     fn set_menus(&mut self, menus: &[Menu]);
+    /// Whether the application menu's Quit answers Cmd-Q, as it does until
+    /// this says otherwise. An application whose keys can be changed turns
+    /// it off and puts its own Quit, or another command, on that key. The
+    /// next [`Host::set_menus`] shows the change.
+    fn set_quit_key(&mut self, _on: bool) {}
     /// Opens a URL with the system's handler.
     fn open_url(&mut self, url: &str);
     /// Brings the application forward: activates it even when another
