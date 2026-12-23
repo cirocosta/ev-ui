@@ -116,7 +116,9 @@ pub(crate) struct Label {
     pub slot: u32,
     pub rev: u64,
     /// Natural width, longest unbreakable segment, and height after
-    /// wrapping.
+    /// wrapping. The segment is negative in text that breaks into lines at
+    /// the width layout gives it: a field of its own would be copied for
+    /// every cached label.
     pub w: f32,
     pub min: f32,
     pub h: f32,

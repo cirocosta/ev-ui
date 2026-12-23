@@ -371,6 +371,18 @@ fn wrapping_text_shrinks_to_its_longest_word_in_a_row() {
 }
 
 #[test]
+fn a_word_too_long_for_its_column_breaks() {
+    let rig = rig(|ui| {
+        ui.container(BOX, &Style::column().width(Sizing::Fixed(30.0)), |ui| {
+            ui.label(A, "aaaaaaaaaaaa bb", &text(), true);
+        });
+    });
+    // 5 characters of 6 a line: "aaaaa", "aaaaa", "aa bb"
+    assert_rect(&rig, A, [0.0, 0.0, 30.0, 36.0]);
+    assert_rect(&rig, BOX, [0.0, 0.0, 30.0, 36.0]);
+}
+
+#[test]
 fn a_label_that_does_not_wrap_overflows() {
     let rig = rig(|ui| {
         ui.container(BOX, &fixed(20.0, 20.0), |ui| {
