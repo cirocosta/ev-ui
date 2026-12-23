@@ -63,11 +63,30 @@ struct Cuts {
     /// Legal cuts in order, the first at glyph 0 and the last after the
     /// text's last glyph.
     points: Vec<Cut>,
+    /// Large end cuts with nondecreasing advances can use binary search.
+    end_indexed: bool,
     /// The advance of the ellipsis's glyphs.
     ellipsis: f32,
     /// The first line of the unwrapped shaping, whose vertical metrics
     /// every piece takes.
     proto: Line,
+}
+
+fn indexed_end_cuts(points: &[Cut]) -> bool {
+    points.len() > 256 && points.is_sorted_by(|a, b| a.x <= b.x)
+}
+
+/// The last legal cut that fits the budget. A custom shaper may produce
+/// negative or non-finite advances, so only search a verified monotone table.
+fn end_cut(points: &[Cut], indexed: bool, budget: f32) -> usize {
+    // The backward scan is cheaper for a cut close to the end.
+    if indexed && points[points.len().saturating_sub(8)].x > budget {
+        points
+            .partition_point(|cut| cut.x <= budget)
+            .saturating_sub(1)
+    } else {
+        points.iter().rposition(|cut| cut.x <= budget).unwrap_or(0)
+    }
 }
 
 struct Entry {
@@ -687,9 +706,11 @@ impl TextCache {
         // it can always shrink to the ellipsis
         e.min_content = ellipsis.min(x);
         e.shaped = Arc::new(whole);
+        let end_indexed = e.truncate == Truncate::End && indexed_end_cuts(&cuts);
         e.cuts = Some(Cuts {
             text_glyphs: text_glyphs as u32,
             points: cuts,
+            end_indexed,
             ellipsis,
             proto,
         });
@@ -748,11 +769,7 @@ impl TextCache {
                         pieces.push((c.points[tail].glyph, c.text_glyphs));
                     }
                 } else {
-                    let keep = c
-                        .points
-                        .iter()
-                        .rposition(|cut| cut.x <= budget)
-                        .unwrap_or(0);
+                    let keep = end_cut(&c.points, c.end_indexed, budget);
                     if keep > 0 {
                         pieces.push((0, c.points[keep].glyph));
                     }
@@ -1036,6 +1053,71 @@ mod tests {
             underline: false,
             strike: false,
             background: None,
+        }
+    }
+
+    #[test]
+    fn end_cut_index_matches_the_last_fitting_point() {
+        let mut points: Vec<_> = (0_u16..512)
+            .map(|n| Cut {
+                glyph: u32::from(n),
+                x: f32::from(n / 2),
+            })
+            .collect();
+        assert!(indexed_end_cuts(&points));
+        let check = |points: &[Cut]| {
+            let indexed = indexed_end_cuts(points);
+            for budget in [-1.0, f32::NAN, f32::INFINITY]
+                .into_iter()
+                .chain((0_u16..520).map(|n| f32::from(n) * 0.5))
+            {
+                assert_eq!(
+                    end_cut(points, indexed, budget),
+                    points.iter().rposition(|cut| cut.x <= budget).unwrap_or(0)
+                );
+            }
+        };
+        check(&points);
+        // Negative advances can make the cut positions decrease; preserve
+        // the last fitting point, not just the first prefix that fits.
+        points[350].x = 4.0;
+        assert!(!indexed_end_cuts(&points));
+        check(&points);
+        points[350].x = f32::NAN;
+        assert!(!indexed_end_cuts(&points));
+        check(&points);
+        assert!(!indexed_end_cuts(&points[..128]));
+        check(&points[..128]);
+    }
+
+    #[test]
+    fn indexed_end_truncation_keeps_the_same_lines_and_grapheme_cuts() {
+        let mut cache = TextCache::new();
+        cache.begin();
+        let text = "ae\u{301}日本".repeat(240);
+        let slot = cache
+            .label_truncating(
+                &FixedShaper,
+                Id::new("long"),
+                None,
+                &text,
+                &style(),
+                false,
+                Truncate::End,
+            )
+            .slot;
+        let entry = &mut cache.entries[slot as usize];
+        assert!(entry.cuts.as_ref().unwrap().end_indexed);
+        for width in (0_u16..300)
+            .map(|n| f32::from(n) * 20.0)
+            .chain([entry.natural - 1.0, entry.natural - 30.0])
+        {
+            let indexed = TextCache::cut_lines(entry, Some(width));
+            entry.cuts.as_mut().unwrap().end_indexed = false;
+            let linear = TextCache::cut_lines(entry, Some(width));
+            entry.cuts.as_mut().unwrap().end_indexed = true;
+            assert_eq!(indexed.lines, linear.lines);
+            assert_eq!(indexed.size, linear.size);
         }
     }
 
