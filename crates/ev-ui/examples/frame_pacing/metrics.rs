@@ -215,6 +215,7 @@ pub(super) mod tests {
                     end: now + Duration::from_micros(100),
                     serial: Some(i),
                     skipped: false,
+                    repeats: false,
                     dropped: false,
                     render_timing: Some(RenderTiming {
                         drawable: Some(RenderInterval {

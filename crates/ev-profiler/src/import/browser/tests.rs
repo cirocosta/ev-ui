@@ -366,6 +366,7 @@ fn the_toolkit_writer_and_this_reader_agree_on_every_draw() {
                 end: at(now + if i == 3 { I + 1_000_000 } else { 300_000 }),
                 serial,
                 skipped: serial.is_none(),
+                repeats: i == 1 || i == 6,
                 render_timing: None,
                 highlight: None,
                 presented: shown.map(|n| at(now + n * I)),
@@ -395,6 +396,7 @@ Late                2   shown more than 1.5 refreshes after target_ns, longest r
 Dropped             1   dropped: true
 Missing             1   serial set, presented_ns null
 Unsubmitted         1   serial null or skipped: true
+Repeated            2   driver reuse eligible; measured draw still attempted
 No interval         1   shown, interval_ns 0: no refresh to judge by
 Not dispatched      2   no dispatch for target_ns at least one interval after the render end of a draw that asked
 Displayed           9   distinct presented_ns, long gaps 3 (next presented_ns at least 1.5 * interval_ns later, the largest nonzero interval_ns shown at either time)
@@ -455,4 +457,6 @@ fn the_table_needs_every_dispatch_marker_to_carry_its_draw() {
     );
     // a trace from before the next request cannot count undispatched refreshes.
     assert!(!p.summary(0, &(0..1)).contains("Not dispatched"));
+    assert!(d.repeats.is_none());
+    assert!(!p.summary(0, &(0..1)).contains("Repeated"));
 }

@@ -101,6 +101,8 @@ struct Args {
     serial: Option<u64>,
     presented_ns: Option<i64>,
     skipped: bool,
+    #[serde(default)]
+    repeats: Option<bool>,
     dropped: bool,
     // newer writers add a cause to every draw, and a next request when
     // the draw asked for the following frame.
@@ -141,6 +143,7 @@ impl<'a> Trace<'a> {
                 presented: args.presented_ns,
                 render_end: None,
                 skipped: args.skipped,
+                repeats: args.repeats,
                 dropped: args.dropped,
                 next: args.cause.map(|_| args.next.is_some()),
             }),
