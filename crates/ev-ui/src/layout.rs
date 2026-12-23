@@ -322,9 +322,10 @@ fn place(t: &mut Table, frozen: &mut [bool], i: usize, a: usize) {
     let scrolls = t.hot[i].flags & (flag::SCROLL | flag::FLOW) != 0;
     let mut kids = Kids::of(t, i);
     if !main {
-        // Compare with the rounded total padding as well: sequential
-        // subtraction can leave room when padding fills the column.
-        let break_words = a == 0 && avail > 0.0 && t.size[i][a] > ps + pe;
+        // When padding fills the column, input rounding and the two
+        // subtractions can leave a tiny positive residue. Bound that
+        // noise by the operand size as well as layout's usual EPS.
+        let break_words = a == 0 && avail > EPS.max(t.size[i][a] * (2.0 * f32::EPSILON));
         while let Some(c) = kids.advance(t) {
             t.size[c][a] = cross_size(t.style(c).sizing(a), avail).unwrap_or_else(|| {
                 let least = if break_words && wraps(t, c) {
