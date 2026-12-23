@@ -67,8 +67,14 @@ cargo run --locked --release -p ev-ui --features perf --example gallery -- --lat
 
 The [injector] sends timestamped wheel events to the native view, bypassing
 physical input and WindowServer delivery. It measures the oldest routed
-input to known presentation for frames with feedback. “Late frames” uses
-the run's median lag from the refresh target, not gaps between presentations.
+input to known presentation for input-bearing draws with feedback, not
+one sample per injection. Post-warm injection attempts, input-bearing
+draws, known pairs and unobserved receipts are separate; drain-only frames
+do not enter the input statistics. Fixed late means more than 1.5 refresh
+intervals behind the clock target, using each draw's interval. Median-relative
+late measures jitter above the run's median clock lag, not gaps between
+presentations. Immediate/resize estimates are excluded from both late
+counts. A timed-out run is labelled explicitly.
 
 Compare Release builds with the same workload and display settings.
 At 60 Hz one interval is about 16.7 ms; at 120 Hz it is about 8.3 ms.
