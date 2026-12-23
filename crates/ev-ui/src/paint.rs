@@ -86,7 +86,32 @@ const SKIPPED: SlotId = SlotId(u32::MAX);
 #[derive(Default)]
 struct ChunkEntry {
     seen: u64,
-    parts: Vec<Part>,
+    // almost every unit has one part. kept inline, a unit that scrolls
+    // into view allocates no list for it.
+    first: Option<Part>,
+    rest: Vec<Part>,
+}
+
+impl ChunkEntry {
+    fn part(&self, index: usize) -> Option<&Part> {
+        match index.checked_sub(1) {
+            None => self.first.as_ref(),
+            Some(at) => self.rest.get(at),
+        }
+    }
+
+    /// Replaces the part at `index`, or adds it as the last.
+    fn set_part(&mut self, index: usize, part: Part) {
+        match index.checked_sub(1) {
+            None => self.first = Some(part),
+            Some(at) if at < self.rest.len() => self.rest[at] = part,
+            Some(_) => self.rest.push(part),
+        }
+    }
+
+    fn parts(&self) -> impl Iterator<Item = &Part> {
+        self.first.iter().chain(&self.rest)
+    }
 }
 
 struct Part {
@@ -616,11 +641,10 @@ impl Painter {
             let keys = &self.hashes[u];
             let entry = self.chunks.entry(unit.id).or_default();
             entry.seen = self.epoch;
-            let parts = &mut entry.parts;
-            parts.truncate(keys.rest.len() + 1);
+            entry.rest.truncate(keys.rest.len());
             let mut changed = false;
             for (index, &hash) in std::iter::once(&keys.first).chain(&keys.rest).enumerate() {
-                if let Some(part) = parts.get(index)
+                if let Some(part) = entry.part(index)
                     && part.current(hash, unit, env, !keys.rest.is_empty())
                 {
                     continue;
@@ -641,13 +665,7 @@ impl Painter {
                 );
                 changed = true;
                 self.emitted += part.chunk.instance_count();
-                if let Some(old) = parts.get_mut(index) {
-                    *old = part;
-                } else {
-                    // most units have one part: do not make room for four.
-                    parts.reserve_exact(keys.rest.len() + 1 - index);
-                    parts.push(part);
-                }
+                entry.set_part(index, part);
             }
             self.rebuilt += u32::from(changed);
         }
@@ -794,7 +812,7 @@ impl Painter {
             if field::uses_blocks(env.table, unit) {
                 self.draw_field(env.table, unit, frame, slot);
             } else if let Some(entry) = self.chunks.get(&unit.id) {
-                for part in &entry.parts {
+                for part in entry.parts() {
                     if part.visible(unit, env.scale) {
                         frame.draw(&part.chunk, slot);
                     }
