@@ -398,6 +398,7 @@ pub struct ScriptHost {
     pub clipboard_image_reads: u32,
     /// The last menus the handler set.
     pub menus: Vec<Menu>,
+    quit_key: bool,
     /// URLs the handler asked to open, in order.
     pub opened_urls: Vec<String>,
     /// Whether the handler called `quit`.
@@ -433,7 +434,7 @@ impl ScriptHost {
         let holds = |shortcut: &crate::Shortcut| {
             shortcut.key.to_lowercase().next() == Some(base) && shortcut.modifiers == key.modifiers
         };
-        if holds(&crate::types::QUIT) {
+        if self.quit_key && holds(&crate::types::QUIT) {
             return Some(Command::QuitRequested);
         }
         self.menus
@@ -469,6 +470,7 @@ impl ScriptHost {
             clipboard_image: None,
             clipboard_image_reads: 0,
             menus: Vec::new(),
+            quit_key: true,
             opened_urls: Vec::new(),
             quit_called: false,
             activations: 0,
@@ -616,6 +618,10 @@ impl Host for ScriptHost {
 
     fn set_menus(&mut self, menus: &[Menu]) {
         self.menus = menus.to_vec();
+    }
+
+    fn set_quit_key(&mut self, on: bool) {
+        self.quit_key = on;
     }
 
     fn open_url(&mut self, url: &str) {

@@ -645,6 +645,17 @@ fn cmd_q_asks_to_quit_before_any_menu_or_window() {
         1,
         "{log:?}"
     );
+
+    // an application that binds Quit itself has the key for any command
+    script.host_mut().set_quit_key(false);
+    script.send(id, press(Key::char('q'), Modifiers::META));
+    script.host_mut().set_menus(&[]);
+    script.send(id, press(Key::char('q'), Modifiers::META));
+    let log = &script.handler().log;
+    let count = |what: &str| log.iter().filter(|l| l.contains(what)).count();
+    assert_eq!(count("command QuitRequested"), 1, "{log:?}");
+    assert_eq!(count("Menu(7)"), 1, "{log:?}");
+    assert_eq!(count(" other"), 2, "the window has it: {log:?}");
 }
 
 #[test]

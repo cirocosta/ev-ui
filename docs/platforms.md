@@ -20,7 +20,8 @@ Forward process-wide wakes to each driver's `Handler::wake`.
 - Cmd-Q, Quit in the application menu, Quit in the Dock and a logout
   each deliver `Command::QuitRequested`. The host owns the application
   menu (About, Hide, Hide Others, Show All, Quit): a menu item of yours on
-  Cmd-Q never runs.
+  Cmd-Q never runs, unless `host.set_quit_key(false)` frees the key for an
+  application that lets people rebind Quit.
 - The default `App::command` accepts `Command::QuitRequested`. If you need
   to save or ask first, handle quit centrally. Flush each driver's input,
   check all windows and save before calling `host.quit()`. Omit that call

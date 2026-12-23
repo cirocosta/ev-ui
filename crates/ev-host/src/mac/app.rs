@@ -551,7 +551,7 @@ define_class!(
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn did_finish_launching(&self, _notification: &NSNotification) {
             guard(|| {
-                menu::install(self.mtm(), self, &[]);
+                menu::install(self.mtm(), self, &[], true);
                 post(Queued::Start);
                 // an unbundled binary starts behind other apps without this.
                 #[allow(deprecated)]
