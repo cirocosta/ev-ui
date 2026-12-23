@@ -6,6 +6,9 @@ pub const MAX_BROWSER_TABS: usize = 8;
 /// The initial address of a new private tab.
 pub const BROWSER_BLANK_URL: &str = "about:blank";
 
+/// Maximum UTF-8 payload for a static HTML snapshot.
+pub const MAX_STATIC_HTML_BYTES: usize = 512 * 1024;
+
 /// Whether the platform has a supported system `WebKit` implementation.
 pub fn native_browser_available() -> bool {
     #[cfg(target_os = "macos")]
@@ -25,6 +28,8 @@ pub struct BrowserId(pub u64);
 /// Window-space geometry of one visible part of a browser viewport.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BrowserPlacement {
+    /// The single application shortcut allowed to leave a static preview.
+    pub return_to_source: Option<BrowserPreviewKey>,
     pub id: BrowserId,
     /// The full page viewport. Clipping does not change this size.
     pub rect: crate::Rect,
@@ -32,11 +37,24 @@ pub struct BrowserPlacement {
     pub clip: crate::Rect,
 }
 
+/// A configured application shortcut for a static HTML view.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BrowserPreviewKey {
+    /// Named key, or a character with identical base and typed values.
+    pub key: crate::Key,
+    pub modifiers: crate::Modifiers,
+    /// Layout-independent fallback for printable ANSI keys.
+    pub physical: Option<u16>,
+}
+
 /// Commands directed at one browser, independent of its current placement.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BrowserCommand {
     /// Open a fresh tab at a blank or HTTP(S) address.
     Open { url: String },
+    /// Open a script-free, self-contained snapshot. It cannot navigate or
+    /// reload, and an id that is open already is refused.
+    OpenStaticHtml { html: String },
     /// Close the view and release its ephemeral store.
     Close,
     /// Move native keyboard focus into the visible page from its tab order.
@@ -91,6 +109,8 @@ pub enum BrowserEventKind {
     FocusReturned(BrowserFocusDirection),
     /// A toolbar shortcut pressed while the browser had native focus.
     Shortcut(BrowserShortcut),
+    /// The visible static page received its bound Return to Source shortcut.
+    ReturnToSource(BrowserPreviewKey),
 }
 
 /// The direction of keyboard traversal across the browser boundary.

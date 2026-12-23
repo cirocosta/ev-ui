@@ -22,6 +22,7 @@ native:
 else
 native:
 	cargo test --locked -p ev-host --all-features --test mac_window
+	cargo test --locked -p ev-host --all-features --test mac_static_html
 endif
 
 perf:

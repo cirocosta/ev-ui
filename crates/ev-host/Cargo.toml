@@ -109,7 +109,7 @@ objc2-web-kit = { version = "0.3.2", default-features = false, features = [
     "std", "block2", "objc2-app-kit", "WKFrameInfo", "WKNavigation",
     "WKNavigationAction", "WKNavigationDelegate", "WKNavigationResponse", "WKOpenPanelParameters",
     "WKPreferences", "WKSecurityOrigin", "WKUIDelegate", "WKWebView", "WKWebViewConfiguration",
-    "WKWebsiteDataStore", "WKWindowFeatures",
+    "WKWebpagePreferences", "WKWebsiteDataStore", "WKWindowFeatures",
 ] }
 
 # the example clears a drawable with a render pass: it needs more of
@@ -139,6 +139,10 @@ name = "host_demo"
 
 [[test]]
 name = "mac_window"
+harness = false
+
+[[test]]
+name = "mac_static_html"
 harness = false
 
 [lints]
