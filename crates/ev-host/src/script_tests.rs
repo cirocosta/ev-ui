@@ -609,6 +609,23 @@ fn a_menu_key_equivalent_runs_its_command_and_not_the_window() {
 fn cmd_q_asks_to_quit_before_any_menu_or_window() {
     let mut script = Script::new(Rec::default());
     let id = first(&script);
+    let press = |key: Key, modifiers| {
+        let mut event = KeyEvent::new(KeyState::Down, key);
+        event.modifiers = modifiers;
+        Event::Key(event)
+    };
+    let counts = |script: &Script<Rec>| {
+        let log = &script.handler().log;
+        let count = |what: &str| log.iter().filter(|l| l.contains(what)).count();
+        (
+            count("command QuitRequested"),
+            count("Menu(7)"),
+            log.iter().filter(|l| l.ends_with(" other")).count(),
+        )
+    };
+    // Even without an application menu declaration, the default Quit exists.
+    script.send(id, press(Key::char('q'), Modifiers::META));
+    assert_eq!(counts(&script), (1, 0, 0));
     script.host_mut().set_menus(&[Menu {
         title: "File".into(),
         items: vec![crate::MenuItem::Item {
@@ -620,42 +637,34 @@ fn cmd_q_asks_to_quit_before_any_menu_or_window() {
             }),
         }],
     }]);
-    let press = |key: Key, modifiers| {
-        let mut event = KeyEvent::new(KeyState::Down, key);
-        event.modifiers = modifiers;
-        Event::Key(event)
-    };
     script.send(id, press(Key::char('q'), Modifiers::META));
     script.send(
         id,
         press(Key::char('q'), Modifiers::META | Modifiers::SHIFT),
     );
-    let log = &script.handler().log;
-    assert_eq!(
-        log.iter()
-            .filter(|l| l.contains("command QuitRequested"))
-            .count(),
-        1,
-        "{log:?}"
-    );
-    assert!(!log.iter().any(|l| l.contains("Menu(7)")), "{log:?}");
-    // Cmd-Shift-Q is nobody's: the window has it
-    assert_eq!(
-        log.iter().filter(|l| l.ends_with(" other")).count(),
-        1,
-        "{log:?}"
-    );
+    assert_eq!(counts(&script), (2, 0, 1));
 
-    // an application that binds Quit itself has the key for any command
+    // Stage the change: the installed application menu still owns Cmd-Q.
     script.host_mut().set_quit_key(false);
     script.send(id, press(Key::char('q'), Modifiers::META));
+    assert_eq!(counts(&script), (3, 0, 1));
+
+    // Install the custom menu, then remove it so the window owns Cmd-Q.
+    let menus = script.host().menus.clone();
+    script.host_mut().set_menus(&menus);
+    script.send(id, press(Key::char('q'), Modifiers::META));
+    assert_eq!(counts(&script), (3, 1, 1));
     script.host_mut().set_menus(&[]);
     script.send(id, press(Key::char('q'), Modifiers::META));
-    let log = &script.handler().log;
-    let count = |what: &str| log.iter().filter(|l| l.contains(what)).count();
-    assert_eq!(count("command QuitRequested"), 1, "{log:?}");
-    assert_eq!(count("Menu(7)"), 1, "{log:?}");
-    assert_eq!(count(" other"), 2, "the window has it: {log:?}");
+    assert_eq!(counts(&script), (3, 1, 2));
+
+    // Re-enabling is staged as well: only the next install takes the key.
+    script.host_mut().set_quit_key(true);
+    script.send(id, press(Key::char('q'), Modifiers::META));
+    assert_eq!(counts(&script), (3, 1, 3));
+    script.host_mut().set_menus(&[]);
+    script.send(id, press(Key::char('q'), Modifiers::META));
+    assert_eq!(counts(&script), (4, 1, 3));
 }
 
 #[test]
