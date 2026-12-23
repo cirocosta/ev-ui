@@ -70,8 +70,6 @@ struct Cuts {
 
 struct Entry {
     id: Id,
-    live: bool,
-    seen: u64,
     text: String,
     style: TextStyle,
     wrap: bool,
@@ -169,6 +167,9 @@ fn split(style: &TextStyle) -> (ShapeFields, PaintFields) {
 pub(crate) struct TextCache {
     map: FxHashMap<Id, u32>,
     entries: Vec<Entry>,
+    // one stamp per slot, zero for vacant slots. copying a cached range
+    // touches only these stamps, without loading each label's payload.
+    seen: Vec<u64>,
     free: Vec<u32>,
     /// The payload of a slot that holds nothing, shared by all of them.
     empty: (Arc<Shaped>, Arc<Lines>),
@@ -223,12 +224,13 @@ impl TextCache {
         Self {
             map: FxHashMap::default(),
             entries: Vec::new(),
+            seen: Vec::new(),
             free: Vec::new(),
             empty: (
                 Arc::new(shape(&NoShaper, "", &[])),
                 Arc::new(Lines::default()),
             ),
-            epoch: 0,
+            epoch: 1,
             unseen: 0,
             next_rev: 1,
             shaped: 0,
@@ -239,7 +241,7 @@ impl TextCache {
 
     /// Starts a frame: resets the counters.
     pub fn begin(&mut self) {
-        self.epoch += 1;
+        self.epoch = self.epoch.checked_add(1).expect("text cache epoch");
         self.unseen = self.map.len();
         self.shaped = 0;
         self.wrapped = 0;
@@ -312,18 +314,7 @@ impl TextCache {
         marked: &Marked<'_>,
     ) -> TextSizes {
         let wrap = wrap && truncate == Truncate::None;
-        let hinted = hint.filter(|&h| {
-            self.entries
-                .get(h as usize)
-                .is_some_and(|e| e.live && e.id == id)
-        });
-        let slot = match hinted {
-            Some(slot) => slot,
-            None => match self.map.get(&id) {
-                Some(&slot) => slot,
-                None => self.insert(id),
-            },
-        };
+        let slot = self.slot(id, hint);
         let e = self.mark(slot);
         let ((held_shape, held_paint), (shape_now, paint_now)) = (split(&e.style), split(style));
         // a marked text keeps its shape under any style change: the runs
@@ -403,18 +394,7 @@ impl TextCache {
         lines: &Arc<Lines>,
         generation: u64,
     ) -> TextSizes {
-        let hinted = hint.filter(|&h| {
-            self.entries
-                .get(h as usize)
-                .is_some_and(|e| e.live && e.id == id)
-        });
-        let slot = match hinted {
-            Some(slot) => slot,
-            None => match self.map.get(&id) {
-                Some(&slot) => slot,
-                None => self.insert(id),
-            },
-        };
+        let slot = self.slot(id, hint);
         let held = &self.entries[slot as usize];
         let rev = if held.external == Some(generation)
             && Arc::ptr_eq(&held.shaped, shaped)
@@ -448,11 +428,27 @@ impl TextCache {
         }
     }
 
+    #[inline]
+    fn slot(&mut self, id: Id, hint: Option<u32>) -> u32 {
+        if let Some(slot) = hint
+            && self
+                .seen
+                .get(slot as usize)
+                .is_some_and(|&stamp| stamp != 0)
+            && self.entries[slot as usize].id == id
+        {
+            return slot;
+        }
+        self.map
+            .get(&id)
+            .copied()
+            .unwrap_or_else(|| self.insert(id))
+    }
+
+    #[inline(never)]
     fn insert(&mut self, id: Id) -> u32 {
         let fresh = Entry {
             id,
-            live: true,
-            seen: self.epoch,
             text: String::new(),
             // never equal to a real style: the first label call shapes
             style: TextStyle {
@@ -490,9 +486,11 @@ impl TextCache {
         };
         let slot = if let Some(slot) = self.free.pop() {
             self.entries[slot as usize] = fresh;
+            self.seen[slot as usize] = self.epoch;
             slot
         } else {
             self.entries.push(fresh);
+            self.seen.push(self.epoch);
             u32::try_from(self.entries.len() - 1).unwrap_or(u32::MAX)
         };
         self.map.insert(id, slot);
@@ -796,25 +794,26 @@ impl TextCache {
     /// rather than declared.
     #[inline]
     pub fn touch(&mut self, slot: u32) {
-        if self.entries.get(slot as usize).is_some_and(|e| e.live) {
-            self.mark(slot);
+        if let Some(stamp) = self.seen.get_mut(slot as usize)
+            && *stamp != 0
+            && *stamp != self.epoch
+        {
+            *stamp = self.epoch;
+            self.unseen -= 1;
         }
     }
 
     fn mark(&mut self, slot: u32) -> &mut Entry {
-        let e = &mut self.entries[slot as usize];
-        if e.seen != self.epoch {
-            e.seen = self.epoch;
-            self.unseen -= 1;
-        }
-        e
+        self.touch(slot);
+        &mut self.entries[slot as usize]
     }
 
     /// Weak references to the payloads of the live entries.
     pub fn payloads(&self) -> Vec<(std::sync::Weak<Shaped>, std::sync::Weak<Lines>)> {
         self.entries
             .iter()
-            .filter(|e| e.live)
+            .zip(&self.seen)
+            .filter_map(|(e, &stamp)| (stamp != 0).then_some(e))
             .map(|e| (Arc::downgrade(&e.shaped), Arc::downgrade(&e.lines)))
             .collect()
     }
@@ -828,10 +827,10 @@ impl TextCache {
         if self.unseen == 0 {
             return;
         }
-        let epoch = self.epoch;
-        for (slot, e) in self.entries.iter_mut().enumerate() {
-            if e.live && e.seen != epoch {
-                e.live = false;
+        for (slot, stamp) in self.seen.iter_mut().enumerate() {
+            if *stamp != 0 && *stamp != self.epoch {
+                *stamp = 0;
+                let e = &mut self.entries[slot];
                 e.text = String::new();
                 e.shown = String::new();
                 e.cuts = None;
@@ -842,8 +841,8 @@ impl TextCache {
             }
         }
         self.unseen = 0;
-        let entries = &self.entries;
-        self.map.retain(|_, &mut slot| entries[slot as usize].live);
+        self.map
+            .retain(|_, &mut slot| self.seen[slot as usize] != 0);
     }
 }
 
@@ -1069,6 +1068,42 @@ mod tests {
             .slot;
         assert_eq!(c, a, "the freed slot is reused");
         assert_eq!(cache.shaped, 1);
+    }
+
+    #[test]
+    fn only_live_slots_can_be_touched_or_hinted() {
+        let mut cache = TextCache::new();
+        let id = Id::new("label");
+        cache.begin();
+        let slot = cache
+            .label(&FixedShaper, id, None, "x", &style(), false)
+            .slot;
+        let (shaped, lines) = cache.parts(slot);
+        let (shaped, lines) = (shaped.clone(), lines.clone());
+        cache.begin();
+        cache.touch(slot);
+        cache.touch(slot);
+        cache.sweep();
+        assert_eq!(cache.map.get(&id), Some(&slot));
+
+        cache.begin();
+        cache.sweep();
+        assert!(cache.payloads().is_empty());
+        cache.begin();
+        cache.touch(slot);
+        cache.touch(u32::MAX);
+        let other = Id::new("external");
+        let reused = cache.external(other, None, &shaped, &lines, 1);
+        assert_eq!(reused.slot, slot);
+        let new = cache.label(&FixedShaper, id, Some(slot), "y", &style(), false);
+        assert_ne!(new.slot, slot);
+
+        cache.begin();
+        let retained = cache.external(other, Some(new.slot), &shaped, &lines, 1);
+        assert_eq!(retained.rev, reused.rev);
+        cache.sweep();
+        assert_eq!(cache.payloads().len(), 1);
+        assert_eq!(cache.map.get(&other), Some(&slot));
     }
 
     /// Counts how often the backend shapes.

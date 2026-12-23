@@ -441,6 +441,33 @@ impl ChunkBuilder {
         self.back.push(instance);
     }
 
+    /// the top and bottom of the current quads and glyphs in local
+    /// logical pixels, including encoded shadow blur. the caller must
+    /// still allow for device pixel rounding and edge coverage. returns
+    /// `None` for an empty builder, images, segments or invalid geometry.
+    pub fn vertical_bounds(&self) -> Option<(f32, f32)> {
+        if !self.images.is_empty() {
+            return None;
+        }
+        let (mut top, mut bottom) = (f32::INFINITY, f32::NEG_INFINITY);
+        for instance in self.back.iter().chain(&self.fore) {
+            let [_, y, _, height] = instance.rect;
+            let blur = instance.blur();
+            let low = y - blur;
+            let high = y + height + blur;
+            if instance.shape & crate::instance::SEGMENT != 0
+                || height < 0.0
+                || !low.is_finite()
+                || !high.is_finite()
+            {
+                return None;
+            }
+            top = top.min(low);
+            bottom = bottom.max(high);
+        }
+        (top <= bottom).then_some((top, bottom))
+    }
+
     /// How many background instances there are: a place to put a
     /// background under what was added after it (see
     /// [`ChunkBuilder::back_at`]).
@@ -729,6 +756,36 @@ impl ChunkBuilder {
         remaining: &mut usize,
         clip: Option<Rect>,
     ) -> Result<bool, GlyphMiss> {
+        self.try_text_block_with_omissions(
+            origin,
+            shaped,
+            lines,
+            backend,
+            atlas,
+            scale,
+            remaining,
+            clip,
+            |_| {},
+        )
+    }
+
+    /// Like [`Self::try_text_block_device_clip`], reporting conservative
+    /// bounds of skipped ink in chunk-local device pixels. A caller
+    /// retaining a clipped block can use these to rule out exposure on
+    /// scroll. The callback may also see bounds from a discarded pass.
+    #[allow(clippy::too_many_arguments)] // same inputs plus the observer
+    pub fn try_text_block_with_omissions<'a>(
+        &mut self,
+        origin: Point,
+        shaped: &Shaped,
+        lines: impl IntoIterator<Item = PaintLines<'a>, IntoIter: Clone>,
+        backend: &dyn Shaper,
+        atlas: &Atlas,
+        scale: Scale,
+        remaining: &mut usize,
+        clip: Option<Rect>,
+        mut skipped: impl FnMut(Rect),
+    ) -> Result<bool, GlyphMiss> {
         let (back, fore, epoch) = (self.back.len(), self.fore.len(), self.epoch);
         let lines = lines.into_iter();
         self.use_atlas(atlas);
@@ -768,6 +825,7 @@ impl ChunkBuilder {
                         let bounds = backend.glyph_bounds(key.size_q).translate(pen.x, pen.y);
                         let visible = bounds.intersect(broad);
                         if visible.is_empty() {
+                            skipped(bounds);
                             omitted.get_or_insert(key);
                             return Ok(None);
                         }
@@ -789,6 +847,10 @@ impl ChunkBuilder {
                             }
                             // keep empty glyphs on the ordinary lookup path.
                             if !ink.is_empty() && placed.intersect(clip).is_empty() {
+                                skipped(bounds);
+                                if resnap {
+                                    skipped(placed);
+                                }
                                 omitted.get_or_insert(key);
                                 return Ok(None);
                             }
@@ -1101,4 +1163,31 @@ impl ChunkBuilder {
             conditional_copy: std::mem::take(&mut self.conditional_copy),
         }
     }
+}
+
+#[test]
+fn vertical_bounds_include_encoded_blur_and_both_sublayers() {
+    use crate::color::Paint;
+
+    let paint = Paint::indexed(0);
+    let mut b = ChunkBuilder::new();
+    assert_eq!(b.vertical_bounds(), None);
+    b.back(Instance::shadow(
+        Rect::new(0.0, -5.0, 2.0, 4.0),
+        paint,
+        0.0,
+        2.03,
+    ));
+    b.fore(Instance::quad(Rect::new(0.0, 3.0, 4.0, 8.0), paint));
+    assert_eq!(b.vertical_bounds(), Some((-7.0, 11.0)));
+    b.fore(Instance::segment(
+        Point::new(0.0, 0.0),
+        Point::new(2.0, 0.0),
+        3.0,
+        paint,
+    ));
+    assert_eq!(b.vertical_bounds(), None);
+    let mut invalid = ChunkBuilder::new();
+    invalid.back(Instance::quad(Rect::new(0.0, f32::NAN, 1.0, 1.0), paint));
+    assert_eq!(invalid.vertical_bounds(), None);
 }

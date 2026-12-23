@@ -813,3 +813,26 @@ fn warm_cached_rows_allocate_nothing_in_either_order() {
         assert_eq!(rig.stats().nodes_cached, 0);
     }
 }
+
+#[test]
+fn a_layer_that_comes_into_view_allocates_nothing_when_warm() {
+    // rows with a clip or a layer of their own do this on every scroll.
+    let mut turn = 0_u64;
+    let mut rig = Rig::new(400.0, 800.0, 1.0, move |ui: &mut Ui| {
+        turn += 1;
+        for row in turn..turn + 8 {
+            let style = Style::column()
+                .layer()
+                .size(Sizing::GROW, Sizing::Fixed(20.0))
+                .fill(Paint::indexed(1));
+            ui.container(Id::new("row").with(row), &style, |_| {});
+        }
+    });
+    for _ in 0..40 {
+        steady_frame(&mut rig);
+    }
+    for n in 0..40 {
+        assert_eq!(steady_frame(&mut rig), 0, "frame {n}");
+        assert_ne!(rig.stats().layers_rebuilt, 0, "a new layer is painted");
+    }
+}
