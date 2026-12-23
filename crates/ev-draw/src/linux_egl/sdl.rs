@@ -516,7 +516,8 @@ impl Sdl {
             }
             let on = match kind {
                 0x200 => match raw.bytes[12] {
-                    1 | 3 | 9 => SdlEvent::Reveal,
+                    1 | 9 => SdlEvent::Reveal,
+                    3 => SdlEvent::Expose,
                     2 | 7 => SdlEvent::Hide,
                     6 => SdlEvent::Resize(self.dimensions()),
                     11 => SdlEvent::Leave,
@@ -715,6 +716,7 @@ pub enum SdlEvent {
         repeat: bool,
     },
     Reveal,
+    Expose,
     Hide,
     Leave,
     DisplayChanged,
@@ -942,6 +944,37 @@ mod tests {
         EventClock, QueuedInput, RawEvent, SdlEvent, WheelFields, decode_wheel, keysym_char,
         parse_text,
     };
+
+    #[test]
+    #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
+    fn exposure_is_distinct_from_becoming_visible() {
+        unsafe extern "C" {
+            fn SDL_PushEvent(event: *mut RawEvent) -> i32;
+        }
+        // SAFETY: this serial test owns SDL and sends window events
+        // without any pointers into its queue.
+        unsafe {
+            let (mut window, _checkout) =
+                super::Sdl::new_x11_checkout(420, 360, c"expose").unwrap();
+            window.enable_events().unwrap();
+            let id = super::SDL_GetWindowID(window.window);
+            while window.event(0).unwrap().is_some() {}
+            for kind in [1, 3, 9] {
+                let mut raw = RawEvent::default();
+                raw.bytes[..4].copy_from_slice(&0x200_u32.to_ne_bytes());
+                raw.bytes[8..12].copy_from_slice(&id.to_ne_bytes());
+                raw.bytes[12] = kind;
+                assert_eq!(SDL_PushEvent(&raw mut raw), 1);
+            }
+            for kind in [1, 3, 9] {
+                let event = window.event(0).unwrap().unwrap().event;
+                assert!(matches!(
+                    (kind, event),
+                    (3, SdlEvent::Expose) | (1 | 9, SdlEvent::Reveal)
+                ));
+            }
+        }
+    }
 
     #[test]
     #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]

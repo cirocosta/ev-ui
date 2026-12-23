@@ -66,5 +66,9 @@ required-features = ["perf"]
 name = "resize_present"
 required-features = ["perf"]
 
+[[example]]
+name = "x11_expose"
+required-features = ["linux-preview", "probe"]
+
 [lints]
 workspace = true

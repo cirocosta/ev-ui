@@ -149,6 +149,12 @@ pub(super) struct NativeWindow {
     pub interval_ns: u64,
 }
 
+pub(super) struct Resize {
+    pub valid: bool,
+    pub geometry_changed: bool,
+    pub drawable_changed: bool,
+}
+
 impl NativeWindow {
     fn action(&self, action: WindowAction) {
         if let Err(error) = self.graphics.borrow().window_action(action) {
@@ -157,18 +163,24 @@ impl NativeWindow {
     }
 
     #[allow(clippy::cast_precision_loss)] // SDL window pixels are small.
-    pub(super) fn resized(&mut self, size: SdlSize) -> Result<bool, String> {
+    pub(super) fn resized(&mut self, size: SdlSize) -> Result<Resize, String> {
         let (w, h) = size.logical;
         let (pw, ph) = size.pixels;
         let valid = w > 0 && h > 0 && pw > 0 && ph > 0;
-        self.graphics
+        let previous = (self.size, self.scale);
+        let drawable_changed = self
+            .graphics
             .borrow_mut()
             .native_configure((valid && self.visible).then_some(size.pixels))?;
         if valid {
             self.size = (w as f32, h as f32);
             self.scale = pw as f32 / w as f32;
         }
-        Ok(valid)
+        Ok(Resize {
+            valid,
+            geometry_changed: previous != (self.size, self.scale),
+            drawable_changed,
+        })
     }
 }
 
