@@ -15,6 +15,7 @@ test:
 
 native:
 	cargo test --locked -p ev-host --all-features --test mac_window
+	cargo test --locked -p ev-host --all-features --test mac_static_html
 
 perf:
 	EV_UI_BASELINE=target/ui-baseline.json cargo run --locked --release -p ev-ui --features perf --example perf

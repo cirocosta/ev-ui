@@ -141,5 +141,9 @@ name = "host_demo"
 name = "mac_window"
 harness = false
 
+[[test]]
+name = "mac_static_html"
+harness = false
+
 [lints]
 workspace = true

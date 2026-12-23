@@ -70,6 +70,9 @@ define_class!(
 pub(super) struct BrowserRootState {
     canvas: Retained<EvView>,
     keyboard: Keyboard,
+    /// Whether a visible static page has a shortcut back to its source,
+    /// which can be any key.
+    returns: Cell<bool>,
 }
 
 impl BrowserRoot {
@@ -77,6 +80,7 @@ impl BrowserRoot {
         let this = Self::alloc(canvas.mtm()).set_ivars(BrowserRootState {
             canvas: canvas.retain(),
             keyboard: Keyboard::default(),
+            returns: Cell::new(false),
         });
         // SAFETY: the frame is the current content view's local bounds.
         let root: Retained<Self> =
@@ -485,6 +489,7 @@ impl Drop for Tab {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Source<'a> {
     Address(&'a NSURL),
     StaticHtml(&'a str),
@@ -512,7 +517,12 @@ impl Tabs {
         source: Source<'_>,
     ) -> Result<(), BrowserError> {
         if self.views.contains_key(&id) {
-            return Ok(());
+            // opening an address again is harmless. a snapshot has content,
+            // and saying it is shown when the old page stays would be false.
+            return match source {
+                Source::Address(_) => Ok(()),
+                Source::StaticHtml(_) => Err(BrowserError::InvalidId),
+            };
         }
         if self.views.len() >= crate::MAX_BROWSER_TABS {
             return Err(BrowserError::Limit);
@@ -604,21 +614,21 @@ impl Tabs {
         }
         let bounds = self.root.bounds().size;
         let root = self.root.ivars();
+        let mut returns = false;
         for (&id, tab) in &mut self.views {
             let placement = placements.iter().find(|placement| placement.id == id);
             let frame = placement.and_then(|p| frames_in_bounds(p.rect, p.clip, bounds));
-            tab.state
-                .return_to_source
-                .set(if tab.state.static_html && frame.is_some() {
-                    placement.and_then(|p| p.return_to_source)
-                } else {
-                    None
-                });
+            let back = placement
+                .filter(|_| tab.state.static_html && frame.is_some())
+                .and_then(|p| p.return_to_source);
+            tab.state.return_to_source.set(back);
+            returns |= back.is_some();
             tab.place(frame, window, &root.canvas);
             if frame.is_none() {
                 root.keyboard.unlink(&root.canvas, id);
             }
         }
+        root.returns.set(returns);
     }
 }
 

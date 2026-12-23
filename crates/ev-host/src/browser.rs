@@ -52,7 +52,8 @@ pub struct BrowserPreviewKey {
 pub enum BrowserCommand {
     /// Open a fresh tab at a blank or HTTP(S) address.
     Open { url: String },
-    /// Open a script-free, self-contained snapshot. It cannot navigate or reload.
+    /// Open a script-free, self-contained snapshot. It cannot navigate or
+    /// reload, and an id that is open already is refused.
     OpenStaticHtml { html: String },
     /// Close the view and release its ephemeral store.
     Close,

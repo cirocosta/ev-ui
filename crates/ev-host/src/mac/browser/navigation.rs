@@ -14,6 +14,30 @@ use crate::{BROWSER_BLANK_URL, BrowserError, BrowserEventKind, BrowserNavigation
 const STATIC_HTML_URL: &str = "https://ev-static-preview.invalid/";
 const STATIC_HTML_CSP: &str = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'";
 
+/// `html` with every `link` tag turned into a `meta` tag, which does
+/// nothing with the same attributes. The policy above refuses all that a
+/// link can load, but `WebKit` opens a connection for `rel=preconnect`
+/// without asking it. A tag's name is always these bytes: the parser
+/// decodes nothing in it, and the page has no script to make an element.
+fn without_links(html: &str) -> Vec<u8> {
+    let mut bytes = html.as_bytes().to_vec();
+    let mut from = 0;
+    while let Some(at) = bytes[from..].iter().position(|&b| b == b'<') {
+        let name = from + at + 1;
+        from = name;
+        let ends = bytes
+            .get(name + 4)
+            .is_none_or(|b| matches!(b, b'\t' | b'\n' | b'\x0c' | b'\r' | b' ' | b'/' | b'>'));
+        if let Some(tag) = bytes.get_mut(name..name + 4)
+            && ends
+            && tag.eq_ignore_ascii_case(b"link")
+        {
+            tag.copy_from_slice(b"meta");
+        }
+    }
+    bytes
+}
+
 fn is_static_document(url: Option<Retained<NSURL>>) -> bool {
     url.and_then(|url| url.absoluteString())
         .is_some_and(|url| url == NSString::from_str(STATIC_HTML_URL))
@@ -207,7 +231,7 @@ impl Tab {
         )
         .ok_or(BrowserError::OpenFailed)?;
         let request = NSURLRequest::requestWithURL(&url);
-        let bytes = NSData::with_bytes(html.as_bytes());
+        let bytes = NSData::with_bytes(&without_links(html));
         // SAFETY: the main-thread view and response objects are live. The
         // supplied bytes are this request's whole response, not a file grant.
         let nav = unsafe {
@@ -237,6 +261,16 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn links_become_inert_and_the_rest_stays() {
+        let html = "<LiNk rel=preconnect href=x><p>é < link <link/><<link></p><linker><";
+        let want = "<meta rel=preconnect href=x><p>é < link <meta/><<meta></p><linker><";
+        assert_eq!(super::without_links(html), want.as_bytes());
+        for whole in ["", "<", "<lin", "<!doctype html><a>link</a>"] {
+            assert_eq!(super::without_links(whole), whole.as_bytes());
+        }
+    }
 
     #[test]
     fn private_addresses_require_http_or_https_without_credentials() {
