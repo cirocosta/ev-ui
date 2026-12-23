@@ -6,7 +6,7 @@
 //! a job is identified by its [`JobKey`] (id, revision, width and scale).
 //! queued jobs that leave the window are cancelled. running jobs keep
 //! their slots until a later pass consumes their results. moving between
-//! priority tiers replaces a queued job only if its cancellation succeeds.
+//! priority tiers withdraws and requeues the same parked job, leaving a running job alone.
 //!
 //! The retention sweep visits at most [`SWEEP_CHUNKS`] index chunks per
 //! frame and drops the retained chunks of those entirely outside the
@@ -30,7 +30,7 @@ use rustc_hash::FxHashSet;
 use crate::frame_wake::{FrameWait, FrameWake};
 
 use super::index::{Cursor, HeightIndex};
-use super::pool::{Batch, NO_HANDLE, PoolWake, Submission, Target, Worker};
+use super::pool::{Batch, JobOp, NO_HANDLE, PoolWake, Submission, Target, Withdrawal, Worker};
 use super::state::{Entry, Held, HeldBox, JobKey, Out, Planned, Surface, View};
 use super::{Prepare, PrepareCx, Row, RowList};
 
@@ -297,7 +297,6 @@ struct Planner<'a, L: RowList, P: Prepare<Row = L::Row>> {
     tokens: &'a mut Vec<u32>,
     batch: &'a mut Batch,
     planned: &'a mut Vec<Planned>,
-    cancel_keys: &'a mut Vec<(JobKey, bool)>,
     pass: u32,
     width: u32,
     scale: u32,
@@ -362,7 +361,6 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
         if self.wanted >= JOBS || self.admission.is_some_and(|span| !span.contains(&index)) {
             return None;
         }
-        let mut moving = None;
         if let Some(out) = self.outstanding.get_mut(&key) {
             if out.seen == self.pass {
                 return None;
@@ -375,13 +373,18 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
             if tier(prio) == tier(out.prio) {
                 return Some(key);
             }
-            moving = Some(out.handle);
-        } else {
-            self.wanted += 1;
-            if self.outstanding.len() >= OUTSTANDING {
-                self.blocked = true;
-                return None;
-            }
+            self.batch.withdrawals.push(Withdrawal::Detach(out.handle));
+            self.batch.jobs.push(JobOp::Reprice {
+                handle: out.handle,
+                prio,
+            });
+            self.planned.push(Planned { key, prio });
+            return Some(key);
+        }
+        self.wanted += 1;
+        if self.outstanding.len() >= OUTSTANDING {
+            self.blocked = true;
+            return None;
         }
         let above = if L::READS_ABOVE {
             self.index.above_of(at)
@@ -389,37 +392,22 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
             None
         };
         let row = self.rows.get_at(index, above)?;
-        let replaces = moving.map(|handle| {
-            // the old job is cancelled in the batch; the new one is queued
-            // only if that worked, and takes its place when the pool answers
-            self.batch.cancels.push(handle);
-            self.cancel_keys.push((key, true));
-            u32::try_from(self.batch.cancels.len() - 1).unwrap_or(u32::MAX)
-        });
         let token = self.exchange.park(self.tokens, row, key);
-        if replaces.is_none() {
-            self.outstanding.insert(
-                key,
-                Out {
-                    handle: NO_HANDLE,
-                    token,
-                    prio,
-                    seen: self.pass,
-                },
-            );
-        }
-        self.batch.jobs.push(Submission {
+        self.outstanding.insert(
+            key,
+            Out {
+                handle: NO_HANDLE,
+                token,
+                prio,
+                seen: self.pass,
+            },
+        );
+        self.batch.jobs.push(JobOp::New(Submission {
             prio,
             target: Arc::clone(self.exchange) as Arc<dyn Target>,
             token,
-            replaces,
-        });
-        self.planned.push(Planned {
-            key,
-            token,
-            prio,
-            replaces,
-        });
+        }));
+        self.planned.push(Planned { key, prio });
         Some(key)
     }
 
@@ -583,7 +571,6 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
                 tokens: &mut self.tokens,
                 batch: &mut self.batch,
                 planned: &mut self.planned,
-                cancel_keys: &mut self.cancel_keys,
                 pass: self.pass,
                 width,
                 scale,
@@ -625,8 +612,8 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         self.failed.retain(|_, seen| *seen == self.pass);
         for (key, out) in &self.outstanding {
             if out.seen != self.pass {
-                self.batch.cancels.push(out.handle);
-                self.cancel_keys.push((*key, false));
+                self.batch.withdrawals.push(Withdrawal::Cancel(out.handle));
+                self.cancel_keys.push(*key);
             }
         }
         self.submit_jobs();
@@ -642,15 +629,14 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         self.warm_dirty = self.replan || (base != WARM_PRIO && !self.outstanding.is_empty());
     }
 
-    /// Hands the pool the cancels, the planned jobs and the spent chunks
-    /// as one batch, and settles what it answered: a stale job that was
-    /// cancelled is forgotten (one that already runs stays until its
-    /// result arrives), a job that replaces another takes its place only
-    /// if that one was cancelled, and a new job learns its handle.
+    /// Hands the pool the cancels, submissions, reprices and spent chunks
+    /// as one batch. A cancelled stale job is forgotten; a running job
+    /// stays until its result arrives. Only successful operations change
+    /// the handle or priority of a planned job.
     pub(super) fn submit_jobs(&mut self) {
         self.pool.apply(&mut self.batch);
-        for (k, (key, replacement)) in self.cancel_keys.drain(..).enumerate() {
-            if replacement || !self.batch.cancelled[k] {
+        for (k, key) in self.cancel_keys.drain(..).enumerate() {
+            if !self.batch.cancelled[k] {
                 continue;
             }
             if let Some(out) = self.outstanding.remove(&key) {
@@ -659,29 +645,11 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             }
         }
         for (job, handle) in self.planned.drain(..).zip(self.batch.handles.drain(..)) {
-            match job.replaces {
-                None => {
-                    if let Some(out) = self.outstanding.get_mut(&job.key) {
-                        out.handle = handle;
-                    }
-                }
-                Some(k) if self.batch.cancelled[k as usize] => {
-                    if let Some(old) = self.outstanding.insert(
-                        job.key,
-                        Out {
-                            handle,
-                            token: job.token,
-                            prio: job.prio,
-                            seen: self.pass,
-                        },
-                    ) {
-                        self.exchange.discard(&mut self.tokens, old.token);
-                    }
-                    self.stats.jobs_dropped += 1;
-                }
-                // the old job already runs and will deliver: the new job
-                // was never queued
-                Some(_) => self.exchange.discard(&mut self.tokens, job.token),
+            if handle != NO_HANDLE
+                && let Some(out) = self.outstanding.get_mut(&job.key)
+            {
+                out.handle = handle;
+                out.prio = job.prio;
             }
         }
     }

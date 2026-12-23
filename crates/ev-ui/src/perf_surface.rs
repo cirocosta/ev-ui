@@ -37,6 +37,7 @@ pub const CASES: &[Case] = &[
     Case::new("surface.steady", 15, steady),
     Case::new("surface.scroll", 30, scroll),
     Case::new("surface.scroll_cold", 2500, scroll_cold),
+    Case::new("surface.cold_submit_only", 2500, cold_submit_only),
     Case::new("surface.append", 40, append),
     Case::new("surface.resize", 2500, resize),
     Case::new("surface.resize_reversal_w1", 3000, resize_reversal_w1),
@@ -327,6 +328,38 @@ fn scroll_cold(run: &mut Run) {
     run.note(
         "frames_with_placeholders",
         cold_frames as f64 / frames as f64,
+    );
+}
+
+// An inline pool with no worker steps separates scheduling churn from
+// result adoption. The row anchors are explicit: the two indexes must
+// visit the same viewport even if their estimated heights differ.
+fn cold_submit_only(run: &mut Run) {
+    let mut env = Env::new(base_list(), 0);
+    env.anchor_at(1, 0.0);
+    env.frame(Duration::ZERO);
+    let frames = 300;
+    let (mut queued_sum, mut queued_max, mut placeholders) = (0usize, 0usize, 0u64);
+    for step in 1..=frames {
+        env.anchor_at(1 + step * 80, 0.0);
+        placeholders += u64::from(run.sample(|| env.frame(Duration::ZERO)));
+        let queued = env.pool.queued();
+        queued_sum += queued;
+        queued_max = queued_max.max(queued);
+    }
+    let stats = env.surface.stats();
+    run.note("pool_adopted", stats.prepares_pool as f64);
+    run.note("inline_prepares", stats.prepares_inline as f64);
+    run.note("jobs_dropped", stats.jobs_dropped as f64);
+    run.note("queued_max", queued_max as f64);
+    run.note("queued_sum", queued_sum as f64);
+    run.note(
+        "placeholders_per_frame",
+        placeholders as f64 / frames as f64,
+    );
+    run.note(
+        "final_first_id",
+        env.surface.shown_rows().next().map_or(0, |row| row.id) as f64,
     );
 }
 

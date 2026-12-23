@@ -98,14 +98,21 @@ pub(super) struct Submission {
     pub prio: u32,
     pub target: Arc<dyn Target>,
     pub token: u32,
-    /// Queued only if this cancel of the same batch succeeded: a job that
-    /// takes the place of one that moves up the queue.
-    pub replaces: Option<u32>,
 }
 
-/// each hold covers at most this many cancels, submissions and chunk
+pub(super) enum Withdrawal {
+    Cancel(Handle),
+    Detach(Handle),
+}
+
+pub(super) enum JobOp {
+    New(Submission),
+    Reprice { handle: Handle, prio: u32 },
+}
+
+/// each hold covers at most this many cancels, job operations and chunk
 /// transfers, counting a whole buffer swap as one. workers can pop
-/// between holds. each cancel or submission repairs one heap path.
+/// between holds. each cancel, detach or insertion repairs one heap path.
 pub(super) const BATCH_OPS: usize = 256;
 
 /// What a surface asks of the pool in one layout: the jobs to cancel, the
@@ -113,15 +120,14 @@ pub(super) const BATCH_OPS: usize = 256;
 /// between layouts, so a steady frame allocates nothing.
 #[derive(Default)]
 pub(super) struct Batch {
-    /// Handles to cancel.
-    pub cancels: Vec<Handle>,
-    /// Out: whether each of `cancels` was cancelled (false: it already
-    /// runs, and its result will arrive).
+    /// Withdrawals in planning order, before new jobs or reprices.
+    pub withdrawals: Vec<Withdrawal>,
+    /// Out: whether each cancel in the withdrawals succeeded; detaches
+    /// retain the slot and token, and are answered when repriced.
     pub cancelled: Vec<bool>,
-    /// Jobs to queue, after the cancels.
-    pub jobs: Vec<Submission>,
-    /// Out: the handle of each of `jobs`; `NO_HANDLE` for one that was
-    /// not queued because the cancel it replaces failed.
+    /// New jobs and priority changes, in submission order after withdrawals.
+    pub jobs: Vec<JobOp>,
+    /// Out: the handle of each operation; `NO_HANDLE` if a job already ran.
     pub handles: Vec<Handle>,
     /// Chunks for the workers to free.
     pub spent: Vec<HeldBox>,
@@ -132,6 +138,9 @@ pub(super) type Handle = u64;
 
 /// The handle of a job that was not submitted yet.
 pub(super) const NO_HANDLE: Handle = u64::MAX;
+
+// a live slot temporarily absent from the heap during repricing.
+const DETACHED: usize = usize::MAX;
 
 fn handle(slot: u32, generation: u32) -> Handle {
     (u64::from(generation) << 32) | u64::from(slot)
@@ -214,13 +223,22 @@ impl Queue {
         }
     }
 
-    fn remove(&mut self, mut at: usize) -> Option<(Arc<dyn Target>, u32)> {
-        let removed = self.heap.swap_remove(at);
-        let slot = &mut self.slots[removed.slot as usize];
-        slot.generation = slot.generation.wrapping_add(1);
-        self.free.push(removed.slot);
-        let job = slot.job.take();
+    fn sift_down(&mut self, mut at: usize) {
+        while 2 * at + 1 < self.heap.len() {
+            let mut child = 2 * at + 1;
+            if child + 1 < self.heap.len() && self.heap[child + 1] < self.heap[child] {
+                child += 1;
+            }
+            if self.heap[at] <= self.heap[child] {
+                break;
+            }
+            self.swap(at, child);
+            at = child;
+        }
+    }
 
+    fn remove_entry(&mut self, at: usize) -> u32 {
+        let removed = self.heap.swap_remove(at);
         // the former last entry can violate its parent or its children,
         // never both. repair just that path and its slot back-pointers.
         if at < self.heap.len() {
@@ -228,24 +246,25 @@ impl Queue {
             if at > 0 && self.heap[at] < self.heap[(at - 1) / 2] {
                 self.sift_up(at);
             } else {
-                while 2 * at + 1 < self.heap.len() {
-                    let mut child = 2 * at + 1;
-                    if child + 1 < self.heap.len() && self.heap[child + 1] < self.heap[child] {
-                        child += 1;
-                    }
-                    if self.heap[at] <= self.heap[child] {
-                        break;
-                    }
-                    self.swap(at, child);
-                    at = child;
-                }
+                self.sift_down(at);
             }
         }
-        job
+        removed.slot
     }
 
-    /// only a job still in the queue can give way to inline preparation.
-    fn queued_slot(&self, handle: Handle) -> Option<usize> {
+    fn release_slot(&mut self, removed: u32) -> Option<(Arc<dyn Target>, u32)> {
+        let slot = &mut self.slots[removed as usize];
+        slot.generation = slot.generation.wrapping_add(1);
+        self.free.push(removed);
+        slot.job.take()
+    }
+
+    fn remove(&mut self, at: usize) -> Option<(Arc<dyn Target>, u32)> {
+        let removed = self.remove_entry(at);
+        self.release_slot(removed)
+    }
+
+    fn live_slot(&self, handle: Handle) -> Option<usize> {
         if handle == NO_HANDLE {
             return None;
         }
@@ -255,17 +274,63 @@ impl Queue {
         (s.generation == generation && s.job.is_some()).then_some(slot)
     }
 
+    /// only a job still in the queue can give way to inline preparation.
+    fn queued_slot(&self, handle: Handle) -> Option<usize> {
+        self.live_slot(handle)
+            .filter(|&slot| self.slots[slot].at != DETACHED)
+    }
+
     /// Cancels a job that has not started.
     fn cancel(&mut self, handle: Handle) -> bool {
-        let Some(slot) = self.queued_slot(handle) else {
+        let Some(slot) = self.live_slot(handle) else {
             return false;
         };
-        self.remove(self.slots[slot].at).is_some()
+        let at = self.slots[slot].at;
+        if at == DETACHED {
+            self.release_slot(u32::try_from(slot).expect("slot index"))
+                .is_some()
+        } else {
+            self.remove(at).is_some()
+        }
+    }
+
+    /// Withdraw the old priority before any new jobs are published. A
+    /// worker can pop between lock holds, so it must not see demoted work
+    /// at its old priority or before the new visible jobs are queued.
+    fn detach(&mut self, handle: Handle) {
+        if let Some(slot) = self.queued_slot(handle) {
+            self.remove_entry(self.slots[slot].at);
+            self.slots[slot].at = DETACHED;
+        }
+    }
+
+    /// Requeue the same parked row, slot and handle at its new priority,
+    /// with fresh submission order. A job already running was not detached.
+    fn reprice(&mut self, handle: Handle, prio: u32) -> Handle {
+        let Some(slot) = self
+            .live_slot(handle)
+            .filter(|&slot| self.slots[slot].at == DETACHED)
+        else {
+            return NO_HANDLE;
+        };
+        self.insert_slot(u32::try_from(slot).expect("slot index"), prio);
+        handle
+    }
+
+    fn insert_slot(&mut self, slot: u32, prio: u32) {
+        self.seq += 1;
+        let at = self.heap.len();
+        self.slots[slot as usize].at = at;
+        self.heap.push(Entry {
+            prio,
+            seq: self.seq,
+            slot,
+        });
+        self.sift_up(at);
     }
 
     /// Queues a job and returns its handle.
     fn push(&mut self, job: Submission) -> Handle {
-        self.seq += 1;
         let slots = &mut self.slots;
         let slot = self.free.pop().unwrap_or_else(|| {
             slots.push(Slot {
@@ -276,15 +341,9 @@ impl Queue {
             u32::try_from(slots.len() - 1).unwrap_or(u32::MAX)
         });
         let s = &mut self.slots[slot as usize];
-        s.at = self.heap.len();
         s.job = Some((job.target, job.token));
         let queued = handle(slot, s.generation);
-        self.heap.push(Entry {
-            prio: job.prio,
-            seq: self.seq,
-            slot,
-        });
-        self.sift_up(self.heap.len() - 1);
+        self.insert_slot(slot, job.prio);
         queued
     }
 
@@ -351,19 +410,23 @@ impl Shared {
         locked(&self.queue)
     }
 
-    /// Carries out a batch: cancels `cancels`, queues `jobs` and hands
+    /// Carries out a batch: withdraws jobs, queues or reprices `jobs` and hands
     /// `spent` chunks to the workers to free, taking the queue lock once
     /// per [`BATCH_OPS`] operations (once for a typical frame). The
     /// vectors of the batch come back empty, except `cancelled` and
-    /// `handles`, which answer `cancels` and `jobs`, in order.
+    /// `handles`, which answer the cancels and jobs, in order.
     pub fn apply(&self, batch: &mut Batch) {
+        self.apply_with(batch, || {});
+    }
+
+    fn apply_with(&self, batch: &mut Batch, mut between_holds: impl FnMut()) {
         batch.cancelled.clear();
         batch.handles.clear();
-        if batch.cancels.is_empty() && batch.jobs.is_empty() && batch.spent.is_empty() {
+        if batch.withdrawals.is_empty() && batch.jobs.is_empty() && batch.spent.is_empty() {
             return;
         }
         let queued = !batch.jobs.is_empty();
-        let mut cancels = batch.cancels.drain(..).peekable();
+        let mut withdrawals = batch.withdrawals.drain(..).peekable();
         let mut jobs = batch.jobs.drain(..).peekable();
         loop {
             let mut guard = self.ui_locked();
@@ -371,22 +434,26 @@ impl Shared {
             let held = std::time::Instant::now();
             let q = &mut *guard;
             let mut budget = BATCH_OPS;
+            // Withdraw in planning order, before publishing any new
+            // priority, even when the batch spans multiple lock holds.
             while budget > 0
-                && let Some(handle) = cancels.next()
+                && let Some(withdrawal) = withdrawals.next()
             {
-                batch.cancelled.push(q.cancel(handle));
+                match withdrawal {
+                    Withdrawal::Cancel(handle) => batch.cancelled.push(q.cancel(handle)),
+                    Withdrawal::Detach(handle) => q.detach(handle),
+                }
                 budget -= 1;
             }
-            // a job waits for the cancels, which all came first
+            // a job waits for all withdrawals
             while budget > 0
                 && let Some(job) = jobs.next()
             {
-                let skipped = job
-                    .replaces
-                    .is_some_and(|k| !batch.cancelled.get(k as usize).copied().unwrap_or(false));
-                batch
-                    .handles
-                    .push(if skipped { NO_HANDLE } else { q.push(job) });
+                let handle = match job {
+                    JobOp::New(job) => q.push(job),
+                    JobOp::Reprice { handle, prio } => q.reprice(handle, prio),
+                };
+                batch.handles.push(handle);
                 budget -= 1;
             }
             // a bulk removal hands off the whole buffer when possible.
@@ -401,13 +468,15 @@ impl Shared {
                     q.grave.extend(batch.spent.drain(start..));
                 }
             }
-            let done = cancels.peek().is_none() && jobs.peek().is_none() && batch.spent.is_empty();
+            let done =
+                withdrawals.peek().is_none() && jobs.peek().is_none() && batch.spent.is_empty();
             #[cfg(feature = "perf")]
             self.ui_lock.note_hold(held.elapsed());
             drop(guard);
             if done {
                 break;
             }
+            between_holds();
         }
         if queued {
             self.wake_workers.notify_all();
@@ -1041,13 +1110,12 @@ mod tests {
             prio,
             target: Arc::clone(log) as Arc<dyn Target>,
             token,
-            replaces: None,
         }
     }
 
     fn submit(pool: &Pool, jobs: Vec<Submission>) -> Vec<Handle> {
         let mut batch = Batch {
-            jobs,
+            jobs: jobs.into_iter().map(JobOp::New).collect(),
             ..Batch::default()
         };
         pool.shared().apply(&mut batch);
@@ -1135,29 +1203,134 @@ mod tests {
     }
 
     #[test]
-    fn a_job_that_replaces_another_is_queued_only_if_the_cancel_worked() {
+    fn repricing_keeps_the_job_and_ignores_stale_handles() {
         let (s, a, r) = parts();
         let pool = Pool::inline(s, a, r);
         let log = Arc::new(Log::default());
-        let handles = submit(&pool, vec![job(5, &log, 1), job(5, &log, 2)]);
-        // job 1 runs, so its cancel fails; job 2 waits, so its cancel works
+        let handles = submit(
+            &pool,
+            vec![
+                job(0, &log, 1),
+                job(7, &log, 2),
+                job(1, &log, 3),
+                job(9, &log, 4),
+            ],
+        );
         assert_eq!(pool.run_pending(1), 1);
-        let again = |token, k| Submission {
-            replaces: Some(k),
-            ..job(0, &log, token)
-        };
+        let reused = submit(&pool, vec![job(7, &log, 5)])[0];
+        assert_ne!(handles[0], reused);
+        let reprice = |handle| JobOp::Reprice { handle, prio: 1 };
         let mut batch = Batch {
-            cancels: vec![handles[0], handles[1]],
-            jobs: vec![again(3, 0), again(4, 1)],
+            withdrawals: [handles[0], handles[3], handles[1], reused]
+                .into_iter()
+                .map(Withdrawal::Detach)
+                .collect(),
+            jobs: vec![
+                reprice(handles[0]),
+                reprice(handles[3]),
+                JobOp::New(job(1, &log, 6)),
+                reprice(handles[1]),
+                reprice(reused),
+            ],
             ..Batch::default()
         };
         pool.shared().apply(&mut batch);
-        assert_eq!(batch.cancelled, vec![false, true]);
-        assert_eq!(batch.handles[0], NO_HANDLE, "its cancel failed");
-        assert_ne!(batch.handles[1], NO_HANDLE);
-        assert_eq!(pool.queued(), 1);
-        assert_eq!(pool.run_pending(10), 1);
-        assert_eq!(*locked(&log.0), vec![1, 4]);
+        assert_eq!(batch.handles[0], NO_HANDLE);
+        assert_eq!(batch.handles[1], handles[3]);
+        assert_eq!(batch.handles[3], handles[1]);
+        assert_eq!(batch.handles[4], reused);
+        assert_eq!(pool.queued(), 5);
+        assert_eq!(pool.run_pending(10), 5);
+        // New entries and reprices share the same sequence, while token
+        // identity survives repricing and no worker result is duplicated.
+        assert_eq!(*locked(&log.0), vec![1, 3, 4, 6, 2, 5]);
+    }
+
+    #[test]
+    fn a_demotion_goes_behind_jobs_already_waiting_in_that_tier() {
+        let (s, a, r) = parts();
+        let pool = Pool::inline(s, a, r);
+        let log = Arc::new(Log::default());
+        let handles = submit(
+            &pool,
+            vec![job(0, &log, 1), job(1, &log, 2), job(1, &log, 3)],
+        );
+        let mut batch = Batch {
+            withdrawals: vec![Withdrawal::Detach(handles[0])],
+            jobs: vec![JobOp::Reprice {
+                handle: handles[0],
+                prio: 1,
+            }],
+            ..Batch::default()
+        };
+        pool.shared().apply(&mut batch);
+        assert_eq!(batch.handles, vec![handles[0]]);
+        assert_eq!(pool.run_pending(10), 3);
+        assert_eq!(*locked(&log.0), vec![2, 3, 1]);
+    }
+
+    #[test]
+    fn cancelling_and_repricing_the_same_handle_does_not_revive_it() {
+        for detach_first in [false, true] {
+            let (s, a, r) = parts();
+            let pool = Pool::inline(s, a, r);
+            let log = Arc::new(Log::default());
+            let handle = submit(&pool, vec![job(1, &log, 1)])[0];
+            let mut withdrawals = vec![Withdrawal::Cancel(handle), Withdrawal::Detach(handle)];
+            if detach_first {
+                withdrawals.reverse();
+            }
+            let mut batch = Batch {
+                withdrawals,
+                jobs: vec![
+                    JobOp::Reprice { handle, prio: 0 },
+                    JobOp::New(job(0, &log, 2)),
+                ],
+                ..Batch::default()
+            };
+            pool.shared().apply(&mut batch);
+            assert_eq!(batch.cancelled, vec![true]);
+            assert_eq!(batch.handles[0], NO_HANDLE);
+            assert_ne!(batch.handles[1], handle);
+            assert_eq!(pool.queued(), 1);
+            assert_eq!(pool.run_pending(10), 1);
+            assert_eq!(*locked(&log.0), vec![2]);
+        }
+    }
+
+    #[test]
+    fn demotions_are_withdrawn_before_workers_see_new_visible_jobs() {
+        let (s, a, r) = parts();
+        let pool = Pool::inline(s, a, r);
+        let log = Arc::new(Log::default());
+        let n = u32::try_from(BATCH_OPS).unwrap();
+        let handles = submit(&pool, (0..n).map(|i| job(0, &log, i)).collect());
+        let mut batch = Batch {
+            withdrawals: handles.iter().copied().map(Withdrawal::Detach).collect(),
+            jobs: (n..2 * n)
+                .map(|i| JobOp::New(job(0, &log, i)))
+                .chain(
+                    handles
+                        .iter()
+                        .map(|&handle| JobOp::Reprice { handle, prio: 2 }),
+                )
+                .collect(),
+            ..Batch::default()
+        };
+        let mut gaps = 0;
+        pool.shared().apply_with(&mut batch, || {
+            gaps += 1;
+            if gaps == 1 {
+                assert_eq!(pool.run_pending(1), 0, "old visible jobs must be withdrawn");
+            } else {
+                assert_eq!(pool.run_pending(1), 1);
+                assert_eq!(*locked(&log.0), vec![n]);
+            }
+        });
+        assert_eq!(gaps, 2);
+        assert_eq!(&batch.handles[n as usize..], &handles);
+        assert_eq!(pool.run_pending(2 * n as usize), 2 * n as usize - 1);
+        assert_eq!(*locked(&log.0), (n..2 * n).chain(0..n).collect::<Vec<_>>());
     }
 
     #[test]
@@ -1168,20 +1341,25 @@ mod tests {
         let n = 3 * u32::try_from(BATCH_OPS).unwrap_or(256) + 7;
         let first = submit(&pool, (0..n).map(|i| job(1, &log, i)).collect());
         // cancel every second one and queue as many again, in one batch
-        let cancels: Vec<Handle> = first.iter().copied().step_by(2).collect();
+        let withdrawals: Vec<_> = first
+            .iter()
+            .copied()
+            .step_by(2)
+            .map(Withdrawal::Cancel)
+            .collect();
         let mut batch = Batch {
             cancelled: Vec::new(),
-            jobs: (0..n).map(|i| job(0, &log, n + i)).collect(),
-            cancels,
+            jobs: (0..n).map(|i| JobOp::New(job(0, &log, n + i))).collect(),
+            withdrawals,
             ..Batch::default()
         };
-        let cancelled = batch.cancels.len();
+        let cancelled = batch.withdrawals.len();
         pool.shared().apply(&mut batch);
         assert_eq!(batch.cancelled.len(), cancelled);
         assert!(batch.cancelled.iter().all(|&c| c));
         assert_eq!(batch.handles.len(), n as usize);
         assert!(batch.handles.iter().all(|&h| h != NO_HANDLE));
-        assert!(batch.cancels.is_empty() && batch.jobs.is_empty());
+        assert!(batch.withdrawals.is_empty() && batch.jobs.is_empty());
         assert_eq!(pool.run_pending(usize::MAX), n as usize + n as usize / 2);
         // the new jobs have the higher priority and go first, in order
         let ran = locked(&log.0).clone();
@@ -1292,7 +1470,6 @@ mod tests {
                 prio: 0,
                 target: Arc::new(Count(Arc::default())),
                 token: 1,
-                replaces: None,
             }],
         );
         started.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1345,7 +1522,6 @@ mod tests {
         let target: Arc<dyn Target> = Arc::new(Count(Arc::clone(&done)));
         let jobs: Vec<Submission> = (0..50)
             .map(|i| Submission {
-                replaces: None,
                 prio: i,
                 target: Arc::clone(&target),
                 token: i,

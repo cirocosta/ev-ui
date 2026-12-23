@@ -159,7 +159,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     /// the scheduler, which reads their answers.
     fn free_spent(&mut self) {
         let batch = &self.batch;
-        if !batch.spent.is_empty() && batch.jobs.is_empty() && batch.cancels.is_empty() {
+        if !batch.spent.is_empty() && batch.jobs.is_empty() && batch.withdrawals.is_empty() {
             self.pool.apply(&mut self.batch);
         }
     }

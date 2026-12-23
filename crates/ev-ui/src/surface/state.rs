@@ -144,10 +144,7 @@ pub(super) struct Out {
 /// A job planned in a layout: settled when the pool has answered.
 pub(super) struct Planned {
     pub key: JobKey,
-    pub token: u32,
     pub prio: u32,
-    /// The index in `batch.cancels` of the job it takes the place of.
-    pub replaces: Option<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -288,9 +285,8 @@ pub struct Surface<L: RowList, P: Prepare<Row = L::Row>> {
     pub(super) batch: Batch,
     /// What each of `batch.jobs` is, to settle with the answer.
     pub(super) planned: Vec<Planned>,
-    /// The job each of `batch.cancels` is of, and whether a replacement
-    /// takes its place (`true`) or it is stale (`false`).
-    pub(super) cancel_keys: Vec<(JobKey, bool)>,
+    /// The stale jobs referred to by cancels, in withdrawal order.
+    pub(super) cancel_keys: Vec<JobKey>,
     /// Exchange tokens that no job uses.
     pub(super) tokens: Vec<u32>,
     removed: Vec<Removed<Entry>>,
@@ -723,9 +719,12 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Drop for Surface<L, P> {
     fn drop(&mut self) {
         let pending = self.exchange.results.close();
         let spent = std::mem::take(&mut self.batch.spent);
-        self.batch
-            .cancels
-            .extend(self.outstanding.values().map(|out| out.handle));
+        self.batch.withdrawals.clear();
+        self.batch.withdrawals.extend(
+            self.outstanding
+                .values()
+                .map(|out| super::pool::Withdrawal::Cancel(out.handle)),
+        );
         self.batch.jobs.clear();
         self.pool.apply(&mut self.batch);
         // warming a new snapshot can leave the last chunk reference in
