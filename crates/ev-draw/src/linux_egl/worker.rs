@@ -313,6 +313,13 @@ impl GraphicsWorker {
         self.surface.publish(size)
     }
 
+    /// Whether a submission packet is free. Only the owner thread
+    /// submits and reaps, so this stays true until the next submission.
+    /// The drawable and the frame still need to match.
+    pub fn has_free_packet(&self) -> bool {
+        self.free.iter().any(Option::is_some)
+    }
+
     /// Leave the newest frame wanted if both slots are occupied; retry
     /// after reaping the completed packet on a worker wake.
     pub fn try_submit(&mut self, frame: &Frame, palette: &Palette) -> Result<Option<u64>, String> {
