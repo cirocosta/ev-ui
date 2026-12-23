@@ -10,7 +10,7 @@ doctest = false
 
 [features]
 # Experimental SDL/X11 window backed by ev-draw’s retained OpenGL worker.
-linux-preview = ["ev-draw/linux-preview"]
+linux-preview = ["ev-draw/linux-preview", "dep:rustix", "dep:x11rb"]
 perf = ["dep:ev-gauge", "ev-draw/perf", "ev-host/perf"]
 # the surface counts the tree nodes its queries visit, for the tests that
 # bound them; the crate's own tests enable it through the dev-dependency.
@@ -22,6 +22,10 @@ ev-gauge = { workspace = true, optional = true }
 ev-host.workspace = true
 rustc-hash = "2.1"
 unicode-segmentation.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["event"], optional = true }
+x11rb = { version = "0.13", optional = true }
 
 # the Metal presenter names only these types
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -61,6 +65,10 @@ required-features = ["perf"]
 [[example]]
 name = "resize_present"
 required-features = ["perf"]
+
+[[example]]
+name = "x11_expose"
+required-features = ["linux-preview", "probe"]
 
 [lints]
 workspace = true

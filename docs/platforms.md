@@ -38,6 +38,9 @@ Enable `linux-preview`. The launcher needs an X11 display, SDL2,
 thread-enabled libX11 and OpenGL 4.3. Use the same app and theme factories
 as the Mac, with this difference: `WindowConfig::run` is unsafe on Linux.
 
+The launcher requests X11, including XWayland on mixed desktops. If
+SDL picks another backend, set `SDL_VIDEODRIVER=x11` before launch.
+
 Call it on the initial process thread **before any Xlib or SDL video use**.
 Until it returns, leave SDL video, its event queue and filter, the native
 window and the GL context exclusively to the launcher, including in
@@ -45,14 +48,34 @@ callbacks and other threads. It rejects an existing filter, and setting
 its own filter clears queued SDL events. Runtime checks cannot prove
 that no Xlib call already happened. See the [to-do startup code].
 
+The host can hide, activate, minimize, maximize and toggle desktop
+fullscreen. The window manager controls placement. Fullscreen requires
+a display no larger than 4096 pixels on either axis.
+
+Text fields support Ctrl-A/C/X/V, Ctrl-Z and Ctrl-Shift-Z. Hold Ctrl to
+move or delete by word with the arrow keys, Backspace and Delete.
+Ctrl-Home and Ctrl-End reach the document edges. Copy and paste
+use the system text clipboard. A worker reads UTF-8 selections up to
+16 MiB with a one-second timeout. New editing input or a focus change
+cancels a pending paste. Use the widget clipboard API. The synchronous
+`Host::clipboard_text` returns `None` on Linux.
+Terminal grids use Ctrl-Shift-C/V
+for copy and paste and still receive plain Ctrl keys.
+
+Registered Ctrl and Meta menu shortcuts deliver `Command::Menu` with
+the declared modifiers. Ctrl-Alt stays available for keyboard layouts.
+`Host::open_url` uses `xdg-open` for HTTP, HTTPS and mailto links.
+
 Committed text, keyboard, pointer, scroll, resize and close work in this
-preview. IME preedit, system clipboard, accessibility, browser views,
-menus, and multi-window `open` do not. Masked fields do not enable
+preview. The host forwards SDL preedit and caret rectangles. Use SDL
+2.0.22 or later for long preedits. Clipboard images, accessibility, browser views,
+a graphical menu bar, and multi-window `open` do not. Masked fields do not enable
 OS-level secure keyboard input. X11/SDL text commits have no originating
 key ID, so a same-character commit immediately after a shortcut can be
-ambiguous. Input timestamps are in milliseconds. Its software frame
-timer does not report actual display presentation; use it to check
-interaction, not physical FPS.
+ambiguous. Input timestamps are in milliseconds. The software frame
+timer follows the XRandR mode at the window center. It falls back to
+SDL's refresh rate or 60 Hz when the mode has no timing. Use it to
+check interaction. It cannot report physical FPS.
 
 ## Use one toolkit revision per application
 

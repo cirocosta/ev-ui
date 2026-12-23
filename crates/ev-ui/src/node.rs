@@ -73,11 +73,29 @@ pub(crate) struct Hot {
     pub style: u16,
 }
 
+impl Hot {
+    // compare one word per node without relying on the struct layout.
+    fn bits(self) -> u64 {
+        let Self { end, flags, style } = self;
+        u64::from(end) | (u64::from(flags) << 32) | (u64::from(style) << 48)
+    }
+}
+
+/// A terminal grid and an editor share a text role but use different
+/// clipboard shortcuts. Keep this with the node across cached builds.
+#[derive(Copy, Clone, PartialEq)]
+pub(crate) enum ClipboardKeys {
+    App,
+    Field,
+    Grid,
+}
+
 /// The declaration fields only paint, input and the geometry table read.
 #[derive(Copy, Clone, PartialEq)]
 pub(crate) struct Decl {
     pub id: Id,
     pub role: Role,
+    pub clipboard_keys: ClipboardKeys,
     /// Pointer presses keep their click owner but focus this full node id.
     pub pointer_focus: Option<Id>,
     /// The declaring parent, `NONE` for the root.
@@ -213,6 +231,51 @@ impl IdMap {
         }
     }
 
+    // Reuse a matching prefix without hashing. every node of every frame
+    // asks this, so the answer belongs at the caller: out of line, it
+    // costs a steady frame 3% more instructions.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // measured by ui.frame.steady
+    fn insert_ordered<const RESERVED: bool>(
+        &mut self,
+        order: &mut Vec<u64>,
+        key: u64,
+        index: u32,
+    ) -> Option<u32> {
+        if order.get(index as usize) == Some(&key) {
+            return None;
+        }
+        self.insert_changed::<RESERVED>(order, key, index)
+    }
+
+    // At the first change, remove every stale suffix key before checking
+    // for duplicates.
+    fn insert_changed<const RESERVED: bool>(
+        &mut self,
+        order: &mut Vec<u64>,
+        key: u64,
+        index: u32,
+    ) -> Option<u32> {
+        let at = index as usize;
+        if at < order.len() {
+            self.rebuild_prefix(order, at);
+        }
+        order.push(key);
+        if RESERVED {
+            self.insert_reserved(key, index)
+        } else {
+            self.insert(key, index)
+        }
+    }
+
+    fn rebuild_prefix(&mut self, order: &mut Vec<u64>, len: usize) {
+        order.truncate(len);
+        self.clear();
+        for (index, &key) in order.iter().enumerate() {
+            self.insert_reserved(key, u32::try_from(index).expect("id index"));
+        }
+    }
+
     /// Grows the table once so that `more` inserts fit.
     fn reserve(&mut self, more: usize) {
         while (self.len + more) * 2 > self.slots.len() {
@@ -272,6 +335,9 @@ pub(crate) struct Table {
     /// The window region each node can show in: ancestors' clips, and its
     /// own rectangle when it clips.
     pub clip: Vec<Rect>,
+    // The map can outlive the current declaration prefix. Keep its keys
+    // in order so unchanged nodes need no hash lookup or random write.
+    order: Vec<u64>,
     map: IdMap,
 }
 
@@ -301,6 +367,7 @@ impl Table {
             xsize: Vec::new(),
             pos: Vec::new(),
             clip: Vec::new(),
+            order: Vec::new(),
             map: IdMap::new(),
         }
     }
@@ -323,21 +390,41 @@ impl Table {
         self.cached.clear();
         self.absolute_claims.clear();
         self.spans.clear();
-        self.map.clear();
+        // An unfinished duplicate repair cannot seed the next frame.
+        if self.map.len != self.order.len() {
+            self.map.clear();
+            self.order.clear();
+        }
     }
 
     pub fn len(&self) -> usize {
         self.hot.len()
     }
 
+    #[inline]
     pub fn cache_position(&self) -> CachePosition {
+        let lengths = [
+            self.len(),
+            self.labels.len(),
+            self.units.len(),
+            self.floats.len(),
+            self.scrolls.len(),
+            self.flow_overlays.len(),
+            self.absolute_claims.len(),
+        ];
+        // check all seven lengths together. any high bit survives the OR.
+        let combined = lengths.into_iter().fold(0, |a, b| a | b);
+        assert!(u32::try_from(combined).is_ok(), "cached range index");
+        #[allow(clippy::cast_possible_truncation)] // checked above
+        let [node, label, unit, float, scroll, overlay, claim] = lengths.map(|len| len as u32);
         CachePosition {
-            node: u32::try_from(self.len()).expect("node index"),
-            unit: u32::try_from(self.units.len()).expect("unit index"),
-            float: u32::try_from(self.floats.len()).expect("float index"),
-            scroll: u32::try_from(self.scrolls.len()).expect("scroll index"),
-            overlay: u32::try_from(self.flow_overlays.len()).expect("overlay index"),
-            claim: u32::try_from(self.absolute_claims.len()).expect("identity claim index"),
+            label,
+            node,
+            unit,
+            float,
+            scroll,
+            overlay,
+            claim,
         }
     }
 
@@ -354,7 +441,8 @@ impl Table {
     /// labels and scroll offsets
     pub fn same_tree(&self, other: &Table) -> bool {
         let (left, right) = (self.flows.active(), other.flows.active());
-        self.hot == other.hot
+        self.hot.len() == other.hot.len()
+            && self.hot.iter().zip(&other.hot).all(|(a, b)| a.bits() == b.bits())
             && left.len() == right.len()
             && left.iter().zip(right).all(|(a, b)| {
                 a.root == b.root
@@ -365,7 +453,7 @@ impl Table {
             })
             // ids matter (anchors, unit ids); the rest of a declaration
             // follows from the structure or does not reach layout or paint
-            && self.decl.iter().zip(&other.decl).all(|(a, b)| a.id == b.id)
+            && self.order[..self.len()] == other.order[..other.len()]
             && self.styles == other.styles
             && self.labels.len() == other.labels.len()
             && self.floats == other.floats
@@ -409,11 +497,19 @@ impl Table {
         }
     }
 
+    /// An identical range in this table's index needs no insertions.
+    #[inline]
+    pub fn indexed(&self, prev: &Self, range: std::ops::Range<usize>) -> bool {
+        self.order.get(range.clone()) == Some(&prev.order[range])
+    }
+
     /// Makes room for `more` nodes in the arrays and in the id map.
     pub fn reserve(&mut self, more: usize) {
         self.hot.reserve(more);
         self.decl.reserve(more);
-        self.map.reserve(more);
+        let end = self.len() + more;
+        self.order.reserve(end.saturating_sub(self.order.len()));
+        self.map.reserve(end.saturating_sub(self.map.len));
     }
 
     /// Stores a node's declaration; returns its index and the index of an
@@ -433,25 +529,29 @@ impl Table {
     fn push_node<const RESERVED: bool>(&mut self, hot: Hot, decl: Decl) -> (usize, Option<usize>) {
         let at = self.hot.len();
         let index = u32::try_from(at).unwrap_or(u32::MAX - 1);
-        let first = if RESERVED {
-            self.map.insert_reserved(decl.id.raw(), index)
-        } else {
-            self.map.insert(decl.id.raw(), index)
-        };
+        let first = self
+            .map
+            .insert_ordered::<RESERVED>(&mut self.order, decl.id.raw(), index);
         self.hot.push(hot);
         self.decl.push(decl);
         (at, first.map(|f| f as usize))
     }
 
-    /// Maps `id` to node `index` unless another node has it; returns
-    /// whether it did.
-    pub fn map_insert(&mut self, id: Id, index: u32) -> bool {
-        self.map.insert(id.raw(), index).is_none()
+    pub fn repair_duplicate(&mut self, id: Id, index: u32) -> bool {
+        if self.map.insert(id.raw(), index).is_some() {
+            return false;
+        }
+        self.order[index as usize] = id.raw();
+        self.decl[index as usize].id = id;
+        true
     }
 
     /// The index of `id`.
     pub fn find(&self, id: Id) -> Option<usize> {
-        self.map.get(id.raw()).map(|i| i as usize)
+        self.map
+            .get(id.raw())
+            .map(|i| i as usize)
+            .filter(|&i| i < self.len())
     }
 
     /// The index of `id`, trying `hint` first.
@@ -545,8 +645,8 @@ impl Table {
                 let root = unit.root as usize;
                 let u = u32::try_from(u).unwrap_or(NONE);
                 for i in (root..self.end(root)).rev() {
-                    if self.decl[i].unit == u
-                        && takes_input(self.hot[i].flags)
+                    if takes_input(self.hot[i].flags)
+                        && self.decl[i].unit == u
                         && self.clip[i].contains(p)
                         && self.rect(i).contains(p)
                     {
@@ -670,6 +770,7 @@ pub(crate) struct CachedRanges {
     /// width. sorted after layout, before the next frame can copy a range.
     pub pending_fields: Vec<usize>,
     first: IdMap,
+    order: Vec<u64>,
     variants: FxHashMap<CacheKey, u32>,
 }
 
@@ -680,6 +781,7 @@ impl CachedRanges {
             duplicate_nodes: false,
             pending_fields: Vec::new(),
             first: IdMap::new(),
+            order: Vec::new(),
             variants: FxHashMap::default(),
         }
     }
@@ -688,20 +790,29 @@ impl CachedRanges {
         self.records.clear();
         self.duplicate_nodes = false;
         self.pending_fields.clear();
-        self.first.clear();
-        self.variants.clear();
+        // Only a unique id sequence can reuse its first-record index.
+        // Variants depend on the full key, which can change every frame.
+        if !self.variants.is_empty() {
+            self.first.clear();
+            self.order.clear();
+            self.variants.clear();
+        }
     }
 
     pub fn push(&mut self, rec: CachedRec) {
         let at = u32::try_from(self.records.len()).expect("cached range index");
-        if self.first.insert(rec.key.id.raw(), at).is_some() {
+        if self
+            .first
+            .insert_ordered::<false>(&mut self.order, rec.key.id.raw(), at)
+            .is_some()
+        {
             self.variants.entry(rec.key).or_insert(at);
         }
         self.records.push(rec);
     }
 
     pub fn first(&self, id: Id) -> Option<&CachedRec> {
-        Some(&self.records[self.first.get(id.raw())? as usize])
+        self.records.get(self.first.get(id.raw())? as usize)
     }
 
     pub fn finish_fields(&mut self) {
@@ -721,7 +832,13 @@ impl CachedRanges {
         }
     }
 
-    pub fn find(&self, key: CacheKey) -> Option<&CachedRec> {
+    pub fn find(&self, key: CacheKey, hint: usize) -> Option<&CachedRec> {
+        if self.variants.is_empty()
+            && let Some(rec) = self.records.get(hint)
+            && rec.key == key
+        {
+            return Some(rec);
+        }
         let first = self.first(key.id)?;
         if first.key == key {
             Some(first)
@@ -735,6 +852,7 @@ impl CachedRanges {
 /// A nested range records its own pair of positions inside its parent's.
 #[derive(Copy, Clone)]
 pub(crate) struct CachePosition {
+    pub label: u32,
     pub node: u32,
     pub unit: u32,
     pub float: u32,
@@ -809,6 +927,7 @@ mod tests {
                 label: NONE,
                 text: (0, 0),
                 pointer_focus: None,
+                clipboard_keys: crate::node::ClipboardKeys::App,
             };
             t.push(hot, decl);
             t.size.push([10.0, 10.0]);
@@ -828,6 +947,26 @@ mod tests {
             root.end = u32::try_from(ids.len()).unwrap_or(0);
         }
         t
+    }
+
+    #[test]
+    fn tree_reuse_compares_every_bit_of_each_hot_node() {
+        let ids = [("first", 0), ("last", 0)];
+        let original = table(&ids);
+        let mut next = table(&ids);
+        assert!(original.same_tree(&next));
+        for bit in 0..64 {
+            let mut hot = original.hot[1];
+            match bit {
+                0..32 => hot.end ^= 1 << bit,
+                32..48 => hot.flags ^= 1 << (bit - 32),
+                _ => hot.style ^= 1 << (bit - 48),
+            }
+            next.hot[1] = hot;
+            assert!(!original.same_tree(&next), "missed bit {bit}");
+        }
+        next.hot.pop();
+        assert!(!original.same_tree(&next));
     }
 
     #[test]
@@ -859,6 +998,7 @@ mod tests {
                     label: NONE,
                     text: (0, 0),
                     pointer_focus: None,
+                    clipboard_keys: crate::node::ClipboardKeys::App,
                 };
                 let hot = Hot {
                     end: 0,
@@ -875,6 +1015,74 @@ mod tests {
     }
 
     #[test]
+    fn cached_ranges_retain_only_live_ids_and_the_first_variant() {
+        let position = Table::new().cache_position();
+        let mut ranges = CachedRanges::new();
+        let (a, b) = (Id::new("a"), Id::new("b"));
+        let record = |id, key, from| CachedRec {
+            key: CacheKey {
+                id,
+                key,
+                window: [0; 2],
+                scale: 0,
+                in_float: false,
+                presentation_visible: true,
+            },
+            start: position,
+            end: position,
+            pending: false,
+            copied: true,
+            from,
+        };
+
+        ranges.push(record(a, 1, 0));
+        ranges.push(record(b, 1, 1));
+        ranges.clear();
+        assert!(ranges.first(a).is_none());
+        ranges.push(record(a, 2, 0));
+        assert!(ranges.first(b).is_none());
+        assert!(ranges.find(record(a, 1, 0).key, 0).is_none());
+        ranges.push(record(a, 3, 1));
+        ranges.push(record(a, 3, 2));
+        assert_eq!(ranges.first(a).unwrap().from, 0);
+        assert_eq!(ranges.find(record(a, 3, 0).key, 2).unwrap().from, 1);
+
+        ranges.clear();
+        ranges.push(record(a, 1, 0));
+        ranges.push(record(b, 1, 1));
+        assert!(ranges.find(record(a, 3, 0).key, 2).is_none());
+        ranges.clear();
+        ranges.push(record(b, 1, 0));
+        ranges.push(record(a, 1, 1));
+        assert_eq!(ranges.first(a).unwrap().from, 1);
+        assert_eq!(ranges.first(b).unwrap().from, 0);
+    }
+
+    #[test]
+    fn retained_ids_follow_the_live_prefix_and_duplicate_repair() {
+        let mut t = table(&[("a", 0), ("b", 0), ("c", 0)]);
+        let hot = t.hot[0];
+        let (a, b, c) = (t.decl[0], t.decl[1], t.decl[2]);
+        t.clear();
+        assert_eq!(t.find(a.id), None);
+        t.push(hot, a);
+        assert_eq!(t.find(b.id), None);
+        t.clear();
+        for decl in [a, c, b] {
+            assert_eq!(t.push(hot, decl).1, None);
+        }
+        assert_eq!(t.find(c.id), Some(1));
+        t.clear();
+        t.push(hot, a);
+        assert_eq!(t.push(hot, a).1, Some(0));
+        assert!(t.repair_duplicate(b.id, 1));
+        t.clear();
+        assert_eq!(t.push(hot, a).1, None);
+        assert_eq!(t.push(hot, b).1, None);
+        assert_eq!(t.find(b.id), Some(1));
+    }
+
+    #[test]
     fn a_duplicate_id_reports_the_first_node() {
         let mut t = table(&[("a", 0)]);
         let decl = Decl {
@@ -885,6 +1093,7 @@ mod tests {
             label: NONE,
             text: (0, 0),
             pointer_focus: None,
+            clipboard_keys: crate::node::ClipboardKeys::App,
         };
         let hot = t.hot[0];
         assert_eq!(t.push(hot, decl).1, Some(0));

@@ -614,6 +614,50 @@ fn a_glyph_can_reach_the_clip_from_an_offscreen_paragraph() {
 }
 
 #[test]
+fn fractional_parent_scroll_matches_full_field_paint() {
+    let text = "a".repeat(6400);
+    for scale in [1.25, 1.5, 1.75] {
+        let paint = |full| {
+            let (mut script, _) = painted_field(
+                full,
+                Arc::new(FixedShaper),
+                &text,
+                |style| {
+                    style.text.size = 13.0;
+                    style.text.line_height = 18.0;
+                    style.padding = Edges::all(4.0);
+                    style.max_lines = 512;
+                },
+                300.0,
+                scale,
+                0.0,
+            );
+            let window = script.windows()[0];
+            [
+                (0., 4096.),
+                (187., 301.),
+                (1191., 149.),
+                (6., 233.),
+                (0., 4096.),
+            ]
+            .map(|(offset, height)| {
+                script.handler_mut().app_mut().parent_scroll = Some(offset);
+                script.send(window, events::resized(300.0, height, scale));
+                while script.frame(window) {}
+                visible_glyphs(&script)
+            })
+        };
+        for (a, b) in paint(false).iter().zip(paint(true)) {
+            assert!(a.len() > 100);
+            assert_eq!(a.len(), b.len(), "scale {scale}");
+            for (i, (l, r)) in a.iter().zip(&b).enumerate() {
+                assert_eq!(l, r, "scale {scale}, glyph {i}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_tall_field_skips_gaps_between_displaced_glyphs() {
     let text = vec!["a".repeat(384); 64].join("\n");
     for (shaper, bound) in [

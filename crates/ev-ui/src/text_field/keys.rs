@@ -1,4 +1,4 @@
-//! Keys to commands, the macOS way.
+//! Text field keys to commands.
 //!
 //! A `Key` event reaches a field when the input method did not take the
 //! key. This module resolves commands. The field handles any key text
@@ -111,6 +111,20 @@ pub(super) fn resolve(k: &KeyEvent, rules: Rules) -> Option<Cmd> {
         forward,
         extend,
     };
+    // Keep raw Ctrl events intact for applications and terminal grids.
+    let control =
+        cfg!(all(target_os = "linux", feature = "linux-preview")) && ctrl && !(alt || meta);
+    if control {
+        match k.key {
+            Key::Left | Key::Right => {
+                return Some(motion(Motion::Word, k.key == Key::Right, shift));
+            }
+            Key::Home | Key::End => return Some(motion(Motion::Doc, k.key == Key::End, shift)),
+            Key::Backspace => return Some(Cmd::DeleteBack(Unit::Word)),
+            Key::Delete => return Some(Cmd::DeleteForward(Unit::Word)),
+            _ => {}
+        }
+    }
     match k.key {
         Key::Left | Key::Right => {
             let forward = k.key == Key::Right;
@@ -152,10 +166,10 @@ pub(super) fn resolve(k: &KeyEvent, rules: Rules) -> Option<Cmd> {
         Key::Escape if !(meta || alt || ctrl) => Some(Cmd::Escape),
         _ => {
             let letter = letter(k)?;
-            if ctrl && !(meta || alt || shift) {
-                return (letter == 'k').then_some(Cmd::Kill);
+            if ctrl && !(meta || alt || shift) && letter == 'k' {
+                return Some(Cmd::Kill);
             }
-            if !meta || alt || ctrl {
+            if alt || meta && ctrl || !(meta || control) {
                 return None;
             }
             match (letter, shift) {

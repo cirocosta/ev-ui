@@ -447,7 +447,7 @@ fn keys_the_field_does_not_handle_go_to_the_application() {
     let mut f = field("ab", 1, 1);
     f.key(Key::F(5));
     f.shortcut('s', META);
-    f.key_with(Key::Left, CTRL);
+    f.key_with(Key::Left, CTRL | ALT);
     assert_eq!(f.app_events(), 3);
     assert_eq!(f.selection(), (1, 1));
     // and the frames' key lists had them
@@ -514,4 +514,22 @@ fn enter_and_space_do_not_click_a_focused_field() {
         "ab",
         "a Space key is a command, text comes as text"
     );
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-preview"))]
+#[test]
+fn linux_control_navigates_and_deletes_words_and_reaches_document_edges() {
+    let mut f = field("one two\nthree", 0, 0);
+    f.key_with(Key::Right, CTRL);
+    assert_eq!(f.selection(), (3, 3));
+    f.key_with(Key::Left, CTRL | SHIFT);
+    assert_eq!(f.selection(), (3, 0));
+    f.key_with(Key::End, CTRL);
+    assert_eq!(f.selection(), (13, 13));
+    f.key_with(Key::Backspace, CTRL);
+    assert_eq!(f.text(), "one two\n");
+    f.key_with(Key::Home, CTRL);
+    f.key_with(Key::Delete, CTRL);
+    assert_eq!(f.text(), " two\n");
+    assert_eq!(f.app_events(), 0);
 }

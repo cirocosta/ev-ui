@@ -18,6 +18,7 @@ pub(super) struct Input {
     left: bool,
     // one bit per SDL scancode, for downs the driver actually received.
     held: [u64; 8],
+    menu: [u64; 8],
 }
 
 #[allow(clippy::cast_precision_loss)] // Window pixels fit in f32 exactly.
@@ -27,12 +28,17 @@ impl Input {
         let word = self.held.get_mut(scan / 64)?;
         let bit = 1_u64 << (scan % 64);
         if event.state == KeyState::Up {
+            self.menu[scan / 64] &= !bit;
             if *word & bit == 0 {
                 return None;
             }
             *word &= !bit;
         } else {
             const KMOD_MODE: u16 = 0x4000;
+            if event.repeat && self.menu[scan / 64] & bit != 0 {
+                return None;
+            }
+            self.menu[scan / 64] &= !bit;
             let alt_gr = raw & KMOD_MODE != 0;
             let m = event.modifiers;
             let shortcut = m.meta() || !alt_gr && (m.ctrl() || m.alt());
@@ -43,6 +49,28 @@ impl Input {
             *word |= bit;
         }
         Some(Event::Key(event))
+    }
+
+    pub(super) fn menu_command(
+        &mut self,
+        scancode: i32,
+        key: &KeyEvent,
+        shortcuts: &[(ev_host::Shortcut, u32)],
+    ) -> Option<u32> {
+        let m = key.modifiers;
+        if key.repeat || shortcuts.is_empty() || !(m.ctrl() || m.meta()) || (m.ctrl() && m.alt()) {
+            return None;
+        }
+        let base = key.key.base_char()?;
+        let (_, id) = shortcuts
+            .iter()
+            .find(|(s, _)| s.modifiers == m && s.key.to_lowercase().eq(base.to_lowercase()))?;
+        // The menu owns this press, including its matching release.
+        let scan = usize::try_from(scancode).ok()?;
+        let bit = 1 << (scan % 64);
+        *self.held.get_mut(scan / 64)? &= !bit;
+        self.menu[scan / 64] |= bit;
+        Some(*id)
     }
 
     pub(super) fn event(
@@ -57,6 +85,11 @@ impl Input {
     ) -> Option<Event> {
         let modifiers = mods(raw);
         Some(match event {
+            SdlEvent::Editing {
+                text,
+                start,
+                length,
+            } => Event::Text(composition(text, start, length), time),
             SdlEvent::Text(text) => Event::Text(TextEvent::Commit(text.as_str().into()), time),
             SdlEvent::Key {
                 down,
@@ -78,6 +111,12 @@ impl Input {
                     *self = Self::default();
                 }
                 Event::Focus(focused)
+            }
+            SdlEvent::Leave => {
+                let mut event = Pointer::new(PointerKind::Left, (0.0, 0.0));
+                event.modifiers = modifiers;
+                event.time = time;
+                Event::Pointer(event)
             }
             SdlEvent::Motion(x, y) => {
                 let mut event = Pointer::new(PointerKind::Moved, (x as f32, y as f32));
@@ -123,6 +162,29 @@ impl Input {
             SdlEvent::Close => Event::CloseRequested,
             _ => return None,
         })
+    }
+}
+
+// SDL editing offsets count characters. host ranges count UTF-16 units.
+// unknown cursor positions default to the end, unknown lengths to zero.
+fn composition(text: String, start: i32, length: i32) -> TextEvent {
+    if text.is_empty() {
+        return TextEvent::CancelCompose;
+    }
+    let mut chars = text.chars();
+    let anchor: usize = chars
+        .by_ref()
+        .take(usize::try_from(start).unwrap_or(usize::MAX))
+        .map(char::len_utf16)
+        .sum();
+    let selected: usize = chars
+        .take(usize::try_from(length).unwrap_or(0))
+        .map(char::len_utf16)
+        .sum();
+    TextEvent::Compose {
+        text,
+        selection: (anchor, anchor + selected),
+        replacement: None,
     }
 }
 
@@ -312,6 +374,23 @@ mod keyboard_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn editing_offsets_use_utf16_and_empty_preedit_cancels() {
+        for (start, length, expected) in [
+            (1, 1, (1, 3)),
+            (2, -1, (3, 3)),
+            (-1, -1, (4, 4)),
+            (1, 99, (1, 4)),
+        ] {
+            assert!(matches!(composition("a𐐀é".into(), start, length),
+                TextEvent::Compose { selection, replacement: None, .. } if selection == expected));
+        }
+        assert!(matches!(
+            composition(String::new(), 0, 0),
+            TextEvent::CancelCompose
+        ));
+    }
+
     #[test]
     fn focus_loss_ends_the_held_pointer_and_keeps_monotonic_input_timestamps() {
         let mut input = Input::default();

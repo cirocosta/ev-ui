@@ -9,7 +9,7 @@ description = "drawing: text, display chunks, frames, renderers"
 doctest = false
 
 [features]
-linux-preview = ["dep:glow", "dep:ev-fonts", "dep:rustybuzz", "dep:tiny-skia"]
+linux-preview = ["dep:glow", "dep:ev-fonts", "dep:rustybuzz", "dep:tiny-skia", "dep:x11rb"]
 perf = ["dep:ev-gauge"]
 
 [dependencies]
@@ -78,4 +78,5 @@ objc2-quartz-core = { version = "0.3", default-features = false, features = [
 ev-fonts = { path = "../ev-fonts", optional = true }
 rustybuzz = { version = "0.20", optional = true }
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"], optional = true }
+x11rb = { version = "0.13", features = ["randr"], optional = true }
 glow = { version = "0.16", optional = true }

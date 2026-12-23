@@ -126,6 +126,7 @@ fn focused_grid_receives_each_printable_press_or_shortcut_once() {
         (' ', 44, 0, " "),
         ('q', 20, MODE, "@"),
         ('e', 8, RALT | MODE, "€"),
+        ('v', 25, CTRL, "v"),
         ('c', 6, CTRL, "c"),
         ('f', 9, ALT, "f"),
         ('b', 5, RALT, "b"),
@@ -139,6 +140,13 @@ fn focused_grid_receives_each_printable_press_or_shortcut_once() {
         }
     }
     assert!(script.frame(window));
+    assert_eq!(script.host().clipboard_text_reads, 0);
+    script.host_mut().clipboard = Some("pasted".into());
+    for event in press(&mut input, 'v', 25, CTRL | SHIFT, "V", true) {
+        script.send(window, event);
+    }
+    assert!(script.frame(window));
+    assert_eq!(script.host().clipboard_text_reads, 1);
     let events: Vec<_> = script.handler_mut().app_mut().0.take_events().collect();
     assert_eq!(
         events,
@@ -148,6 +156,11 @@ fn focused_grid_receives_each_printable_press_or_shortcut_once() {
             GridEvent::Text(" ".into()),
             GridEvent::Text("@".into()),
             GridEvent::Text("€".into()),
+            GridEvent::Key {
+                name: "v".into(),
+                text: String::new(),
+                modifiers: 4
+            },
             GridEvent::Key {
                 name: "c".into(),
                 text: String::new(),
@@ -168,6 +181,7 @@ fn focused_grid_receives_each_printable_press_or_shortcut_once() {
                 text: String::new(),
                 modifiers: 3
             },
+            GridEvent::Paste("pasted".into()),
         ]
     );
 }
@@ -433,4 +447,99 @@ fn repeats_and_modifier_keys_pair_only_delivered_presses() {
         );
         assert!(input.event(stroke(false, 32, 44, 0), now, false).is_none());
     }
+}
+
+#[test]
+fn control_shortcuts_edit_fields_without_inserting_the_shortcut_letter() {
+    let mut script = script(|_, _| Search {
+        open: true,
+        ..Search::default()
+    });
+    let window = script.windows()[0];
+    let mut input = Input::default();
+    script.host_mut().clipboard = Some("café".into());
+    for (symbol, scan) in [('v', 25), ('a', 4), ('x', 27)] {
+        for event in press(&mut input, symbol, scan, CTRL, &symbol.to_string(), true) {
+            script.send(window, event);
+        }
+        assert!(script.frame(window));
+        let expected = if symbol == 'x' { "" } else { "café" };
+        assert_eq!(script.handler().app().query.text(), expected);
+    }
+    assert_eq!(script.host().clipboard_writes(), 1);
+    assert_eq!(script.host().clipboard.as_deref(), Some("café"));
+}
+
+#[test]
+fn a_forwarded_paste_can_arrive_after_the_search_field_takes_focus() {
+    let mut script = script(|_, _| Search::default());
+    let window = script.windows()[0];
+    let (paste, requests) = crate::linux::Paste::channel();
+    script.handler_mut().paste = Some(Box::new(paste));
+    let mut input = Input::default();
+    for (key, scan, mask) in [('/', 56, 0), ('v', 25, CTRL)] {
+        for event in press(&mut input, key, scan, mask, &key.to_string(), false) {
+            script.send(window, event);
+        }
+    }
+    let reply = requests.try_recv().unwrap();
+    assert!(script.frame(window));
+    assert_eq!(script.handler().focused_node_id(), Some(FIND));
+    reply.send(Some("selection".into())).unwrap();
+    assert!(script.frame_now(window));
+    assert_eq!(script.handler().app().query.text(), "selection");
+}
+
+#[test]
+fn only_the_registered_menu_chord_claims_the_press_and_release() {
+    let mut input = Input::default();
+    let shortcuts = [(
+        ev_host::Shortcut {
+            key: 's',
+            modifiers: Modifiers::CTRL,
+        },
+        17,
+    )];
+    for mask in [CTRL, CTRL | SHIFT, CTRL | RALT] {
+        let event = |down| stroke(down, 's' as i32, 22, mask);
+        let Some(Event::Key(key)) = input.event(event(true), Time::default(), true) else {
+            panic!()
+        };
+        let command = input.menu_command(22, &key, &shortcuts);
+        assert_eq!(command, (mask == CTRL).then_some(17));
+        assert_eq!(
+            input.event(event(false), Time::default(), true).is_some(),
+            mask != CTRL
+        );
+    }
+}
+
+#[test]
+fn a_menu_repeat_cannot_take_the_release_of_an_app_press() {
+    let mut input = Input::default();
+    let now = Time::default();
+    let shortcuts = [(
+        ev_host::Shortcut {
+            key: 's',
+            modifiers: Modifiers::CTRL,
+        },
+        17,
+    )];
+    assert!(
+        input
+            .event(stroke(true, 's' as i32, 22, 0), now, false)
+            .is_some()
+    );
+    let repeat = KeyEvent::new(KeyState::Down, Key::char('s'))
+        .with_modifiers(Modifiers::CTRL)
+        .with_repeat();
+    let Some(Event::Key(key)) = input.key(repeat, 22, CTRL, false) else {
+        panic!()
+    };
+    assert_eq!(input.menu_command(22, &key, &shortcuts), None);
+    assert!(
+        input
+            .event(stroke(false, 's' as i32, 22, CTRL), now, false)
+            .is_some()
+    );
 }

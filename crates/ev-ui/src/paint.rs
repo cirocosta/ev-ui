@@ -1,8 +1,9 @@
 //! Retained painting: units, chunks, hashes, transients.
 //!
 //! a **unit** shares one origin and clip. long paragraphs and tall clipped
-//! fields retain chunks by visible line block (see `field`). for other units
-//! the subtree paints into one retained `ev_draw::Chunk`. units are the
+//! fields retain chunks by visible line block (see `field`). large, flat
+//! clipping units retain ordered chunks of nodes so a local change does
+//! not repaint the entire list. other units retain a single chunk. units are the
 //! root, every `floating` layer, every `Style::layer` container, and every
 //! clipping container (including scroll containers). After layout each
 //! unit gets a 64-bit hash of everything that determines its instances;
@@ -13,7 +14,8 @@
 //! unit has no reusable hash. visible misses subscribe the current frame
 //! to publication. only absent keys spend the window's cold glyph budget.
 //! a clipped label retains ready glyphs for scrolling. if it
-//! omits cold ink, reuse the chunk only under the same local clip.
+//! omits cold ink, reuse the chunk only under the same local clip or
+//! while the ink remains entirely above or below the new viewport.
 //!
 //! What the hash covers, for each node the unit paints, in paint order:
 //! the node's rectangle relative to the unit's origin (quantized to 1/64
@@ -51,6 +53,7 @@ mod field;
 mod field_test;
 mod recovery;
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use ev_draw::arena::Arena;
@@ -80,11 +83,109 @@ mod layout_reuse;
 /// The slot of a unit that was not drawn.
 const SKIPPED: SlotId = SlotId(u32::MAX);
 
+#[derive(Default)]
 struct ChunkEntry {
-    hash: Option<u64>,
-    clip: Option<Rect>,
     seen: u64,
+    // almost every unit has one part. kept inline, a unit that scrolls
+    // into view allocates no list for it.
+    first: Option<Part>,
+    rest: Vec<Part>,
+}
+
+impl ChunkEntry {
+    fn part(&self, index: usize) -> Option<&Part> {
+        match index.checked_sub(1) {
+            None => self.first.as_ref(),
+            Some(at) => self.rest.get(at),
+        }
+    }
+
+    /// Replaces the part at `index`, or adds it as the last.
+    fn set_part(&mut self, index: usize, part: Part) {
+        match index.checked_sub(1) {
+            None => self.first = Some(part),
+            Some(at) if at < self.rest.len() => self.rest[at] = part,
+            Some(_) => self.rest.push(part),
+        }
+    }
+
+    fn parts(&self) -> impl Iterator<Item = &Part> {
+        self.first.iter().chain(&self.rest)
+    }
+}
+
+struct Part {
+    hash: Option<u64>,
+    omitted: Option<OmittedInk>,
+    bounds: Option<(f32, f32)>,
     chunk: Chunk,
+}
+
+// Most parts of a long list lie entirely above or below the viewport.
+// Keep the outer edges directly to avoid rounding an extent inward.
+struct OmittedInk {
+    clip: Rect,
+    top: f32,
+    bottom: f32,
+}
+
+impl OmittedInk {
+    fn include(&mut self, bounds: Rect) {
+        let bottom = bounds.max().y;
+        if bounds.y.is_finite() && bottom.is_finite() && bounds.h > 0.0 {
+            self.top = self.top.min(bounds.y);
+            self.bottom = self.bottom.max(bottom);
+        } else {
+            self.top = f32::NEG_INFINITY;
+            self.bottom = f32::INFINITY;
+        }
+    }
+
+    fn hidden(&self, unit: &Unit, scale: f32) -> bool {
+        let clip = device_clip(unit, scale);
+        let end = clip.max().y;
+        // Allow the pen to round across a pixel boundary within the
+        // hash's 1/64 logical pixel and the shader's resnapping slack.
+        let slack = 1.0 + scale / 64.0 + 4.0 * f32::EPSILON * clip.y.abs().max(end.abs());
+        self.bottom < clip.y - slack || self.top > end + slack
+    }
+}
+
+impl Part {
+    fn visible(&self, unit: &Unit, scale: f32) -> bool {
+        let Some((top, bottom)) = self.bounds else {
+            return true;
+        };
+        // both shaders snap the slot and glyphs separately. allow for
+        // antialiasing, the one-pixel minimum shadow blur, and rounding
+        // large coordinates before or after adding the clip extent.
+        let y = unit.origin.y;
+        let start = unit.clip.y;
+        let end = start + unit.clip.h;
+        let magnitude = top.abs().max(bottom.abs()) + y.abs() + start.abs().max(end.abs());
+        let slack = 4.0 / scale + 16.0 * f32::EPSILON * magnitude;
+        !(bottom + y < start - slack || top + y > end + slack)
+    }
+
+    fn current(&self, hash: u64, unit: &Unit, env: &PaintEnv, split: bool) -> bool {
+        self.hash == Some(hash)
+            && !self.chunk.is_stale(env.atlas)
+            && self.omitted.as_ref().is_none_or(|ink| {
+                ink.clip == local_clip(unit) || (split && ink.hidden(unit, env.scale))
+            })
+    }
+}
+
+fn nodes(table: &Table, u: usize) -> Range<usize> {
+    let root = table.units[u].root as usize;
+    root..table.end(root)
+}
+
+fn flat(table: &Table, u: usize, end: usize) -> bool {
+    table
+        .units
+        .get(u + 1)
+        .is_none_or(|next| next.root as usize >= end)
 }
 
 fn local_clip(unit: &Unit) -> Rect {
@@ -184,8 +285,8 @@ pub(crate) struct Painter {
     builder: ChunkBuilder,
     glyphs: Glyphs,
     recovery: Option<Recovery>,
-    hashes: Vec<u64>,
-    spare: Vec<u64>,
+    hashes: Vec<UnitHash>,
+    spare: Vec<UnitHash>,
     slots: Vec<SlotId>,
     /// The float each unit belongs to; `NONE` for the tree's units.
     owner: Vec<u32>,
@@ -203,10 +304,28 @@ fn mix(hash: u64, v: u64) -> u64 {
     folded
 }
 
-/// A length quantized to 1/64 pixel, as bits. Saturating, NaN-safe.
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // quantizing is the point
+const EXACT_LENGTH: f32 = 131_072.0;
+
+/// a length quantized to 1/64 pixel. above 2^17, adjacent floats are
+/// already at least that far apart. keep the bits so long scrolls
+/// cannot saturate the key and make distinct positions compare equal.
 fn quant(v: f32) -> u64 {
-    u64::from((v * 64.0).round() as i32 as u32)
+    let rounded = if v.abs() < EXACT_LENGTH {
+        (v * 64.0).round() * (1.0 / 64.0)
+    } else {
+        v
+    };
+    u64::from((rounded + 0.0).to_bits()) // fold negative zero
+}
+
+#[test]
+fn packed_lengths_preserve_long_scrolls_and_subpixel_rounding() {
+    assert_eq!(quant(-0.001), quant(0.0));
+    assert_eq!(quant(-0.0), quant(0.0));
+    assert_eq!(quant(-1.0 / 128.0), quant(-1.0 / 64.0));
+    assert_eq!(quant(131_072.0 - 1.0 / 128.0), quant(131_072.0));
+    assert_ne!(quant(-40_000_000.0), quant(-50_000_000.0));
+    assert_ne!(quant(f32::MAX), quant(f32::MAX / 2.0));
 }
 
 fn pack(a: f32, b: f32) -> u64 {
@@ -231,12 +350,11 @@ fn decorated(table: &Table, i: usize) -> bool {
 /// Calls `f(node, decoration_only)` for what unit `u` paints, in paint
 /// order. A clipping child unit's own decoration is painted here; its
 /// subtree is not.
-fn visit(table: &Table, u: usize, mut f: impl FnMut(usize, bool)) {
+fn visit(table: &Table, u: usize, range: Range<usize>, mut f: impl FnMut(usize, bool)) {
     let units = &table.units;
     let root = units[u].root as usize;
-    let end = table.end(root);
-    let mut i = root;
-    while i < end {
+    let mut i = range.start;
+    while i < range.end {
         let unit = table.decl[i].unit as usize;
         if unit == u {
             // a clipping root's own decoration is its parent's
@@ -268,11 +386,7 @@ fn same_geometry(table: &Table, prev: &Table, u: usize, source: usize) -> bool {
     // snapped local edges directly before visiting individual decorations.
     let root = unit.root as usize;
     let end = table.end(root);
-    if table
-        .units
-        .get(u + 1)
-        .is_none_or(|next| next.root as usize >= end)
-    {
+    if flat(table, u, end) {
         let skip = usize::from(unit.kind == UnitKind::Clip);
         let current = root + skip..end;
         let start = old.root as usize + skip;
@@ -297,7 +411,7 @@ fn same_geometry(table: &Table, prev: &Table, u: usize, source: usize) -> bool {
         }
     }
     let mut same = true;
-    visit(table, u, |i, only_decoration| {
+    visit(table, u, nodes(table, u), |i, only_decoration| {
         // a copied unit may have moved to a different node and unit index
         let j = old.root as usize + (i - unit.root as usize);
         let local = [
@@ -340,16 +454,49 @@ pub(crate) fn keep_scroll_hashes(table: &mut Table, prev: &Table) -> bool {
     all
 }
 
+const PART_NODES: usize = 256;
+
+// keep the common single hash inline. a long list needs only the
+// individual hashes, including when repairing after an atlas reset.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct UnitHash {
+    first: u64,
+    rest: Vec<u64>,
+}
+
+impl UnitHash {
+    fn compute(&mut self, env: &PaintEnv, u: usize) {
+        self.rest.clear();
+        let all = nodes(env.table, u);
+        // a boundary inside a nested unit could land in a skipped subtree.
+        if env.table.units[u].kind != UnitKind::Clip
+            || all.len() < 2 * PART_NODES
+            || !flat(env.table, u, all.end)
+        {
+            self.first = range_hash(env, u, all);
+            return;
+        }
+        let next = all.start + PART_NODES;
+        self.first = range_hash(env, u, all.start..next);
+        for start in (next..all.end).step_by(PART_NODES) {
+            self.rest
+                .push(range_hash(env, u, start..all.end.min(start + PART_NODES)));
+        }
+    }
+}
+
 #[allow(clippy::many_single_char_names)] // the hash chain reads best with short names
-fn unit_hash(env: &PaintEnv, u: usize) -> u64 {
+fn range_hash(env: &PaintEnv, u: usize, range: Range<usize>) -> u64 {
     let unit = &env.table.units[u];
     let mut h = mix(
-        u64::from(env.scale.to_bits()) << 8 | u64::from(unit.kind == UnitKind::Root),
+        u64::from(env.scale.to_bits()) << 8
+            | u64::from(env.table.has(unit.root as usize, flag::SCROLL)) << 1
+            | u64::from(unit.kind == UnitKind::Root),
         0xA5A5,
     );
     let (ox, oy) = (unit.origin.x, unit.origin.y);
     let t = env.table;
-    visit(t, u, |i, only_decoration| {
+    visit(t, u, range, |i, only_decoration| {
         let has_text = t.has(i, flag::TEXT) && !only_decoration;
         if !decorated(t, i) && !has_text {
             return;
@@ -413,11 +560,14 @@ impl Painter {
     /// Hashes every unit.
     pub fn hash(&mut self, env: &PaintEnv) {
         let mut fresh = std::mem::take(&mut self.spare);
-        fresh.clear();
+        fresh.resize_with(env.table.units.len(), UnitHash::default);
         for (u, unit) in env.table.units.iter().enumerate() {
-            // a unit copied unchanged from the frame on screen keeps its hash
-            let kept = self.hashes.get(unit.reuse as usize).copied();
-            fresh.push(kept.unwrap_or_else(|| unit_hash(env, u)));
+            if let Some(kept) = self.hashes.get(unit.reuse as usize) {
+                fresh[u].first = kept.first;
+                fresh[u].rest.clone_from(&kept.rest);
+            } else {
+                fresh[u].compute(env, u);
+            }
         }
         self.spare = std::mem::replace(&mut self.hashes, fresh);
     }
@@ -488,39 +638,82 @@ impl Painter {
                 self.build_field(env, unit);
                 continue;
             }
-            let hash = self.hashes[u];
-            if let Some(entry) = self.chunks.get_mut(&unit.id) {
-                entry.seen = self.epoch;
-                // a stale chunk has glyphs of an atlas epoch that is gone
-                if entry.hash == Some(hash)
-                    && entry.clip.is_none_or(|clip| clip == local_clip(unit))
-                    && !entry.chunk.is_stale(env.atlas)
+            let keys = &self.hashes[u];
+            let entry = self.chunks.entry(unit.id).or_default();
+            entry.seen = self.epoch;
+            entry.rest.truncate(keys.rest.len());
+            let mut changed = false;
+            for (index, &hash) in std::iter::once(&keys.first).chain(&keys.rest).enumerate() {
+                if let Some(part) = entry.part(index)
+                    && part.current(hash, unit, env, !keys.rest.is_empty())
                 {
                     continue;
                 }
+                let mut range = nodes(env.table, u);
+                if !keys.rest.is_empty() {
+                    range.start += index * PART_NODES;
+                    range.end = range.end.min(range.start + PART_NODES);
+                }
+                let part = Self::paint_part(
+                    &mut self.builder,
+                    &mut self.glyphs,
+                    env,
+                    u,
+                    range,
+                    hash,
+                    !keys.rest.is_empty(),
+                );
+                changed = true;
+                self.emitted += part.chunk.instance_count();
+                entry.set_part(index, part);
             }
-            let entry = self.paint_unit(env, u);
-            self.rebuilt += 1;
-            self.emitted += entry.chunk.instance_count();
-            self.chunks.insert(unit.id, entry);
+            self.rebuilt += u32::from(changed);
         }
     }
 
-    fn paint_unit(&mut self, env: &PaintEnv, u: usize) -> ChunkEntry {
+    fn paint_part(
+        b: &mut ChunkBuilder,
+        glyphs: &mut Glyphs,
+        env: &PaintEnv,
+        u: usize,
+        range: Range<usize>,
+        hash: u64,
+        split: bool,
+    ) -> Part {
         let t = env.table;
         let unit = &t.units[u];
         let root = unit.root as usize;
-        let b = &mut self.builder;
         let mut complete = true;
         let mut omitted = false;
         let o = unit.origin;
         let clip = local_clip(unit);
-        visit(t, u, |i, only_decoration| {
+        let mut ink = OmittedInk {
+            clip,
+            top: f32::INFINITY,
+            bottom: f32::NEG_INFINITY,
+        };
+        let scale = env.scale;
+        let inverse = scale.recip();
+        // layout snapped both ends and the scroll offset to device
+        // pixels. subtraction in logical units can still move a glyph
+        // baseline across a half pixel when just one part is rebuilt.
+        let scrolling = t.has(root, flag::SCROLL) && !matches!(scale, 1.0 | 2.0);
+        // leave horizontal subpixel phases alone. at large offsets
+        // the key already uses exact lengths, and a round trip through
+        // device pixels can move the origin by multiple logical pixels.
+        let local_y = |v: f32| {
+            if scrolling && v.abs() < EXACT_LENGTH {
+                (v * scale).round() * inverse
+            } else {
+                v
+            }
+        };
+        visit(t, u, range, |i, only_decoration| {
             let rect = Rect::new(
                 t.pos[i][0] - o.x,
-                t.pos[i][1] - o.y,
+                local_y(t.pos[i][1] - o.y),
                 t.size[i][0],
-                t.size[i][1],
+                local_y(t.size[i][1]),
             );
             let style = t.style(i);
             if let Some(shadow) = style.shadow {
@@ -545,28 +738,29 @@ impl Painter {
             }
             if t.has(i, flag::TEXT) && !only_decoration {
                 let (shaped, lines) = env.texts.parts(t.labels[t.decl[i].label as usize].slot);
-                match b.try_text_block_device_clip(
+                match b.try_text_block_with_omissions(
                     Point::new(rect.x, rect.y),
                     shaped,
                     [PaintLines::Whole(&lines.lines)],
                     env.shaper,
                     env.atlas,
                     Scale(env.scale),
-                    &mut self.glyphs.remaining,
+                    &mut glyphs.remaining,
                     text_clip(rect, lines.size, clip).map(|_| device_clip(unit, env.scale)),
+                    |bounds| ink.include(bounds),
                 ) {
                     Ok(retained) => omitted |= !retained,
                     Err(miss) => {
                         complete = false;
-                        self.glyphs.defer(miss, env);
+                        glyphs.defer(miss, env);
                     }
                 }
             }
         });
-        ChunkEntry {
-            hash: complete.then_some(self.hashes[u]),
-            clip: omitted.then_some(clip),
-            seen: self.epoch,
+        Part {
+            hash: complete.then_some(hash),
+            omitted: omitted.then_some(ink),
+            bounds: if split { b.vertical_bounds() } else { None },
             chunk: b.finish(Size::new(t.size[root][0], t.size[root][1]), env.arena),
         }
     }
@@ -618,7 +812,11 @@ impl Painter {
             if field::uses_blocks(env.table, unit) {
                 self.draw_field(env.table, unit, frame, slot);
             } else if let Some(entry) = self.chunks.get(&unit.id) {
-                frame.draw(&entry.chunk, slot);
+                for part in entry.parts() {
+                    if part.visible(unit, env.scale) {
+                        frame.draw(&part.chunk, slot);
+                    }
+                }
             }
         }
         // Only our own chunks count. A worker can finish a visible glyph

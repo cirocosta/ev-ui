@@ -40,6 +40,8 @@ pub const CASES: &[Case] = &[
     Case::new("ui.frame.big", 300, frame_big).zero_alloc(),
     Case::new("ui.frame.big_cached", 30, frame_big_cached).zero_alloc(),
     Case::new("ui.frame.rows_cached", 60, frame_rows_cached).zero_alloc(),
+    Case::new("ui.frame.rows_scroll", 2_000, frame_rows_scroll).zero_alloc(),
+    Case::new("ui.frame.rows_reorder", 2_000, frame_rows_reorder).zero_alloc(),
     Case::new("ui.layout", 30, layout_only).zero_alloc(),
     Case::new("ui.field.steady", 20, field::steady).zero_alloc(),
     Case::new("ui.field.caret", 20, field::caret),
@@ -93,19 +95,25 @@ struct Chrome {
     status: String,
     paragraph: String,
     cache: Cache,
+    row_order: Vec<usize>,
     /// The key of the status bar: bumped when its text changes.
     status_rev: u64,
     #[cfg(test)]
     activated: Option<Id>,
+    #[cfg(test)]
+    nested: bool,
 }
 
 impl Chrome {
     fn new(items: usize, cache: Cache) -> Self {
         Self {
             cache,
+            row_order: (0..items).collect(),
             status_rev: 0,
             #[cfg(test)]
             activated: None,
+            #[cfg(test)]
+            nested: false,
             tabs: (0..12).map(|i| format!("Session {i}")).collect(),
             titles: (0..items).map(|i| format!("Refactor module {i}")).collect(),
             subtitles: (0..items).map(|i| format!("claude  {i}m ago")).collect(),
@@ -157,12 +165,20 @@ impl Chrome {
             .size(Sizing::Fixed(240.0), Sizing::GROW)
             .fill(Paint::indexed(1));
         ui.scroll(Id::new("sidebar"), &sidebar, |ui| {
-            for i in 0..self.titles.len() {
+            for &i in &self.row_order {
                 if self.cache == Cache::Rows {
                     ui.cached(Id::new("row").with(i as u64), 0, |ui| self.item(ui, i));
                 } else {
                     self.item(ui, i);
                 }
+            }
+            #[cfg(test)]
+            if self.nested {
+                // an empty child layer forces one unsplit sidebar chunk.
+                let layer = Style::row()
+                    .size(Sizing::Fixed(0.0), Sizing::Fixed(0.0))
+                    .layer();
+                ui.container(Id::new("layer"), &layer, |_| {});
             }
         });
     }
@@ -369,17 +385,216 @@ fn frame_rows_cached(run: &mut Run) {
     cached_frame(run, 600, Cache::Rows);
 }
 
+// Swap one pair among the last four offscreen rows. Alternating pairs
+// gives four orders, so neither of the two frame buffers stays in order.
+fn reorder(script: &mut Bench, window: WindowId, n: usize) {
+    let order = &mut script.handler_mut().app_mut().row_order;
+    let at = order.len() - 2 - (n % 2) * 2;
+    order.swap(at, at + 1);
+    nudge(script, window);
+}
+
+fn frame_rows_reorder(run: &mut Run) {
+    sample_frames(run, 600, Cache::Rows, reorder);
+}
+
+#[test]
+fn changing_the_tail_keeps_the_copied_rows_in_order() {
+    let (mut script, window) = bench(600, Cache::Rows);
+    for n in 0..8 {
+        reorder(&mut script, window, n);
+        let driver = script.handler();
+        let geometry = driver.geometry();
+        let mut rows = geometry.iter().filter(|node| node.role() == Role::ListItem);
+        for (position, &index) in driver.app().row_order.iter().enumerate() {
+            let row = rows.next().unwrap();
+            assert_eq!(row.label(), driver.app().titles[index]);
+            let expected = 32.0 + position as f32 * 44.0;
+            assert!((row.rect().y - expected).abs() < f32::EPSILON);
+        }
+        assert!(rows.next().is_none());
+        assert_eq!(driver.stats().nodes_cached, 3039);
+        let emitted = driver.stats().instances_emitted;
+        assert!(emitted < 4096, "tail swap emitted {emitted} instances");
+    }
+}
+
+#[cfg(test)]
+fn visible((ins, slot): &(ev_draw::instance::Instance, ev_draw::frame::Slot)) -> bool {
+    let [x, y, w, h] = slot.clip;
+    let rect = ins.rect().translate(slot.offset[0], slot.offset[1]);
+    // keep a margin for glyph snapping, shadow and edge coverage.
+    let clip = ev_draw::geom::Rect::new(x, y, w, h).inset(-ins.blur() - 1.0);
+    w <= 0.0 || h <= 0.0 || !rect.intersect(clip).is_empty()
+}
+
+#[test]
+fn scrolling_reuses_only_parts_whose_missing_ink_stays_hidden() {
+    let (mut list, window) = bench(600, Cache::Rows);
+    let (mut reference, other) = bench(600, Cache::Rows);
+    reference.handler_mut().app_mut().nested = true;
+    let draws = |script: &Bench| {
+        script
+            .handler()
+            .presenter()
+            .0
+            .resolved()
+            .filter(visible)
+            .collect::<Vec<_>>()
+    };
+    let mut most = 0;
+    // cross several part boundaries with cold labels in both directions.
+    for dy in [
+        -6.0, -97.0, -2210.0, -6800.0, -4000.0, 120.0, 7800.0, 7000.0,
+    ] {
+        for (script, id) in [(&mut list, window), (&mut reference, other)] {
+            let wheel = Scroll::new((0.0, dy), ScrollUnit::Pixels).with_position((120.0, 350.0));
+            script.send(id, Event::Scroll(wheel));
+            assert!(script.frame(id));
+            settle(script, id);
+        }
+        let actual = draws(&list);
+        let expected = draws(&reference);
+        assert_eq!(actual.len(), expected.len(), "scroll {dy}");
+        for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
+            assert_eq!(a, b, "scroll {dy}, instance {i}");
+        }
+        let submitted = list.handler().stats().render.instances;
+        assert!(
+            submitted < 6000,
+            "scroll {dy} submitted {submitted} instances"
+        );
+        most = most.max(list.handler().stats().instances_emitted);
+    }
+    assert!(most < 6000, "scroll emitted {most} instances");
+}
+
+#[test]
+fn fractional_scroll_keeps_the_same_glyph_rows_after_a_round_trip() {
+    for scale in [1.25, 1.5, 1.75] {
+        let (mut list, window) = bench(600, Cache::Rows);
+        let (mut reference, other) = bench(600, Cache::Rows);
+        reference.handler_mut().app_mut().nested = true;
+        for (script, id) in [(&mut list, window), (&mut reference, other)] {
+            script.send(
+                id,
+                Event::Resized {
+                    size: (WIDTH, HEIGHT),
+                    scale,
+                },
+            );
+            settle(script, id);
+        }
+        let glyphs = |script: &Bench| {
+            script
+                .handler()
+                .presenter()
+                .0
+                .resolved()
+                .filter(visible)
+                .filter(|(ins, _)| ins.glyph != 0)
+                .collect::<Vec<_>>()
+        };
+        // return through the top of the list with a different set of
+        // retained chunks. a fractional baseline can land on a half pixel.
+        for i in 0..52 {
+            let dy = if (i / 24) % 2 == 0 { -187.0 } else { 187.0 };
+            for (script, id) in [(&mut list, window), (&mut reference, other)] {
+                let wheel =
+                    Scroll::new((0.0, dy), ScrollUnit::Pixels).with_position((100.0, 100.0));
+                script.send(id, Event::Scroll(wheel));
+                assert!(script.frame(id));
+                settle(script, id);
+            }
+            let actual = glyphs(&list);
+            let expected = glyphs(&reference);
+            assert!(actual.len() > 100);
+            assert_eq!(actual.len(), expected.len(), "scale {scale}, step {i}");
+            for (j, (a, b)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(a, b, "scale {scale}, step {i}, glyph {j}");
+            }
+        }
+    }
+}
+
+#[test]
+fn changed_rows_draw_the_same_instances_as_one_unsplit_layer() {
+    let (mut list, window) = bench(600, Cache::Rows);
+    let (mut reference, other) = bench(600, Cache::Rows);
+    reference.handler_mut().app_mut().nested = true;
+    // warm all subpixel variants, then change visible and offscreen
+    // labels, cross part boundaries, shrink below the split and regrow.
+    for (count, a, b, height, scale) in [
+        (600, 0, 1, 28_000.0, 1.5),
+        (600, 1, 512, HEIGHT, 1.5),
+        (600, 50, 51, HEIGHT, 1.5),
+        (600, 598, 599, 28_000.0, 2.0),
+        (600, 598, 599, HEIGHT, 2.0),
+        (100, 0, 99, HEIGHT, 2.0),
+        (103, 2, 102, HEIGHT, 2.0),
+        (600, 0, 550, HEIGHT, 2.0),
+    ] {
+        for (script, id) in [(&mut list, window), (&mut reference, other)] {
+            let order = &mut script.handler_mut().app_mut().row_order;
+            *order = (0..count).collect();
+            order.swap(a, b);
+            script.send(
+                id,
+                Event::Resized {
+                    size: (WIDTH, height),
+                    scale,
+                },
+            );
+            nudge(script, id);
+            settle(script, id);
+        }
+        let draws = |script: &Bench| {
+            script
+                .handler()
+                .presenter()
+                .0
+                .resolved()
+                // compare every instance for the fully exposed list.
+                .filter(|pair| height > HEIGHT || visible(pair))
+                .collect::<Vec<_>>()
+        };
+        let actual = draws(&list);
+        let expected = draws(&reference);
+        assert_eq!(actual.len(), expected.len(), "swap {a}, {b}");
+        for (i, pair) in actual.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(pair.0, pair.1, "swap {a}, {b}, instance {i}");
+        }
+    }
+}
+
 fn cached_frame(run: &mut Run, items: usize, cache: Cache) {
+    sample_frames(run, items, cache, |s, w, _| nudge(s, w));
+}
+
+fn sample_frames(
+    run: &mut Run,
+    items: usize,
+    cache: Cache,
+    mut frame: impl FnMut(&mut Bench, WindowId, usize),
+) {
     let (mut script, window) = bench(items, cache);
-    warm(&mut script, window, |s, w, _| nudge(s, w));
+    warm(&mut script, window, &mut frame);
     let mut phases = Phases::default();
-    for _ in 0..SAMPLES {
-        run.sample(|| nudge(&mut script, window));
+    for n in 0..SAMPLES {
+        run.sample(|| frame(&mut script, window, n));
         phases.add(&script);
     }
     phases.note(run);
     run.note("nodes", f64::from(script.handler().stats().nodes));
     run.note("cached", f64::from(script.handler().stats().nodes_cached));
+    run.note(
+        "submitted",
+        f64::from(script.handler().stats().render.instances),
+    );
+    run.note(
+        "emitted",
+        f64::from(script.handler().stats().instances_emitted),
+    );
 }
 
 fn hover_step(script: &mut Bench, window: WindowId, n: usize) {
@@ -406,6 +621,10 @@ fn scroll_step(script: &mut Bench, window: WindowId, n: usize) {
     let wheel = Scroll::new((0.0, dy), ScrollUnit::Pixels).with_position((120.0, 350.0));
     script.send(window, Event::Scroll(wheel));
     assert!(script.frame(window));
+}
+
+fn frame_rows_scroll(run: &mut Run) {
+    sample_frames(run, 600, Cache::Rows, scroll_step);
 }
 
 fn frame_scroll(run: &mut Run) {
@@ -533,7 +752,10 @@ fn large_sidebar_scrolls_to_the_last_item() {
         let driver = script.handler();
         if warm {
             assert_eq!(driver.stats().layers_rebuilt, 0);
-            assert!(driver.stats().render.index_list_reused);
+            // jumping across the whole list replaces the submitted
+            // spans, while the cached instances themselves stay put.
+            assert!(!driver.stats().render.index_list_reused);
+            assert!(driver.stats().render.instances < 6000);
         } else {
             assert_eq!(driver.stats().layers_rebuilt, 1);
             assert!(driver.stats().render.atlas_bytes > 0);
@@ -565,6 +787,12 @@ fn large_sidebar_scrolls_to_the_last_item() {
         assert_eq!(glyphs, expected);
     }
 
+    // a scroll inside the same set of parts still reuses the index list.
+    let small = Scroll::new((0.0, 6.0), ScrollUnit::Pixels).with_position((100.0, 100.0));
+    script.send(window, Event::Scroll(small));
+    assert!(script.frame(window));
+    assert_eq!(script.handler().stats().layers_rebuilt, 0);
+    assert!(script.handler().stats().render.index_list_reused);
     let row = script.handler().geometry().get(id).unwrap();
     let point = (100.0, row.rect().y + 20.0);
     for kind in [PointerKind::Down, PointerKind::Up] {

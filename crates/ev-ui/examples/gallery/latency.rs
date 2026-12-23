@@ -1,7 +1,7 @@
 //! The latency run (`--latency`): scroll-wheel events made through the
 //! operating system's event machinery, 120 a second, drive the feed, and
-//! the run reports how long each took from its OS timestamp to the screen,
-//! and how many frames reached the screen later than the others did.
+//! the run reports the oldest routed input to known presentation, receipt
+//! coverage, and both fixed-reference lateness and median-relative jitter.
 //!
 //! The events come from a thread (`ScrollInjector`: a `CGEvent` stamped
 //! when the thread makes it, handed to the view from the main queue; see
@@ -16,20 +16,23 @@
 //! Each frame records its refresh target and the oldest input it showed.
 //! The presented times arrive later (more with a deeper drawable queue), so
 //! every frame looks at the eight frames before the last and takes the
-//! times that became known. A frame is late when it reached the screen
-//! more than half a refresh after the median of (presented time minus
-//! target) of the run: the median is how far behind its target a frame
-//! normally lands with that configuration, so a late frame is one that
-//! missed a refresh it could have made.
+//! times that became known. Count post-warm injection attempts separately
+//! from input-bearing draws and known presentation pairs. Drain-only frames
+//! can teach the receipt history but do not enter input-driven statistics.
+//! For clocked pairs, fixed late means more than 1.5 of that draw's refresh
+//! intervals behind its target; relative late means more than half an
+//! interval behind the run's median lag. An absent receipt is unobserved,
+//! not a confirmed drop or a successfully presented frame.
 //!
 //! Usage: `gallery --latency [--lead-ms=none|N] [--drawables=2|3]`.
 
-use std::sync::Arc;
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use ev_host::Time;
 use ev_host::mac::ScrollInjector;
+use ev_host::{FrameKind, Time};
 use ev_ui::Ui;
 use ev_ui::surface::Anchor;
 
@@ -49,14 +52,37 @@ const DEPTH: usize = 8;
 #[derive(Copy, Clone)]
 struct Rec {
     target: Time,
+    /// The clock interval, when the target comes from a real clock frame.
+    interval: Option<NonZeroU64>,
     input: Option<Time>,
+    render_ns: u64,
     /// When the frame reached the screen, once known.
     shown: Option<Time>,
 }
 
 enum Stage {
     Boot { settled: u32 },
-    Run,
+    Run { deadline: Time },
+}
+
+/// Retain the full presentation feedback window after the final
+/// delivery acknowledgement and after every later input-bearing frame.
+#[derive(Default)]
+struct Drain {
+    from: Option<usize>,
+}
+
+impl Drain {
+    fn complete(&mut self, acknowledged: bool, frame: usize, previous_input: bool) -> bool {
+        if !acknowledged {
+            return false;
+        }
+        if self.from.is_none() || previous_input {
+            self.from = Some(frame);
+        }
+        // learn() reads the last receipt for frame f at build f + DEPTH + 1.
+        frame - self.from.unwrap_or(frame) > DEPTH
+    }
 }
 
 /// The run, as a script of the gallery.
@@ -66,12 +92,10 @@ pub struct LatencyRun {
     posted: Arc<AtomicU32>,
     stage: Stage,
     recs: Vec<Rec>,
-    /// Frame index at which the counted events began.
-    counted_from: Option<usize>,
-    started: Option<Instant>,
-    interval: u64,
-    /// The render phase of each counted frame, nanoseconds.
-    render: Vec<u64>,
+    /// Timestamp of the first post-warm delivery, in the event timebase.
+    first_measured: Arc<OnceLock<Option<Time>>>,
+    acknowledged: Arc<AtomicBool>,
+    drain: Drain,
 }
 
 /// A xorshift sequence: the same offsets in every run.
@@ -92,8 +116,11 @@ impl LatencyRun {
         let injector = ScrollInjector::at_main_display_center()?;
         let go = Arc::new(AtomicBool::new(false));
         let posted = Arc::new(AtomicU32::new(0));
+        let first_measured = Arc::new(OnceLock::new());
+        let acknowledged = Arc::new(AtomicBool::new(false));
         {
             let (go, posted) = (Arc::clone(&go), Arc::clone(&posted));
+            let (first_measured, acknowledged) = (first_measured.clone(), acknowledged.clone());
             std::thread::spawn(move || {
                 while !go.load(Ordering::Acquire) {
                     std::thread::sleep(Duration::from_millis(5));
@@ -113,7 +140,19 @@ impl LatencyRun {
                             std::hint::spin_loop();
                         }
                     }
-                    injector.scroll(STEP);
+                    if k == WARM {
+                        let first = first_measured.clone();
+                        injector.scroll_with_completion(STEP, move |stamp| {
+                            let _ = first.set(stamp);
+                        });
+                    } else if k + 1 == EVENTS {
+                        let done = acknowledged.clone();
+                        injector.scroll_with_completion(STEP, move |_| {
+                            done.store(true, Ordering::Release);
+                        });
+                    } else {
+                        injector.scroll(STEP);
+                    }
                     posted.store(k + 1, Ordering::Release);
                 }
             });
@@ -124,10 +163,9 @@ impl LatencyRun {
             posted,
             stage: Stage::Boot { settled: 0 },
             recs: Vec::with_capacity(8192),
-            counted_from: None,
-            started: None,
-            interval: 0,
-            render: Vec::with_capacity(2048),
+            first_measured,
+            acknowledged,
+            drain: Drain::default(),
         })
     }
 
@@ -143,63 +181,111 @@ impl LatencyRun {
         }
     }
 
-    fn finish(&mut self) -> ! {
-        let from = self.counted_from.unwrap_or(0);
-        let counted: Vec<Rec> = self.recs[from..]
-            .iter()
-            .copied()
-            .filter(|r| r.shown.is_some())
-            .collect();
-        let ns = |t: Time| i64::try_from(t.as_nanos()).unwrap_or(0);
-        let mut behind: Vec<i64> = counted
-            .iter()
-            .filter_map(|r| Some(ns(r.shown?) - ns(r.target)))
-            .collect();
-        behind.sort_unstable();
-        let typical = behind.get(behind.len() / 2).copied().unwrap_or(0);
-        let interval = i64::try_from(self.interval).unwrap_or(0);
-        let late = behind
-            .iter()
-            .filter(|&&b| b > typical + interval / 2)
-            .count();
-        let mut latencies: Vec<i64> = counted
-            .iter()
-            .filter_map(|r| Some(ns(r.shown?) - ns(r.input?)))
-            .collect();
-        latencies.sort_unstable();
-        let pick = |v: &[i64], p: usize| {
-            if v.is_empty() {
-                0.0
-            } else {
-                v[(v.len() - 1) * p / 100] as f64 / 1e6
-            }
-        };
-        self.render.sort_unstable();
-        let render = self.render.get(self.render.len() / 2).copied().unwrap_or(0) as f64 / 1e6;
-        println!(
-            "{:<26} events {:>3}  input-to-present ms p50/p95/max {:.1}/{:.1}/{:.1}  late frames {late} of {}  behind target {:.1} ms  render phase p50 {render:.1} ms",
-            self.label,
-            latencies.len(),
-            pick(&latencies, 50),
-            pick(&latencies, 95),
-            pick(&latencies, 100),
-            behind.len(),
-            typical as f64 / 1e6,
-        );
-        std::process::exit(i32::from(latencies.is_empty()));
+    fn finish(&self, timed_out: bool) -> ! {
+        let first = self.first_measured.get().copied().flatten();
+        let posted = self.posted.load(Ordering::Acquire).saturating_sub(WARM);
+        let (line, count) = report(&self.label, &self.recs, first, posted, timed_out);
+        println!("{line}");
+        std::process::exit(exit_status(timed_out, count));
     }
+}
+
+fn exit_status(timed_out: bool, known: usize) -> i32 {
+    i32::from(timed_out || known == 0)
+}
+
+fn milliseconds(value: Option<i128>) -> String {
+    value.map_or_else(|| "n/a".into(), |ns| format!("{:.1}", ns as f64 / 1e6))
+}
+
+fn report(
+    label: &str,
+    recs: &[Rec],
+    first: Option<Time>,
+    posted: u32,
+    timed_out: bool,
+) -> (String, usize) {
+    let mut attempts = 0;
+    let mut latencies = Vec::new();
+    let mut behind = Vec::new();
+    let mut render = Vec::new();
+    let ns = |t: Time| i128::from(t.as_nanos());
+    for r in recs {
+        let Some(input) = r.input else { continue };
+        // Exclude frames carrying warm input, including a mixed warm and
+        // measured batch: the oldest input is the only stamp we know.
+        if first.is_none_or(|first| input < first) {
+            continue;
+        }
+        attempts += 1;
+        render.push(i128::from(r.render_ns));
+        if let Some(shown) = r.shown {
+            latencies.push(ns(shown) - ns(input));
+            if let Some(interval) = r.interval {
+                behind.push((ns(shown) - ns(r.target), i128::from(interval.get())));
+            }
+        }
+    }
+    behind.sort_unstable_by_key(|&(lag, _)| lag);
+    latencies.sort_unstable();
+    render.sort_unstable();
+    let typical = behind.get(behind.len() / 2).map(|&(lag, _)| lag);
+    let fixed_late = behind
+        .iter()
+        .filter(|&&(lag, interval)| lag > interval + interval / 2)
+        .count();
+    let relative_late = behind
+        .iter()
+        .filter(|&&(lag, interval)| typical.is_some_and(|median| lag > median + interval / 2))
+        .count();
+    let pick = |p: usize| {
+        milliseconds(
+            latencies
+                .len()
+                .checked_sub(1)
+                .map(|last| latencies[last * p / 100]),
+        )
+    };
+    let known = latencies.len();
+    let line = format!(
+        "{label} ({})  post-warm injection attempts {posted}/{}  input-bearing frame attempts {attempts}  with receipt {known}  without receipt {}\n  oldest input-to-present ms p50/p95/max {}/{}/{}  fixed late {fixed_late}/{} clocked (>1.5 refreshes)  median-relative late {relative_late}/{} clocked  behind clock target median {} ms  input-bearing render median {} ms",
+        if timed_out {
+            "timed out"
+        } else if first.is_none() {
+            "warm boundary unavailable"
+        } else {
+            "finished"
+        },
+        EVENTS - WARM,
+        attempts - known,
+        pick(50),
+        pick(95),
+        pick(100),
+        behind.len(),
+        behind.len(),
+        milliseconds(typical),
+        milliseconds(render.get(render.len() / 2).copied()),
+    );
+    (line, known)
 }
 
 impl Script for LatencyRun {
     fn frame(&mut self, g: &mut Gallery, ui: &mut Ui, _sample: Option<&FrameSample>) {
         let n = self.recs.len();
-        self.interval = ui.frame_time().interval;
         if let Some(last) = self.recs.last_mut() {
             last.input = ui.stats().oldest_input;
+            last.render_ns = ui.stats().phases.render;
         }
+        let frame = *ui.frame_time();
         self.recs.push(Rec {
-            target: ui.frame_time().target,
+            target: frame.target,
+            interval: if frame.kind == FrameKind::Clock {
+                NonZeroU64::new(frame.interval)
+            } else {
+                None
+            },
             input: None,
+            render_ns: 0,
             shown: None,
         });
         self.learn(ui, n);
@@ -215,34 +301,212 @@ impl Script for LatencyRun {
                     g.freeze_status(true);
                     g.feed().surface_mut().scroll_to(Anchor::Tail);
                     self.go.store(true, Ordering::Release);
-                    self.started = Some(Instant::now());
-                    self.stage = Stage::Run;
+                    let deadline = frame.now + Duration::from_secs(12);
+                    ui.request_frame_at(deadline);
+                    self.stage = Stage::Run { deadline };
                 }
             }
-            Stage::Run => {
-                let posted = self.posted.load(Ordering::Acquire);
-                if self.counted_from.is_none() && posted >= WARM {
-                    self.counted_from = Some(n);
+            Stage::Run { deadline } => {
+                if frame.now >= deadline {
+                    self.finish(true);
                 }
-                if self.counted_from.is_some() {
-                    self.render.push(ui.stats().phases.render);
-                }
-                if posted >= EVENTS {
-                    // frames only come with input: the last ones need a
-                    // few more to report their presented times
-                    ui.request_frame_at(ui.frame_time().now + Duration::from_millis(20));
-                    let tail = self.recs.len() - self.counted_from.unwrap_or(0);
-                    if tail > (EVENTS - WARM) as usize + 2 * DEPTH {
-                        self.finish();
+                // Always arm the watchdog, also when no more input arrives.
+                ui.request_frame_at(deadline);
+                if self.posted.load(Ordering::Acquire) >= EVENTS {
+                    // Poll the asynchronous receipts until the delivery
+                    // acknowledgement and a full quiet receipt window.
+                    let previous_input = n
+                        .checked_sub(1)
+                        .is_some_and(|i| self.recs[i].input.is_some());
+                    if self.drain.complete(
+                        self.acknowledged.load(Ordering::Acquire),
+                        n,
+                        previous_input,
+                    ) {
+                        self.finish(false);
                     }
-                }
-                if self
-                    .started
-                    .is_some_and(|s| s.elapsed() > Duration::from_secs(12))
-                {
-                    self.finish();
+                    ui.request_frame_at(frame.now + Duration::from_millis(20));
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const INTERVAL: u64 = 8_333_333;
+
+    fn report(label: &str, recs: &[Rec], posted: u32, timed_out: bool) -> (String, usize) {
+        super::report(label, recs, Some(Time::default()), posted, timed_out)
+    }
+
+    fn input_draw(lag: u64, interval: Option<u64>) -> Rec {
+        let target = 1_000_000_000;
+        Rec {
+            target: Time::from_nanos(target),
+            interval: interval.and_then(NonZeroU64::new),
+            input: Some(Time::from_nanos(target - INTERVAL)),
+            render_ns: 1_000_000,
+            shown: Some(Time::from_nanos(target + lag)),
+        }
+    }
+
+    #[test]
+    fn uniform_extra_refresh_is_not_hidden_by_median_relative_jitter() {
+        let (healthy, _) = report(
+            "synthetic",
+            &[input_draw(INTERVAL, Some(INTERVAL)); 4],
+            4,
+            false,
+        );
+        let (late, _) = report(
+            "synthetic",
+            &[input_draw(2 * INTERVAL, Some(INTERVAL)); 4],
+            4,
+            false,
+        );
+        assert!(
+            healthy.contains("fixed late 0/4 clocked (>1.5 refreshes)  median-relative late 0/4"),
+            "{healthy}"
+        );
+        assert!(
+            late.contains("fixed late 4/4 clocked (>1.5 refreshes)  median-relative late 0/4"),
+            "{late}"
+        );
+        assert!(
+            healthy.contains("behind clock target median 8.3 ms"),
+            "{healthy}"
+        );
+        assert!(
+            late.contains("behind clock target median 16.7 ms"),
+            "{late}"
+        );
+    }
+
+    #[test]
+    fn missing_receipt_and_drain_do_not_become_events_or_latency_samples() {
+        let input = input_draw(INTERVAL, Some(INTERVAL));
+        let mut missing = input_draw(3 * INTERVAL, Some(INTERVAL));
+        missing.shown = None;
+        let mut drain = input_draw(20 * INTERVAL, Some(INTERVAL));
+        drain.input = None;
+        drain.render_ns = 100_000_000;
+        let (text, count) = report("synthetic", &[input, input, missing, drain], 5, false);
+        assert_eq!(count, 2);
+        assert!(
+            text.contains(
+                "post-warm injection attempts 5/180  input-bearing frame attempts 3  with receipt 2  without receipt 1"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("fixed late 0/2 clocked (>1.5 refreshes)  median-relative late 0/2"),
+            "{text}"
+        );
+        assert!(
+            text.contains("input-bearing render median 1.0 ms"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn latency_percentile_can_improve_when_slowest_receipt_is_missing() {
+        let mut rows = [
+            input_draw(INTERVAL, Some(INTERVAL)),
+            input_draw(2 * INTERVAL, Some(INTERVAL)),
+            input_draw(3 * INTERVAL, Some(INTERVAL)),
+            input_draw(4 * INTERVAL, Some(INTERVAL)),
+        ];
+        let (complete, _) = report("synthetic", &rows, 4, false);
+        rows[3].shown = None;
+        let (partial, _) = report("synthetic", &rows, 4, false);
+        assert!(
+            complete.contains("with receipt 4  without receipt 0"),
+            "{complete}"
+        );
+        assert!(
+            partial.contains("with receipt 3  without receipt 1"),
+            "{partial}"
+        );
+        assert!(
+            complete.contains("p50/p95/max 25.0/33.3/41.7"),
+            "{complete}"
+        );
+        assert!(partial.contains("p50/p95/max 25.0/25.0/33.3"), "{partial}");
+    }
+
+    #[test]
+    fn two_injections_can_share_one_presented_draw() {
+        let (text, count) = report(
+            "synthetic",
+            &[input_draw(INTERVAL, Some(INTERVAL))],
+            2,
+            false,
+        );
+        assert_eq!(count, 1);
+        assert!(
+            text.contains(
+                "post-warm injection attempts 2/180  input-bearing frame attempts 1  with receipt 1"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn fixed_verdict_uses_each_clock_interval_and_excludes_estimates() {
+        let rows = [
+            input_draw(INTERVAL + INTERVAL / 2, Some(INTERVAL)), // exactly on threshold
+            input_draw(2 * INTERVAL, Some(INTERVAL)),            // late at 120 Hz
+            input_draw(2 * INTERVAL, Some(2 * INTERVAL)),        // healthy at 60 Hz
+            input_draw(3 * INTERVAL, None),                      // estimated target
+        ];
+        let (text, count) = report("synthetic", &rows, 4, false);
+        assert_eq!(count, 4);
+        assert!(text.contains("fixed late 1/3"), "{text}");
+    }
+
+    #[test]
+    fn empty_or_timed_out_run_does_not_report_zero_latency() {
+        let (text, count) = report("synthetic", &[], 0, true);
+        assert_eq!(count, 0);
+        assert!(text.contains("(timed out)"), "{text}");
+        assert!(text.contains("p50/p95/max n/a/n/a/n/a"), "{text}");
+    }
+    #[test]
+    fn timeout_is_unsuccessful_even_with_partial_receipts() {
+        assert_eq!(exit_status(false, 1), 0);
+        assert_eq!(exit_status(false, 0), 1);
+        assert_eq!(exit_status(true, 1), 1);
+    }
+
+    #[test]
+    fn warm_boundary_is_timestamp_based_not_producer_count() {
+        let cold = input_draw(INTERVAL, Some(INTERVAL));
+        let mut measured = cold;
+        let first = Time::from_nanos(cold.input.unwrap().as_nanos() + 1);
+        measured.input = Some(first);
+        // A mixed warm/measurement frame still has the older warm stamp.
+        let (text, count) = super::report("synthetic", &[cold, measured], Some(first), 2, false);
+        assert_eq!(count, 1);
+        assert!(
+            text.contains("input-bearing frame attempts 1  with receipt 1"),
+            "{text}"
+        );
+        let (text, count) = super::report("synthetic", &[measured], None, 2, false);
+        assert_eq!(count, 0);
+        assert!(text.contains("warm boundary unavailable"), "{text}");
+    }
+
+    #[test]
+    fn drain_waits_for_ack_and_the_last_input_bearing_frame() {
+        let mut drain = Drain::default();
+        assert!(!drain.complete(false, 500, false));
+        assert!(!drain.complete(true, 501, false));
+        assert!(!drain.complete(true, 509, false));
+        assert!(!drain.complete(true, 510, true));
+        assert!(!drain.complete(true, 518, false));
+        assert!(drain.complete(true, 519, false));
     }
 }

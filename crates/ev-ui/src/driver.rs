@@ -89,6 +89,7 @@ use crate::node::flag;
 use crate::paint::{PaintCx, PaintEnv, Painter, Scope};
 use crate::present::{Capture, Presentation, Presenter};
 use crate::scene_guard::SelectionHit;
+use crate::signpost;
 use crate::theme::Theme;
 use crate::ui::Ui;
 
@@ -356,7 +357,10 @@ impl EventCx<'_> {
     }
 }
 
-/// How long each phase of the last frame took, in nanoseconds.
+/// How long each phase of the last frame took, in nanoseconds. Every
+/// phase but `input`, which runs as events arrive, is also a signpost
+/// interval of the same name over the same stretch (see
+/// [`signpost`](crate::signpost)).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct PhaseTimes {
     /// Pointer, wheel, pinch and key routing, including hit testing and interception.
@@ -412,7 +416,9 @@ pub struct FrameStats {
     /// Why this frame was drawn. It is known when the frame starts, so
     /// unlike the other fields the frame being built reads its own.
     pub cause: Cause,
-    /// Frames built so far, including those the presenter reused.
+    /// Frames built so far, including those the presenter reused. The
+    /// frame being built is number `frames + 1`: the `serial` of its
+    /// signpost.
     pub frames: u64,
     /// Nodes declared, the implicit root included.
     pub nodes: u32,
@@ -592,6 +598,8 @@ pub struct Driver<A: App, P: Presenter> {
     frame_wakes: FrameWakes,
     drop_watch: DropWatch,
     pub(crate) atlas_retry: AtlasRetry,
+    #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+    pub(crate) paste: Option<Box<crate::linux::Paste>>,
     pub(crate) draft_pool: Option<Arc<crate::surface::Pool>>,
     size: Size,
     scale: Scale,
@@ -666,6 +674,8 @@ impl<A: App, P: Presenter> Driver<A, P> {
             frame_wakes: FrameWakes::default(),
             drop_watch: DropWatch::default(),
             atlas_retry: AtlasRetry::default(),
+            #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+            paste: None,
             draft_pool: None,
             size: Size::default(),
             scale: Scale::default(),
@@ -1074,10 +1084,49 @@ impl<A: App, P: Presenter> Driver<A, P> {
         self.core.events.push_back_mut(queued)
     }
 
+    #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+    fn defer_release(&mut self) -> bool {
+        if let Some(paste) = &mut self.paste
+            && paste.defer(self.core.events.back().expect("just queued input"))
+        {
+            let up = self.core.events.pop_back().expect("just queued release");
+            self.core.claimed_mark = up.claimed_mark;
+            return true;
+        }
+        false
+    }
+
+    fn samples_paste(&self, key: &ev_host::KeyEvent, target: Option<Id>) -> bool {
+        use crate::node::ClipboardKeys;
+        let paste = crate::text_field::is_paste(key);
+        if !key.modifiers.ctrl() {
+            return paste;
+        }
+        let grid_paste = crate::grid::clipboard_key(key) == Some('v');
+        if !paste && !grid_paste {
+            return false;
+        }
+        let keys = target
+            .and_then(|id| self.core.prev.find(id))
+            .map(|i| self.core.prev.decl[i].clipboard_keys);
+        match keys {
+            Some(ClipboardKeys::Field) => paste,
+            Some(ClipboardKeys::Grid) => grid_paste,
+            _ => false,
+        }
+    }
+
     // sample before the host changes, after queue eviction has released
     // the oldest paste's share of the budget. forwarding can route text
     // to a new field, but cannot grant it access to the clipboard image.
     fn sample_paste(&mut self, host: &mut dyn Host, order: usize, target: Option<Id>) {
+        #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+        if let Some(paste) = &mut self.paste {
+            let press = self.core.events.pop_back().expect("just queued paste");
+            self.core.claimed_mark = press.claimed_mark;
+            paste.request(press, self.core.inter.focus);
+            return;
+        }
         let clipboard = &mut self.core.clipboard;
         let text = host.clipboard_text();
         if text.is_none()
@@ -1087,6 +1136,27 @@ impl<A: App, P: Presenter> Driver<A, P> {
             clipboard.read_image(order, owner, || host.clipboard_image());
         }
         clipboard.pastes.push_back((order, text));
+    }
+
+    #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+    pub(crate) fn poll_paste(&mut self, host: &mut dyn Host) {
+        let Some((press, release, text)) = self
+            .paste
+            .as_mut()
+            .and_then(|p| p.poll(self.core.inter.focus))
+        else {
+            return;
+        };
+        // pre_input already ran. replay only the widget-facing events.
+        let queued = self.queue(&press.event, press.target, false);
+        queued.forwarded = press.forwarded;
+        let order = queued.order;
+        self.core.clipboard.pastes.push_back((order, text));
+        if let Some(up) = release {
+            self.queue(&up.event, up.target, false).forwarded = up.forwarded;
+        }
+        self.want(host, Cause::of("input"));
+        self.note_input(&press.event);
     }
 
     fn queue_stationary(&mut self, scroll: &Scroll, target: Option<Id>, scroller: Id) {
@@ -1318,7 +1388,11 @@ impl<A: App, P: Presenter> Driver<A, P> {
                     }
                     Routed::ToApp { target } => {
                         self.queue(event, target, false);
-                        if crate::text_field::is_paste(k) {
+                        #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+                        if self.defer_release() {
+                            return;
+                        }
+                        if self.samples_paste(k, target) {
                             self.sample_paste(host, order, target);
                         }
                         wanted = true;
@@ -1390,6 +1464,10 @@ impl<A: App, P: Presenter> Driver<A, P> {
             let queued = self.queue(event, Some(field), false);
             queued.forwarded = true;
             let order = queued.order;
+            #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+            if self.defer_release() {
+                return true;
+            }
             if let Event::Key(key) = event
                 && crate::text_field::is_paste(key)
             {
@@ -1510,6 +1588,10 @@ impl<A: App, P: Presenter> Driver<A, P> {
                 return;
             }
         }
+        // declared before everything of the frame, so it ends after it
+        // on every way out, a panic included. a retry skipped above was
+        // no frame: it has no interval and takes no number.
+        let _frame = signpost::frame(self.stats.frames + 1);
         self.painter.begin(&self.atlas);
         let frame_wake = self.frame_wakes.begin(host.waker());
         self.core.window_visible = self.frame_wakes.visible();
@@ -1520,6 +1602,10 @@ impl<A: App, P: Presenter> Driver<A, P> {
             input: std::mem::take(&mut self.input_nanos),
             ..PhaseTimes::default()
         };
+        // each phase's interval opens before its clock starts and ends
+        // after the clock is read: `PhaseTimes` never holds the cost of a
+        // signpost, and a recording shows the same stretches.
+        let span = signpost::interval(c"build");
         let t = Instant::now();
         let frame_start = t;
         // resolve crossed callbacks before deciding which fields a
@@ -1556,7 +1642,9 @@ impl<A: App, P: Presenter> Driver<A, P> {
         self.core.finish_build();
         self.core.inter.end_frame();
         phases.build = nanos(t);
+        drop(span);
 
+        let span = signpost::interval(c"layout");
         let t = Instant::now();
         let env = Env {
             window: self.size,
@@ -1603,7 +1691,9 @@ impl<A: App, P: Presenter> Driver<A, P> {
         // hover follows the new layout before anything is painted
         let moved = core.inter.refresh(&mut core.table, &core.input);
         phases.layout = nanos(t);
+        drop(span);
 
+        let span = signpost::interval(c"hash");
         let t = Instant::now();
         let paint_env = PaintEnv {
             frame_wake: &frame_wake,
@@ -1618,7 +1708,9 @@ impl<A: App, P: Presenter> Driver<A, P> {
             self.painter.hash(&paint_env);
         }
         phases.hash = nanos(t);
+        drop(span);
 
+        let span = signpost::interval(c"paint");
         let t = Instant::now();
         let label_progress = self.painter.build(&paint_env);
         let mut row_progress = false;
@@ -1707,6 +1799,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         self.stats.instances_emitted = self.painter.emitted;
         core.commit();
         phases.paint = nanos(t);
+        drop(span);
 
         // a watched row can arrive after begin retired the worker wake.
         // give that receipt the same upload allowance as a delivered wake.
@@ -1727,6 +1820,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         {
             self.supersede_retry();
         }
+        let span = signpost::interval(c"render");
         let t = Instant::now();
         self.present(
             host,
@@ -1736,6 +1830,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             phases,
         );
         phases.render = nanos(t);
+        drop(span);
         if matches!(
             self.last_presentation,
             Some(Presentation::Submitted | Presentation::Deferred)
@@ -1844,6 +1939,11 @@ impl<A: App, P: Presenter> Driver<A, P> {
             let visible = scene_visible(w);
             if !visible {
                 revision = None;
+            }
+            if let Some(tag) = self.core.capture
+                && presenter.queue_capture(tag)
+            {
+                self.core.capture = None;
             }
             let watch = visible && self.drop_watch.eligible(self.pending);
             // a draw trace needs the presenter's actual outcome and timing
@@ -2093,6 +2193,24 @@ impl<A: App, P: Presenter> Driver<A, P> {
             })
     }
 
+    fn finish_clipboard(&mut self, host: &mut dyn Host) {
+        let clipboard = &mut self.core.clipboard;
+        #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+        if let Some(paste) = &mut self.paste {
+            paste.finish_frame(clipboard.pending.as_deref());
+        }
+        if let Some(text) = clipboard.pending.take() {
+            host.set_clipboard_text(&text);
+            clipboard.text = Some(text);
+        } else if let Some((_, text)) = clipboard.pastes.pop_back() {
+            clipboard.text = text;
+        }
+        clipboard.pastes.clear();
+        clipboard.images.clear();
+        std::mem::swap(&mut clipboard.accepted, &mut clipboard.accepting);
+        clipboard.accepting.clear();
+    }
+
     /// What follows a frame that is on its way to the screen: the next
     /// frame and timer, the cursor, the input method, and the events
     /// nobody consumed.
@@ -2103,6 +2221,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         paint_at: Option<(Time, &'static Location<'static>)>,
     ) {
         self.apply_window_requests(host);
+        self.finish_clipboard(host);
         let core = &mut self.core;
         let wake_at = [core.wake_at.take(), paint_at]
             .into_iter()
@@ -2114,17 +2233,6 @@ impl<A: App, P: Presenter> Driver<A, P> {
         let ended = core.text_input_end.take();
         let focus = core.inter.focus;
         let secret_focus = core.secret_focus;
-        if let Some(text) = core.clipboard.pending.take() {
-            host.set_clipboard_text(&text);
-            core.clipboard.text = Some(text);
-        } else if let Some((_, text)) = core.clipboard.pastes.pop_back() {
-            core.clipboard.text = text;
-        }
-        let clipboard = &mut core.clipboard;
-        clipboard.pastes.clear();
-        clipboard.images.clear();
-        std::mem::swap(&mut clipboard.accepted, &mut clipboard.accepting);
-        clipboard.accepting.clear();
         let local_rect = core
             .prev
             .text_claim
@@ -2234,6 +2342,13 @@ impl<A: App, P: Presenter> Handler for Driver<A, P> {
         }
         // an adopted window never passed through `start`
         self.ensure_started(host);
+        #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+        {
+            self.poll_paste(host);
+            if let Some(paste) = &mut self.paste {
+                paste.cancel_on(&event);
+            }
+        }
         let mut selection_scene = None;
         if let Some(guard) = &mut self.scene_guard {
             let had_press = guard.has_press();

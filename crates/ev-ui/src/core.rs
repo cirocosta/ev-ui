@@ -495,6 +495,7 @@ impl Core {
                 id,
                 role: spec.role,
                 pointer_focus: None,
+                clipboard_keys: crate::node::ClipboardKeys::App,
                 parent,
                 unit: NONE,
                 label: NONE,
@@ -610,7 +611,7 @@ impl Core {
 
     /// Copies a matching range into the current parent, if possible.
     pub fn copy_cached(&mut self, key: CacheKey) -> bool {
-        let Some(&rec) = self.prev.cached.find(key) else {
+        let Some(&rec) = self.prev.cached.find(key, self.table.cached.records.len()) else {
             return false;
         };
         // keep the record for interaction queries, but let the field
@@ -627,7 +628,6 @@ impl Core {
         let shift = |i: u32| i - rec.start.node + base.node;
         let prev = &self.prev;
         let (u0, u1) = (rec.start.unit as usize, rec.end.unit as usize);
-        let new_u0 = base.unit as usize;
         let outer = self.unit_stack.last().copied().unwrap_or(0);
         for (k, u) in prev.units[u0..u1].iter().enumerate() {
             self.table.units.push(Unit {
@@ -644,6 +644,36 @@ impl Core {
         self.table
             .strings
             .push_str(&prev.strings[strings_from as usize..strings_to as usize]);
+        if base.node == rec.start.node
+            && base.unit == rec.start.unit
+            && base.label == rec.start.label
+            && strings_base == strings_from
+            && prev.decl[ps].parent == parent_index
+            && prev.decl[parent_index as usize].unit == outer
+            && self.table.indexed(prev, ps..pe)
+        {
+            self.copy_aligned(&rec);
+        } else {
+            self.copy_relocated(&rec, base, parent_index, outer, strings_base);
+        }
+        self.finish_copy(rec, base);
+        true
+    }
+
+    fn copy_relocated(
+        &mut self,
+        rec: &CachedRec,
+        base: CachePosition,
+        parent_index: u32,
+        outer: u32,
+        strings_base: u32,
+    ) {
+        let prev = &self.prev;
+        let (ps, pe) = (rec.start.node as usize, rec.end.node as usize);
+        let shift = |i: u32| i - rec.start.node + base.node;
+        let (u0, u1) = (rec.start.unit as usize, rec.end.unit as usize);
+        let new_u0 = base.unit as usize;
+        let strings_from = prev.decl[ps].text.0;
         let mut dups = Vec::new();
         self.table.reserve(pe - ps);
         for (&h, &decl) in prev.hot[ps..pe].iter().zip(&prev.decl[ps..pe]) {
@@ -689,12 +719,58 @@ impl Core {
         for (at, first) in dups {
             Self::duplicate(&mut self.table, &mut self.duplicate_ids, at, first);
         }
-        self.finish_copy(rec, base);
-        true
+    }
+
+    // Every declaration offset is still valid. Only style indices are
+    // frame-local. Keep the same encounter order as the relocating copy.
+    #[inline]
+    fn copy_aligned(&mut self, rec: &CachedRec) {
+        let nodes = rec.start.node as usize..rec.end.node as usize;
+        let labels = rec.start.label as usize..rec.end.label as usize;
+        let prev = &self.prev;
+        self.table.decl.extend_from_slice(&prev.decl[nodes.clone()]);
+        self.table
+            .labels
+            .extend_from_slice(&prev.labels[labels.clone()]);
+        for label in &prev.labels[labels] {
+            self.texts.touch(label.slot);
+        }
+        self.table.hot.reserve(nodes.len());
+        for &h in &prev.hot[nodes] {
+            let style = &mut self.style_map[usize::from(h.style)];
+            if *style == u16::MAX {
+                *style = self.table.intern(&prev.styles[usize::from(h.style)]);
+            }
+            self.table.hot.push(Hot { style: *style, ..h });
+        }
     }
 
     /// Copies the range's side tables and records their new positions.
     fn finish_copy(&mut self, rec: CachedRec, base: CachePosition) {
+        let prev = &self.prev;
+        if rec.start.float != rec.end.float
+            || rec.start.scroll != rec.end.scroll
+            || rec.start.overlay != rec.end.overlay
+            || prev.cached.duplicate_nodes
+            || prev.text_claim.is_some()
+            || !prev.flows.active().is_empty()
+        {
+            self.copy_placement(&rec, base);
+        }
+        self.retain_copied_state(rec);
+        self.nodes_cached += rec.end.node - rec.start.node;
+        self.table.cached.push(CachedRec {
+            start: base,
+            end: self.table.cache_position(),
+            pending: false,
+            copied: true,
+            from: rec.start.node,
+            key: rec.key,
+        });
+    }
+
+    #[inline(never)]
+    fn copy_placement(&mut self, rec: &CachedRec, base: CachePosition) {
         let prev = &self.prev;
         let (ps, pe) = (rec.start.node as usize, rec.end.node as usize);
         let shift = |i: u32| i - rec.start.node + base.node;
@@ -764,16 +840,6 @@ impl Core {
             self.table.flow_overlays.push(copied);
         }
         self.copy_text_claim(ps..pe);
-        self.retain_copied_state(rec);
-        self.nodes_cached += rec.end.node - rec.start.node;
-        self.table.cached.push(CachedRec {
-            start: base,
-            end: self.table.cache_position(),
-            pending: false,
-            copied: true,
-            from: rec.start.node,
-            key: rec.key,
-        });
     }
 
     // only logical flows retain field overlays across cached builds.
@@ -917,8 +983,7 @@ impl Core {
         loop {
             let derived = id.with(occurrence);
             let index = u32::try_from(at).unwrap_or(u32::MAX - 1);
-            if table.map_insert(derived, index) {
-                table.decl[at].id = derived;
+            if table.repair_duplicate(derived, index) {
                 return derived;
             }
             occurrence += 1;

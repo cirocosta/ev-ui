@@ -12,7 +12,10 @@
 //! Metal into an offscreen texture with the real fonts, writes the final
 //! frame to the path after `--screenshot` as a PNG, and exits.
 
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "linux-preview")
+))]
 mod demo {
     use ev_draw::color::Paint;
     use ev_draw::text::TextStyle;
@@ -88,6 +91,7 @@ mod demo {
         }
 
         /// Asks for the pixels of the next frame.
+        #[cfg(target_os = "macos")]
         pub fn capture_next(&mut self) {
             self.capture = true;
         }
@@ -155,6 +159,7 @@ mod demo {
         }
     }
 
+    #[cfg(target_os = "macos")]
     pub fn page_ids() -> (Id, Id) {
         (Id::within(PAGE, COMPOSER), Id::within(PAGE, SEARCH))
     }
@@ -361,7 +366,24 @@ fn main() {
     )
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(target_os = "linux", feature = "linux-preview"))]
+#[allow(unsafe_code)]
+fn main() -> Result<(), String> {
+    if std::env::args().len() != 1 {
+        return Err("the scripted field demo requires offscreen Metal".into());
+    }
+    let window = ev_ui::WindowConfig {
+        options: demo::options(),
+        ..Default::default()
+    };
+    // SAFETY: main leaves Xlib, SDL video and GL to the launcher from startup.
+    unsafe { window.run(|_| demo::Demo::new(), |cx| ev_ui::Theme::dark(&*cx.shaper)) }
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "linux-preview")
+)))]
 fn main() {
-    eprintln!("the field demo needs macOS");
+    eprintln!("run on macOS, or enable linux-preview on X11");
 }

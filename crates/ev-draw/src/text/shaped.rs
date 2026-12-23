@@ -153,9 +153,13 @@ pub fn shape(shaper: &dyn Shaper, text: &str, runs: &[StyleRun]) -> Shaped {
         })
         .collect();
 
-    let mut glyphs = Vec::with_capacity(text.len());
+    // Most scalars produce one glyph. Reserving by byte can retain
+    // three or four times the space on cached non-ASCII layouts.
+    let mut glyphs = Vec::with_capacity(text.chars().count());
     let mut paragraphs = Vec::new();
-    let mut scratch = (Vec::new(), Vec::new());
+    let mut next_run = 0;
+    let mut clipped = Vec::new();
+    let mut ids = Vec::new();
     let mut offset = 0;
     let mut left_overhang = 0.0_f32;
     let mut y_offsets = (0.0_f32, 0.0_f32);
@@ -166,9 +170,14 @@ pub fn shape(shaper: &dyn Shaper, text: &str, runs: &[StyleRun]) -> Shaped {
             shaper.shape(paragraph, runs, &mut glyphs);
             normalize(paragraph, &mut glyphs[first..]);
         } else {
-            let (clipped, ids): &mut (Vec<StyleRun>, Vec<u16>) = &mut scratch;
-            clip_runs(&infos, offset as u32..end as u32, clipped, ids);
-            shaper.shape(paragraph, clipped, &mut glyphs);
+            clip_runs(
+                &infos,
+                offset as u32..end as u32,
+                &mut next_run,
+                &mut clipped,
+                &mut ids,
+            );
+            shaper.shape(paragraph, &clipped, &mut glyphs);
             normalize(paragraph, &mut glyphs[first..]);
             for glyph in &mut glyphs[first..] {
                 glyph.cluster += offset as u32;
@@ -199,6 +208,7 @@ pub fn shape(shaper: &dyn Shaper, text: &str, runs: &[StyleRun]) -> Shaped {
 
     let mut flags = Vec::with_capacity(glyphs.len());
     let mut splits = Vec::new();
+    let mut starts = Vec::new();
     let mut width = 0.0f32;
     for p in &paragraphs {
         let line: f32 = glyphs[p.glyphs.start as usize..p.glyphs.end as usize]
@@ -206,7 +216,7 @@ pub fn shape(shaper: &dyn Shaper, text: &str, runs: &[StyleRun]) -> Shaped {
             .map(|g| g.advance)
             .sum();
         width = width.max(line);
-        classify(text, p, &glyphs, &mut flags, &mut splits);
+        classify(text, p, &glyphs, &mut flags, &mut splits, &mut starts);
     }
     Shaped {
         glyphs,
@@ -245,12 +255,27 @@ fn normalize(paragraph: &str, glyphs: &mut [ShapedGlyph]) {
 }
 
 /// The part of each run inside `bytes`, with the global index of each.
-fn clip_runs(runs: &[RunInfo], bytes: Range<u32>, out: &mut Vec<StyleRun>, ids: &mut Vec<u16>) {
+fn clip_runs(
+    runs: &[RunInfo],
+    bytes: Range<u32>,
+    next: &mut usize,
+    out: &mut Vec<StyleRun>,
+    ids: &mut Vec<u16>,
+) {
     out.clear();
     ids.clear();
-    for (i, run) in runs.iter().enumerate() {
+    // paragraphs arrive in byte order. revisit only a run that crosses
+    // the paragraph end, and keep the original indices for the glyphs.
+    for (i, run) in runs.iter().enumerate().skip(*next) {
+        if run.start >= bytes.end {
+            break;
+        }
+        let end = run.start + run.len;
+        if end <= bytes.end {
+            *next = i + 1;
+        }
         let lo = run.start.max(bytes.start);
-        let hi = (run.start + run.len).min(bytes.end);
+        let hi = end.min(bytes.end);
         if lo < hi {
             out.push(StyleRun {
                 len: hi - lo,
@@ -282,6 +307,7 @@ fn classify(
     glyphs: &[ShapedGlyph],
     flags: &mut Vec<u8>,
     splits: &mut Vec<Split>,
+    starts: &mut Vec<u8>,
 ) {
     let base = p.glyphs.start as usize;
     let mine = &glyphs[base..p.glyphs.end as usize];
@@ -289,7 +315,8 @@ fn classify(
         .get(p.bytes.start as usize..p.bytes.end as usize)
         .unwrap_or("");
     // grapheme starts matter only where a mark can start its own cluster
-    let starts: Vec<u32> = if body.is_ascii() {
+    starts.clear();
+    if body.is_ascii() {
         // with one glyph at every byte, each unit is exactly one byte.
         // matching counts alone would miss ligatures and repeated clusters.
         if mine.iter().map(|g| g.cluster).eq(p.bytes.clone()) {
@@ -301,15 +328,18 @@ fn classify(
             }));
             return;
         }
-        Vec::new()
     } else {
-        body.grapheme_indices(true)
-            .map(|(i, _)| i as u32 + p.bytes.start)
-            .collect()
-    };
+        // normalized clusters are character offsets, but may repeat or
+        // run backwards. mark each boundary once for direct lookup.
+        starts.resize(body.len(), 0);
+        for (i, _) in body.grapheme_indices(true) {
+            starts[i] = 1;
+        }
+    }
     for (k, g) in mine.iter().enumerate() {
         let same = k > 0 && mine[k - 1].cluster == g.cluster;
-        let inside = !starts.is_empty() && starts.binary_search(&g.cluster).is_err();
+        let at = (g.cluster - p.bytes.start) as usize;
+        let inside = !starts.is_empty() && starts[at] == 0;
         flags.push(if same || inside { JOINED } else { 0 });
     }
     let mut k = 0;
@@ -392,6 +422,49 @@ mod tests {
     }
 
     #[test]
+    fn paragraph_clips_keep_the_original_style_indices() {
+        let base = *shaped("ab").style(0);
+        let text = "\n\nαb\n\ncdef\ng\nh界\n";
+        let bounds: Vec<_> = text
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain([text.len()])
+            .collect();
+        for &a in &bounds {
+            for &b in bounds.iter().filter(|&&b| b >= a) {
+                let runs = [a, b - a, text.len() - b].map(|bytes| StyleRun {
+                    len: u32::try_from(bytes).unwrap(),
+                    style: base,
+                });
+                let shaped = shape(&FixedShaper, text, &runs);
+                let mut glyphs = shaped.glyphs().iter();
+                for (at, c) in text.char_indices().filter(|&(_, c)| c != '\n') {
+                    let g = glyphs.next().unwrap();
+                    assert_eq!(g.glyph, u32::from(c));
+                    assert_eq!(g.cluster as usize, at);
+                    assert_eq!(
+                        g.run,
+                        u16::from(at >= a) + u16::from(at >= b),
+                        "{a}, {b}, {at}"
+                    );
+                }
+                assert!(glyphs.next().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn clipping_saturates_global_indices_after_the_first_paragraph() {
+        let style = *shaped("x").style(0);
+        let mut runs = vec![StyleRun { len: 0, style }; usize::from(u16::MAX) + 2];
+        runs[0].len = 2;
+        runs.last_mut().unwrap().len = 1;
+        let layout = shape(&FixedShaper, "x\ny", &runs);
+        let [x, y] = layout.glyphs() else { panic!() };
+        assert_eq!((x.run, y.run), (0, u16::MAX));
+    }
+
+    #[test]
     fn ascii_break_flags_match_the_grapheme_path() {
         // the non-ASCII prefix forces full grapheme classification on each
         // paragraph. the run boundary falls between CR and LF.
@@ -410,6 +483,36 @@ mod tests {
     }
 
     #[test]
+    fn grapheme_joins_follow_clusters_in_any_order() {
+        let text = "l’école\nab\u{301}c\nאבג\n👩‍💻🇨🇦e\u{301}\nffi\n\nabcde\nx\u{301}y";
+        let mut s = shaped(text);
+        let mut starts = Vec::new();
+        for backwards in [false, true] {
+            let mut flags = Vec::new();
+            let mut splits = Vec::new();
+            for p in &s.paragraphs {
+                let base = p.glyphs.start as usize;
+                let end = p.glyphs.end as usize;
+                if backwards {
+                    s.glyphs[base..end].reverse();
+                }
+                if end - base >= 3 {
+                    s.glyphs[base + 1].cluster = s.glyphs[base].cluster;
+                }
+                classify(text, p, &s.glyphs, &mut flags, &mut splits, &mut starts);
+                let body = &text[p.bytes.start as usize..p.bytes.end as usize];
+                for (i, flag) in flags.iter().enumerate().skip(base) {
+                    let cluster = s.glyphs[i].cluster;
+                    let offset = (cluster - p.bytes.start) as usize;
+                    let same = i > base && s.glyphs[i - 1].cluster == cluster;
+                    let inside = body.grapheme_indices(true).all(|(b, _)| b != offset);
+                    assert_eq!(flag & JOINED != 0, same || inside, "{body} at {offset}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn equal_byte_and_glyph_counts_can_still_have_ligatures() {
         let text = "ffi- ";
         let mut s = shaped(text);
@@ -417,7 +520,15 @@ mod tests {
         s.glyphs[2].cluster = 0;
         let mut flags = Vec::new();
         let mut splits = Vec::new();
-        classify(text, &s.paragraphs[0], &s.glyphs, &mut flags, &mut splits);
+        let mut starts = Vec::new();
+        classify(
+            text,
+            &s.paragraphs[0],
+            &s.glyphs,
+            &mut flags,
+            &mut splits,
+            &mut starts,
+        );
         assert_eq!(
             flags,
             [SPLIT, JOINED, JOINED, BREAK_AFTER, SPACE | BREAK_AFTER]

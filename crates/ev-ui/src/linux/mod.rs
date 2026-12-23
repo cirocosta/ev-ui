@@ -3,6 +3,10 @@
 //! the retained rendering worker and the UI never waits on its queue.
 mod host;
 mod input;
+mod paste;
+#[cfg(feature = "probe")]
+mod probe;
+pub(crate) use paste::Paste;
 
 use std::cell::RefCell;
 use std::ffi::CString;
@@ -33,8 +37,6 @@ use crate::{App, Context, Driver, Presenter, Theme, WindowConfig};
 use host::{Desktop, Graphics, NativeWindow, WINDOW};
 use input::Input;
 
-const FRAME_NS: u64 = 1_000_000_000 / 60;
-const FRAME_INTERVAL: Duration = Duration::from_nanos(FRAME_NS);
 const INPUT_BATCH: usize = 64;
 
 struct OpenGl {
@@ -44,9 +46,32 @@ struct OpenGl {
     error: Option<String>,
     atlas: Atlas,
     demand: (u64, u32),
+    capture: Option<u64>,
+}
+
+impl OpenGl {
+    // Reaping is the only way to free a packet. Keep dispatching input
+    // and timers until the worker wakes us, without consuming a frame
+    // request or waking on a clock deadline we cannot use.
+    fn ready(&self) -> bool {
+        !self.stalled && self.graphics.borrow().has_free_packet()
+    }
 }
 
 impl Presenter for OpenGl {
+    fn queue_capture(&mut self, tag: u64) -> bool {
+        self.capture = Some(tag);
+        true
+    }
+
+    fn retains_output(&self) -> bool {
+        true
+    }
+
+    fn reuse_frame(&mut self, frame: &mut Frame, _: &mut dyn Window) -> bool {
+        self.capture.is_none() && self.graphics.borrow().reuse_frame(frame)
+    }
+
     fn present(
         &mut self,
         frame: &Frame,
@@ -54,10 +79,14 @@ impl Presenter for OpenGl {
         _: &mut dyn Window,
         _: &FrameTime,
     ) -> RenderStats {
-        let submitted = self.graphics.borrow_mut().try_submit(frame, palette);
+        let submitted =
+            self.graphics
+                .borrow_mut()
+                .try_submit_with_capture(frame, palette, self.capture);
         self.stalled = matches!(submitted, Ok(None));
         match submitted {
             Ok(Some(serial)) => {
+                self.capture = None;
                 self.serial = serial;
                 self.demand = (self.atlas.epoch(), frame.atlas_slot_limit());
                 RenderStats::default()
@@ -94,13 +123,13 @@ pub(super) fn pixel_size((w, h): (f32, f32)) -> Option<(i32, i32)> {
 
 impl WindowConfig {
     /// Run one experimental SDL2/X11 window on Linux. Use the same app
-    /// and theme factories as macOS. Requires `SDL_VIDEODRIVER=x11` and
+    /// and theme factories as macOS. Requires X11 or `XWayland` and
     /// a thread-enabled libX11.
     ///
     /// Committed text, pointer, keyboard, scroll, resize and close are
     /// supported. Secret fields mask text by default, but the preview
     /// does not enable OS-level secure keyboard input. It also lacks native
-    /// IME preedit, system clipboard, accessibility, browser, menus and
+    /// clipboard images, accessibility, browser views, a menu bar and
     /// multi-window support.
     ///
     /// The launcher ignores `transparent_titlebar`, `frame_lead`,
@@ -118,15 +147,32 @@ impl WindowConfig {
     /// and other threads) may use SDL video, the SDL event queue or filter,
     /// the native window or its GL context. Startup checks cannot detect
     /// prior Xlib calls or concurrent SDL users.
+    #[allow(unsafe_code)]
+    pub unsafe fn run<A: App + 'static>(
+        self,
+        app: impl FnOnce(&Context) -> A + 'static,
+        theme: impl FnOnce(&Context) -> Theme + 'static,
+    ) -> Result<(), String> {
+        // SAFETY: the caller guarantees fresh, exclusive video startup.
+        unsafe { self.run_with(app, theme, desktop_loop) }
+    }
+
+    // Safety: the caller and loop must uphold the video contract of run.
     #[allow(
         unsafe_code,
         clippy::too_many_lines,
         reason = "keep native startup and its ownership handoff together"
     )]
-    pub unsafe fn run<A: App + 'static>(
+    unsafe fn run_with<A: App + 'static>(
         self,
         app: impl FnOnce(&Context) -> A + 'static,
         theme: impl FnOnce(&Context) -> Theme + 'static,
+        run_loop: impl FnOnce(
+            &mut Driver<A, OpenGl>,
+            &mut Desktop,
+            &Graphics,
+            &AtomicBool,
+        ) -> Result<(), String>,
     ) -> Result<(), String> {
         check_initial_thread()?;
         let Self {
@@ -171,6 +217,7 @@ impl WindowConfig {
         };
         let wake = graphics.native_events()?;
         let _ = signal.set(wake.clone());
+        let paste = Paste::new(wake.clone())?;
         let pending = Arc::new(AtomicBool::new(false));
         let waker = Waker::new(pending.clone(), Arc::new(move || wake.signal()));
         let image_wake = waker.clone();
@@ -195,14 +242,16 @@ impl WindowConfig {
                 visible: true,
                 focused: false,
                 frames: host::FrameRequests::default(),
+                interval_ns: interval_ns(graphics.borrow().refresh_rate()),
             },
             quit: false,
             timers: Vec::new(),
+            shortcuts: Vec::new(),
             started,
             waker,
         };
         let actual = graphics.borrow().native_dimensions();
-        if !host.window.resized(actual)? {
+        if !host.window.resized(actual)?.valid {
             return Err("X11 has no initial drawable".into());
         }
         let context = Context {
@@ -224,6 +273,7 @@ impl WindowConfig {
                 error: None,
                 atlas: atlas.clone(),
                 demand: (0, 0),
+                capture: None,
             },
             shaper,
             atlas,
@@ -231,11 +281,12 @@ impl WindowConfig {
             options,
             theme(&context),
         );
+        driver.paste = Some(Box::new(paste));
         driver.draft_pool = Some(context.pool);
         driver.adopt_window(WINDOW);
         sized(&mut driver, &mut host);
         images.set_waker(Arc::new(move || image_wake.wake()));
-        let result = desktop_loop(&mut driver, &mut host, &graphics, &pending);
+        let result = run_loop(&mut driver, &mut host, &graphics, &pending);
         images.set_waker(Arc::new(|| {}));
         result
     }
@@ -311,6 +362,7 @@ fn desktop_loop<A: App>(
         if host.quit {
             return Ok(());
         }
+        driver.poll_paste(host);
         reap(driver, host, graphics)?;
         if pending.swap(false, Ordering::AcqRel) {
             // a process-wide wake can be unrelated to this window.
@@ -339,41 +391,12 @@ fn desktop_loop<A: App>(
             return Ok(());
         }
 
-        let now = host.now();
-        let ready =
-            host.window.visible && host.window.frames.pending() && !driver.presenter().stalled;
-        if ready && next_frame.is_none_or(|deadline| now >= deadline) {
-            let scheduled = driver.has_frame_cause();
-            if host.window.frames.take_owner_request(scheduled) {
-                driver.renew_retries();
-            }
-            let kind = if next_frame.is_none() {
-                FrameKind::Immediate
-            } else {
-                FrameKind::Clock
-            };
-            driver.event(
-                host,
-                WINDOW,
-                Event::Frame(FrameTime {
-                    now,
-                    target: now + FRAME_INTERVAL,
-                    interval: FRAME_NS,
-                    kind,
-                }),
-            );
-            if let Some(error) = driver.presenter_mut().error.take() {
-                return Err(error);
-            }
-            next_frame = host.window.frames.pending().then_some(now + FRAME_INTERVAL);
-        } else if !host.window.frames.pending() || !host.window.visible {
-            next_frame = None;
-        }
+        next_frame = drive_frame(driver, host, graphics, next_frame)?;
 
         if event.is_none() && !host.quit {
             let deadline = if host.window.visible
                 && host.window.frames.pending()
-                && !driver.presenter().stalled
+                && driver.presenter().ready()
             {
                 next_frame.or(Some(host.now()))
             } else {
@@ -384,6 +407,50 @@ fn desktop_loop<A: App>(
         }
     }
     Ok(())
+}
+
+fn drive_frame<A: App>(
+    driver: &mut Driver<A, OpenGl>,
+    host: &mut Desktop,
+    graphics: &Graphics,
+    next_frame: Option<Time>,
+) -> Result<Option<Time>, String> {
+    if !host.window.visible || !host.window.frames.pending() {
+        return Ok(None);
+    }
+    let now = host.now();
+    if !driver.presenter().ready() || next_frame.is_some_and(|deadline| now < deadline) {
+        return Ok(next_frame);
+    }
+    let scheduled = driver.has_frame_cause();
+    if host.window.frames.take_owner_request(scheduled) {
+        driver.renew_retries();
+    }
+    let kind = if next_frame.is_none() {
+        FrameKind::Immediate
+    } else {
+        FrameKind::Clock
+    };
+    let interval = graphics
+        .borrow()
+        .refresh_interval()
+        .unwrap_or(host.window.interval_ns);
+    let target = next_target(next_frame, now, interval);
+    driver.event(
+        host,
+        WINDOW,
+        Event::Frame(FrameTime {
+            now,
+            target,
+            interval,
+            kind,
+        }),
+    );
+    if let Some(error) = &driver.presenter().error {
+        return Err(error.clone());
+    }
+    driver.poll_paste(host);
+    Ok(host.window.frames.pending().then_some(target))
 }
 
 // retry one stale scene per request. a successful redraw ends that
@@ -422,13 +489,22 @@ fn reap<A: App>(
     while let Some(report) = graphics.try_reap()? {
         returned = true;
         host.window.frames.worker |= driver.atlas_retry.allows(newest, demand, &report);
+        if let Some(pixels) = report.capture {
+            driver.app_mut().captured(
+                pixels.tag,
+                &crate::Capture {
+                    width: pixels.width,
+                    height: pixels.height,
+                    bgra: pixels.bgra,
+                },
+            );
+        }
     }
     // The image-capacity wake may precede the worker return that records
     // its deferred image epoch. Recheck after reclaim, not only on App::wake.
     if returned {
-        let presenter = driver.presenter_mut();
-        if presenter.stalled {
-            presenter.stalled = false;
+        if driver.presenter().stalled {
+            driver.presenter_mut().stalled = false;
             host.window.frames.worker = true;
         }
         if host.window.visible && graphics.images_need_retry() {
@@ -446,16 +522,24 @@ fn dispatch<A: App>(
     host: &mut Desktop,
     graphics: &Graphics,
 ) -> Result<(), String> {
+    let was_visible = host.window.visible;
     let size = match sdl.event {
         SdlEvent::Hide => {
             host.window.visible = false;
             host.window.focused = false;
-            graphics.borrow_mut().native_configure(None)?;
+            if graphics.borrow_mut().native_configure(None)? {
+                driver.presenter_mut().stalled = false;
+            }
             driver.event(host, WINDOW, Event::Focus(false));
             None
         }
         SdlEvent::Reveal => {
             host.window.visible = true;
+            Some(graphics.borrow().native_dimensions())
+        }
+        SdlEvent::Expose if was_visible => Some(graphics.borrow().native_dimensions()),
+        SdlEvent::DisplayChanged => {
+            host.window.interval_ns = interval_ns(graphics.borrow().refresh_rate());
             Some(graphics.borrow().native_dimensions())
         }
         SdlEvent::Resize(size) => Some(size),
@@ -466,16 +550,35 @@ fn dispatch<A: App>(
         _ => None,
     };
     if let Some(size) = size {
-        if host.window.resized(size)? {
-            sized(driver, host);
+        let update = host.window.resized(size)?;
+        if update.drawable_changed {
+            // only a new drawable makes an earlier admission miss obsolete.
+            driver.presenter_mut().stalled = false;
         }
-        // A new drawable makes an earlier admission miss obsolete, even
-        // if there is no in-flight worker packet left to wake the host.
-        let presenter = driver.presenter_mut();
-        presenter.stalled = false;
+        if update.geometry_changed {
+            sized(driver, host);
+        } else if host.window.visible
+            && update.valid
+            && (update.drawable_changed || matches!(sdl.event, SdlEvent::Expose))
+        {
+            // damage needs a swap even when the scene is unchanged. keep
+            // the current submission and its drop watch until then.
+            driver.force_present();
+            host.window.frames.request();
+        }
+        if was_visible && matches!(sdl.event, SdlEvent::Reveal) {
+            return Ok(());
+        }
     }
-    let text_focus =
-        matches!(sdl.event, SdlEvent::Key { down: true, .. }) && input::text_focus(driver);
+    let press = match sdl.event {
+        SdlEvent::Key {
+            down: true,
+            scancode,
+            ..
+        } => Some(scancode),
+        _ => None,
+    };
+    let text_focus = press.is_some() && input::text_focus(driver);
     let time = Time::default() + sdl.time.saturating_duration_since(host.started);
     if let Some(mut event) = input.event(sdl, time, text_focus) {
         if let Event::Key(key) = &mut event
@@ -486,9 +589,31 @@ fn dispatch<A: App>(
             // the paired text still counts against the raw event budget.
             next.event = SdlEvent::Other;
         }
-        driver.event(host, WINDOW, event);
+        if let (Some(scan), Event::Key(key)) = (press, &event)
+            && let Some(id) = input.menu_command(scan, key, &host.shortcuts)
+        {
+            if let Some(paste) = &mut driver.paste {
+                paste.cancel_on(&event);
+            }
+            driver.command(host, Command::Menu(id));
+        } else {
+            driver.event(host, WINDOW, event);
+        }
     }
     Ok(())
+}
+
+fn interval_ns(refresh: Option<u32>) -> u64 {
+    let hz = refresh.filter(|hz| (1..=1000).contains(hz)).unwrap_or(60);
+    1_000_000_000 / u64::from(hz)
+}
+
+// poll rounds deadlines up to milliseconds. absorb that overshoot
+// instead of accumulating it every frame. never replay missed ticks.
+fn next_target(previous: Option<Time>, now: Time, interval: u64) -> Time {
+    let step = Duration::from_nanos(interval);
+    let target = previous.unwrap_or(now) + step;
+    if target <= now { now + step } else { target }
 }
 
 fn wait_ms(now: Time, frame: Option<Time>, timer: Option<Time>) -> i32 {
@@ -505,11 +630,28 @@ fn wait_ms(now: Time, frame: Option<Time>, timer: Option<Time>) -> i32 {
 mod tests {
     use super::*;
     #[test]
+    fn software_clock_tracks_refresh_without_accumulating_poll_rounding() {
+        assert_eq!(interval_ns(None), 16_666_666);
+        assert_eq!(interval_ns(Some(0)), interval_ns(None));
+        let step = interval_ns(Some(144));
+        assert_eq!(step, 6_944_444);
+        let first = next_target(None, Time::default(), step);
+        let late = first + Duration::from_micros(800);
+        assert_eq!(next_target(Some(first), late, step).as_nanos(), step * 2);
+        let stall = Time::from_nanos(step * 10);
+        assert_eq!(next_target(Some(first), stall, step).as_nanos(), step * 11);
+    }
+
+    #[test]
     fn wait_is_idle_without_timers_or_frames_and_rounds_short_waits_up() {
         let now = Time::from_nanos(9);
         assert_eq!(wait_ms(now, None, None), i32::MAX);
         assert_eq!(
-            wait_ms(now, Some(now + FRAME_INTERVAL), Some(Time::from_nanos(10))),
+            wait_ms(
+                now,
+                Some(now + Duration::from_millis(16)),
+                Some(Time::from_nanos(10))
+            ),
             1
         );
         assert_eq!(wait_ms(now, Some(Time::from_nanos(8)), None), 0);
@@ -526,6 +668,7 @@ mod tests {
             discarded: None,
             atlas_upload_pending: false,
             image_upload_pending,
+            capture: None,
         }
     }
 

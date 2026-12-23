@@ -535,6 +535,7 @@ impl GridView {
     pub fn declare(&mut self, ui: &mut Ui, lines: &dyn GridLines) -> GridResponse {
         self.full = ui.scoped(self.id);
         // the cursor shows the focus: a terminal has no ring
+        let at = ui.core.table.len();
         let response = ui.reserve_with(
             self.id,
             Role::TextField,
@@ -542,6 +543,7 @@ impl GridView {
             Sizing::GROW,
             crate::FocusIndicator::Custom,
         );
+        ui.core.table.decl[at].clipboard_keys = crate::node::ClipboardKeys::Grid;
         let scale = ui.input().scale.0;
         let now = ui.now();
         self.ensure_faces(scale);
@@ -573,7 +575,8 @@ impl GridView {
             let mine = e.target == Some(self.full);
             match &e.event {
                 Event::Key(k) if k.state == KeyState::Down && focused && mine && !e.consumed() => {
-                    if k.modifiers.meta() {
+                    let clipboard = crate::grid::clipboard_key(k);
+                    if k.modifiers.meta() || clipboard.is_some() {
                         // Command belongs to the application, except the
                         // copy and the paste of the grid's own
                         if k.key.base_char() == Some('c') && self.has_selection() {
@@ -581,7 +584,7 @@ impl GridView {
                                 copy = Some((e.order, text));
                             }
                             e.consume();
-                        } else if crate::text_field::is_paste(k) {
+                        } else if clipboard == Some('v') || crate::text_field::is_paste(k) {
                             let text = copy
                                 .as_ref()
                                 .map(|(_, text)| text.as_str())

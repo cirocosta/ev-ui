@@ -43,6 +43,9 @@ pub(crate) struct StateStore {
     map: FxHashMap<(Id, TypeId), Entry>,
     epoch: u64,
     grace: u64,
+    // Once all entries have been touched, retaining additional scopes
+    // cannot extend any lifetime this frame.
+    unseen: usize,
     // each copied root retains its scope, even for one cache per row
     retained: FxHashSet<Id>,
 }
@@ -53,12 +56,14 @@ impl StateStore {
             map: FxHashMap::default(),
             epoch: 0,
             grace: GRACE,
+            unseen: 0,
             retained: FxHashSet::default(),
         }
     }
 
     pub fn begin(&mut self) {
         self.epoch += 1;
+        self.unseen = self.map.len();
         self.retained.clear();
     }
 
@@ -79,7 +84,10 @@ impl StateStore {
                 value: Box::new(T::default()),
                 ancestors: chain.into(),
             });
-        entry.seen = epoch;
+        if entry.seen != epoch {
+            self.unseen -= 1;
+            entry.seen = epoch;
+        }
         // a node that moved to another scope belongs to the new one
         if !chain.is_empty() && entry.ancestors.last() != chain.last() {
             entry.ancestors = chain.into();
@@ -92,12 +100,17 @@ impl StateStore {
 
     /// Keeps the entries created under `scope` alive this frame.
     pub fn retain(&mut self, scope: Id) {
-        self.retained.insert(scope);
+        if self.unseen != 0 {
+            self.retained.insert(scope);
+        }
     }
 
     /// Drops what no frame used for `grace` frames and no retained scope
     /// holds, and trims the table to its limit.
     pub fn sweep(&mut self) {
+        if self.unseen == 0 && self.map.len() <= LIMIT {
+            return;
+        }
         let (epoch, grace) = (self.epoch, self.grace);
         let retained = &self.retained;
         self.map.retain(|_, e| {

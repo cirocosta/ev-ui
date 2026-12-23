@@ -46,6 +46,15 @@ workload or opening a window. The trace may be incomplete.
 "$profiler" load run.trace --track 3 --range-ms 150..300 --summary
 ```
 
+On X11 or XWayland, enable the [Linux preview](../../docs/platforms.md)
+to open frame recordings and stack profiles in a window. Add `--summary`
+to keep the command headless. Live recording of the inspector and
+the profiler's `--screenshot` option still require macOS.
+
+```sh
+cargo run --locked --release -p ev-profiler --features linux-preview -- load run.perf
+```
+
 To inspect an existing Linux `perf.data`, export the samples first.
 
 ```sh

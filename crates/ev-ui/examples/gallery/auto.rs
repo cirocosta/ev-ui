@@ -292,8 +292,13 @@ impl Auto {
         } else {
             "-".into()
         };
+        let (gaps, render) = if cfg!(target_os = "linux") {
+            ("callback gaps", "render submit")
+        } else {
+            ("missed", "present")
+        };
         let line = format!(
-            "{:<20} frames {:>4}  missed {:>3}  cpu us p50/p95/p99/max {}  allocs p50/max {}/{}  present us p50 {}  gpu us p50 {}  placeholders mean/max {}",
+            "{:<20} frames {:>4}  {gaps} {:>3}  cpu us p50/p95/p99/max {}  allocs p50/max {}/{}  {render} us p50 {}  gpu us p50 {}  placeholders mean/max {}",
             def.name,
             s.frames,
             missed,
@@ -301,7 +306,11 @@ impl Auto {
             percentile(&mut s.allocs, 50),
             percentile(&mut s.allocs, 100),
             percentile(&mut s.present, 50) / 1000,
-            percentile(&mut s.gpu, 50) / 1000,
+            if s.gpu.is_empty() {
+                "n/a".into()
+            } else {
+                (percentile(&mut s.gpu, 50) / 1000).to_string()
+            },
             mean_max(&s.placeholders),
         );
         self.report.push(line);
@@ -317,6 +326,8 @@ impl Auto {
 
     fn finish(&mut self) -> ! {
         println!("ev-ui gallery --auto report");
+        #[cfg(target_os = "linux")]
+        println!("software clock, callback gaps over 1.5 intervals, no display feedback");
         println!("input-to-present: n/a (scripted phases send no input events)");
         for line in &self.report {
             println!("{line}");
