@@ -377,7 +377,11 @@ impl Ui<'_> {
             slot: sizes.slot,
             rev: sizes.rev,
             w: sizes.natural,
-            min: sizes.min_content,
+            min: if wrap {
+                -sizes.min_content
+            } else {
+                sizes.min_content
+            },
             h: sizes.height,
         });
         self.core.close();

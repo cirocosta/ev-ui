@@ -35,6 +35,9 @@
 //! clips or scrolls has minimum zero. Heights never shrink: a text's
 //! height follows from its wrapped width.
 //!
+//! Text that wraps has no minimum width across a column: with less
+//! room than its longest word the word breaks, as no sibling can give way.
+//!
 //! Overflow: a child that still does not fit overflows its parent, from
 //! the start edge whatever the alignment, and is clipped when a clipping
 //! ancestor says so. Sizes are never negative and never NaN: styles are
@@ -151,7 +154,11 @@ fn fit(t: &mut Table, spans: &[Span], a: usize) {
 fn content(t: &Table, i: usize, a: usize) -> (f32, f32) {
     if t.hot[i].flags & flag::TEXT != 0 {
         let l = &t.labels[t.decl[i].label as usize];
-        return if a == 0 { (l.w, l.min) } else { (l.h, l.h) };
+        return if a == 0 {
+            (l.w, l.min.abs())
+        } else {
+            (l.h, l.h)
+        };
     }
     let style = t.style(i);
     let main = style.direction.axis() == a;
@@ -297,6 +304,11 @@ pub(crate) fn column_width(
     snapped.is_finite().then_some(snapped)
 }
 
+/// Whether the node is text that breaks into lines at its width.
+fn wraps(t: &Table, i: usize) -> bool {
+    t.hot[i].flags & flag::TEXT != 0 && t.labels[t.decl[i].label as usize].min.is_sign_negative()
+}
+
 /// Sizes the children of `i` along axis `a`.
 fn place(t: &mut Table, frozen: &mut [bool], i: usize, a: usize) {
     let style = t.style(i);
@@ -308,8 +320,14 @@ fn place(t: &mut Table, frozen: &mut [bool], i: usize, a: usize) {
     let mut kids = Kids::of(t, i);
     if !main {
         while let Some(c) = kids.advance(t) {
-            t.size[c][a] = cross_size(t.style(c).sizing(a), avail)
-                .unwrap_or_else(|| t.intrinsic[c][a].min(avail.max(t.min[c][a])));
+            t.size[c][a] = cross_size(t.style(c).sizing(a), avail).unwrap_or_else(|| {
+                let least = if a == 0 && wraps(t, c) {
+                    0.0
+                } else {
+                    t.min[c][a]
+                };
+                t.intrinsic[c][a].min(avail.max(least))
+            });
         }
         return;
     }
