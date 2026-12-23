@@ -22,6 +22,8 @@ use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{CGEvent, CGScrollEventUnit};
 use objc2_quartz_core::CACurrentMediaTime;
 
+use crate::Time;
+
 /// Sends scroll events to the first window from any thread.
 #[derive(Clone, Copy, Debug)]
 pub struct ScrollInjector {
@@ -47,28 +49,54 @@ impl ScrollInjector {
     /// down, as a wheel turned away from the user does), stamped with the
     /// time of this call. It returns at once; the main thread delivers it
     /// the next time its run loop takes the queue.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // seconds since boot
     pub fn scroll(&self, pixels: i32) {
-        let nanos = (CACurrentMediaTime() * 1e9) as u64;
+        self.scroll_inner(pixels, None::<fn(Option<Time>)>);
+    }
+
+    /// Like scroll, but calls completion on the main queue after the
+    /// delivery attempt. A successful delivery reports the exact stamp
+    /// the host reads from the `NSEvent`; a missing event or view reports
+    /// None. The callback does not claim the frame was presented.
+    pub fn scroll_with_completion(
+        &self,
+        pixels: i32,
+        completion: impl FnOnce(Option<Time>) + Send + 'static,
+    ) {
+        self.scroll_inner(pixels, Some(completion));
+    }
+
+    fn scroll_inner(
+        &self,
+        pixels: i32,
+        completion: Option<impl FnOnce(Option<Time>) + Send + 'static>,
+    ) {
+        let nanos = super::host::media_time(CACurrentMediaTime()).as_nanos();
         let (x, y) = (self.x, self.y);
         DispatchQueue::main().exec_async(move || {
-            let Some(mtm) = MainThreadMarker::new() else {
-                return;
-            };
-            let Some(event) =
-                CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Pixel, 1, pixels, 0, 0)
-            else {
-                return;
-            };
-            CGEvent::set_location(Some(&event), CGPoint::new(x, y));
-            CGEvent::set_timestamp(Some(&event), nanos);
-            let view = NSApplication::sharedApplication(mtm)
-                .windows()
-                .firstObject()
-                .as_deref()
-                .and_then(super::window::view_for_window);
-            if let (Some(view), Some(event)) = (view, NSEvent::eventWithCGEvent(&event)) {
+            let delivered = (|| {
+                let mtm = MainThreadMarker::new()?;
+                let event = CGEvent::new_scroll_wheel_event2(
+                    None,
+                    CGScrollEventUnit::Pixel,
+                    1,
+                    pixels,
+                    0,
+                    0,
+                )?;
+                CGEvent::set_location(Some(&event), CGPoint::new(x, y));
+                CGEvent::set_timestamp(Some(&event), nanos);
+                let view = NSApplication::sharedApplication(mtm)
+                    .windows()
+                    .firstObject()
+                    .as_deref()
+                    .and_then(super::window::view_for_window)?;
+                let event = NSEvent::eventWithCGEvent(&event)?;
+                let stamp = completion.as_ref().map(|_| super::input::stamp(&event));
                 view.scrollWheel(&event);
+                stamp
+            })();
+            if let Some(completion) = completion {
+                completion(delivered);
             }
         });
     }
