@@ -231,19 +231,32 @@ impl IdMap {
         }
     }
 
-    // Reuse a matching prefix without hashing. At the first change,
-    // remove every stale suffix key before checking for duplicates.
-    #[inline]
+    // Reuse a matching prefix without hashing. every node of every frame
+    // asks this, so the answer belongs at the caller: out of line, it
+    // costs a steady frame 3% more instructions.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // measured by ui.frame.steady
     fn insert_ordered<const RESERVED: bool>(
         &mut self,
         order: &mut Vec<u64>,
         key: u64,
         index: u32,
     ) -> Option<u32> {
-        let at = index as usize;
-        if order.get(at) == Some(&key) {
+        if order.get(index as usize) == Some(&key) {
             return None;
         }
+        self.insert_changed::<RESERVED>(order, key, index)
+    }
+
+    // At the first change, remove every stale suffix key before checking
+    // for duplicates.
+    fn insert_changed<const RESERVED: bool>(
+        &mut self,
+        order: &mut Vec<u64>,
+        key: u64,
+        index: u32,
+    ) -> Option<u32> {
+        let at = index as usize;
         if at < order.len() {
             self.rebuild_prefix(order, at);
         }

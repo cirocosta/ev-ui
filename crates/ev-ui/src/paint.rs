@@ -644,6 +644,8 @@ impl Painter {
                 if let Some(old) = parts.get_mut(index) {
                     *old = part;
                 } else {
+                    // most units have one part: do not make room for four.
+                    parts.reserve_exact(keys.rest.len() + 1 - index);
                     parts.push(part);
                 }
             }
