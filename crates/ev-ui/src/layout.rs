@@ -322,11 +322,12 @@ fn place(t: &mut Table, frozen: &mut [bool], i: usize, a: usize) {
     let scrolls = t.hot[i].flags & (flag::SCROLL | flag::FLOW) != 0;
     let mut kids = Kids::of(t, i);
     if !main {
+        // Compare with the rounded total padding as well: sequential
+        // subtraction can leave room when padding fills the column.
+        let break_words = a == 0 && avail > 0.0 && t.size[i][a] > ps + pe;
         while let Some(c) = kids.advance(t) {
             t.size[c][a] = cross_size(t.style(c).sizing(a), avail).unwrap_or_else(|| {
-                // Padding may leave a positive f32 rounding residue.
-                // Treat it like zero room rather than a line per glyph.
-                let least = if a == 0 && avail > EPS && wraps(t, c) {
+                let least = if break_words && wraps(t, c) {
                     0.0
                 } else {
                     t.min[c][a]
