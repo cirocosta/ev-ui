@@ -231,6 +231,29 @@ fn a_steady_frame_that_draws_images_allocates_nothing() {
     assert_eq!(count, 0, "twenty images in view, steady");
 }
 
+#[cfg(all(target_os = "linux", feature = "linux-preview"))]
+#[test]
+fn warm_linux_labels_shape_without_allocating() {
+    use ev_draw::text::{LinuxShaper, Shaper};
+
+    let shaper = LinuxShaper::new();
+    let style = *sample_text().0.style(0);
+    let mut glyphs = Vec::with_capacity(64);
+    let mut labels = || {
+        for label in ["New window", "12:34:56", "Open file", "98.76%"] {
+            glyphs.clear();
+            let run = StyleRun {
+                len: u32::try_from(label.len()).unwrap(),
+                style,
+            };
+            shaper.shape(label, &[run], &mut glyphs);
+            assert_eq!(glyphs[0].cluster, 0);
+        }
+    };
+    labels();
+    assert_eq!(allocations(labels).0, 0);
+}
+
 fn sample_text() -> (Arc<Shaped>, String) {
     let text = "the quick brown fox jumps over the lazy dog, well-known for it ".repeat(12);
     let style = TextStyle {
