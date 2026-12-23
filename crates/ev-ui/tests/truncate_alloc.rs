@@ -72,3 +72,65 @@ fn a_truncated_label_cut_for_a_new_width_allocates_only_its_lines() {
         );
     }
 }
+
+#[test]
+#[ignore = "release benchmark"]
+fn width_changes_with_thirty_two_end_truncated_labels() {
+    use std::time::Instant;
+    let samples = std::env::var("EV_UI_TRUNCATE_SAMPLES")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(1000);
+    assert!(samples >= 100);
+    for chars in [32, 128, 512, 4096, 16384] {
+        let text = "x".repeat(chars);
+        let width = Rc::new(Cell::new(80.0f32));
+        let w = Rc::clone(&width);
+        let mut rig = Rig::with_shaper(
+            800.0,
+            1200.0,
+            1.0,
+            Arc::new(FixedShaper),
+            move |ui: &mut Ui| {
+                let boxed = Style::column().size(Sizing::Fixed(w.get()), Sizing::FIT);
+                ui.container(Id::new("box"), &boxed, |ui| {
+                    for row in 0..32 {
+                        ui.label_truncating(
+                            Id::new("row").with(row),
+                            &text,
+                            &style(),
+                            Truncate::End,
+                        );
+                    }
+                });
+            },
+        );
+        let mut times = Vec::with_capacity(samples);
+        let mut allocations = Vec::with_capacity(samples);
+        for i in 0..samples + 100 {
+            width.set(80.0 + f32::from(u16::try_from(i % 13).unwrap()) * 0.5);
+            rig.send(Event::Visibility(true));
+            let before = thread_counts().0;
+            let start = Instant::now();
+            let frames = rig.settle();
+            let elapsed = start.elapsed().as_nanos();
+            let allocs = thread_counts().0 - before;
+            if i >= 100 {
+                assert_eq!(frames, 1);
+                assert_eq!(rig.script.handler().stats().texts_wrapped, 32);
+                assert_eq!(rig.script.handler().stats().texts_shaped, 0);
+                times.push(elapsed);
+                allocations.push(allocs);
+            }
+        }
+        times.sort_unstable();
+        allocations.sort_unstable();
+        println!(
+            "frame {chars} {} {} {} allocs {}",
+            times[samples / 2],
+            times[samples * 95 / 100],
+            times[samples * 99 / 100],
+            allocations[samples / 2]
+        );
+    }
+}
