@@ -548,7 +548,7 @@ mod tests {
         let config = WindowConfig::default();
         assert_eq!(config.options.drawable_count, 2);
         assert_eq!(config.options.frame_lead, None);
-        assert_eq!(config.arena_block_instances.get(), 1 << 22);
+        assert_eq!(config.arena_block_instances.get(), 1 << 19);
         assert!(config.prepare_threads.get() >= 2);
     }
 

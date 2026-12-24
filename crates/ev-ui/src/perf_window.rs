@@ -87,7 +87,7 @@ thread_local! {
 fn build() -> Option<World> {
     let device = MetalRenderer::system_device()?;
     let blocks = Arc::new(MetalBlocks::new(device.clone()));
-    let arena = Arena::new(blocks.clone(), 1 << 22);
+    let arena = Arena::new(blocks.clone(), 1 << 19);
     let atlas = Atlas::default();
     let shaper: Arc<dyn Shaper> = Arc::new(CoreTextShaper::new());
     let pool = Arc::new(Pool::inline(

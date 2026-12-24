@@ -189,9 +189,8 @@ impl Block for Arc<MetalBlock> {
 /// `MetalRenderer::new`, which binds the buffers it creates.
 /// use a fresh provider for every arena. block ids are permanent.
 ///
-/// A large `block_capacity` is cheap: shared buffers map address space
-/// and commit pages when first written, so 1 << 22 instances (128 MiB)
-/// costs resident memory only for the instances written.
+/// `block_capacity` is a real cost: the first command buffer that reads a
+/// block makes all of it resident, whatever part of it was written.
 pub struct MetalBlocks {
     device: Shareable<Device>,
     // indexed by block id

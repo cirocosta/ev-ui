@@ -16,7 +16,9 @@ pub struct WindowConfig {
     pub fonts: Vec<&'static [u8]>,
     /// Instances per arena block. Large retained chunks span blocks.
     /// Each instance takes 32 bytes. More blocks are allocated on demand.
-    /// the default block holds 4,194,304 instances. preparation workers
+    /// a block is resident in full once a frame reads it, so its size is
+    /// what the smallest window costs: the default holds 524,288 instances
+    /// (16 MiB), some four times what a full window uses. preparation workers
     /// [help reclaim](ev_draw::arena::Arena::with_worker_uploads) up to 65,536 proven ranges
     /// per upload. a longer backlog can still require another block.
     pub arena_block_instances: NonZeroU32,
@@ -30,7 +32,7 @@ impl Default for WindowConfig {
         Self {
             options: WindowOptions::default(),
             fonts: Vec::new(),
-            arena_block_instances: NonZeroU32::new(1 << 22).unwrap(),
+            arena_block_instances: NonZeroU32::new(1 << 19).unwrap(),
             prepare_threads: NonZeroUsize::new(pool_threads()).unwrap(),
         }
     }

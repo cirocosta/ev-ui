@@ -285,47 +285,6 @@ fn chunks_in_several_blocks_draw_correctly() {
     assert_eq!(stats.instances, 200);
 }
 
-#[test]
-fn a_big_block_commits_memory_only_for_what_is_written() {
-    use ev_draw::arena::Arena;
-    use ev_draw::metal::MetalBlocks;
-    let Some(device) = ev_draw::metal::MetalRenderer::system_device() else {
-        eprintln!("skipped: no Metal device on this machine");
-        return;
-    };
-    let resident = || -> u64 {
-        let out = std::process::Command::new("ps")
-            .args(["-o", "rss=", "-p", &std::process::id().to_string()])
-            .output()
-            .expect("ps");
-        String::from_utf8_lossy(&out.stdout)
-            .trim()
-            .parse::<u64>()
-            .expect("rss")
-            * 1024
-    };
-    let before = resident();
-    let blocks = std::sync::Arc::new(MetalBlocks::new(device));
-    let arena = Arena::new(blocks, 1 << 22);
-    let one = vec![Instance::default(); 1000];
-    arena.upload(&one);
-    let after_small = resident();
-    let big = vec![Instance::default(); 100_000];
-    arena.upload(&big);
-    let after_big = resident();
-    let mib = |b: u64| b as f64 / (1024.0 * 1024.0);
-    println!(
-        "128 MiB block: resident +{:.2} MiB after 1000 instances, +{:.2} MiB after 101,000 (3.2 MiB written)",
-        mib(after_small.saturating_sub(before)),
-        mib(after_big.saturating_sub(before)),
-    );
-    assert!(
-        after_small.saturating_sub(before) < 16 << 20,
-        "the block was committed up front"
-    );
-    assert!(after_big.saturating_sub(before) < 32 << 20);
-}
-
 /// A range cannot be forged into a frame (`Frame::draw` takes a `Chunk`),
 /// but a chunk of another arena can be: its ranges name blocks the renderer
 /// knows, at offsets past their end, and `SlotId` has a public field. The
