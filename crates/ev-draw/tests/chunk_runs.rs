@@ -192,3 +192,85 @@ fn all_runs_survive_until_their_last_frame_completes() {
     let _reused: Vec<_> = (0..6).map(|_| arena.upload(&[quad(99); 4])).collect();
     assert_eq!(arena.stats().blocks, blocks);
 }
+
+#[test]
+fn row_batch_preserves_split_ranges_images_and_placeholders() {
+    let arena = Arena::new(Arc::new(HeapBlocks::new()), 4);
+    let mut builder = ChunkBuilder::new();
+    for i in 0..9 {
+        builder.back(quad(i));
+    }
+    for i in 0..13 {
+        builder.fore(quad(i));
+    }
+    builder.image(ImageDraw::new(Rect::new(1.0, 2.0, 9.0, 9.0), ImageKey(8)));
+    let chunk = builder.finish(SIZE, &arena);
+    assert!(chunk.back_ranges().len() > 1 && chunk.fore_ranges().len() > 1);
+    let mut rows = [Some(&chunk); 34];
+    rows[1] = None;
+    rows[17] = None;
+    let paint = |frame: &mut Frame| {
+        for (i, row) in rows.into_iter().enumerate() {
+            let offset = u16::try_from(i).unwrap();
+            let slot = frame.slot(Slot::new(
+                Point::new(0.0, f32::from(offset)),
+                Rect::default(),
+                1.0,
+            ));
+            if let Some(chunk) = row {
+                frame.draw(chunk, slot);
+            } else {
+                frame.mid(quad(0), slot);
+            }
+        }
+    };
+    let mut baseline = Frame::new();
+    baseline.begin(SIZE, Scale(1.0), Rgba::TRANSPARENT);
+    paint(&mut baseline);
+
+    let mut batch = Frame::new();
+    batch.begin(SIZE, Scale(1.0), Rgba::TRANSPARENT);
+    let before = thread_counts().0;
+    batch.reserve_row_batch(rows.len(), rows.into_iter());
+    paint(&mut batch);
+    let allocations = thread_counts().0 - before;
+    assert!(allocations <= 6, "{allocations} allocations");
+    assert!(batch.same_draws(&baseline));
+
+    batch.begin(SIZE, Scale(1.0), Rgba::TRANSPARENT);
+    let before = thread_counts().0;
+    batch.reserve_row_batch(
+        rows.len(),
+        std::iter::from_fn(|| -> Option<Option<&ev_draw::chunk::Chunk>> {
+            panic!("the warm slot table should not visit the rows")
+        }),
+    );
+    paint(&mut batch);
+    assert_eq!(thread_counts().0, before);
+    assert!(batch.same_draws(&baseline));
+}
+
+#[test]
+fn batches_of_one_placeholder_leave_unused_tables_empty() {
+    let paint = |reserve: bool| {
+        let mut frame = Frame::new();
+        frame.begin(SIZE, Scale(1.0), Rgba::TRANSPARENT);
+        let before = thread_counts();
+        for _ in 0..128 {
+            if reserve {
+                frame.reserve_row_batch(1, std::iter::once(None));
+            }
+            let slot = frame.slot(Slot::new(Point::default(), Rect::default(), 1.0));
+            frame.mid(quad(0), slot);
+        }
+        let after = thread_counts();
+        ((after.0 - before.0, after.1 - before.1), frame)
+    };
+    let (baseline, old) = paint(false);
+    let (batched, new) = paint(true);
+    assert_eq!(
+        batched, baseline,
+        "small placeholder batches must not reserve unused tables"
+    );
+    assert!(new.same_draws(&old));
+}

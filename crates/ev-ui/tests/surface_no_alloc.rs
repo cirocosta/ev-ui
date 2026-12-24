@@ -27,6 +27,52 @@ fn counted<R>(work: impl FnOnce() -> R) -> (u64, u64, R) {
 }
 
 #[test]
+fn painting_prepared_rows_reserves_frame_tables_as_one_batch() {
+    use ev_draw::color::Rgba;
+    use ev_draw::frame::Frame;
+    use ev_draw::geom::{Rect, Scale, Size};
+
+    let mut rig = Rig::new();
+    let pool = rig.inline_pool();
+    let mut surface = rig.surface(&pool);
+    let list = rows(80);
+    surface.set_rows(list.clone(), &everything(&list));
+    surface.scroll_to(Anchor::Row { id: 1, offset: 0.0 });
+    let view = Rect::new(0.0, 0.0, 400.0, 1250.0);
+    let layout = settle(&mut rig, &mut surface, &pool, view);
+    assert_eq!(layout.placeholders, 0);
+    let mut frame = Frame::new();
+    frame.begin(Size::new(view.w, view.h), Scale(2.0), Rgba::TRANSPARENT);
+    let (allocs, bytes, ()) = counted(|| surface.paint(&mut frame));
+    assert!(
+        frame.slots().len() >= 24,
+        "only {} slots",
+        frame.slots().len()
+    );
+    assert!(
+        allocs <= 4 && bytes <= 5 * 1024,
+        "painting allocated {allocs} times, {bytes} bytes"
+    );
+
+    // A narrow clip must not reserve for the other 33 rows, nor do
+    // unnecessary work when the same small frame is drawn again.
+    let mut clipped = Frame::new();
+    let clip = Rect::new(view.x, view.y, view.w, 1.0);
+    let mut paint_clipped = || {
+        clipped.begin(Size::new(view.w, view.h), Scale(2.0), Rgba::TRANSPARENT);
+        counted(|| surface.paint_clipped(&mut clipped, clip))
+    };
+    let (allocs, bytes, ()) = paint_clipped();
+    assert!(
+        allocs <= 4 && bytes <= 1024,
+        "{allocs} allocations, {bytes} bytes"
+    );
+    let (allocs, bytes, ()) = paint_clipped();
+    assert_eq!((allocs, bytes), (0, 0));
+    assert_eq!(clipped.slots().len(), 1);
+}
+
+#[test]
 fn a_steady_frame_allocates_nothing() {
     let mut rig = Rig::new();
     let pool = rig.inline_pool();

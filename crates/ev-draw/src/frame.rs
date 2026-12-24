@@ -205,6 +205,53 @@ fn mix(hash: u64, a: u64, b: u64) -> u64 {
 }
 
 impl Frame {
+    /// Reserve a batch of visible rows before emitting it, but only when
+    /// the slot table would otherwise grow. Each item is one clipped row;
+    /// None is a placeholder. Actual chunk ranges determine the other
+    /// table counts, rather than reserving for every possible range.
+    pub fn reserve_row_batch<'a>(
+        &mut self,
+        max_rows: usize,
+        rows: impl Iterator<Item = Option<&'a Chunk>>,
+    ) {
+        // Preserve geometric headroom from ordinary Vec pushes instead
+        // of reserving exactly the current batch and growing on the next
+        // slightly denser frame.
+        fn reserve_batch<T>(list: &mut Vec<T>, additional: usize) {
+            let need = list.len().saturating_add(additional);
+            if need > list.capacity() {
+                let target = need.checked_next_power_of_two().unwrap_or(need);
+                list.reserve(target - list.len());
+            }
+        }
+        if self.slots.capacity() - self.slots.len() >= max_rows {
+            return;
+        }
+        let (mut slots, mut backs, mut fores, mut owners, mut mids, mut images) =
+            (0, 0, 0, 0, 0, 0);
+        for row in rows {
+            slots += 1;
+            if let Some(chunk) = row {
+                let back = chunk.back_ranges().len();
+                let fore = chunk.fore_ranges().len();
+                backs += back;
+                fores += fore;
+                if chunk.instance_id != 0 {
+                    owners += back.max(fore).max(1);
+                }
+                images += chunk.images().len();
+            } else {
+                mids += 1;
+            }
+        }
+        reserve_batch(&mut self.slots, slots);
+        reserve_batch(&mut self.back, backs);
+        reserve_batch(&mut self.fore, fores);
+        reserve_batch(&mut self.owners, owners);
+        reserve_batch(&mut self.mid, mids);
+        reserve_batch(&mut self.images, images);
+    }
+
     #[cfg(all(target_os = "linux", feature = "linux-preview"))]
     pub(crate) fn reserve_retained(&mut self, count: usize) {
         self.back.reserve(count);

@@ -568,7 +568,9 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
     /// caller in the frame's cause.
     #[track_caller]
     pub fn paint(&mut self, cx: &mut PaintCx) {
-        self.paint_with(cx, |_, _, chunk, frame, slot| frame.draw(chunk, slot));
+        self.paint_with_layout_width_impl(cx, None, false, true, |_, _, chunk, frame, slot| {
+            frame.draw(chunk, slot);
+        });
         self.note_selection_scene(cx);
     }
 
@@ -609,6 +611,24 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
             ev_draw::frame::SlotId,
         ),
     ) {
+        self.paint_with_layout_width_impl(cx, layout_width, prepared, false, draw);
+    }
+
+    #[track_caller]
+    fn paint_with_layout_width_impl(
+        &mut self,
+        cx: &mut PaintCx,
+        layout_width: Option<f32>,
+        prepared: bool,
+        reserve_batch: bool,
+        draw: impl FnMut(
+            &Surface<L, P>,
+            u64,
+            &ev_draw::chunk::Chunk,
+            &mut ev_draw::frame::Frame,
+            ev_draw::frame::SlotId,
+        ),
+    ) {
         let Some(rect) = cx.rect(self.full) else {
             return;
         };
@@ -641,7 +661,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
             self.last = Some(self.surface.layout_in(cx, layout_rect, budget));
         }
         self.draw_rows(cx, clip, edge, true, |surface, frame| {
-            surface.paint_clipped_with(frame, clip, draw);
+            surface.paint_clipped_with(frame, clip, reserve_batch, draw);
         });
     }
 
