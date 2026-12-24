@@ -526,3 +526,67 @@ fn suppressed_pastes_cannot_escape_the_scope_or_survive_the_frame() {
     assert!(rig.frame());
     assert_eq!(rig.script.host().clipboard_image_reads, 2);
 }
+
+#[test]
+fn an_image_paste_blocks_only_later_empty_field_copy_fallbacks() {
+    use ev_ui::TextFieldHook;
+
+    struct CopyFeed;
+    impl TextFieldHook for CopyFeed {
+        fn event(&mut self, _: usize, _: &Event, _: &mut TextFieldState) -> bool {
+            false
+        }
+
+        fn copy_when_empty(&mut self, _: usize) -> Option<String> {
+            Some("feed".into())
+        }
+    }
+
+    for (copy_first, image_present) in [(false, true), (true, true), (false, false)] {
+        let seen = Seen::default();
+        let sink = seen.clone();
+        let mut state = TextFieldState::default();
+        let mut hook = CopyFeed;
+        let mut rig = Rig::new(300.0, 100.0, 1.0, move |ui| {
+            ui.focus(FIELD);
+            ui.accept_pasted_image(FIELD);
+            ui.text_field_with_hook(FIELD, &mut state, "", &style(), &mut hook);
+            sink.borrow_mut().extend(ui.drain_pasted_images_for(FIELD));
+        });
+        if copy_first {
+            rig.send(key_char('c', Modifiers::META));
+            paste(&mut rig, 1);
+        } else {
+            if image_present {
+                paste(&mut rig, 1);
+            } else {
+                rig.script.host_mut().clipboard = None;
+                rig.script.host_mut().clipboard_image = None;
+                rig.send(key_char('v', Modifiers::META));
+            }
+            rig.send(key_char('c', Modifiers::META));
+        }
+        assert!(rig.frame());
+        if copy_first {
+            // The earlier copy supplies the later paste, superseding the
+            // image sample, just as an ordinary field selection would.
+            assert_eq!(rig.script.host().clipboard.as_deref(), Some("feed"));
+            assert_eq!(
+                rig.script
+                    .window(rig.window)
+                    .unwrap()
+                    .text_input()
+                    .unwrap()
+                    .text,
+                "feed"
+            );
+            assert_eq!(images(&seen), [] as [Vec<u8>; 0]);
+        } else if image_present {
+            assert_eq!(rig.script.host().clipboard, None);
+            assert_eq!(images(&seen), [vec![1]]);
+        } else {
+            assert_eq!(rig.script.host().clipboard.as_deref(), Some("feed"));
+            assert_eq!(images(&seen), [] as [Vec<u8>; 0]);
+        }
+    }
+}

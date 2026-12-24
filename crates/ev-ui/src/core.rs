@@ -148,13 +148,18 @@ impl Clipboard {
         }
     }
 
-    pub(crate) fn field_pasted_image(&mut self, order: usize) {
-        if let Ok(index) = self
+    /// Marks the image paste handled and reports whether it was targeted
+    /// at this field. No receipt means an empty clipboard, not an image.
+    pub(crate) fn field_pasted_image(&mut self, order: usize, field: Id) -> bool {
+        let Ok(index) = self
             .images
             .binary_search_by_key(&order, |paste| paste.order)
-        {
-            self.images[index].handled_by_field = true;
-        }
+        else {
+            return false;
+        };
+        let paste = &mut self.images[index];
+        paste.handled_by_field = true;
+        paste.owner == field
     }
 
     pub(crate) fn sample_at(&self, order: usize) -> Option<&str> {
