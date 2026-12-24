@@ -710,6 +710,7 @@ pub trait TextFieldHook {
 
     /// Supplies text for Copy when this field is empty, unmarked and
     /// not secret. Runs at the Copy event's arrival order, not at frame start/end.
+    /// An earlier accepted image paste also makes the field ineligible.
     /// Normal field copy, cut and paste are unchanged. If the source is
     /// another widget, supply its candidate for this exact input order.
     fn copy_when_empty(&mut self, _order: usize) -> Option<String> {
@@ -992,6 +993,7 @@ impl Ui<'_> {
         let page = previous_view.map_or(lh, |i| self.core.prev.xsize[i][1]);
         let mut out = Out::default();
         let mut earlier_copy: Option<String> = None;
+        let mut pasted_image = false;
         let mut events = std::mem::take(&mut self.core.events);
         let snapshot = self
             .core
@@ -1106,7 +1108,7 @@ impl Ui<'_> {
                         // replay may supply text from a local copy or cut
                         // even when the host had an image on arrival.
                         if cmd == keys::Cmd::Paste && cx.clipboard.is_none() {
-                            self.core.clipboard.field_pasted_image(e.order);
+                            pasted_image |= self.core.clipboard.field_pasted_image(e.order, full);
                         }
                         // the toolkit keeps no copy of a pasted secret
                         if state.secret && cmd == keys::Cmd::Paste {
@@ -1114,6 +1116,7 @@ impl Ui<'_> {
                             earlier_copy = None;
                         }
                         if cmd == keys::Cmd::Copy
+                            && !pasted_image
                             && !self.core.input_suppressed
                             && out.copy.is_none()
                             && !state.secret
