@@ -1110,7 +1110,11 @@ impl Ui<'_> {
                         // replay may supply text from a local copy or cut
                         // even when the host had an image on arrival.
                         if cmd == keys::Cmd::Paste && cx.clipboard.is_none() {
-                            pasted_image |= self.core.clipboard.field_pasted_image(e.order, full);
+                            let accepted = self.core.clipboard.field_pasted_image(e.order, full);
+                            // A forwarded Paste may replay after focus loss,
+                            // but a normal image drain requires focus. A secret
+                            // field discards the receipt below.
+                            pasted_image |= accepted && focused && !state.secret;
                         }
                         // the toolkit keeps no copy of a pasted secret
                         if state.secret && cmd == keys::Cmd::Paste {

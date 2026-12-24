@@ -605,3 +605,53 @@ fn an_image_paste_blocks_only_later_empty_field_copy_fallbacks() {
         }
     }
 }
+
+#[test]
+fn a_forwarded_image_that_loses_focus_does_not_block_copy_fallback() {
+    use common::field::BUTTON;
+    use ev_ui::TextFieldHook;
+
+    struct CopyFeed;
+    impl TextFieldHook for CopyFeed {
+        fn event(&mut self, _: usize, _: &Event, _: &mut TextFieldState) -> bool {
+            false
+        }
+        fn copy_when_empty(&mut self, _: usize) -> Option<String> {
+            Some("feed".into())
+        }
+    }
+
+    let seen = Seen::default();
+    let sink = seen.clone();
+    let mut state = TextFieldState::default();
+    let mut hook = CopyFeed;
+    let mut rig = common::pre_input::Rig::new(
+        move |ui| {
+            ui.focus(FIELD);
+            ui.accept_pasted_image(FIELD);
+            ui.text_field_with_hook(FIELD, &mut state, "", &style(), &mut hook);
+            sink.borrow_mut().extend(ui.drain_pasted_images_for(FIELD));
+            ui.clickable(
+                BUTTON,
+                ev_ui::Role::Button,
+                "elsewhere",
+                &Style::row().size(Sizing::Fixed(80.0), Sizing::Fixed(30.0)),
+                |_, _| {},
+            );
+        },
+        Box::new(|cx, target, event| {
+            if target == Some(FIELD) && matches!(event, Event::Key(_)) {
+                cx.forward_field_input(FIELD);
+            }
+        }),
+    );
+    let rect = rig.script.handler().geometry().rect(BUTTON).unwrap();
+    rig.script.host_mut().clipboard_image = Some(vec![1]);
+    rig.send(key_char('v', Modifiers::META));
+    rig.send(key_char('c', Modifiers::META));
+    rig.send(pointer_down(rect.x + 5.0, rect.y + 5.0));
+    rig.send(pointer_up(rect.x + 5.0, rect.y + 5.0));
+    assert!(rig.frame());
+    assert_eq!(rig.script.host().clipboard.as_deref(), Some("feed"));
+    assert_eq!(images(&seen), [] as [Vec<u8>; 0]);
+}
