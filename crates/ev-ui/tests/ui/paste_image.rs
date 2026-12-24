@@ -542,14 +542,23 @@ fn an_image_paste_blocks_only_later_empty_field_copy_fallbacks() {
         }
     }
 
-    for (copy_first, image_present) in [(false, true), (true, true), (false, false)] {
+    for (copy_first, image_present, unregister) in [
+        (false, true, false),
+        (true, true, false),
+        (false, false, false),
+        (false, true, true),
+    ] {
         let seen = Seen::default();
         let sink = seen.clone();
         let mut state = TextFieldState::default();
         let mut hook = CopyFeed;
+        let registers = Rc::new(Cell::new(true));
+        let register = registers.clone();
         let mut rig = Rig::new(300.0, 100.0, 1.0, move |ui| {
             ui.focus(FIELD);
-            ui.accept_pasted_image(FIELD);
+            if register.get() {
+                ui.accept_pasted_image(FIELD);
+            }
             ui.text_field_with_hook(FIELD, &mut state, "", &style(), &mut hook);
             sink.borrow_mut().extend(ui.drain_pasted_images_for(FIELD));
         });
@@ -566,6 +575,12 @@ fn an_image_paste_blocks_only_later_empty_field_copy_fallbacks() {
             }
             rig.send(key_char('c', Modifiers::META));
         }
+        if unregister {
+            // Receipt was sampled while registered, but this declaration
+            // no longer accepts it.
+            assert_eq!(rig.script.host().clipboard_image_reads, 1);
+            registers.set(false);
+        }
         assert!(rig.frame());
         if copy_first {
             // The earlier copy supplies the later paste, superseding the
@@ -581,7 +596,7 @@ fn an_image_paste_blocks_only_later_empty_field_copy_fallbacks() {
                 "feed"
             );
             assert_eq!(images(&seen), [] as [Vec<u8>; 0]);
-        } else if image_present {
+        } else if image_present && !unregister {
             assert_eq!(rig.script.host().clipboard, None);
             assert_eq!(images(&seen), [vec![1]]);
         } else {
