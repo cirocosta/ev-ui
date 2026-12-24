@@ -861,14 +861,22 @@ fn a_logical_span_keeps_single_scroll_owner_and_masks_selection_and_hits() {
         assert!(script.frame(window));
     };
 
+    assert!(!script.handler().app().view.has_selection());
     click(&mut script, INTRO_HEIGHT + 10.0, 2);
+    assert!(!script.handler().app().view.has_selection());
     assert!(!script.handler().app().clicked);
     copy_key(&mut script);
     assert_eq!(script.host().clipboard, None);
 
     click(&mut script, INTRO_HEIGHT + ROW + 10.0, 2);
+    assert!(script.handler().app().view.has_selection());
     copy_key(&mut script);
     assert_eq!(script.host().clipboard.as_deref(), Some("alpha"));
+    assert!(script.handler().app().view.has_selection());
+    click(&mut script, INTRO_HEIGHT + ROW + 10.0, 1);
+    assert!(!script.handler().app().view.has_selection());
+    click(&mut script, INTRO_HEIGHT + ROW + 10.0, 2);
+    assert!(script.handler().app().view.has_selection());
 
     script.send(window, scroll(18.0, 80.0, 0.0, -60.0));
     assert!(script.frame(window));
