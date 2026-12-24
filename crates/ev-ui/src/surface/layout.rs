@@ -998,7 +998,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
 
     /// Paints the full-width layout through an additional window-space clip.
     pub fn paint_clipped(&self, frame: &mut Frame, clip: Rect) {
-        self.paint_clipped_with(frame, clip, |_, _, chunk, frame, slot| {
+        self.paint_clipped_with(frame, clip, true, |_, _, chunk, frame, slot| {
             frame.draw(chunk, slot);
         });
     }
@@ -1007,6 +1007,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         &self,
         frame: &mut Frame,
         clip: Rect,
+        reserve_batch: bool,
         mut draw: impl FnMut(&Self, u64, &ev_draw::chunk::Chunk, &mut Frame, ev_draw::frame::SlotId),
     ) {
         let viewport = self.shown_view.intersect(clip);
@@ -1025,6 +1026,19 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
                 }
                 y = y.max(row.rect.y + row.rect.h);
             }
+        }
+        // On the ordinary full-viewport path every held chunk is drawn.
+        // A partial clip or a custom draw can emit much less; keep its
+        // existing incremental growth rather than reserving unseen data
+        // or repeatedly scanning a large clipped presentation.
+        if reserve_batch && (clip == self.shown_view || viewport == self.shown_view) {
+            frame.reserve_row_batch(
+                self.shown.len(),
+                self.shown
+                    .iter()
+                    .filter(|row| !row.rect.intersect(viewport).is_empty())
+                    .map(|row| row.held.as_ref().map(|held| &held.chunk)),
+            );
         }
         for row in &self.shown {
             let clip = row.rect.intersect(viewport);
