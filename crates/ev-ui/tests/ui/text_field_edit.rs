@@ -108,6 +108,92 @@ fn copy_or_cut_then_paste_in_one_frame_sees_the_copy() {
 }
 
 #[test]
+fn empty_copy_fallback_observes_event_order_and_respects_secret_fields() {
+    use ev_ui::TextFieldHook;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    struct Hook(Rc<Cell<u32>>);
+    impl TextFieldHook for Hook {
+        fn event(&mut self, _: usize, _: &ev_host::Event, _: &mut TextFieldState) -> bool {
+            false
+        }
+
+        fn copy_when_empty(&mut self, _: usize) -> Option<String> {
+            self.0.set(self.0.get() + 1);
+            Some("selected feed".into())
+        }
+    }
+
+    let state = Rc::new(RefCell::new(TextFieldState::new()));
+    let calls = Rc::new(Cell::new(0));
+    let mut hook = Hook(calls.clone());
+    let st = state.clone();
+    let replay = Rc::new(Cell::new(false));
+    let replaying = replay.clone();
+    let mut rig = common::Rig::new(320.0, 180.0, 1.0, move |ui| {
+        let mut declare = |ui: &mut ev_ui::Ui| {
+            ui.text_field_with_hook(FIELD, &mut st.borrow_mut(), "", &style(), &mut hook);
+        };
+        if replaying.get() {
+            ui.without_input_replaying_edits(declare);
+        } else {
+            declare(ui);
+        }
+    });
+    rig.send(common::events::pointer_down_n(10.0, 10.0, 1));
+    rig.send(common::events::pointer_up_n(10.0, 10.0, 1));
+    rig.settle();
+
+    // Copy then paste in one batch uses the fallback, not the host sample.
+    rig.send(common::events::key_char('c', META));
+    rig.send(common::events::key_char('v', META));
+    rig.settle();
+    assert_eq!(state.borrow().text(), "selected feed");
+    assert_eq!(
+        rig.script.host().clipboard.as_deref(),
+        Some("selected feed")
+    );
+    assert_eq!(calls.get(), 1);
+
+    // Nonempty field with no selection is still a no-op; a selection wins.
+    rig.send(common::events::key_char('c', META));
+    rig.settle();
+    assert_eq!(calls.get(), 1);
+    rig.send(common::events::key_char('a', META));
+    rig.send(common::events::key_char('c', META));
+    rig.settle();
+    assert_eq!(calls.get(), 1);
+
+    // Earlier text edits determine emptiness at the copy event, not final text.
+    state.borrow_mut().set_text("");
+    rig.send(common::events::text_commit("draft"));
+    rig.send(common::events::key_char('c', META));
+    rig.settle();
+    assert_eq!(calls.get(), 1);
+    rig.send(common::events::key_char('a', META));
+    rig.send(common::events::key_down(Key::Backspace));
+    rig.send(common::events::key_char('c', META));
+    rig.settle();
+    assert_eq!(calls.get(), 2);
+
+    state.borrow_mut().set_secret(true);
+    rig.send(common::events::key_char('c', META));
+    rig.settle();
+    assert_eq!(calls.get(), 2);
+
+    // Private edit replay beneath a new overlay must not invoke an
+    // application callback, even if Copy was targeted at this field.
+    state.borrow_mut().set_secret(false);
+    replay.set(true);
+    rig.script.host_mut().clipboard = Some("host text".into());
+    rig.send(common::events::key_char('c', META));
+    rig.send(common::events::key_char('v', META));
+    rig.settle();
+    assert_eq!(calls.get(), 2);
+}
+
+#[test]
 fn a_deferred_copy_retires_the_staged_clipboard_text() {
     let mut frame = 0;
     let rig = common::Rig::new(320.0, 180.0, 1.0, move |ui| {

@@ -254,12 +254,28 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
 
     /// Like [`SurfaceView::declare`], with the node's size.
     pub fn declare_sized(&mut self, ui: &mut Ui, width: Sizing, height: Sizing) -> ViewResponse {
-        self.declare_with_label(ui, width, height, "")
+        self.declare_with_label(ui, width, height, "", None)
     }
 
     /// Declares the list with a label for its current keyboard target.
     pub fn declare_labeled(&mut self, ui: &mut Ui, label: &str) -> ViewResponse {
-        self.declare_with_label(ui, Sizing::GROW, Sizing::GROW, label)
+        self.declare_with_label(ui, Sizing::GROW, Sizing::GROW, label, None)
+    }
+
+    /// Declares the list and offers its retained selection for Copy
+    /// shortcuts addressed to `target`, in arrival order. These candidates
+    /// do not consume input or write the clipboard: the target's own
+    /// field hook decides whether to use a candidate at its exact order.
+    /// No candidate is produced for an empty or invalid range.
+    pub fn declare_with_copy_candidates(
+        &mut self,
+        ui: &mut Ui,
+        width: Sizing,
+        height: Sizing,
+        target: Id,
+        candidates: &mut Vec<(usize, String)>,
+    ) -> ViewResponse {
+        self.declare_with_label(ui, width, height, "", Some((target, candidates)))
     }
 
     fn declare_with_label(
@@ -268,6 +284,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
         width: Sizing,
         height: Sizing,
         label: &str,
+        candidates: Option<(Id, &mut Vec<(usize, String)>)>,
     ) -> ViewResponse {
         self.full = ui.scoped(self.id);
         let response = ui.reserve_labeled(
@@ -278,21 +295,21 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
             crate::FocusIndicator::Custom,
             label,
         );
-        self.read_input(ui, response, true)
+        self.read_input(ui, response, true, candidates)
     }
 
     /// Declares a virtual span in a logical flow. Pointer input and selection
     /// use the last presented rows. The page owns wheel and navigation keys.
     pub fn declare_in_flow(&mut self, ui: &mut Ui) -> ViewResponse {
         let response = self.declare_flow_span(ui);
-        self.read_input(ui, response, false)
+        self.read_input(ui, response, false, None)
     }
 
     /// Routes input to the last presented span without declaring a new one.
     /// Call once per frame in the same ID scope as `declare_flow_span`.
     pub fn read_flow_input(&mut self, ui: &mut Ui) -> ViewResponse {
         self.full = ui.scoped(self.id);
-        self.read_input(ui, ui.response(self.id), false)
+        self.read_input(ui, ui.response(self.id), false, None)
     }
 
     /// Declares the span without replaying input already routed by the caller.
@@ -312,7 +329,13 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
         clippy::too_many_lines,
         reason = "keep selection and scroll handling in event order"
     )]
-    fn read_input(&mut self, ui: &mut Ui, response: Response, scroll_here: bool) -> ViewResponse {
+    fn read_input(
+        &mut self,
+        ui: &mut Ui,
+        response: Response,
+        scroll_here: bool,
+        mut candidates: Option<(Id, &mut Vec<(usize, String)>)>,
+    ) -> ViewResponse {
         let view_height = response.rect().map_or(0.0, |r| r.h);
         let mut click_at = None;
         let click_order = ui.last_click_order(self.full);
@@ -365,19 +388,26 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
                         }
                     }
                     Event::Key(k)
-                        if e.target == Some(self.full)
-                            && !e.consumed()
+                        if !e.consumed()
                             && k.state == KeyState::Down
                             && k.modifiers.meta()
                             && k.key.base_char() == Some('c')
                             && selection.has_range() =>
                     {
-                        if let Some(text) = selection.copy(&self.surface) {
-                            selection_copy = Some((e.order, text));
-                        } else {
-                            selection.clear(&mut self.surface);
+                        if e.target == Some(self.full) {
+                            if let Some(text) = selection.copy(&self.surface) {
+                                selection_copy = Some((e.order, text));
+                            } else {
+                                selection.clear(&mut self.surface);
+                            }
+                            e.consume();
+                        } else if !ui.core.input_suppressed
+                            && let Some((target, copies)) = candidates.as_mut()
+                            && e.target == Some(*target)
+                            && let Some(text) = selection.copy(&self.surface)
+                        {
+                            copies.push((e.order, text));
                         }
-                        e.consume();
                     }
                     _ => {}
                 }

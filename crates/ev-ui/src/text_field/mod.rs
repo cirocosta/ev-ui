@@ -703,6 +703,14 @@ pub trait TextFieldHook {
     /// updates and cancellations also bypass this hook.
     fn event(&mut self, at: usize, event: &Event, state: &mut TextFieldState) -> bool;
 
+    /// Supplies text for Copy when this field is empty, unmarked and
+    /// not secret. Runs at the Copy event's arrival order, not at frame start/end.
+    /// Normal field copy, cut and paste are unchanged. If the source is
+    /// another widget, supply its candidate for this exact input order.
+    fn copy_when_empty(&mut self, _order: usize) -> Option<String> {
+        None
+    }
+
     /// Whether the field takes the next Tab press, asked after the frame's
     /// events. `style` is the claim the style made before them.
     fn wants_tabs(&mut self, state: &TextFieldState, style: bool) -> bool {
@@ -1099,6 +1107,15 @@ impl Ui<'_> {
                         if state.secret && cmd == keys::Cmd::Paste {
                             self.core.clipboard.forget_paste(e.order);
                             earlier_copy = None;
+                        }
+                        if cmd == keys::Cmd::Copy
+                            && !self.core.input_suppressed
+                            && out.copy.is_none()
+                            && !state.secret
+                            && state.is_empty()
+                            && state.composition.is_none()
+                        {
+                            out.copy = hook.copy_when_empty(e.order);
                         }
                         // a local copy supplies this field's next paste
                         if let Some(text) = out.copy.take() {
