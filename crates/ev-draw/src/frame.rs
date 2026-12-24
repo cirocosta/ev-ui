@@ -206,9 +206,11 @@ fn mix(hash: u64, a: u64, b: u64) -> u64 {
 
 impl Frame {
     /// Reserve a batch of visible rows before emitting it, but only when
-    /// the slot table would otherwise grow. Each item is one clipped row;
-    /// None is a placeholder. Actual chunk ranges determine the other
-    /// table counts, rather than reserving for every possible range.
+    /// the slot table would otherwise grow. `max_rows` is an upper bound
+    /// on the iterator's length; if the slot table has that much room,
+    /// skip the scan even if another table will grow. Each item is one
+    /// clipped row; None is a placeholder. Actual chunk ranges determine
+    /// the other table counts.
     pub fn reserve_row_batch<'a>(
         &mut self,
         max_rows: usize,
@@ -249,7 +251,9 @@ impl Frame {
         reserve_batch(&mut self.fore, fores);
         reserve_batch(&mut self.owners, owners);
         reserve_batch(&mut self.mid, mids);
-        reserve_batch(&mut self.images, images);
+        // Unlike per-instance pushes, images are appended in bulk;
+        // preserve their existing reservation behavior.
+        self.images.reserve(images);
     }
 
     #[cfg(all(target_os = "linux", feature = "linux-preview"))]
