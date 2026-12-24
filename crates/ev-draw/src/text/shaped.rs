@@ -71,6 +71,15 @@ impl Shaped {
         &self.glyphs
     }
 
+    /// Whether shaping classified the glyph as joined: it shares the
+    /// preceding glyph's cluster or starts inside a grapheme cluster.
+    /// Even the first glyph may be joined if the backend omitted its base.
+    ///
+    /// Panics if the index is outside the shaped glyph slice.
+    pub fn glyph_is_joined(&self, glyph: usize) -> bool {
+        self.flags[glyph] & JOINED != 0
+    }
+
     /// minimum and maximum vertical glyph offsets in logical pixels,
     /// including zero. positive offsets shift ink down from its line.
     pub fn y_offsets(&self) -> (f32, f32) {
@@ -480,6 +489,26 @@ mod tests {
                 &mixed.flags[q.glyphs.start as usize + 1..q.glyphs.end as usize]
             );
         }
+    }
+
+    #[test]
+    fn join_flag_can_mark_the_first_glyph_inside_a_grapheme() {
+        let text = "a\u{301}";
+        let mut s = shaped(text);
+        assert_eq!(s.glyphs.len(), 1);
+        assert!(!s.glyph_is_joined(0));
+        // Model a backend which emitted only the positioned mark.
+        s.glyphs[0].cluster = 1;
+        s.flags.clear();
+        classify(
+            text,
+            &s.paragraphs[0],
+            &s.glyphs,
+            &mut s.flags,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        assert!(s.glyph_is_joined(0));
     }
 
     #[test]
