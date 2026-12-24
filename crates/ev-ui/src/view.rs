@@ -266,7 +266,10 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
     /// shortcuts addressed to `target`, in arrival order. These candidates
     /// do not consume input or write the clipboard: the target's own
     /// field hook decides whether to use a candidate at its exact order.
-    /// No candidate is produced for an empty or invalid range.
+    /// `target` is the field's fully scoped ID; the buffer is cleared
+    /// before this declaration. No candidate is produced for an empty or
+    /// invalid range. The field must replay the corresponding Copy event
+    /// in order to use it, and owns clipboard publication.
     pub fn declare_with_copy_candidates(
         &mut self,
         ui: &mut Ui,
@@ -275,6 +278,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
         target: Id,
         candidates: &mut Vec<(usize, String)>,
     ) -> ViewResponse {
+        candidates.clear();
         self.declare_with_label(ui, width, height, "", Some((target, candidates)))
     }
 
@@ -387,14 +391,12 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
                             continue;
                         }
                     }
-                    Event::Key(k)
-                        if !e.consumed()
+                    Event::Key(k) if !e.consumed() && selection.has_range() => {
+                        if e.target == Some(self.full)
                             && k.state == KeyState::Down
                             && k.modifiers.meta()
                             && k.key.base_char() == Some('c')
-                            && selection.has_range() =>
-                    {
-                        if e.target == Some(self.full) {
+                        {
                             if let Some(text) = selection.copy(&self.surface) {
                                 selection_copy = Some((e.order, text));
                             } else {
@@ -404,6 +406,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
                         } else if !ui.core.input_suppressed
                             && let Some((target, copies)) = candidates.as_mut()
                             && e.target == Some(*target)
+                            && crate::text_field::is_copy(k)
                             && let Some(text) = selection.copy(&self.surface)
                         {
                             copies.push((e.order, text));
