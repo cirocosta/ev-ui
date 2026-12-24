@@ -188,6 +188,14 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
         &mut self.surface
     }
 
+    /// Whether the view retains a nonempty text selection. This only
+    /// checks the endpoints; copy still validates the selected rows.
+    pub fn has_selection(&self) -> bool {
+        self.selection
+            .as_ref()
+            .is_some_and(TextSelection::has_range)
+    }
+
     /// Reads the same selection text that the copy command would offer.
     #[cfg(feature = "perf")]
     pub fn measured_selection(&mut self) -> Option<String> {
