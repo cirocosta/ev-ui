@@ -205,3 +205,55 @@ fn a_stream_tick_allocates_only_when_the_index_splits_a_chunk() {
     let most = counts.iter().max();
     assert!(most <= Some(&8), "{most:?} allocations in one tick");
 }
+
+#[test]
+fn first_dense_view_does_not_grow_the_presented_table_repeatedly() {
+    use ev_draw::geom::{Rect, Scale};
+    use std::sync::Arc;
+    let mut rig = Rig::new();
+    let pool = rig.inline_pool();
+    let mut surface = rig.surface(&pool);
+    surface.set_reach(1000.0, 1000.0, 1000.0);
+    let list = TestList(Arc::new(
+        (1..=80)
+            .map(|id| {
+                R(Arc::new(TestRow {
+                    id,
+                    rev: 0,
+                    depth: 0,
+                    words: if id <= 4 { 800 } else { 1 },
+                }))
+            })
+            .collect(),
+    ));
+    let viewport = Rect { h: 1250.0, ..VIEW };
+    surface.set_rows(list.clone(), &everything(&list));
+    surface.scroll_to(Anchor::Row { id: 1, offset: 0.0 });
+    let first = settle(&mut rig, &mut surface, &pool, viewport);
+    assert!(first.visible_rows < 8, "{first:?}");
+    assert_eq!(surface.stats().chunks_retained, 80);
+    for _ in 0..4 {
+        rig.frame(&mut surface, viewport, Duration::ZERO);
+    }
+    let go = |surface: &mut TestSurface, id| {
+        surface.scroll_to(Anchor::Row { id, offset: 0.0 });
+        counted(|| surface.layout(viewport, Scale(2.0), Duration::ZERO))
+    };
+    let (allocs, bytes, dense) = go(&mut surface, 5);
+    assert!(dense.visible_rows >= 40, "{dense:?}");
+    assert_eq!(dense.placeholders, 0);
+    // The pick table can still grow, but the presented table knows the
+    // complete selection before it starts pushing. The old implementation
+    // grew it four times (8 allocations, 10,560 bytes total here).
+    assert!(
+        allocs <= 5 && bytes <= 7 * 1024,
+        "first dense view: {allocs} allocations, {bytes} bytes"
+    );
+    let (allocs2, bytes2, _) = go(&mut surface, 1);
+    assert!(
+        allocs2 <= 1 && bytes2 <= 3 * 1024,
+        "spare presentation: {allocs2} allocations, {bytes2} bytes"
+    );
+    let (allocs3, bytes3, _) = go(&mut surface, 5);
+    assert_eq!((allocs3, bytes3), (0, 0), "already warmed dense view");
+}

@@ -45,6 +45,20 @@ fn sample_scale(scale: Scale) -> f64 {
     }
 }
 
+/// The tables take turns. Grow geometrically only for a genuinely larger
+/// selection; matching the other table must not double the incoming one.
+/// Otherwise unequal capacities can chase each other without bound.
+fn reserve_presentation(table: &mut Vec<Shown>, previous: usize, rows: usize) {
+    debug_assert!(table.is_empty());
+    let high_water = previous.max(table.capacity());
+    let capacity = if rows > high_water {
+        rows.max(high_water.saturating_mul(2)).max(4)
+    } else {
+        high_water
+    };
+    table.reserve_exact(capacity);
+}
+
 /// The paint of a placeholder: a faint palette color, applied over the
 /// background.
 const PLACEHOLDER: Paint = Paint::Indexed {
@@ -942,10 +956,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     #[allow(clippy::cast_possible_truncation)] // row-local positions
     fn present_rows(&mut self, external: bool) {
         let old = std::mem::replace(&mut self.shown, std::mem::take(&mut self.shown_spare));
-        // the two tables take turns: the one that comes in has at least the
-        // room the one that goes out had, so a frame with more rows in view
-        // than any before it grows a table once and not once for each
-        self.shown.reserve(old.capacity());
+        reserve_presentation(&mut self.shown, old.capacity(), self.view.rows.len());
         self.shown_view = self.viewport;
         self.sampled = self.view.sampled.then(|| Sampled {
             revision: self.external.index_revision(),
@@ -1173,5 +1184,32 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
                 let top = self.index.top_of(&cursor);
                 Some(self.sampled_row(Pick { cursor, top })?.rect)
             })
+    }
+}
+
+#[cfg(test)]
+mod presentation_capacity_tests {
+    use super::*;
+
+    #[test]
+    fn alternating_unequal_tables_stop_at_one_high_water_mark() {
+        let mut shown = Vec::<Shown>::with_capacity(45);
+        let mut spare = Vec::<Shown>::with_capacity(64);
+        for _ in 0..8 {
+            reserve_presentation(&mut shown, spare.capacity(), 40);
+            assert_eq!(shown.capacity(), 64);
+            std::mem::swap(&mut shown, &mut spare);
+        }
+        reserve_presentation(&mut shown, spare.capacity(), 65);
+        assert_eq!(shown.capacity(), 128);
+        reserve_presentation(&mut spare, shown.capacity(), 20);
+        assert_eq!(spare.capacity(), 128);
+    }
+
+    #[test]
+    fn initial_empty_presentation_does_not_reserve() {
+        let mut table = Vec::<Shown>::new();
+        reserve_presentation(&mut table, 0, 0);
+        assert_eq!(table.capacity(), 0);
     }
 }
