@@ -149,7 +149,8 @@ impl Clipboard {
     }
 
     /// Marks the image paste handled and reports whether it was targeted
-    /// at this field. No receipt means an empty clipboard, not an image.
+    /// at this field and it registered for images in this build. An
+    /// unregistered or missing receipt does not make the field nonempty.
     pub(crate) fn field_pasted_image(&mut self, order: usize, field: Id) -> bool {
         let Ok(index) = self
             .images
@@ -159,7 +160,7 @@ impl Clipboard {
         };
         let paste = &mut self.images[index];
         paste.handled_by_field = true;
-        paste.owner == field
+        paste.owner == field && self.accepting.contains(&field)
     }
 
     pub(crate) fn sample_at(&self, order: usize) -> Option<&str> {

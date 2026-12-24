@@ -711,6 +711,8 @@ pub trait TextFieldHook {
     /// Supplies text for Copy when this field is empty, unmarked and
     /// not secret. Runs at the Copy event's arrival order, not at frame start/end.
     /// An earlier accepted image paste also makes the field ineligible.
+    /// A field that supports both this hook and images must call
+    /// [`Ui::accept_pasted_image`] before declaring its text field.
     /// Normal field copy, cut and paste are unchanged. If the source is
     /// another widget, supply its candidate for this exact input order.
     fn copy_when_empty(&mut self, _order: usize) -> Option<String> {
