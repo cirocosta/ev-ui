@@ -814,6 +814,7 @@ fn a_logical_span_keeps_single_scroll_owner_and_masks_selection_and_hits() {
         }],
     );
     let mut view = SurfaceView::new(VIEW, surface);
+    assert!(!view.has_selection());
     view.enable_selection(Paint::indexed(4), copy);
     let app = Embed {
         flow: LogicalFlow::new(&[INTRO, VIEW]),
