@@ -40,6 +40,7 @@ use std::sync::Arc;
 use ev_draw::geom::Size;
 use ev_draw::text::{Line, Lines, Shaped, ShapedGlyph, Shaper, StyleRun, TextStyle, shape};
 use rustc_hash::FxHashMap;
+#[cfg(test)]
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::id::Id;
@@ -678,15 +679,17 @@ impl TextCache {
         // legal place to cut: marks with a cluster of their own, and the
         // inside of a ligature, are not
         let mut cuts = vec![Cut { glyph: 0, x: 0.0 }];
-        let mut bounds = line.grapheme_indices(true).map(|(at, _)| at).peekable();
+        // Shaping already recorded which glyphs join the prior text unit.
+        // Keep the furthest seen cluster so backward glyphs cannot reopen
+        // boundaries that the previous forward walk would have consumed.
+        let mut furthest = 0;
         let mut x = 0.0f32;
         for (k, g) in glyphs[..text_glyphs].iter().enumerate() {
             if k > 0 && g.cluster != glyphs[k - 1].cluster {
-                let at = g.cluster as usize;
-                while bounds.next_if(|&b| b < at).is_some() {}
-                if bounds.peek() == Some(&at) {
+                if g.cluster >= furthest && !whole.glyph_is_joined(k) {
                     cuts.push(Cut { glyph: k as u32, x });
                 }
+                furthest = furthest.max(g.cluster);
             }
             x += g.advance;
         }
@@ -1094,6 +1097,86 @@ mod tests {
         check(&points);
         assert!(!indexed_end_cuts(&points[..128]));
         check(&points[..128]);
+    }
+
+    #[test]
+    fn shaped_unit_cuts_match_the_previous_grapheme_walk() {
+        struct Reordered;
+        impl Shaper for Reordered {
+            fn font(&self, family: &str, weight: u16, italic: bool) -> FontId {
+                FixedShaper.font(family, weight, italic)
+            }
+            fn metrics(&self, font: FontId) -> ev_draw::text::FontMetrics {
+                FixedShaper.metrics(font)
+            }
+            fn shape(&self, text: &str, runs: &[StyleRun], out: &mut Vec<ShapedGlyph>) {
+                let start = out.len();
+                FixedShaper.shape(text, runs, out);
+                if out.len() >= start + 7 {
+                    out[start + 1].cluster = out[start].cluster;
+                    out.swap(start + 2, start + 4);
+                    if let Some(mark) = text.find('\u{301}') {
+                        out[start + 3].cluster = u32::try_from(mark).unwrap();
+                    }
+                }
+            }
+            fn rasterize(&self, key: ev_draw::atlas::GlyphKey, out: &mut ev_draw::atlas::Bitmap) {
+                FixedShaper.rasterize(key, out);
+            }
+        }
+        for shaper in [&FixedShaper as &dyn Shaper, &Reordered] {
+            let mut cache = TextCache::new();
+            cache.begin();
+            for (number, line) in [
+                "",
+                "plain ASCII",
+                "a\u{301}e\u{301}日本",
+                "👩‍👩‍👧‍👦🇨🇦🫶🏽 hello",
+                "\r\t spaces",
+                "देवनागरी 한국어 العربية",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let text = line.repeat(100);
+                let slot = cache
+                    .label_truncating(
+                        shaper,
+                        Id::new("cuts").with(number as u64),
+                        None,
+                        &text,
+                        &style(),
+                        false,
+                        Truncate::End,
+                    )
+                    .slot;
+                let entry = &cache.entries[slot as usize];
+                let cuts = entry.cuts.as_ref().unwrap();
+                let glyphs = &entry.shaped.glyphs()[..cuts.text_glyphs as usize];
+                let mut expected = vec![(0, 0.0f32.to_bits())];
+                let mut previous = text.grapheme_indices(true).map(|(at, _)| at).peekable();
+                let mut x = 0.0f32;
+                for (k, glyph) in glyphs.iter().enumerate() {
+                    if k > 0 && glyph.cluster != glyphs[k - 1].cluster {
+                        let at = glyph.cluster as usize;
+                        while previous.next_if(|&b| b < at).is_some() {}
+                        if previous.peek() == Some(&at) {
+                            expected.push((u32::try_from(k).unwrap(), x.to_bits()));
+                        }
+                    }
+                    x += glyph.advance;
+                }
+                expected.push((cuts.text_glyphs, x.to_bits()));
+                assert_eq!(
+                    cuts.points
+                        .iter()
+                        .map(|cut| (cut.glyph, cut.x.to_bits()))
+                        .collect::<Vec<_>>(),
+                    expected,
+                    "{line:?}"
+                );
+            }
+        }
     }
 
     #[test]
