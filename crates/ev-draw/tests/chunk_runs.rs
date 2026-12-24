@@ -274,3 +274,32 @@ fn batches_of_one_placeholder_leave_unused_tables_empty() {
     );
     assert!(new.same_draws(&old));
 }
+
+#[test]
+fn row_batch_keeps_bulk_image_reservation_at_its_existing_size() {
+    let arena = Arena::new(Arc::new(HeapBlocks::new()), 4);
+    let mut builder = ChunkBuilder::new();
+    for _ in 0..33 {
+        builder.image(ImageDraw::new(Rect::new(1.0, 2.0, 9.0, 9.0), ImageKey(8)));
+    }
+    let chunk = builder.finish(SIZE, &arena);
+    let draw = |reserve: bool| {
+        let mut frame = Frame::new();
+        frame.begin(SIZE, Scale(1.0), Rgba::TRANSPARENT);
+        let before = thread_counts();
+        if reserve {
+            frame.reserve_row_batch(1, std::iter::once(Some(&chunk)));
+        }
+        let slot = frame.slot(Slot::new(Point::default(), Rect::default(), 1.0));
+        frame.draw(&chunk, slot);
+        let after = thread_counts();
+        ((after.0 - before.0, after.1 - before.1), frame)
+    };
+    let (baseline, old) = draw(false);
+    let (batched, new) = draw(true);
+    assert_eq!(
+        batched, baseline,
+        "a bulk image append already reserves once"
+    );
+    assert!(new.same_draws(&old));
+}
