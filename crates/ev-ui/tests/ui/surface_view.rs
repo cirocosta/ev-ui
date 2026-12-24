@@ -685,16 +685,74 @@ fn inherited_clip_surface_slots_preserve_full_rows_and_reject_hidden_hits() {
     assert!(chunk.back_ranges().eq(retained));
 }
 
+const SELECTABLE_TEXT: &str = "alpha beta";
+
+struct SelectableText(ev_draw::text::ShapeCache);
+impl Prepare for SelectableText {
+    type Row = R;
+
+    fn estimate(&self, _: &R, _: f32) -> f32 {
+        ROW
+    }
+
+    fn prepare(&self, row: &R, cx: &mut PrepareCx<'_>) -> Prepared {
+        use ev_draw::{
+            geom::Point,
+            text::{FontId, Lines as TextLines, StyleRun, TextStyle},
+        };
+        let style = TextStyle {
+            font: FontId(0),
+            size: 10.0,
+            line_height: 12.0,
+            paint: Paint::indexed(2),
+            underline: false,
+            strike: false,
+            background: None,
+        };
+        let shaped = self.0.shape(
+            cx.shaper,
+            SELECTABLE_TEXT,
+            &[StyleRun {
+                len: SELECTABLE_TEXT.len() as u32,
+                style,
+            }],
+        );
+        let mut lines = TextLines::default();
+        shaped.wrap(None, &mut lines);
+        cx.builder.text(
+            Point::new(8.0, 8.0),
+            &shaped,
+            &Arc::new(lines),
+            cx.shaper,
+            cx.atlas,
+            cx.scale,
+        );
+        cx.builder.select_last_text(0);
+        cx.builder.hit(Rect::new(0.0, 0.0, cx.width, ROW), row.0);
+        Prepared {
+            height: ROW,
+            chunk: cx.builder.finish(Size::new(cx.width, ROW), cx.arena),
+        }
+    }
+}
+
+fn copy_text(
+    _: &R,
+    _: Option<&R>,
+    bytes: std::ops::Range<u32>,
+    _: u8,
+    _: bool,
+    out: &mut String,
+) -> bool {
+    let end = (bytes.end as usize).min(SELECTABLE_TEXT.len());
+    out.push_str(&SELECTABLE_TEXT[bytes.start as usize..end]);
+    true
+}
+
 #[test]
 #[allow(clippy::too_many_lines)] // full driver fixture and presented-input assertions
 fn a_logical_span_keeps_single_scroll_owner_and_masks_selection_and_hits() {
-    use std::ops::Range;
-
-    use ev_draw::{
-        geom::Point,
-        render::NullRenderer,
-        text::{FontId, Lines as TextLines, ShapeCache, StyleRun, TextStyle},
-    };
+    use ev_draw::{render::NullRenderer, text::ShapeCache};
     use ev_host::{Modifiers, Script, WindowOptions};
     use ev_ui::{App, Driver, LogicalFlow, LogicalLayoutCx, NullPresenter, PaintCx, Theme};
 
@@ -702,62 +760,9 @@ fn a_logical_span_keeps_single_scroll_owner_and_masks_selection_and_hits() {
     const INTRO: Id = Id::new("review-intro");
     const INTRO_HEIGHT: f32 = 24.0;
     const MASK: f32 = 16.0;
-    const TEXT: &str = "alpha beta";
-
-    struct Text(ShapeCache);
-    impl Prepare for Text {
-        type Row = R;
-
-        fn estimate(&self, _: &R, _: f32) -> f32 {
-            ROW
-        }
-
-        fn prepare(&self, row: &R, cx: &mut PrepareCx<'_>) -> Prepared {
-            let style = TextStyle {
-                font: FontId(0),
-                size: 10.0,
-                line_height: 12.0,
-                paint: Paint::indexed(2),
-                underline: false,
-                strike: false,
-                background: None,
-            };
-            let shaped = self.0.shape(
-                cx.shaper,
-                TEXT,
-                &[StyleRun {
-                    len: TEXT.len() as u32,
-                    style,
-                }],
-            );
-            let mut lines = TextLines::default();
-            shaped.wrap(None, &mut lines);
-            cx.builder.text(
-                Point::new(8.0, 8.0),
-                &shaped,
-                &Arc::new(lines),
-                cx.shaper,
-                cx.atlas,
-                cx.scale,
-            );
-            cx.builder.select_last_text(0);
-            cx.builder.hit(Rect::new(0.0, 0.0, cx.width, ROW), row.0);
-            Prepared {
-                height: ROW,
-                chunk: cx.builder.finish(Size::new(cx.width, ROW), cx.arena),
-            }
-        }
-    }
-
-    fn copy(_: &R, _: Option<&R>, bytes: Range<u32>, _: u8, _: bool, out: &mut String) -> bool {
-        let end = (bytes.end as usize).min(TEXT.len());
-        out.push_str(&TEXT[bytes.start as usize..end]);
-        true
-    }
-
     struct Embed {
         flow: LogicalFlow,
-        view: SurfaceView<List, Text>,
+        view: SurfaceView<List, SelectableText>,
         clicked: bool,
         skip_placement: bool,
     }
@@ -805,7 +810,7 @@ fn a_logical_span_keeps_single_scroll_owner_and_masks_selection_and_hits() {
     let renderer = NullRenderer::new(arena.clone(), heap, atlas.clone());
     let shaper = Arc::new(FixedShaper);
     let pool = Pool::inline(shaper.clone(), atlas.clone(), arena.clone());
-    let mut surface = Surface::new(Arc::new(Text(ShapeCache::default())), &pool);
+    let mut surface = Surface::new(Arc::new(SelectableText(ShapeCache::default())), &pool);
     surface.set_rows(
         List(Arc::new((1..=20).map(|id| R(id, 0)).collect())),
         &[Change {
@@ -815,7 +820,7 @@ fn a_logical_span_keeps_single_scroll_owner_and_masks_selection_and_hits() {
     );
     let mut view = SurfaceView::new(VIEW, surface);
     assert!(!view.has_selection());
-    view.enable_selection(Paint::indexed(4), copy);
+    view.enable_selection(Paint::indexed(4), copy_text);
     let app = Embed {
         flow: LogicalFlow::new(&[INTRO, VIEW]),
         view,
@@ -893,4 +898,106 @@ fn a_logical_span_keeps_single_scroll_owner_and_masks_selection_and_hits() {
     assert!(!app.clicked);
     assert!(app.view.layout().is_none());
     assert_eq!(app.view.surface().shown_rows().count(), 0);
+}
+
+#[test]
+fn alternate_copy_candidates_follow_selection_and_field_shortcut_order() {
+    use common::{events, field};
+    use ev_draw::text::ShapeCache;
+    use ev_host::{Modifiers, code};
+    use ev_ui::{TextFieldHook, TextFieldState};
+
+    struct Hook<'a>(&'a mut Vec<(usize, String)>);
+    impl TextFieldHook for Hook<'_> {
+        fn event(&mut self, _: usize, _: &Event, _: &mut TextFieldState) -> bool {
+            false
+        }
+        fn copy_when_empty(&mut self, order: usize) -> Option<String> {
+            let index = self.0.iter().position(|(at, _)| *at == order)?;
+            Some(self.0.swap_remove(index).1)
+        }
+    }
+
+    let heap = Arc::new(HeapBlocks::new());
+    let arena = Arena::new(heap.clone(), 1 << 14);
+    let atlas = Atlas::default();
+    let pool = Pool::inline(Arc::new(FixedShaper), atlas.clone(), arena.clone());
+    let mut surface = Surface::new(Arc::new(SelectableText(ShapeCache::default())), &pool);
+    surface.set_rows(
+        List(Arc::new(vec![R(1, 0)])),
+        &[Change {
+            old: 0..0,
+            new: 0..1,
+        }],
+    );
+    let mut view = SurfaceView::new(VIEW, surface);
+    view.enable_selection(Paint::indexed(4), copy_text);
+    let view = Rc::new(RefCell::new(view));
+    let copies = Rc::new(RefCell::new(Vec::new()));
+    let mut field_state = TextFieldState::new();
+    let (v, c) = (view.clone(), copies.clone());
+    let mut rig = Rig::with_parts(320.0, 180.0, 1.0, (atlas, arena, heap), move |ui| {
+        let mut candidates = c.borrow_mut();
+        let target = ui.scoped(field::FIELD);
+        v.borrow_mut().declare_with_copy_candidates(
+            ui,
+            Sizing::GROW,
+            Sizing::Fixed(80.0),
+            target,
+            &mut candidates,
+        );
+        // Preserve field focus, isolating selection order from the separate
+        // focus-loss replay behavior.
+        assert!(ui.pointer_focus(VIEW, target));
+        ui.text_field_with_hook(
+            field::FIELD,
+            &mut field_state,
+            "",
+            &field::style(),
+            &mut Hook(&mut candidates),
+        );
+    });
+    let painted = view.clone();
+    rig.app().paint = Some(Box::new(move |cx| painted.borrow_mut().paint(cx)));
+    rig.send(Event::Visibility(true));
+    rig.settle();
+    let click = |rig: &mut Rig, count| {
+        rig.send(events::pointer_down_n(18.0, 16.0, count));
+        rig.send(events::pointer_up_n(18.0, 16.0, count));
+    };
+    click(&mut rig, 2);
+    rig.settle();
+    assert!(view.borrow().has_selection());
+
+    // A shortcut the field rejects must not materialize a candidate.
+    rig.send(events::key_char('c', Modifiers::META | Modifiers::SHIFT));
+    assert!(rig.frame());
+    assert!(copies.borrow().is_empty());
+    assert_eq!(rig.script.host().clipboard, None);
+    rig.settle();
+
+    // Physical-position Copy on a non-Latin layout precedes a later click
+    // which collapses the selection, and uses the earlier range.
+    rig.send(events::key_coded('с', code::C, Modifiers::META));
+    click(&mut rig, 1);
+    rig.settle();
+    assert_eq!(rig.script.host().clipboard.as_deref(), Some("alpha"));
+    assert!(!view.borrow().has_selection());
+
+    // Reusing a caller-owned buffer cannot return an old order-zero entry.
+    copies.borrow_mut().push((0, "stale".into()));
+    rig.send(events::key_char('c', Modifiers::META));
+    rig.settle();
+    assert!(copies.borrow().is_empty());
+    assert_eq!(rig.script.host().clipboard.as_deref(), Some("alpha"));
+
+    #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+    {
+        click(&mut rig, 2);
+        rig.settle();
+        rig.script.host_mut().clipboard = None;
+        rig.send(events::key_char('c', Modifiers::CTRL));
+        rig.settle();
+        assert_eq!(rig.script.host().clipboard.as_deref(), Some("alpha"));
+    }
 }

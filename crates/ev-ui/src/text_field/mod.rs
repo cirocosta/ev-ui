@@ -657,6 +657,11 @@ const DEFAULT_KEY_RULES: keys::Rules = keys::Rules {
     wants_tabs: false,
 };
 
+/// Whether a key press resolves to the standard text-field Copy command.
+pub(crate) fn is_copy(key: &KeyEvent) -> bool {
+    key.state == KeyState::Down && keys::resolve(key, DEFAULT_KEY_RULES) == Some(keys::Cmd::Copy)
+}
+
 /// Whether `key` is the paste shortcut, which the driver answers by
 /// reading the clipboard before the frame is built.
 pub(crate) fn is_paste(key: &KeyEvent) -> bool {
