@@ -396,15 +396,20 @@ impl GridView {
         let total = lines.len();
         let max_top = total.saturating_sub(rows);
         let (at, frac) = self.top(lines, rows);
-        #[allow(clippy::cast_precision_loss)] // line counts far below 2^24
-        let position = (at as f32 + frac - delta).clamp(0.0, max_top as f32);
+        // in f32 a line number past a few hundred thousand leaves too few
+        // bits for the small steps of a trackpad
+        #[allow(clippy::cast_precision_loss)] // line counts far below 2^53
+        let position = (at as f64 + f64::from(frac) - f64::from(delta)).clamp(0.0, max_top as f64);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // clamped just above
         let whole = position.floor() as usize;
         if whole >= max_top {
             self.scroll_to_bottom();
             return;
         }
-        self.frac = position - position.floor();
+        #[allow(clippy::cast_possible_truncation)] // a fraction of a line
+        let frac = (position - position.floor()) as f32;
+        // rounding must not make it a whole line
+        self.frac = frac.min(1.0_f32.next_down());
         self.anchor = Some(Anchor {
             id: lines.id(whole),
             hint: Hint::new(lines, whole),
