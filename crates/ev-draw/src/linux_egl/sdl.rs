@@ -399,9 +399,21 @@ impl Sdl {
             clock: EventClock::default(),
             shifted: RefCell::new(unsafe { shift_pairs(display) }),
             wait,
+            pending_close: Cell::new(false),
             wake: wake.clone(),
         });
         Ok(wake)
+    }
+
+    pub(super) fn set_close_source(
+        &self,
+        reader: std::os::unix::net::UnixStream,
+    ) -> Result<(), String> {
+        let events = self.events.as_ref().ok_or("SDL events not enabled")?;
+        events
+            .wait
+            .set_close_source(reader)
+            .map_err(|e| e.to_string())
     }
 
     pub(super) fn refresh_interval(&self) -> Option<u64> {
@@ -507,6 +519,13 @@ impl Sdl {
     pub(super) fn event(&self, timeout_ms: i32) -> Result<Option<SdlStamped>, String> {
         let events = self.events.as_ref().ok_or("SDL events not enabled")?;
         let wait = &events.wait;
+        let close = || {
+            Ok(Some(SdlStamped {
+                event: SdlEvent::Close,
+                modifiers: 0,
+                time: Instant::now(),
+            }))
+        };
         // SAFETY: owned video thread. RawEvent matches SDL2's 56-byte
         // ABI on Linux 32-/64-bit. SDL owns any reported drop data.
         unsafe {
@@ -515,13 +534,26 @@ impl Sdl {
             // SDL owns native input decoding. Only this thread pumps its queue.
             let peek = |event: &mut RawEvent| SDL_PeepEvents(event, 1, 2, 0, 0xffff);
             let ready = peek(&mut raw);
+            // The nonblocking path bypasses the native poll. The blocking
+            // path already includes the close descriptor, so do not issue
+            // another read before entering that wait.
+            if ready == 0
+                && timeout_ms == 0
+                && !events.pending_close.get()
+                && wait.close_pending().map_err(|e| e.to_string())?
+            {
+                events.pending_close.set(true);
+            }
             let n = if ready != 0 {
                 ready
-            } else if timeout_ms == 0 {
+            } else if timeout_ms == 0 || events.pending_close.get() {
                 SDL_PumpEvents();
                 peek(&mut raw)
             } else {
                 let source = wait.wait(timeout_ms).map_err(|e| e.to_string())?;
+                if source.close {
+                    events.pending_close.set(true);
+                }
                 if !source.any {
                     return Ok(None);
                 }
@@ -536,6 +568,9 @@ impl Sdl {
                 return Err(error());
             }
             if n == 0 {
+                if events.pending_close.replace(false) {
+                    return close();
+                }
                 let msg = SDL_GetError();
                 if !msg.is_null() && *msg != 0 {
                     return Err(error());
@@ -1683,6 +1718,7 @@ struct Events {
     clock: EventClock,
     shifted: RefCell<Vec<(char, char)>>,
     wait: super::x11_wait::Wait,
+    pending_close: Cell<bool>,
     wake: SdlWake,
 }
 

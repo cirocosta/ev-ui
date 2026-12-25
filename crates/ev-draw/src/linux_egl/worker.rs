@@ -275,6 +275,16 @@ impl GraphicsWorker {
         self.window.enable_events()
     }
 
+    /// Attach a caller-owned close notification stream. Any available
+    /// bytes produce a normal close request; EOF disables the source.
+    /// The caller owns signal dispositions and SDL signal policy, if used.
+    pub fn native_close_source(
+        &self,
+        reader: std::os::unix::net::UnixStream,
+    ) -> Result<(), String> {
+        self.window.set_close_source(reader)
+    }
+
     pub fn window_action(&self, action: super::WindowAction) -> Result<(), String> {
         self.window.window_action(action)
     }

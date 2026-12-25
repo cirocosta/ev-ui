@@ -20,7 +20,7 @@ impl WindowConfig {
     pub unsafe fn probe_expose(self) -> Result<(), String> {
         assert_eq!(std::env::var("EV_UI_TEST_XVFB").as_deref(), Ok("1"));
         // SAFETY: the caller owns video startup, as for run.
-        unsafe { self.run_with(|_| Empty, Context::system_theme, expose) }
+        unsafe { self.run_with(|_| Empty, Context::system_theme, None, expose) }
     }
 }
 
