@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const BITS: u32 = 14;
 const MASK: u64 = (1 << BITS) - 1;
-/// The most pixels per axis that a window manager can impose. This also
-/// stays below the 16384 pixel viewport limit common to GL drivers.
+/// The most pixels per axis that one published size can hold. The driver
+/// can support less. See `RetainedGl::max_drawable`.
 pub(super) const MAX_SIDE: i32 = (1 << BITS) - 1;
 /// The most pixels per axis that a caller can request at startup.
 const MAX_REQUEST: i32 = 4096;

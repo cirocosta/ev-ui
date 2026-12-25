@@ -16,4 +16,6 @@ mod glyph_pages;
 pub use sdl::{SdlCursor, SdlEvent, SdlSize, SdlStamped, SdlWake, WindowAction};
 
 mod worker;
-pub use worker::{DiscardCause, GraphicsConfig, GraphicsWorker, Readback, SubmissionReport};
+pub use worker::{
+    CaptureTooLarge, DiscardCause, GraphicsConfig, GraphicsWorker, Readback, SubmissionReport,
+};
