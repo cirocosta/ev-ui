@@ -115,6 +115,18 @@ fn double_click_takes_the_word_under_either_half_of_its_last_letter() {
 }
 
 #[test]
+fn double_click_on_a_decomposed_last_letter_takes_the_whole_word() {
+    // the accent is a scalar of its own in the cell of its letter
+    let mut f = field("go cafe\u{301} now");
+    let y = Field::y_of(0);
+    for x in [Field::x_of(6) + 1.0, Field::x_of(7) - 1.0] {
+        f.send(pointer_down_n(x, y, 2));
+        assert_eq!(f.state.borrow().selected_text(), "cafe\u{301}");
+        f.send(pointer_up_n(x, y, 2));
+    }
+}
+
+#[test]
 fn double_click_past_a_soft_wrap_stays_on_its_line() {
     // the hyphen ends the first visual line without a hanging space
     let text = format!("{}-{}", "a".repeat(40), "b".repeat(20));
