@@ -1155,9 +1155,13 @@ impl Ui<'_> {
     /// Sets the payload of the drag in progress; call it from the
     /// dragging widget while its `Response::drag` is `Some`. Hover keeps
     /// resolving drop targets, and the drag survives its node going away,
-    /// until the button goes up.
+    /// until the button goes up. A target that the pointer already reached,
+    /// or was released on, learns of it by the next frame.
     pub fn set_drag_payload(&mut self, payload: u64) {
-        self.core.inter.set_payload(payload);
+        let inside = self.core.input.pointer.is_some();
+        if self.core.inter.set_payload(payload, inside) {
+            self.request_frame();
+        }
     }
 
     /// Whether something happened to the node `id` or inside its subtree,

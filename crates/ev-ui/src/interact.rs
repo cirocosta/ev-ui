@@ -61,6 +61,8 @@ struct DragState {
     immediate: bool,
     ended: bool,
     payload: Option<u64>,
+    /// The node under a release that came before the payload.
+    released_on: Option<Id>,
 }
 
 impl DragState {
@@ -299,6 +301,7 @@ impl Interaction {
             immediate,
             ended: false,
             payload: None,
+            released_on: None,
         });
         if !immediate {
             self.focus_visible = false;
@@ -347,8 +350,11 @@ impl Interaction {
             d.started
         });
         if started {
-            if let Some(payload) = self.drag.and_then(|d| d.payload) {
-                self.dropped = under.map(|id| (id, payload));
+            if let Some(d) = &mut self.drag {
+                match d.payload {
+                    Some(payload) => self.dropped = under.map(|id| (id, payload)),
+                    None => d.released_on = under,
+                }
             }
         } else {
             self.drag = None;
@@ -364,11 +370,22 @@ impl Interaction {
         self.retarget(under);
     }
 
-    /// Sets the payload of the drag in progress.
-    pub fn set_payload(&mut self, payload: u64) {
-        if let Some(d) = &mut self.drag {
-            d.payload = Some(payload);
+    /// Sets the payload of the drag in progress. The first one comes after
+    /// the pointer was resolved, so it catches up with a target already
+    /// under the pointer or the release. Returns whether that needs a
+    /// frame, for targets declared earlier in this one.
+    pub fn set_payload(&mut self, payload: u64, pointer_inside: bool) -> bool {
+        let Some(d) = &mut self.drag else {
+            return false;
+        };
+        if d.payload.replace(payload).is_some() {
+            return false;
         }
+        if d.ended {
+            return d.released_on.is_some();
+        }
+        self.drop_hover = self.under.filter(|_| pointer_inside);
+        self.drop_hover.is_some()
     }
 
     /// What a drop target at `id` sees: `None` when no drag carries a
@@ -737,6 +754,9 @@ impl Interaction {
         if let Some(d) = &mut self.drag {
             d.reported = d.current;
             if d.ended {
+                // targets declared before the source missed a payload set
+                // in this frame. let all of them see the drop in the next.
+                self.dropped = d.released_on.zip(d.payload);
                 self.drag = None;
             }
         }

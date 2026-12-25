@@ -358,6 +358,52 @@ fn a_press_outside_a_menu_and_its_anchor_is_reported() {
 }
 
 #[test]
+fn a_drag_within_one_frame_still_drops() {
+    let log: Rc<RefCell<Vec<Option<DropState>>>> = Rc::default();
+    let sink = log.clone();
+    let mut rig = Rig::new(400.0, 300.0, 1.0, move |ui: &mut Ui| {
+        // the target asks before the source names its payload.
+        sink.borrow_mut().push(ui.drop_target(B));
+        if button(ui, A).drag.is_some() {
+            ui.set_drag_payload(42);
+        }
+        button(ui, B);
+    });
+    log.borrow_mut().clear();
+    rig.send(pointer_down(50.0, 20.0));
+    rig.send(pointer_move(50.0, 60.0));
+    rig.send(pointer_up(50.0, 60.0));
+    rig.settle();
+    rig.send(Event::Visibility(true));
+    rig.settle();
+    let drops: Vec<_> = log.borrow().iter().flatten().copied().collect();
+    let drop = DropState {
+        hovered: false,
+        released: true,
+        payload: 42,
+    };
+    assert_eq!(drops, [drop]);
+}
+
+#[test]
+fn a_target_reached_by_the_first_motion_is_hovered() {
+    let seen: Rc<Cell<Option<DropState>>> = Rc::default();
+    let sink = seen.clone();
+    let mut rig = Rig::new(400.0, 300.0, 1.0, move |ui: &mut Ui| {
+        sink.set(ui.drop_target(B));
+        if button(ui, A).drag.is_some() {
+            ui.set_drag_payload(42);
+        }
+        button(ui, B);
+    });
+    rig.send(pointer_down(50.0, 20.0));
+    rig.settle();
+    rig.send(pointer_move(50.0, 60.0));
+    rig.settle();
+    assert!(seen.get().is_some_and(|drop| drop.hovered));
+}
+
+#[test]
 fn a_drag_with_a_payload_resolves_drop_targets_and_survives_its_source() {
     let log: Rc<RefCell<Vec<DropLog>>> = Rc::default();
     let source_alive = Rc::new(Cell::new(true));
