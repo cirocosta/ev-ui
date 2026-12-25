@@ -614,6 +614,9 @@ fn keypad_keys_move_the_caret_unless_they_type() {
     // text of an input method is its own, whatever key repeats before it
     assert_eq!(hold(0x5c, &[(0, ""), (NUM, "東京")]), at("a6東京66d", 8, 8));
     assert_eq!(hold(0x5c, &[(0, ""), (NUM, "東")]), at("a6東東京66d", 5, 5));
+    assert_eq!(hold(0x5f, &[(0, ""), (NUM, "9")]), at("9a6東東京66d", 1, 1));
+    assert_eq!(hold(0x5f, &[(0, ""), (NUM, "7")]), at("9a6東東京66d", 0, 0));
+    assert_eq!(hold(0x63, &[(0, ""), (NUM, " ")]), at(" 6東東京66d", 1, 1));
 }
 
 #[test]

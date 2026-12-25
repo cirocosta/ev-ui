@@ -122,11 +122,20 @@ impl Input {
         if !*down {
             self.keypad &= !bit;
         }
-        let mut chars = text.unwrap_or_default().chars();
-        moves
-            && *down
-            && matches!((chars.next(), chars.next()), (Some(c), None)
-                if if *scancode == 0x63 { !c.is_alphanumeric() } else { c.is_numeric() })
+        // the decimal key types what the locale uses. the same character
+        // from an input method right after a repeat looks just like this.
+        let own: &[&str] = match *scancode {
+            0x59 => &["1"],
+            0x5a => &["2"],
+            0x5b => &["3"],
+            0x5c => &["4"],
+            0x5e => &["6"],
+            0x5f => &["7"],
+            0x60 => &["8"],
+            0x61 => &["9"],
+            _ => &[".", ",", "\u{66b}"],
+        };
+        moves && *down && text.is_some_and(|text| own.contains(&text))
     }
 
     pub(super) fn event(
