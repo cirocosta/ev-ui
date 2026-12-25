@@ -516,7 +516,7 @@ fn reap<A: App>(
 
 fn dispatch<A: App>(
     mut sdl: SdlStamped,
-    next: Option<&mut SdlStamped>,
+    mut next: Option<&mut SdlStamped>,
     input: &mut Input,
     driver: &mut Driver<A, OpenGl>,
     host: &mut Desktop,
@@ -570,10 +570,16 @@ fn dispatch<A: App>(
             return Ok(());
         }
     }
-    let typed = next
-        .as_ref()
-        .is_some_and(|next| matches!(next.event, SdlEvent::Text(_)));
-    input.keypad(&mut sdl, typed);
+    let text = next.as_ref().and_then(|next| match &next.event {
+        SdlEvent::Text(text) => Some(text.as_str()),
+        _ => None,
+    });
+    if input.keypad(&mut sdl, text)
+        && let Some(next) = &mut next
+    {
+        // like paired text, it still counts against the raw event budget.
+        next.event = SdlEvent::Other;
+    }
     let press = match sdl.event {
         SdlEvent::Key {
             down: true,

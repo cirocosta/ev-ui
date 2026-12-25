@@ -558,24 +558,35 @@ fn keypad_keys_move_the_caret_unless_they_type() {
     let mut script = script(|_, _| Search { open: true, query });
     let window = script.windows()[0];
     let mut input = Input::default();
-    // a press, the text that SDL queued with it, and the release
-    let mut tap = |scan: i32, mask: u16, text: &str| {
-        let mut press = keypad_stroke(true, scan, mask);
-        input.keypad(&mut press, !text.is_empty());
-        let press = input.event(press, Time::default(), true);
-        let mut release = keypad_stroke(false, scan, mask);
-        input.keypad(&mut release, false);
+    // a press, maybe a repeat with num lock and Shift as they are then, and
+    // the release. SDL queues the text of a stroke right after it.
+    let mut hold = |scan: i32, strokes: &[(u16, &str)]| {
+        for (n, &(mask, text)) in strokes.iter().enumerate() {
+            let mut press = keypad_stroke(true, scan, mask);
+            if let SdlEvent::Key { repeat, .. } = &mut press.event {
+                *repeat = n > 0;
+            }
+            let queued = (!text.is_empty()).then_some(text);
+            let used = input.keypad(&mut press, queued);
+            let press = input.event(press, Time::default(), true);
+            let commit = Event::Text(TextEvent::Commit(text.into()), Time::default());
+            let typed = (queued.is_some() && !used).then_some(commit);
+            for event in [press, typed].into_iter().flatten() {
+                script.send(window, event);
+            }
+        }
+        let mut release = keypad_stroke(false, scan, strokes[strokes.len() - 1].0);
+        assert!(!input.keypad(&mut release, None));
         let release = input.event(release, Time::default(), true);
-        let commit = Event::Text(TextEvent::Commit(text.into()), Time::default());
-        let typed = (!text.is_empty()).then_some(commit);
-        for event in [press, typed, release].into_iter().flatten() {
-            script.send(window, event);
+        if let Some(release) = release {
+            script.send(window, release);
         }
         script.frame(window);
         let query = &script.handler().app().query;
         (query.text().to_owned(), query.selection())
     };
     let at = |text: &str, anchor, caret| (text.to_owned(), (anchor, caret));
+    let mut tap = |scan, mask, text| hold(scan, &[(mask, text)]);
     assert_eq!(tap(0x5f, 0, ""), at("abcd", 0, 0), "7 is Home");
     assert_eq!(tap(0x5e, 0, ""), at("abcd", 1, 1), "6 is Right");
     assert_eq!(tap(0x5e, 0, ""), at("abcd", 2, 2));
@@ -592,17 +603,28 @@ fn keypad_keys_move_the_caret_unless_they_type() {
     // a key that types nothing with num lock on is no motion either
     assert_eq!(tap(0x5e, NUM, ""), at("a66,cd", 4, 4));
     assert_eq!(tap(0x59, 0, ""), at("a66,cd", 6, 6), "1 is End");
+
+    // num lock changes while the key is held: a repeat moves or types, as
+    // the press did, and never both
+    assert_eq!(hold(0x5c, &[(0, ""), (NUM, "4")]), at("a66,cd", 4, 4));
+    let shift = [(NUM | SHIFT, ""), (NUM, "4")];
+    assert_eq!(hold(0x5c, &shift), at("a66,cd", 3, 3));
+    assert_eq!(hold(0x5e, &[(NUM, "6"), (0, "")]), at("a666,cd", 4, 4));
+    assert_eq!(hold(0x63, &[(0, ""), (NUM, ",")]), at("a666d", 4, 4));
+    // text of an input method is its own, whatever key repeats before it
+    assert_eq!(hold(0x5c, &[(0, ""), (NUM, "東京")]), at("a6東京66d", 8, 8));
+    assert_eq!(hold(0x5c, &[(0, ""), (NUM, "東")]), at("a6東東京66d", 5, 5));
 }
 
 #[test]
 fn a_keypad_key_keeps_its_meaning_until_it_goes_up() {
     let mut input = Input::default();
-    let mut send = |down: bool, repeat: bool, scan: i32, mask: u16, typed: bool| {
+    let mut send = |down: bool, repeat: bool, scan: i32, mask: u16, text: Option<&str>| {
         let mut sdl = keypad_stroke(down, scan, mask);
         if let SdlEvent::Key { repeat: r, .. } = &mut sdl.event {
             *r = repeat;
         }
-        input.keypad(&mut sdl, typed);
+        input.keypad(&mut sdl, text);
         let Some(Event::Key(key)) = input.event(sdl, Time::default(), false) else {
             panic!("a key event");
         };
@@ -622,17 +644,17 @@ fn a_keypad_key_keeps_its_meaning_until_it_goes_up() {
     for (scan, key) in positions {
         // num lock goes on, or Shift goes up, while the key is held
         for (before, after) in [(0, NUM), (NUM | SHIFT, NUM)] {
+            assert_eq!(send(true, false, scan, before, None), (key, KeyState::Down));
             assert_eq!(
-                send(true, false, scan, before, false),
+                send(true, true, scan, after, Some("1")),
                 (key, KeyState::Down)
             );
-            assert_eq!(send(true, true, scan, after, true), (key, KeyState::Down));
-            assert_eq!(send(false, false, scan, after, false), (key, KeyState::Up));
+            assert_eq!(send(false, false, scan, after, None), (key, KeyState::Up));
         }
         // and num lock goes off while a digit is held
-        let (digit, _) = send(true, false, scan, NUM, true);
+        let (digit, _) = send(true, false, scan, NUM, Some("1"));
         assert!(matches!(digit, Key::Other(_)), "{digit:?}");
-        assert_eq!(send(true, true, scan, 0, false), (digit, KeyState::Down));
-        assert_eq!(send(false, false, scan, 0, false), (digit, KeyState::Up));
+        assert_eq!(send(true, true, scan, 0, None), (digit, KeyState::Down));
+        assert_eq!(send(false, false, scan, 0, None), (digit, KeyState::Up));
     }
 }
