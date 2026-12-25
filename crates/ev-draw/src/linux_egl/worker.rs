@@ -488,25 +488,29 @@ fn draw(
     {
         #[allow(clippy::cast_sign_loss)] // checked positive by Surface
         let (width, height) = (size.0 as u32, size.1 as u32);
-        if capture_bytes(size).is_none() {
-            // still show the frame. a later one would be refused as well.
-            *capture = None;
-            report.capture = Some(Err(CaptureTooLarge { tag, width, height }));
-            renderer.swap_window()?;
-            return Ok(report);
+        // a refused frame still shows
+        let result = if capture_bytes(size).is_none() {
+            Err(CaptureTooLarge { tag, width, height })
+        } else {
+            Ok(Readback {
+                tag,
+                width,
+                height,
+                bgra: renderer.capture_bgra()?,
+            })
+        };
+        #[cfg(test)]
+        if let Some(hook) = surface.before_capture.lock().unwrap().take() {
+            hook();
         }
-        let bgra = renderer.capture_bgra()?;
+        // the window may have a new size by now. its next frame then has the
+        // request, and may be small enough for it.
         if surface.current() != packet.configure {
             report.discarded = Some(DiscardCause::Surface);
             return Ok(report);
         }
         *capture = None;
-        report.capture = Some(Ok(Readback {
-            tag,
-            width,
-            height,
-            bgra,
-        }));
+        report.capture = Some(result);
     }
     renderer.swap_window()?;
     Ok(report)
@@ -1064,6 +1068,47 @@ mod tests {
         assert!(draw_corners(&mut worker, 420, 360, None).capture.is_none());
         let report = draw_corners(&mut worker, 420, 360, Some(8));
         check_corners(&report.capture.unwrap().unwrap(), 420, 360);
+    }
+
+    #[test]
+    #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
+    fn a_capture_passes_to_the_frame_of_a_resize_that_overtakes_it() {
+        assert_eq!(std::env::var("EV_UI_TEST_XVFB").as_deref(), Ok("1"));
+        // one that is refused at the old size, and one that is read
+        for (w, h) in [(8200, 2050), (640, 400)] {
+            let blocks = Arc::new(RetainedBlocks::default());
+            let arena = Arena::new(blocks.clone(), 256);
+            let mut worker =
+                start_held(blocks, arena, Atlas::default(), (420, 360), || {}, || {}).unwrap();
+            worker.native_events().unwrap();
+            let old = force_size(&worker, w, h);
+            assert_eq!(worker.native_configure(Some(old)), Ok(true));
+            let (hold, entered) = mpsc::sync_channel(1);
+            let (release, gate) = mpsc::sync_channel::<()>(1);
+            *worker.surface.before_capture.lock().unwrap() = Some(Box::new(move || {
+                hold.send(()).unwrap();
+                gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            }));
+            let mut frame = Frame::new();
+            #[allow(clippy::cast_precision_loss)] // small integers
+            let size = Size::new(old.0 as f32, old.1 as f32);
+            frame.begin(size, Scale(1.0), Rgba::hex(0x573d_25ff));
+            let sent = worker.try_submit_with_capture(&frame, &Palette::default(), Some(7));
+            assert_eq!(sent, Ok(Some(1)));
+            entered.recv_timeout(Duration::from_secs(5)).unwrap();
+            let small = force_size(&worker, 420, 360);
+            assert_eq!(worker.native_configure(Some(small)), Ok(true));
+            release.send(()).unwrap();
+            let packet = worker.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let report = worker.reclaim(packet).unwrap();
+            assert_eq!(report.discarded, Some(DiscardCause::Surface), "{old:?}");
+            assert!(report.capture.is_none(), "{old:?}");
+            // no new request: the tag comes from the frame before
+            let report = draw_corners(&mut worker, 420, 360, None);
+            let pixels = report.capture.unwrap().unwrap();
+            assert_eq!(pixels.tag, 7);
+            check_corners(&pixels, 420, 360);
+        }
     }
 
     #[test]

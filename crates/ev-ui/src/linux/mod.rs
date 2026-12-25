@@ -23,8 +23,8 @@ use ev_draw::color::Palette;
 use ev_draw::frame::Frame;
 use ev_draw::image::ImageStore;
 use ev_draw::linux_egl::{
-    DiscardCause, GraphicsConfig, GraphicsWorker, RetainedBlocks, SdlEvent, SdlStamped,
-    SubmissionReport,
+    CaptureTooLarge, DiscardCause, GraphicsConfig, GraphicsWorker, Readback, RetainedBlocks,
+    SdlEvent, SdlStamped, SubmissionReport,
 };
 use ev_draw::render::RenderStats;
 use ev_draw::text::{DEFAULT_CACHE_BYTES, LinuxShaper, ShapeCache, Shaper};
@@ -477,6 +477,20 @@ impl AtlasRetry {
     }
 }
 
+fn deliver<A: App>(app: &mut A, capture: Result<Readback, CaptureTooLarge>) {
+    match capture {
+        Ok(pixels) => app.captured(
+            pixels.tag,
+            &crate::Capture {
+                width: pixels.width,
+                height: pixels.height,
+                bgra: pixels.bgra,
+            },
+        ),
+        Err(frame) => app.capture_failed(frame.tag, (frame.width, frame.height)),
+    }
+}
+
 fn reap<A: App>(
     driver: &mut Driver<A, OpenGl>,
     host: &mut Desktop,
@@ -489,20 +503,8 @@ fn reap<A: App>(
     while let Some(report) = graphics.try_reap()? {
         returned = true;
         host.window.frames.worker |= driver.atlas_retry.allows(newest, demand, &report);
-        match report.capture {
-            Some(Ok(pixels)) => driver.app_mut().captured(
-                pixels.tag,
-                &crate::Capture {
-                    width: pixels.width,
-                    height: pixels.height,
-                    bgra: pixels.bgra,
-                },
-            ),
-            Some(Err(frame)) => eprintln!(
-                "ev-ui: capture {} of a {}x{} pixel window is too large",
-                frame.tag, frame.width, frame.height
-            ),
-            None => {}
+        if let Some(capture) = report.capture {
+            deliver(driver.app_mut(), capture);
         }
     }
     // The image-capacity wake may precede the worker return that records
@@ -645,6 +647,32 @@ mod tests {
         assert_eq!(next_target(Some(first), late, step).as_nanos(), step * 2);
         let stall = Time::from_nanos(step * 10);
         assert_eq!(next_target(Some(first), stall, step).as_nanos(), step * 11);
+    }
+
+    #[test]
+    fn an_app_hears_once_about_every_capture_that_ends() {
+        #[derive(Default)]
+        struct Tool(Vec<(u64, Option<(u32, u32)>)>);
+        impl App for Tool {
+            fn build(&mut self, _: &mut crate::Ui) {}
+            fn captured(&mut self, tag: u64, _: &crate::Capture) {
+                self.0.push((tag, None));
+            }
+            fn capture_failed(&mut self, tag: u64, pixels: (u32, u32)) {
+                self.0.push((tag, Some(pixels)));
+            }
+        }
+        let mut app = Tool::default();
+        let (tag, width, height) = (7, 8200, 2050);
+        deliver(&mut app, Err(CaptureTooLarge { tag, width, height }));
+        let small = Readback {
+            tag: 8,
+            width: 1,
+            height: 1,
+            bgra: vec![0; 4],
+        };
+        deliver(&mut app, Ok(small));
+        assert_eq!(app.0, [(7, Some((8200, 2050))), (8, None)]);
     }
 
     #[test]

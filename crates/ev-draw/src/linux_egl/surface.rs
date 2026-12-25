@@ -37,18 +37,28 @@ impl Configure {
     }
 }
 
-pub(super) struct Surface(AtomicU64);
+pub(super) struct Surface {
+    current: AtomicU64,
+    /// runs once in the worker between reading a capture and the check that
+    /// its size is still current.
+    #[cfg(test)]
+    pub(super) before_capture: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
 
 impl Surface {
     pub(super) fn new(size: (i32, i32)) -> Result<Self, String> {
         let config = Configure::pack(1, Some(size))
             .filter(|_| size.0.max(size.1) <= MAX_REQUEST)
             .ok_or("drawable exceeds 4096 pixels")?;
-        Ok(Self(AtomicU64::new(config.0)))
+        Ok(Self {
+            current: AtomicU64::new(config.0),
+            #[cfg(test)]
+            before_capture: std::sync::Mutex::default(),
+        })
     }
 
     pub(super) fn current(&self) -> Configure {
-        Configure(self.0.load(Ordering::Acquire))
+        Configure(self.current.load(Ordering::Acquire))
     }
 
     /// Only the native event owner may publish. Duplicate native events
@@ -61,7 +71,7 @@ impl Surface {
         }
         let next = Configure::pack((previous.0 >> SHIFT) + 1, size)
             .ok_or("unsupported drawable size or exhausted epoch")?;
-        self.0.store(next.0, Ordering::Release);
+        self.current.store(next.0, Ordering::Release);
         Ok(true)
     }
 }
