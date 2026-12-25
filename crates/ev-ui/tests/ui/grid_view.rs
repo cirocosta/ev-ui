@@ -14,7 +14,8 @@ use crate::grid_support;
 use std::time::Duration;
 
 use common::events::{
-    key_char, key_coded, key_down, key_down_with, pointer_with, scroll, scroll_lines, text_commit,
+    key_char, key_coded, key_down, key_down_with, pointer_down, pointer_up, pointer_with, scroll,
+    scroll_lines, text_commit,
 };
 use ev_draw::color::{Paint, Rgba};
 use ev_host::{Event, Key, Modifiers, PointerKind};
@@ -654,6 +655,30 @@ fn copy_and_paste_follow_the_physical_keys_of_another_layout() {
             "{modifiers:?}"
         );
     }
+}
+
+#[test]
+fn copy_goes_by_the_letter_before_the_place_of_the_key() {
+    use ev_host::code;
+
+    let mut g = Grid::new(Lines::texts(&["first"]));
+    g.focus();
+    g.drag((0, 0), (4, 0));
+    let press = |g: &mut Grid, letter, code| {
+        g.rig.script.host_mut().clipboard = None;
+        g.rig.app().events.clear();
+        g.send(key_coded(letter, code, Modifiers::META));
+        assert_eq!(g.events(), []);
+        let copied = g.rig.script.host().clipboard.clone();
+        (copied, g.rig.app().events.len())
+    };
+    // a Dvorak layout has its C at the I, and a J at the C
+    assert_eq!(press(&mut g, 'c', code::I), (Some("first".into()), 0));
+    assert_eq!(press(&mut g, 'j', code::C), (None, 1));
+    // with nothing selected the application gets the copy
+    g.send(pointer_down(1.0, 1.0));
+    g.send(pointer_up(1.0, 1.0));
+    assert_eq!(press(&mut g, 'с', code::C), (None, 1));
 }
 
 #[test]
