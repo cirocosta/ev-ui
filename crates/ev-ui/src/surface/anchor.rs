@@ -48,6 +48,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     /// navigation restores its normal policy.
     pub fn set_external_offset(&mut self, offset: f64) {
         let extent = self.index.total();
+        self.revealed = None;
         self.external_anchor = true;
         self.anchor = if extent <= 0.0 {
             Anchor::Tail
@@ -64,6 +65,8 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
 
     /// Moves the anchor.
     pub fn scroll_to(&mut self, anchor: Anchor) {
+        // even to where the view is already: a later wish than the reveal
+        self.revealed = None;
         self.external_anchor = false;
         self.anchor = anchor;
         self.touch();
@@ -112,6 +115,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     /// its estimate, and once more by its height, unless the view moves in
     /// between.
     pub fn reveal(&mut self, id: u64) {
+        self.revealed = None;
         self.resume_navigation();
         let Some(mut at) = self.index.find(id) else {
             return;
