@@ -334,6 +334,34 @@ fn a_request_that_joins_a_hover_frame_gives_hover_its_frames_back() {
 }
 
 #[test]
+fn focus_that_the_app_moves_gives_hover_its_frames_back() {
+    const OTHER: Id = Id::new("other");
+    let ask = Rc::new(Cell::new(false));
+    let seen = Rc::new(Cell::new(None));
+    let (asked, sink) = (ask.clone(), seen.clone());
+    let mut rig = Rig::new(400.0, 300.0, 1.0, move |ui: &mut Ui| {
+        let hovered = ui.hovered();
+        sink.set(hovered);
+        if asked.get() {
+            ui.focus(OTHER);
+        }
+        if ui.focused() != Some(OTHER) && hovered == Some(BUTTON) {
+            ui.spacer(Sizing::Fixed(10.0), Sizing::Fixed(100.0));
+        }
+        ui.control(BUTTON, Role::Button, "b", &button_style(), |_, _| {});
+        ui.control(OTHER, Role::Button, "o", &button_style(), |_, _| {});
+    });
+    // focus in the last frame that hover may ask for
+    rig.send(pointer_move(50.0, 20.0));
+    for _ in 0..4 {
+        assert!(rig.frame());
+    }
+    ask.set(true);
+    rig.settle();
+    assert_eq!(seen.get(), Some(BUTTON));
+}
+
+#[test]
 fn a_press_on_nothing_draws_no_frame() {
     let mut rig = one_button();
     rig.send(pointer_down(300.0, 200.0));
