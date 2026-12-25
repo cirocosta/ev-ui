@@ -285,7 +285,52 @@ fn a_control_that_leaves_the_pointer_when_hovered_lets_the_window_go_idle() {
         ui.control(BUTTON, Role::Button, "b", &button_style(), |_, _| {});
     });
     rig.send(pointer_move(50.0, 20.0));
+    // the frame for the pointer, and what hover may ask for by itself
+    assert_eq!(rig.settle(), 5);
+}
+
+#[test]
+fn a_node_that_shows_what_is_hovered_learns_that_it_is_gone() {
+    let present = Rc::new(Cell::new(true));
+    let seen = Rc::new(Cell::new(None));
+    let (flag, sink) = (present.clone(), seen.clone());
+    let mut rig = Rig::new(400.0, 300.0, 1.0, move |ui: &mut Ui| {
+        sink.set(ui.hovered());
+        if flag.get() {
+            ui.control(BUTTON, Role::Button, "b", &button_style(), |_, _| {});
+        }
+    });
+    rig.send(pointer_move(50.0, 20.0));
     rig.settle();
+    assert_eq!(seen.get(), Some(BUTTON));
+    present.set(false);
+    rig.send(Event::Visibility(true));
+    assert_eq!(rig.settle(), 2);
+    assert_eq!(seen.get(), None);
+}
+
+#[test]
+fn a_request_that_joins_a_hover_frame_gives_hover_its_frames_back() {
+    let stable = Rc::new(Cell::new(false));
+    let seen = Rc::new(Cell::new(None));
+    let (flag, sink) = (stable.clone(), seen.clone());
+    let mut rig = Rig::new(400.0, 300.0, 1.0, move |ui: &mut Ui| {
+        sink.set(ui.hovered());
+        if flag.get() || ui.hovered() == Some(BUTTON) {
+            ui.spacer(Sizing::Fixed(10.0), Sizing::Fixed(100.0));
+        }
+        ui.control(BUTTON, Role::Button, "b", &button_style(), |_, _| {});
+    });
+    rig.send(pointer_move(50.0, 20.0));
+    for _ in 0..4 {
+        assert!(rig.frame());
+    }
+    // the next is the last that hover may ask for by itself
+    assert!(rig.wants_frame());
+    stable.set(true);
+    rig.send(Event::Visibility(true));
+    assert_eq!(rig.settle(), 2);
+    assert_eq!(seen.get(), None);
 }
 
 #[test]

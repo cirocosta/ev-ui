@@ -94,7 +94,7 @@ pub(crate) enum Routed {
     ToApp { target: Option<Id> },
 }
 
-/// How many frames in a row hover may ask for on its own.
+/// How many frames hover may ask for before something else does.
 const MAX_HOVER_FRAMES: u8 = 4;
 
 /// Hover, press, focus, drag, and the clicks since the last frame.
@@ -115,9 +115,8 @@ pub(crate) struct Interaction {
     /// because of what became of a node.
     pub focus_asked: bool,
     pub painted_return: Option<(Id, Id)>,
-    /// Frames in a row that were drawn only because hover had moved, and
-    /// moved it again.
-    hover_frames: u8,
+    /// The frames that hover asked for since anything else did.
+    pub hover_frames: u8,
     /// The modal float that Escape asked to close, until the frame's end.
     pub dismissed: Option<Id>,
     secondary: Option<Id>,
@@ -589,9 +588,10 @@ impl Interaction {
     /// pressed or focus changed, which needs a frame. Hover that moved is
     /// already right for the overlay about to be painted, but a node that
     /// draws its own hover was built with the old one and needs a frame
-    /// too. `chasing` says this frame was drawn for that reason: a node
-    /// that leaves the pointer whenever it is hovered would go on forever.
-    pub fn refresh(&mut self, table: &mut Table, input: &Input, chasing: bool) -> bool {
+    /// too. A node that leaves the pointer whenever it is hovered would go
+    /// on forever, so hover gets a few such frames until something else
+    /// asks for one.
+    pub fn refresh(&mut self, table: &mut Table, prev: &Table, input: &Input) -> bool {
         let before = self.snapshot();
         if let Some((node, fallback)) = self.painted_return.take()
             && self.pending_focus.is_none()
@@ -649,25 +649,19 @@ impl Interaction {
             }
         }
         table.cached.finish_fields();
-        let draws_hover = |id: Id| {
-            table
-                .find(id)
+        let draws_hover = |table: &Table, id: Option<Id>| {
+            id.and_then(|id| table.find(id))
                 .is_some_and(|at| !table.has(at, flag::HIGHLIGHT | flag::WHEEL))
         };
+        // the node that lost hover can be gone from this frame, and others
+        // may still show what they built from it
         let rehover = before.hover != self.hover
-            && [before.hover, self.hover]
-                .into_iter()
-                .flatten()
-                .any(draws_hover);
-        self.hover_frames = match (rehover, chasing) {
-            (true, true) => self.hover_frames.saturating_add(1),
-            (true, false) => 1,
-            (false, _) => 0,
-        };
-        before.pressed != self.pressed
-            || before.focus != self.focus
-            || rewrap
-            || (rehover && self.hover_frames <= MAX_HOVER_FRAMES)
+            && self.hover_frames < MAX_HOVER_FRAMES
+            && (draws_hover(table, self.hover)
+                || draws_hover(table, before.hover)
+                || draws_hover(prev, before.hover));
+        self.hover_frames += u8::from(rehover);
+        before.pressed != self.pressed || before.focus != self.focus || rewrap || rehover
     }
 
     /// Keeps focus inside the topmost modal: focus that lies outside its

@@ -917,9 +917,11 @@ impl<A: App, P: Presenter> Driver<A, P> {
     }
 
     fn want(&mut self, host: &mut dyn Host, cause: Cause) {
-        // input and wakes can coalesce with an already queued retry.
+        // input and wakes can coalesce with an already queued retry, or
+        // with a frame that hover asked for.
         self.renew_retries();
         self.chases = 0;
+        self.core.inter.hover_frames = 0;
         self.request_frame(host, cause);
     }
 
@@ -1653,6 +1655,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         self.core.begin(self.size, self.scale, now, window);
         if self.cause.is_none() {
             self.chases = 0;
+            self.core.inter.hover_frames = 0;
         }
         self.stats.cause = self.cause.take().unwrap_or(Cause::of("host"));
         self.core.stats = self.stats;
@@ -1727,8 +1730,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         // each other may never settle, so they get as many frames as a chain
         let anchors = layout::late_anchors(&core.table) && self.chases < core.table.floats.len();
         // hover follows the new layout before anything is painted
-        let chasing = self.stats.cause.kind == "hover";
-        let moved = core.inter.refresh(&mut core.table, &core.input, chasing);
+        let moved = core.inter.refresh(&mut core.table, &core.prev, &core.input);
         phases.layout = nanos(t);
         drop(span);
 
@@ -1889,6 +1891,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         }
         if self.core.request || paint_request.is_some() || self.core.inter.focus_asked {
             self.chases = 0;
+            self.core.inter.hover_frames = 0;
         } else if anchors {
             self.chases += 1;
         }
