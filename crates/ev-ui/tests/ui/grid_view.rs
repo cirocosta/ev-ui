@@ -18,8 +18,9 @@ use common::events::{
     scroll_lines, text_commit,
 };
 use ev_draw::color::{Paint, Rgba};
+use ev_draw::geom::Point;
 use ev_host::{Event, Key, Modifiers, PointerKind};
-use ev_ui::grid::{CursorShape, GridEvent, LineOrigin, attr};
+use ev_ui::grid::{CursorShape, GridCursor, GridEvent, GridLines, LineBuf, LineOrigin, attr};
 use grid_support::{BG, CELL, FG, Grid, LINE, Lines, Seg, TLine, cursor};
 
 fn rgb(c: u32) -> Paint {
@@ -562,6 +563,54 @@ fn scrolling_is_by_fractional_lines_and_moves_slots_not_chunks() {
             .fold(f32::MAX, f32::min),
         2.0
     );
+}
+
+#[test]
+fn small_scrolls_add_up_in_a_long_scrollback() {
+    struct Long;
+    impl GridLines for Long {
+        fn len(&self) -> usize {
+            1_000_014
+        }
+        fn id(&self, i: usize) -> u64 {
+            i as u64
+        }
+        fn revision(&self, _: usize) -> u64 {
+            0
+        }
+        fn fill(&self, _: usize, _: &mut LineBuf) {}
+        fn cursor(&self) -> Option<GridCursor> {
+            None
+        }
+    }
+    let g = Grid::new(Lines::numbered(1));
+    let mut view = g.view.borrow_mut();
+    // a hundred half-pixel steps of a trackpad, at two line heights
+    for (line_h, top) in [(14.0, 999_996), (18.0, 999_997)] {
+        view.scroll_to_bottom();
+        for _ in 0..100 {
+            view.scroll_by(&Long, 0.5 / line_h);
+        }
+        assert!(!view.at_bottom(), "line height {line_h}");
+        let first = view.cell_at(&Long, Point::new(0.0, 0.0));
+        assert_eq!(first, Some((top, 0)), "line height {line_h}");
+        // the same way back, and a hair for the rounding of the steps
+        for _ in 0..100 {
+            view.scroll_by(&Long, -0.5 / line_h);
+        }
+        view.scroll_by(&Long, -1e-3);
+        assert!(view.at_bottom(), "line height {line_h}");
+    }
+    // the oldest line stays put however far the wheel turns
+    for _ in 0..2 {
+        view.scroll_by(&Long, 2e6);
+        assert_eq!(view.cell_at(&Long, Point::new(0.0, 0.0)), Some((0, 0)));
+    }
+    // a step so small that the rest of its line rounds up to a whole one
+    view.scroll_by(&Long, -8.0);
+    view.scroll_by(&Long, 1e-9);
+    assert_eq!(view.cell_at(&Long, Point::new(0.0, 0.0)), Some((7, 0)));
+    assert_eq!(view.cell_at(&Long, Point::new(0.0, 0.5)), Some((8, 0)));
 }
 
 #[test]
