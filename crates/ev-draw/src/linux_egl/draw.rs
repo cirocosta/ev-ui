@@ -180,18 +180,26 @@ pub(super) struct RetainedGl {
     /// the driver may have sized the back buffer since the last swap.
     unswapped: bool,
     #[cfg(test)]
-    test_window: Option<super::sdl::Sdl>,
+    pub(super) swaps: usize,
+    #[cfg(test)]
+    pub(super) rebinds: usize,
+    #[cfg(test)]
+    pub(super) test_window: Option<super::sdl::Sdl>,
 }
 
 impl RetainedGl {
     pub(super) fn swap_window(&mut self) -> Result<(), String> {
         self.context.swap_window()?;
         self.unswapped = false;
+        #[cfg(test)]
+        {
+            self.swaps += 1;
+        }
         Ok(())
     }
 
     #[cfg(test)]
-    fn new(
+    pub(super) fn new(
         blocks: Arc<RetainedBlocks>,
         arena: Arena,
         atlas: Atlas,
@@ -294,6 +302,10 @@ impl RetainedGl {
             transient: Vec::new(),
             palette: None,
             unswapped: true,
+            #[cfg(test)]
+            swaps: 0,
+            #[cfg(test)]
+            rebinds: 0,
             #[cfg(test)]
             test_window: None,
         })
@@ -650,8 +662,13 @@ impl RetainedGl {
         if self.unswapped {
             // Mesa's software GLX sizes the back buffer once per bind or
             // swap. after a discarded frame, or before the first one, a
-            // resize would leave this frame clipped to the old window.
-            self.swap_window()?;
+            // resize would leave this frame clipped to the old window. a
+            // swap here would show the discarded or unpainted buffer.
+            self.context.rebind()?;
+            #[cfg(test)]
+            {
+                self.rebinds += 1;
+            }
         }
         self.unswapped = true;
         self.references(frame)?;
@@ -1071,6 +1088,47 @@ mod tests {
                 .filter(|&&pixel| pixel != [0x57, 0x3d, 0x25, 0xff])
                 .count();
             assert_eq!(stale, 0, "pixels outside the drawn buffer, {discarded}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
+    fn clipped_content_survives_a_height_the_renderer_never_saw() {
+        // the window grows and shrinks again while the worker still draws
+        // the first size. binding again without a read lost both kinds.
+        const RED: [u8; 4] = [255, 0, 0, 255];
+        for image in [true, false] {
+            let blocks = Arc::new(RetainedBlocks::default());
+            let arena = Arena::new(blocks.clone(), 256);
+            let store = ImageStore::new();
+            store.insert_rgba(ImageKey(1), 1, 1, RED.to_vec()).unwrap();
+            let mut renderer = RetainedGl::new(blocks, arena, Atlas::default(), 480, 400)
+                .unwrap()
+                .with_images(store);
+            let band = Rect::new(10.0, 340.0, 460.0, 40.0);
+            let mut frame = Frame::new();
+            frame.begin(Size::new(480.0, 400.0), Scale(1.0), Rgba::hex(0x0000_00ff));
+            let slot = frame.slot(Slot::new(Point::default(), band, 1.0));
+            if image {
+                frame.image(ImageDraw::new(band, ImageKey(1)), slot);
+            } else {
+                let (from, to) = (Point::new(0.0, 360.0), Point::new(480.0, 360.0));
+                let red = Rgba::hex(0xff00_00ff).into();
+                frame.over(Instance::segment(from, to, 60.0, red), slot);
+            }
+            for height in [470, 400] {
+                let window = renderer.test_window.as_ref().unwrap();
+                window.set_window_size((480, height));
+                assert_eq!(window.dimensions().pixels, (480, height));
+                renderer.draw(&frame, &Palette::default()).unwrap();
+            }
+            let mut pixels = vec![0; 480 * 400 * 4];
+            renderer.read_rgba(&mut pixels).unwrap();
+            for (at, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+                let inside = (10..470).contains(&(at % 480)) && (20..60).contains(&(at / 480));
+                let want = if inside { RED } else { [0, 0, 0, 255] };
+                assert_eq!(*pixel, want, "image {image}, pixel {at}");
+            }
         }
     }
 
