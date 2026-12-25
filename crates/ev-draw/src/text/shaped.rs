@@ -130,6 +130,27 @@ impl Shaped {
             + self.runs.capacity() * size_of::<RunInfo>()
     }
 
+    /// The narrowest width that [`Shaped::wrap`] fills without cutting a
+    /// word: the widest run between two places where a line may break.
+    /// Spaces that hang at a break do not count.
+    pub fn min_width(&self) -> f32 {
+        let mut widest = 0.0f32;
+        for p in &self.paragraphs {
+            let mut run = 0.0f32;
+            for i in p.glyphs.start as usize..p.glyphs.end as usize {
+                if self.flags[i] & SPACE == 0 {
+                    run += self.glyphs[i].advance;
+                }
+                if self.flags[i] & BREAK_AFTER != 0 {
+                    widest = widest.max(run);
+                    run = 0.0;
+                }
+            }
+            widest = widest.max(run);
+        }
+        widest
+    }
+
     /// The width of the widest paragraph without wrapping.
     pub fn width(&self) -> f32 {
         self.width
