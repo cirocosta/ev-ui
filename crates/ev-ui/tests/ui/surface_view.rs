@@ -591,8 +591,8 @@ fn every_programmatic_move_of_the_view_asks_for_one_frame() {
 fn a_jump_to_latest_from_a_command_draws_exactly_one_frame() {
     let mut env = inline_env(1000);
     assert_eq!(env.scroll(), 0.0);
-    // the budget is real time: a preempted test must not defer rows to a
-    // second frame
+    // the budget is real time: give a preempted test so much that it does
+    // not defer rows to a second frame
     let ample = Duration::from_mins(1);
     env.rig.script.set_refresh_interval(ample);
     env.view.borrow_mut().set_budget(ample, Duration::ZERO);
@@ -603,6 +603,9 @@ fn a_jump_to_latest_from_a_command_draws_exactly_one_frame() {
     settle(&mut env);
     assert_eq!(env.rig.frames(), frames + 1);
     assert_eq!(env.scroll(), 1000.0 * ROW - 300.0);
+    let view = env.view.borrow();
+    let last = view.surface().shown_rows().last().unwrap();
+    assert_eq!((last.id, last.rect.y + last.rect.h), (1000, 300.0));
 }
 
 #[test]
