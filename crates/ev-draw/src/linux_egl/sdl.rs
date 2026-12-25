@@ -302,6 +302,7 @@ impl Sdl {
         // desktops without mutating the process environment. open checks
         // the actual backend before creating a window or GL context.
         unsafe { SDL_SetHintWithPriority(c"SDL_VIDEODRIVER".as_ptr(), c"x11".as_ptr(), 0) };
+        close_without_quit();
         let owner = Self::open(w, h, title)?;
         // SAFETY: frontend owns the shown SDL window and its event pump.
         unsafe {
@@ -635,6 +636,17 @@ fn load_gl() -> glow::Context {
             let symbol = CString::new(symbol).expect("GL symbol");
             SDL_GL_GetProcAddress(symbol.as_ptr())
         })
+    }
+}
+
+/// SDL follows the close event of the last window with a quit event. both
+/// ask the application to close, so one click would ask twice. signals
+/// still arrive as a quit event. SDL before 2.0.22 ignores this.
+fn close_without_quit() {
+    // SAFETY: the strings are static, and the default priority leaves a
+    // hint from the caller or the environment in place.
+    unsafe {
+        SDL_SetHintWithPriority(c"SDL_QUIT_ON_LAST_WINDOW_CLOSE".as_ptr(), c"0".as_ptr(), 0);
     }
 }
 
@@ -1193,6 +1205,19 @@ mod tests {
                 (-2.0, -3.0)
             }
         );
+    }
+
+    #[test]
+    fn closing_the_window_is_one_request() {
+        unsafe extern "C" {
+            fn SDL_GetHintBoolean(name: *const std::ffi::c_char, default: i32) -> i32;
+        }
+        super::close_without_quit();
+        // SDL reads this hint after it queues the close event, and queues
+        // a quit event too unless it is off.
+        // SAFETY: a static string. hints need no video.
+        let quits = unsafe { SDL_GetHintBoolean(c"SDL_QUIT_ON_LAST_WINDOW_CLOSE".as_ptr(), 1) };
+        assert_eq!(quits, 0);
     }
 
     #[test]
