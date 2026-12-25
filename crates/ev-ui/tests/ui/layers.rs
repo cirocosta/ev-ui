@@ -19,8 +19,8 @@ use ev_draw::frame::Slot;
 use ev_draw::geom::{Point, Rect};
 use ev_draw::instance::Instance;
 use ev_draw::text::{FontId, TextStyle};
-use ev_host::Key;
-use ev_ui::{Align, Anchor, Id, Role, Sizing, Style, Ui};
+use ev_host::{Event, Key};
+use ev_ui::{Align, Anchor, Id, Role, Side, Sizing, Style, Ui};
 
 const MENU_FILL: Rgba = Rgba::new(10, 20, 30, 255);
 
@@ -191,6 +191,159 @@ fn a_clip_node_that_no_frame_knows_hides_the_float() {
     assert!(all.iter().all(|(i, _)| !is_menu_fill(i)));
 }
 
+#[test]
+fn a_float_reaches_a_node_declared_after_it_before_the_window_goes_idle() {
+    let y = Rc::new(Cell::new(20.0));
+    let moving = y.clone();
+    let mut rig = Rig::new(300.0, 200.0, 1.0, move |ui: &mut Ui| {
+        let (tip, panel) = (Id::new("tip"), Id::new("panel"));
+        let small = Style::row().size(Sizing::Fixed(40.0), Sizing::Fixed(10.0));
+        ui.floating(tip, Anchor::below(panel), &small, |_| {});
+        let to = Anchor::Point(Point::new(30.0, moving.get()));
+        ui.floating(panel, to, &small, |_| {});
+        // the panel slides to its place, and nothing else asks for frames
+        if moving.get() < 90.0 {
+            moving.set(moving.get() + 10.0);
+            ui.request_frame();
+        }
+    });
+    rig.settle();
+    let geometry = rig.driver().geometry();
+    let rect = |id| geometry.rect(Id::new(id)).expect("a float");
+    assert_eq!(rect("panel"), Rect::new(30.0, 90.0, 40.0, 10.0));
+    assert_eq!(rect("tip"), Rect::new(30.0, 100.0, 40.0, 10.0));
+}
+
+#[test]
+fn a_chain_of_floats_declared_backwards_settles_by_itself() {
+    let mut rig = Rig::new(300.0, 200.0, 1.0, |ui: &mut Ui| {
+        let ids = ["a", "b", "c", "d"].map(Id::new);
+        let style = Style::row().size(Sizing::Fixed(10.0), Sizing::Fixed(10.0));
+        for pair in ids.windows(2) {
+            ui.floating(pair[0], Anchor::below(pair[1]), &style, |_| {});
+        }
+        let at = Anchor::Point(Point::new(20.0, 30.0));
+        ui.floating(ids[3], at, &style, |_| {});
+    });
+    rig.settle();
+    let geometry = rig.driver().geometry();
+    for (id, y) in [("a", 60.0), ("b", 50.0), ("c", 40.0), ("d", 30.0)] {
+        let rect = geometry.rect(Id::new(id));
+        assert_eq!(rect, Some(Rect::new(20.0, y, 10.0, 10.0)), "{id}");
+    }
+    // nothing moved since, so a frame asks for no other
+    rig.send(Event::Visibility(true));
+    assert_eq!(rig.settle(), 1);
+}
+
+/// Three floats that never settle: a goes beside b, b shows inside c and c
+/// shows inside a; a hidden b sends a to where it shows c, which shows b
+/// again.
+fn floats_that_wait_for_each_other(ui: &mut Ui) {
+    let [a, b, c] = ["a", "b", "c"].map(Id::new);
+    let size = |w, h| Style::row().size(Sizing::Fixed(w), Sizing::Fixed(h));
+    let beside = Anchor::Node {
+        id: b,
+        side: Side::Right,
+        align: Align::End,
+        offset: Point::new(-20.0, 40.0),
+    };
+    ui.floating(a, beside, &size(80.0, 40.0), |_| {});
+    let at = Anchor::Point(Point::new(0.0, 70.0));
+    ui.floating_clipped(b, at, c, &size(70.0, 30.0), |_| {});
+    let at = Anchor::Point(Point::new(60.0, 0.0));
+    ui.floating_clipped(c, at, a, &size(80.0, 50.0), |_| {});
+}
+
+#[test]
+fn floats_that_wait_for_each_other_let_the_window_go_idle() {
+    let mut rig = Rig::new(300.0, 200.0, 1.0, floats_that_wait_for_each_other);
+    rig.send(Event::Visibility(true));
+    // the frame that was asked for, and one for each float
+    assert_eq!(rig.settle(), 4);
+    // a request that joins a frame of theirs gives them as many again
+    rig.send(Event::Visibility(true));
+    assert!(rig.frame());
+    assert!(rig.frame());
+    assert!(rig.wants_frame());
+    rig.send(Event::Visibility(true));
+    assert_eq!(rig.settle(), 4);
+}
+
+#[test]
+fn focus_that_a_modal_refuses_gives_late_anchors_no_frames() {
+    const FIELD: Id = Id::new("focused");
+    let seen = Rc::new(Cell::new(None));
+    let focused = seen.clone();
+    let mut rig = Rig::new(400.0, 300.0, 1.0, move |ui: &mut Ui| {
+        focused.set(ui.focused());
+        let small = Style::row().size(Sizing::Fixed(10.0), Sizing::Fixed(10.0));
+        ui.control(FIELD, Role::Button, "f", &small, |_, _| {});
+        ui.focus(FIELD);
+        floats_that_wait_for_each_other(ui);
+        let at = Anchor::Point(Point::new(360.0, 260.0));
+        ui.modal(Id::new("modal"), at, &small, |_| {});
+    });
+    rig.send(Event::Visibility(true));
+    rig.settle();
+    assert_eq!(seen.get(), None);
+}
+
+#[test]
+fn focus_that_the_app_moves_gives_late_anchors_their_frames_back() {
+    const FIELD: Id = Id::new("focused");
+    let ask = Rc::new(Cell::new(false));
+    let asked = ask.clone();
+    let mut rig = Rig::new(400.0, 300.0, 1.0, move |ui: &mut Ui| {
+        let focused = ui.focused() == Some(FIELD);
+        let small = Style::row().size(Sizing::Fixed(10.0), Sizing::Fixed(10.0));
+        ui.control(FIELD, Role::Button, "f", &small, |_, _| {});
+        if asked.replace(false) {
+            ui.focus(FIELD);
+        }
+        if !focused {
+            floats_that_wait_for_each_other(ui);
+        }
+        ui.floating(
+            Id::new("tip"),
+            Anchor::below(Id::new("panel")),
+            &small,
+            |_| {},
+        );
+        let y = if focused { 90.0 } else { 20.0 };
+        let at = Anchor::Point(Point::new(250.0, y));
+        ui.floating(Id::new("panel"), at, &small, |_| {});
+    });
+    // use up the frames, as many as there are floats, and focus in the last
+    rig.send(Event::Visibility(true));
+    for _ in 0..5 {
+        assert!(rig.frame());
+    }
+    ask.set(true);
+    assert!(rig.frame());
+    rig.settle();
+    let y = |id| rig.rect(id).map(|r| r.y);
+    assert_eq!(y(Id::new("panel")), Some(90.0));
+    assert_eq!(y(Id::new("tip")), Some(100.0));
+}
+
+#[test]
+fn a_layout_that_changes_with_every_frame_of_such_floats_goes_idle_too() {
+    let button = Id::new("button");
+    let mut rig = Rig::new(400.0, 300.0, 1.0, move |ui: &mut Ui| {
+        // the control leaves the pointer when it is hovered, so its place
+        // changes with every frame that the floats ask for
+        let style = Style::row().size(Sizing::Fixed(390.0), Sizing::Fixed(40.0));
+        if ui.hovered() == Some(button) {
+            ui.spacer(Sizing::Fixed(10.0), Sizing::Fixed(100.0));
+        }
+        ui.control(button, Role::Button, "b", &style, |_, _| {});
+        floats_that_wait_for_each_other(ui);
+    });
+    rig.send(common::events::pointer_move(300.0, 20.0));
+    rig.settle();
+}
+
 /// An atlas of one tiny page, so that a few glyphs start a new epoch.
 fn tiny() -> Atlas {
     Atlas::with_page_limit(32, 1)
@@ -224,14 +377,14 @@ fn a_chunk_from_an_earlier_atlas_epoch_is_rebuilt() {
         ui.label(Id::new("t"), "hello", &text(), false);
     });
     // a steady frame rebuilds nothing
-    rig.send(ev_host::Event::Visibility(true));
+    rig.send(Event::Visibility(true));
     rig.settle();
     assert_eq!(rig.stats().layers_rebuilt, 0);
     bump_epoch(&atlas);
-    rig.send(ev_host::Event::Visibility(true));
+    rig.send(Event::Visibility(true));
     rig.settle();
     assert_eq!(rig.stats().layers_rebuilt, 1, "the stale chunk is rebuilt");
-    rig.send(ev_host::Event::Visibility(true));
+    rig.send(Event::Visibility(true));
     rig.settle();
     assert_eq!(rig.stats().layers_rebuilt, 0, "and then it is steady again");
 }
