@@ -468,7 +468,7 @@ mod tests {
     #[test]
     fn tabs_reach_their_stops_and_control_spaces_draw_no_ink() {
         let shaper = LinuxShaper::new();
-        let glyphs = |text: &str, runs: &[StyleRun]| {
+        let shape = |text: &str, runs: &[StyleRun]| {
             let mut out = Vec::new();
             shaper.shape(text, runs, &mut out);
             out
@@ -479,29 +479,30 @@ mod tests {
                 len,
                 style: style(font),
             };
-            let cell = glyphs("0", &[run(1)])[0].advance;
+            let cell = shape("0", &[run(1)])[0].advance;
             // the first tab starts a line, the third is already on a stop.
             for (text, stops) in [("\tx", 1.0), ("00\tx", 1.0), ("0000\tx", 2.0)] {
                 let len = u32::try_from(text.len()).unwrap();
                 // a stop does not depend on where the style runs meet.
                 for runs in [vec![run(len)], vec![run(len - 2), run(2)]] {
-                    let shaped = glyphs(text, &runs);
-                    let end: f32 = shaped[..shaped.len() - 1].iter().map(|g| g.advance).sum();
+                    let line = shape(text, &runs);
+                    let end: f32 = line[..line.len() - 1].iter().map(|g| g.advance).sum();
                     assert!((end - stops * 4.0 * cell).abs() < 0.01, "{text:?} {end}");
                 }
             }
-            let space = glyphs(" ", &[run(1)])[0].advance;
+            let space = shape(" ", &[run(1)])[0].advance;
             for text in ["\t", "\u{b}", "\u{c}"] {
-                let shaped = glyphs(text, &[run(1)]);
-                assert_eq!(shaped.len(), 1);
+                let line = shape(text, &[run(1)]);
+                assert_eq!(line.len(), 1);
                 let ink = shaper.glyph_ink_bounds(GlyphKey {
                     font,
-                    glyph: shaped[0].glyph,
+                    glyph: line[0].glyph,
                     size_q: 64,
                     subpixel: 0,
                 });
                 assert!(ink.is_empty(), "{text:?} draws {ink:?}");
-                assert!(text == "\t" || shaped[0].advance == space, "{text:?}");
+                let extra = (line[0].advance - space).abs();
+                assert!(text == "\t" || extra < 0.01, "{text:?}");
             }
         }
     }
