@@ -23,6 +23,7 @@ static VIDEO: AtomicBool = AtomicBool::new(false);
 const INIT_VIDEO: u32 = 0x20;
 const WINDOW_OPENGL: u32 = 0x2;
 const WINDOW_SHOWN: u32 = 0x4;
+const WINDOW_HIDDEN: u32 = 0x8;
 const WINDOW_RESIZABLE: u32 = 0x20;
 const WINDOWPOS_CENTERED: i32 = 0x2fff_0000;
 const GL_DOUBLEBUFFER: i32 = 5;
@@ -118,6 +119,7 @@ unsafe fn shift_pairs(display: Handle) -> Vec<(char, char)> {
 // constructed outside this module or returned from GraphicsWorker.
 pub(super) struct DetachedGl {
     window: Handle,
+    spare: Handle,
     context: Handle,
     bound: bool,
 }
@@ -141,6 +143,21 @@ impl DetachedGl {
         if unsafe { SDL_GL_MakeCurrent(self.window, self.context) } != 0 {
             return Err(error());
         }
+        Ok(())
+    }
+
+    /// Binds the spare window and then the real one, so that the driver
+    /// sizes the back buffer again. This shows nothing. To release and
+    /// bind the same window is not enough for Mesa.
+    pub(super) fn rebind(&self) -> Result<(), String> {
+        // SAFETY: valid borrowed handles, no competing GL owner.
+        if unsafe { SDL_GL_MakeCurrent(self.spare, self.context) } != 0 {
+            return Err(error());
+        }
+        self.make_current()?;
+        // the interval belongs to the drawable, which a driver may reset.
+        // SAFETY: current context exclusively belongs to this worker.
+        let _ = unsafe { SDL_GL_SetSwapInterval(0) };
         Ok(())
     }
 
@@ -186,6 +203,8 @@ const SYSTEM_CURSORS: [(SdlCursor, i32); 6] = [
 
 pub(super) struct Sdl {
     window: Handle,
+    // never shown. see DetachedGl::rebind.
+    spare: Handle,
     context: Handle,
     initialized: bool,
     filter: Option<key_group::Filter>,
@@ -204,6 +223,7 @@ impl Sdl {
         }
         let mut out = Self {
             window: null_mut(),
+            spare: null_mut(),
             context: null_mut(),
             initialized: false,
             filter: None,
@@ -249,6 +269,10 @@ impl Sdl {
                 WINDOW_OPENGL | WINDOW_SHOWN | WINDOW_RESIZABLE,
             );
             if out.window.is_null() {
+                return Err(error());
+            }
+            out.spare = SDL_CreateWindow(c"".as_ptr(), 0, 0, 1, 1, WINDOW_OPENGL | WINDOW_HIDDEN);
+            if out.spare.is_null() {
                 return Err(error());
             }
             out.context = SDL_GL_CreateContext(out.window);
@@ -314,6 +338,7 @@ impl Sdl {
         }
         let checkout = DetachedGl {
             window: owner.window,
+            spare: owner.spare,
             context: owner.context,
             bound: false,
         };
@@ -420,6 +445,41 @@ impl Sdl {
                 pixels: (dw, dh),
             }
         }
+    }
+
+    /// The window's pixels in the X server, as BGRX rows from the top.
+    #[cfg(test)]
+    pub(super) fn shown(&self) -> Vec<[u8; 4]> {
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::{ConnectionExt, ImageFormat};
+
+        unsafe extern "C" {
+            fn XSync(display: Handle, discard: i32) -> i32;
+        }
+        // SAFETY: the owner keeps the window alive through the calls.
+        let xid = unsafe {
+            let (display, xid) = super::x11_wait::display(self.window).unwrap();
+            // finish this client's swaps before another client looks.
+            XSync(display, 0);
+            xid
+        };
+        let (client, _) = x11rb::connect(None).unwrap();
+        let size = client.get_geometry(xid).unwrap().reply().unwrap();
+        let all = client.get_image(
+            ImageFormat::Z_PIXMAP,
+            xid,
+            0,
+            0,
+            size.width,
+            size.height,
+            u32::MAX,
+        );
+        let image = all.unwrap().reply().unwrap();
+        assert_eq!(
+            client.setup().image_byte_order,
+            x11rb::protocol::xproto::ImageOrder::LSB_FIRST
+        );
+        image.data.as_chunks::<4>().0.to_vec()
     }
 
     #[allow(clippy::too_many_lines)] // keep the native poll, event decoding, and timestamps together
@@ -673,8 +733,10 @@ impl Drop for Sdl {
             if !self.context.is_null() {
                 SDL_GL_DeleteContext(self.context);
             }
-            if !self.window.is_null() {
-                SDL_DestroyWindow(self.window);
+            for window in [self.spare, self.window] {
+                if !window.is_null() {
+                    SDL_DestroyWindow(window);
+                }
             }
             if self.initialized {
                 drop(self.filter.take());

@@ -416,6 +416,12 @@ impl GraphicsWorker {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    // runs once a frame is complete, before the last check and the swap.
+    static DRAWN: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
 fn draw(
     renderer: &mut RetainedGl,
     surface: &Surface,
@@ -447,6 +453,10 @@ fn draw(
     let done = renderer.finish_pending()?[0].ok_or("unobserved graphics serial")?;
     if done != packet.serial {
         return Err("unexpected retirement serial".into());
+    }
+    #[cfg(test)]
+    if let Some(drawn) = DRAWN.take() {
+        drawn();
     }
     if surface.current() != packet.configure {
         // the fence retired; never publish obsolete geometry.
@@ -890,6 +900,95 @@ mod tests {
         let pixels = report.pixels.unwrap();
         let at = ((15 - 5) * 16 + 5) * 4;
         assert_eq!(&pixels[at..at + 4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
+    fn a_discarded_frame_never_reaches_the_window() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        const SMALL: (i32, i32) = (420, 360);
+        const LARGE: (i32, i32) = (480, 400);
+        let blocks = Arc::new(RetainedBlocks::default());
+        let arena = Arena::new(blocks.clone(), 256);
+        let mut renderer =
+            RetainedGl::new(blocks, arena.clone(), Atlas::default(), SMALL.0, SMALL.1).unwrap();
+        let window = Rc::new(renderer.test_window.take().unwrap());
+        let surface = Rc::new(Surface::new(SMALL).unwrap());
+        let resize = |size| {
+            window.set_window_size(size);
+            assert_eq!(window.dimensions().pixels, size);
+            assert!(surface.publish(Some(size)).unwrap());
+        };
+        // draw one color. report the discard, the colors in the window when
+        // the frame was complete but not yet swapped, and those afterwards.
+        let mut show = |color: u32, overtake: Option<(i32, i32)>| {
+            let configure = surface.current();
+            let (w, h) = configure.pixels().unwrap();
+            let mut packet = Packet::new();
+            #[allow(clippy::cast_precision_loss)] // small test sizes
+            let size = Size::new(w as f32, h as f32);
+            packet.frame.begin(size, Scale(1.0), Rgba::hex(color));
+            packet.serial = arena.begin_submission(&packet.frame).unwrap();
+            packet.configure = configure;
+            let colors = |window: &Sdl| {
+                let mut seen = window.shown();
+                seen.sort_unstable();
+                seen.dedup();
+                seen.into_iter().map(|[b, g, r, _]| [r, g, b]).collect()
+            };
+            let before = Rc::new(RefCell::new(Vec::<[u8; 3]>::new()));
+            DRAWN.set(Some(Box::new({
+                let (window, surface) = (window.clone(), surface.clone());
+                let before = before.clone();
+                move || {
+                    *before.borrow_mut() = colors(&window);
+                    if let Some(size) = overtake {
+                        window.set_window_size(size);
+                        surface.publish(Some(size)).unwrap();
+                    }
+                }
+            })));
+            let report = draw(&mut renderer, &surface, &mut packet, &mut None).unwrap();
+            let after: Vec<[u8; 3]> = colors(&window);
+            let counts = (renderer.swaps, renderer.rebinds);
+            (report.discarded, before.take(), after, counts)
+        };
+        let (red, green, blue) = ([255, 0, 0], [0, 255, 0], [0, 0, 255]);
+        let white = [255; 3];
+
+        // the first frame binds again, but shows nothing before its swap.
+        let (discarded, before, after, counts) = show(0xff00_00ff, None);
+        assert!(!before.contains(&red), "{before:?}");
+        assert_eq!((discarded, after, counts), (None, vec![red], (1, 1)));
+        // a frame after a swap does neither.
+        for swaps in 2..5 {
+            let shown = show(0x00ff_00ff, None);
+            assert_eq!((shown.0, shown.2, shown.3), (None, vec![green], (swaps, 1)));
+        }
+        // a resize overtakes blue. white must follow green directly.
+        let (discarded, _, after, counts) = show(0x0000_ffff, Some(LARGE));
+        assert_eq!((discarded, counts), (Some(DiscardCause::Surface), (4, 1)));
+        assert!(!after.contains(&blue), "{after:?}");
+        let (discarded, before, after, counts) = show(0xffff_ffff, None);
+        assert!(
+            before.contains(&green) && !before.contains(&blue),
+            "{before:?}"
+        );
+        assert_eq!((discarded, after, counts), (None, vec![white], (5, 2)));
+        // back to the first size, again with a frame overtaken on the way.
+        let (discarded, _, after, counts) = show(0x0000_ffff, Some(SMALL));
+        assert_eq!((discarded, counts), (Some(DiscardCause::Surface), (5, 2)));
+        assert_eq!(after, [white]);
+        let (discarded, before, after, counts) = show(0xff00_00ff, None);
+        assert_eq!(before, [white]);
+        assert_eq!((discarded, after, counts), (None, vec![red], (6, 3)));
+        // a resize without a discarded frame needs nothing extra.
+        resize(LARGE);
+        let (discarded, _, after, counts) = show(0x00ff_00ff, None);
+        assert_eq!((discarded, after, counts), (None, vec![green], (7, 3)));
+        drop(renderer);
     }
 
     #[test]
