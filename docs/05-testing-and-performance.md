@@ -94,8 +94,11 @@ its own host and presenter; `stop_window` freezes only that window. After the fi
 The multi-window trace retains a shared UI track with window-tagged draw markers, independent display
 tracks, and one monotonic clock. Use a standalone EV Profiler version supporting multi-window traces;
 older readers intentionally have no combined presentation verdict. A recorded build-to-render
-interval is observed work, not a CPU sample or proof of what caused a later dispatch. Nested frames,
-missing timing, incomplete captures and overflow cannot establish an unambiguous attribution.
+interval is observed work, not a CPU sample or proof of what caused a later dispatch. Reentry while
+a selected frame is in flight marks the capture incomplete, including an unselected inner frame.
+A wholly unselected outer frame is outside the ledger: its work and reentry are not attributed or
+detected. Overlap accounts only for earlier observed selected-window intervals, never total blocked
+time. Missing timing, incomplete captures and overflow cannot establish an unambiguous attribution.
 
 ```sh
 cargo build --locked --release -p ev-ui --features perf --example frame_pacing
