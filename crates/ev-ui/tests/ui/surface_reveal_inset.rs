@@ -66,3 +66,28 @@ fn a_revealed_row_lands_below_the_inset_and_not_under_it() {
     settle(&mut rig, &mut surface, &pool, VIEW);
     assert_eq!(surface.row_top(3), Some(VIEW.y));
 }
+
+#[test]
+fn measuring_the_rows_around_a_revealed_row_does_not_move_it() {
+    // estimates that are all too tall, and all too short
+    for extra in [60.0, -20.0] {
+        let list = rows(300);
+        let mut prepare = TextPrepare::new();
+        prepare.estimate_extra = extra;
+        let mut rig = Rig::with(prepare);
+        let pool = rig.inline_pool();
+        let mut surface = rig.surface(&pool);
+        surface.set_rows(list.clone(), &everything(&list));
+        surface.set_reveal_inset(INSET);
+        surface.scroll_to_top();
+        settle(&mut rig, &mut surface, &pool, VIEW);
+        // the first is below the view, the second far above it
+        for id in [150, 40] {
+            surface.reveal(id);
+            let at = surface.row_top(id).expect("the row");
+            assert!((INSET..VIEW.h).contains(&at), "row {id} at {at}");
+            settle(&mut rig, &mut surface, &pool, VIEW);
+            assert_eq!(surface.row_top(id), Some(at), "row {id}, {extra}");
+        }
+    }
+}

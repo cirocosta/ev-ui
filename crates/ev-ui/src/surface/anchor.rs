@@ -133,6 +133,15 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             self.set_scroll(top - inset);
         } else if top + height > scroll + view {
             self.set_scroll(top + height - view);
+        } else {
+            return;
+        }
+        // the heights between the top of the view and this row can be
+        // estimates. hold the row itself, or measuring them moves it.
+        if self.anchor != Anchor::Tail {
+            #[allow(clippy::cast_possible_truncation)] // within the view
+            let offset = (top - self.resolve_scroll()) as f32;
+            self.anchor = Anchor::Row { id, offset };
         }
     }
 
