@@ -1277,15 +1277,40 @@ mod tests {
     }
 
     #[test]
-    fn the_click_that_activates_a_window_is_delivered() {
+    fn a_window_asks_for_the_click_that_activates_it() {
         unsafe extern "C" {
-            fn SDL_GetHintBoolean(name: *const std::ffi::c_char, default: i32) -> i32;
+            fn SDL_GetHint(name: *const std::ffi::c_char) -> *const std::ffi::c_char;
         }
-        super::input_hints();
-        // SDL reads this hint for each press that follows a focus change.
-        // SAFETY: a static string. hints need no video.
-        let delivered = unsafe { SDL_GetHintBoolean(c"SDL_MOUSE_FOCUS_CLICKTHROUGH".as_ptr(), 0) };
-        assert_eq!(delivered, 1);
+        const HINT: &str = "SDL_MOUSE_FOCUS_CLICKTHROUGH";
+        const CHILD: &str = "EV_DRAW_TEST_CLICKTHROUGH";
+        if let Ok(expected) = std::env::var(CHILD) {
+            super::input_hints();
+            // SAFETY: a static string. SDL keeps the value while the hint
+            // is set, and this process runs only this test.
+            let value = unsafe {
+                let hint = SDL_GetHint(c"SDL_MOUSE_FOCUS_CLICKTHROUGH".as_ptr());
+                assert!(!hint.is_null());
+                std::ffi::CStr::from_ptr(hint)
+            };
+            assert_eq!(value.to_str(), Ok(expected.as_str()));
+            return;
+        }
+        // hints belong to the process and start from its environment, where
+        // a user can set another value
+        let name = "linux_egl::sdl::tests::a_window_asks_for_the_click_that_activates_it";
+        for (set, expected) in [(None, "1"), (Some("0"), "0"), (Some("1"), "1")] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", name]).env(CHILD, expected);
+            match set {
+                Some(value) => child.env(HINT, value),
+                None => child.env_remove(HINT),
+            };
+            let child = child.output().unwrap();
+            let output = [child.stdout, child.stderr].concat();
+            let output = String::from_utf8_lossy(&output);
+            assert!(child.status.success(), "{set:?}: {output}");
+            assert!(output.contains("1 passed"), "{set:?}: {output}");
+        }
     }
 
     #[test]
