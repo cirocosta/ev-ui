@@ -894,6 +894,56 @@ mod tests {
 
     #[test]
     #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
+    fn a_window_forced_past_its_maximum_still_draws() {
+        use super::super::SdlEvent;
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::{ConfigureWindowAux, ConnectionExt};
+
+        assert_eq!(std::env::var("EV_UI_TEST_XVFB").as_deref(), Ok("1"));
+        let blocks = Arc::new(RetainedBlocks::default());
+        let arena = Arena::new(blocks.clone(), 256);
+        let mut worker =
+            start_held(blocks, arena, Atlas::default(), (420, 360), || {}, || {}).unwrap();
+        worker.native_events().unwrap();
+        let draw = |worker: &mut GraphicsWorker, w: u16, h: u16| {
+            let mut frame = Frame::new();
+            let size = Size::new(f32::from(w), f32::from(h));
+            frame.begin(size, Scale(1.0), Rgba::hex(0x573d_25ff));
+            let submitted = worker.try_submit(&frame, &Palette::default()).unwrap();
+            assert!(submitted.is_some());
+            let packet = worker.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let report = worker.reclaim(packet).unwrap();
+            assert_eq!(report.discarded, None);
+            let pixels = report.pixels.unwrap();
+            assert_eq!(pixels.len(), usize::from(w) * usize::from(h) * 4);
+            let (pixels, _) = pixels.as_chunks::<4>();
+            assert!(pixels.iter().all(|&p| p == [0x57, 0x3d, 0x25, 0xff]));
+        };
+        draw(&mut worker, 420, 360);
+
+        // the maximum is a hint. a tiling window manager need not keep it.
+        let (client, _) = x11rb::connect(None).unwrap();
+        let size = ConfigureWindowAux::new().width(5120).height(400);
+        client
+            .configure_window(worker.window.xid().unwrap(), &size)
+            .unwrap();
+        client.flush().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let resized = loop {
+            assert!(std::time::Instant::now() < deadline, "no resize event");
+            if let Some(event) = worker.window_event(20).unwrap()
+                && let SdlEvent::Resize(size) = event.event
+            {
+                break size.pixels;
+            }
+        };
+        assert_eq!(resized, (5120, 400));
+        assert_eq!(worker.native_configure(Some(resized)), Ok(true));
+        draw(&mut worker, 5120, 400);
+    }
+
+    #[test]
+    #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
     fn queued_surface_serials_do_not_revive_after_resize_a_b_a() {
         let blocks = Arc::new(RetainedBlocks::default());
         let arena = Arena::new(blocks.clone(), 256);

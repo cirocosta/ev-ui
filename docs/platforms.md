@@ -51,7 +51,8 @@ that no Xlib call already happened. See the [to-do startup code].
 
 The host can hide, activate, minimize, maximize and toggle desktop
 fullscreen. The window manager controls placement. Fullscreen requires
-a display no larger than 4096 pixels on either axis.
+a display no larger than 4096 pixels on either axis. Windows ask for the
+same maximum, but still draw if a window manager makes them larger.
 
 Text fields support Ctrl-A/C/X/V, Ctrl-Z and Ctrl-Shift-Z. Hold Ctrl to
 move or delete by word with the arrow keys, Backspace and Delete.
