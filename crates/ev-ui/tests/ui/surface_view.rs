@@ -1131,3 +1131,59 @@ fn a_focused_view_copies_with_the_shortcuts_a_field_accepts() {
         );
     }
 }
+
+#[test]
+fn shift_click_starts_over_when_the_row_of_the_anchor_changed() {
+    use common::events::{key_char, pointer_with};
+    use ev_host::{Modifiers, PointerKind};
+
+    let heap = Arc::new(HeapBlocks::new());
+    let arena = Arena::new(heap.clone(), 1 << 14);
+    let atlas = Atlas::default();
+    let pool = Pool::inline(Arc::new(FixedShaper), atlas.clone(), arena.clone());
+    let prepare = SelectableText(ev_draw::text::ShapeCache::default());
+    let mut surface = Surface::new(Arc::new(prepare), &pool);
+    let first = Change {
+        old: 0..0,
+        new: 0..2,
+    };
+    surface.set_rows(list(1, 2), &[first]);
+    surface.scroll_to_top();
+    let mut view = SurfaceView::new(VIEW, surface);
+    view.enable_selection(Paint::indexed(4), copy_text);
+    let view = Rc::new(RefCell::new(view));
+    let copied = Rc::new(RefCell::new(None));
+    let (v, c) = (view.clone(), copied.clone());
+    let mut rig = Rig::with_parts(320.0, 180.0, 1.0, (atlas, arena, heap), move |ui| {
+        if let Some((_, text)) = v.borrow_mut().declare(ui).selection_copy {
+            *c.borrow_mut() = Some(text);
+        }
+    });
+    let painted = view.clone();
+    rig.app().paint = Some(Box::new(move |cx| painted.borrow_mut().paint(cx)));
+    rig.send(Event::Visibility(true));
+    rig.settle();
+    let click = |rig: &mut Rig, x, y, modifiers| {
+        rig.send(pointer_with(PointerKind::Down, x, y, 1, modifiers));
+        rig.send(pointer_with(PointerKind::Up, x, y, 1, modifiers));
+        rig.settle();
+    };
+
+    // each letter is 6 px wide and the text starts at 8.
+    click(&mut rig, 8.0, 14.0, Modifiers::NONE);
+    let change = Change {
+        old: 0..1,
+        new: 0..1,
+    };
+    view.borrow_mut()
+        .surface_mut()
+        .set_rows(List(Arc::new(vec![R(1, 1), R(2, 0)])), &[change]);
+    rig.send(Event::Visibility(true));
+    rig.settle();
+    click(&mut rig, 8.0, ROW + 14.0, Modifiers::SHIFT);
+    assert!(!view.borrow().has_selection());
+    click(&mut rig, 38.0, ROW + 14.0, Modifiers::SHIFT);
+    rig.send(key_char('c', Modifiers::META));
+    rig.settle();
+    assert_eq!(copied.borrow().as_deref(), Some("alpha"));
+}
