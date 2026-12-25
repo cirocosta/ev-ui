@@ -159,7 +159,8 @@ pub(crate) fn starts_line(x: f32) -> bool {
     x < 0.5
 }
 
-/// The room after the text of a single-line field, for the caret.
+/// The room after the text of a single-line field, for the caret, and
+/// what the caret keeps to the edge of a wrapped line.
 const CARET_ROOM: f32 = 2.0;
 
 const VIEWPORT: Id = Id::new("v");
@@ -1690,7 +1691,16 @@ impl TextFieldState {
     /// The caret rectangle in text coordinates: the head, on its side of
     /// a soft wrap.
     fn caret_rect(&self) -> Rect {
-        self.layout.caret(self.buf.head, self.affinity)
+        self.keep_in_line(self.layout.caret(self.buf.head, self.affinity))
+    }
+
+    /// spaces at the end of a wrapped line hang past its edge, where the
+    /// viewport cuts the caret off. it waits at the edge instead.
+    fn keep_in_line(&self, mut caret: Rect) -> Rect {
+        if let Some(width) = self.layout.input_width(None) {
+            caret.x = caret.x.min((width - CARET_ROOM).max(0.0));
+        }
+        caret
     }
 
     /// The unselected caret in a multiline field, relative to the text
@@ -1706,7 +1716,7 @@ impl TextFieldState {
             self.layout
                 .current_caret(self.revision, self.mask(), self.buf.head, self.affinity)?;
         caret.y -= self.scroll;
-        Some(caret)
+        Some(self.keep_in_line(caret))
     }
 
     /// Scrolls the least that shows the caret, in a viewport of `room`

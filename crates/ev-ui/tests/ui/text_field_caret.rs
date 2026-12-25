@@ -42,6 +42,35 @@ fn at_the_start_the_caret_is_whole_and_ends_where_the_first_glyph_begins() {
 }
 
 #[test]
+fn the_caret_stays_in_view_after_spaces_that_hang_past_the_edge() {
+    // 292 px of text hold 48 characters. a space after them does not wrap
+    let word = "a".repeat(48);
+    for scale in [1.0, 1.5, 2.0] {
+        let mut f = Field::with(style(), scale, false);
+        f.focus();
+        f.type_text(&word);
+        for spaces in 0..4 {
+            let drawn = f.drawn.borrow();
+            let (caret, clip) = (drawn.caret[0], drawn.caret_clips[0]);
+            assert!(
+                inside(caret, clip),
+                "scale {scale}, {spaces} spaces: {caret:?} is cut by {clip:?}"
+            );
+            assert!(caret[0] >= Field::x_of(47), "still at the line's end");
+            let told = f.text_input().expect("described").rect;
+            assert!((told.x - caret[0]).abs() < 1e-3, "{told:?} vs {caret:?}");
+            drop(drawn);
+            f.type_text(" ");
+        }
+        // the hidden spaces still count for the text and the selection
+        assert_eq!(f.selection(), (52, 52));
+        f.type_text("b");
+        let caret = f.drawn.borrow().caret[0];
+        assert!((caret[0] - Field::x_of(1)).abs() < 0.5, "on the next line");
+    }
+}
+
+#[test]
 fn a_press_in_the_padding_puts_the_caret_at_the_start() {
     let mut f = Field::new();
     f.focus();
