@@ -443,6 +443,9 @@ struct State {
     batches_since_turn: u8,
     waiting_for_replay: bool,
     shutdown: bool,
+    /// the most releases the worker visited while it held the lock once.
+    #[cfg(test)]
+    longest_batch: usize,
 }
 
 impl State {
@@ -638,6 +641,10 @@ fn drain(shared: &Shared, capacity: u32) {
             }
             let batch = st.reclaim(COLLECT_BATCH, capacity);
             st.reclaims.worker_reclaims += batch.freed as u64;
+            #[cfg(test)]
+            {
+                st.longest_batch = st.longest_batch.max(batch.visited);
+            }
             st.waiting_for_replay = batch.blocked;
             if st.reclaims.eligible == 0 || batch.blocked {
                 break;
@@ -886,6 +893,11 @@ impl Arena {
     #[cfg(test)]
     pub(crate) fn hold_reclaimer(&self) -> MutexGuard<'_, ()> {
         self.inner.shared.gate.lock()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn longest_worker_batch(&self) -> usize {
+        self.inner.shared.state.lock().longest_batch
     }
 
     #[cfg(test)]

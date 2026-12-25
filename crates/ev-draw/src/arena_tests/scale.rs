@@ -2,7 +2,6 @@
 //! depend on how fragmented the free list is.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::arena::{Arena, COLLECT_BATCH, Completed, HeapBlocks, Lease, Range};
@@ -82,52 +81,20 @@ fn a_hundred_thousand_holes_cost_the_same_as_none() {
     assert_eq!(live.len(), 100_000);
 }
 
-/// Collects 40k ranges while another thread takes the lock all the time.
-/// Its longest wait bounds how long one batch of the collect holds it.
-/// Returns that wait and how long the whole collect took.
-fn longest_lock_wait(arena: &Arena) -> (Duration, Duration) {
-    let pair = marked(2, 2.0);
-    let refill: Vec<Lease> = (0..40_000).map(|_| arena.upload(&pair)).collect();
-    drop(refill);
-    let frame = arena.begin_frame();
-    let stop = Arc::new(AtomicBool::new(false));
-    let probe = {
-        let (arena, stop) = (arena.clone(), stop.clone());
-        std::thread::spawn(move || {
-            let mut worst = Duration::ZERO;
-            while !stop.load(Ordering::Relaxed) {
-                let at = Instant::now();
-                arena.begin_frame();
-                worst = worst.max(at.elapsed());
-            }
-            worst
-        })
-    };
-    let started = Instant::now();
-    arena.collect(Completed::new(frame));
-    arena.wait_for_reclaims();
-    let elapsed = started.elapsed();
-    stop.store(true, Ordering::Relaxed);
-    let worst = probe.join().unwrap();
-    assert_eq!(arena.stats().pending, 0);
-    (worst, elapsed)
-}
-
 #[test]
 fn a_big_collect_does_not_hold_the_lock_for_long() {
     let (arena, _) = arena(1 << 16);
     let _live = holes(&arena, 100_000);
-    // a busy machine can pause a thread while the other waits. a batch that
-    // holds the lock for most of the collect does so in every attempt.
-    let mut waits = Vec::new();
-    while waits.len() < 10 {
-        let (worst, elapsed) = longest_lock_wait(&arena);
-        if worst < elapsed / 4 {
-            return;
-        }
-        waits.push((worst, elapsed));
-    }
-    panic!("lock waits and times to collect 40k ranges: {waits:?}");
+    let pair = marked(2, 2.0);
+    let refill: Vec<Lease> = (0..40_000).map(|_| arena.upload(&pair)).collect();
+    drop(refill);
+    let frame = arena.begin_frame();
+    arena.collect(Completed::new(frame));
+    arena.wait_for_reclaims();
+    assert_eq!(arena.stats().pending, 0);
+    // count what one hold of the lock does. a time would depend on when the
+    // machine lets each thread run.
+    assert_eq!(arena.longest_worker_batch(), COLLECT_BATCH);
 }
 
 #[test]
