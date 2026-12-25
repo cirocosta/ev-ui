@@ -573,7 +573,7 @@ fn dispatch<A: App>(
     let typed = next
         .as_ref()
         .is_some_and(|next| matches!(next.event, SdlEvent::Text(_)));
-    input::keypad(&mut sdl, typed);
+    input.keypad(&mut sdl, typed);
     let press = match sdl.event {
         SdlEvent::Key {
             down: true,

@@ -19,6 +19,8 @@ pub(super) struct Input {
     // one bit per SDL scancode, for downs the driver actually received.
     held: [u64; 8],
     menu: [u64; 8],
+    // one bit per keypad position, for keys that went down to move the caret.
+    keypad: u16,
 }
 
 #[allow(clippy::cast_precision_loss)] // Window pixels fit in f32 exactly.
@@ -71,6 +73,52 @@ impl Input {
         *self.held.get_mut(scan / 64)? &= !bit;
         self.menu[scan / 64] |= bit;
         Some(*id)
+    }
+
+    /// SDL names a keypad key by its position alone, whatever num lock says.
+    /// it moves the caret with num lock off, or with Shift, unless the
+    /// layout still `typed` a character. a key keeps its meaning until it
+    /// goes up, whatever happens to num lock and Shift meanwhile.
+    pub(super) fn keypad(&mut self, sdl: &mut SdlStamped, typed: bool) {
+        const KMOD_NUM: u16 = 0x1000;
+        let SdlEvent::Key {
+            down,
+            scancode,
+            symbol,
+            repeat,
+            ..
+        } = &mut sdl.event
+        else {
+            return;
+        };
+        // positions 1 to 9, 0 and the period, as the navigation scancodes.
+        // 5 and 0 (Insert) move nothing.
+        let scan = match *scancode {
+            0x59 => 0x4d,
+            0x5a => 0x51,
+            0x5b => 0x4e,
+            0x5c => 0x50,
+            0x5e => 0x4f,
+            0x5f => 0x4a,
+            0x60 => 0x52,
+            0x61 => 0x4b,
+            0x63 => 0x4c,
+            _ => return,
+        };
+        let bit = 1_u16 << (*scancode - 0x59);
+        if *down && !*repeat {
+            let moves = sdl.modifiers & KMOD_NUM == 0 || mods(sdl.modifiers).shift();
+            self.keypad &= !bit;
+            if moves && !typed {
+                self.keypad |= bit;
+            }
+        }
+        if self.keypad & bit != 0 {
+            *symbol = (1 << 30) | scan;
+        }
+        if !*down {
+            self.keypad &= !bit;
+        }
     }
 
     pub(super) fn event(
@@ -213,40 +261,6 @@ pub(super) fn pair_text(key: &mut KeyEvent, text: &str, symbol: Option<char>) ->
         key.text = Some(text.into());
     }
     true
-}
-
-// SDL names a keypad key by its position alone, whatever num lock says.
-// with num lock off it moves the caret, unless the layout or Shift still
-// `typed` its digit.
-pub(super) fn keypad(sdl: &mut SdlStamped, typed: bool) {
-    const KMOD_NUM: u16 = 0x1000;
-    let SdlEvent::Key {
-        down,
-        scancode,
-        symbol,
-        ..
-    } = &mut sdl.event
-    else {
-        return;
-    };
-    if sdl.modifiers & KMOD_NUM != 0 || *down && typed {
-        return;
-    }
-    // positions 1 to 9, 0 and the period, as the navigation scancodes.
-    // 5 and 0 (Insert) move nothing.
-    let scan = match *scancode {
-        0x59 => 0x4d,
-        0x5a => 0x51,
-        0x5b => 0x4e,
-        0x5c => 0x50,
-        0x5e => 0x4f,
-        0x5f => 0x4a,
-        0x60 => 0x52,
-        0x61 => 0x4b,
-        0x63 => 0x4c,
-        _ => return,
-    };
-    *symbol = (1 << 30) | scan;
 }
 
 fn printable(key: Key) -> bool {
