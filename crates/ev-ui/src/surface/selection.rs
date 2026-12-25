@@ -265,13 +265,16 @@ impl<L: RowList> TextSelection<L> {
             self.suppress_click = true;
         } else {
             self.focus = hit.map(TextHit::caret);
-            // the row of a collapsed anchor can change, fold or go away.
+            // the row of a collapsed anchor can change, fold or go away, and
+            // so can a row between the ends. such a press starts over, and
+            // is a click like any other.
             self.suppress_click = shift
+                && self.can_extend(surface)
                 && self
                     .anchor
                     .zip(self.focus)
                     .is_some_and(|(a, b)| a.group == b.group && a.indexed(surface).is_some());
-            if !self.suppress_click || !self.can_extend(surface) {
+            if !self.suppress_click {
                 self.reset_anchor(self.focus);
             }
         }

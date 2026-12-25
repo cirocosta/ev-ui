@@ -38,6 +38,9 @@ const VIEW: Id = Id::new("feed");
 #[derive(Clone)]
 struct R(u64, u32);
 
+/// The one row that is deeper than the others.
+const CHILD: u64 = u64::MAX;
+
 impl Row for R {
     fn id(&self) -> u64 {
         self.0
@@ -48,7 +51,7 @@ impl Row for R {
     }
 
     fn depth(&self) -> u8 {
-        0
+        u8::from(self.0 == CHILD)
     }
 }
 
@@ -1133,57 +1136,100 @@ fn a_focused_view_copies_with_the_shortcuts_a_field_accepts() {
 }
 
 #[test]
-fn shift_click_starts_over_when_the_row_of_the_anchor_changed() {
+fn shift_click_starts_over_when_a_row_of_the_selection_changed() {
     use common::events::{key_char, pointer_with};
     use ev_host::{Modifiers, PointerKind};
+    use std::ops::Range;
 
-    let heap = Arc::new(HeapBlocks::new());
-    let arena = Arena::new(heap.clone(), 1 << 14);
-    let atlas = Atlas::default();
-    let pool = Pool::inline(Arc::new(FixedShaper), atlas.clone(), arena.clone());
-    let prepare = SelectableText(ev_draw::text::ShapeCache::default());
-    let mut surface = Surface::new(Arc::new(prepare), &pool);
-    let first = Change {
-        old: 0..0,
-        new: 0..2,
-    };
-    surface.set_rows(list(1, 2), &[first]);
-    surface.scroll_to_top();
-    let mut view = SurfaceView::new(VIEW, surface);
-    view.enable_selection(Paint::indexed(4), copy_text);
-    let view = Rc::new(RefCell::new(view));
-    let copied = Rc::new(RefCell::new(None));
-    let (v, c) = (view.clone(), copied.clone());
-    let mut rig = Rig::with_parts(320.0, 180.0, 1.0, (atlas, arena, heap), move |ui| {
-        if let Some((_, text)) = v.borrow_mut().declare(ui).selection_copy {
-            *c.borrow_mut() = Some(text);
-        }
-    });
-    let painted = view.clone();
-    rig.app().paint = Some(Box::new(move |cx| painted.borrow_mut().paint(cx)));
-    rig.send(Event::Visibility(true));
-    rig.settle();
-    let click = |rig: &mut Rig, x, y, modifiers| {
-        rig.send(pointer_with(PointerKind::Down, x, y, 1, modifiers));
-        rig.send(pointer_with(PointerKind::Up, x, y, 1, modifiers));
+    type Rows = Surface<List, SelectableText>;
+    fn set(surface: &mut Rows, rows: Vec<R>, old: Range<usize>, new: Range<usize>) {
+        surface.set_rows(List(Arc::new(rows)), &[Change { old, new }]);
+    }
+    type Case = (u8, bool, fn(&mut Rows), u8, u64);
+    // click the row at `from`, and in one case select to the third row.
+    // then a row changes, and the row at `at`, `id`, gets a shift-click.
+    let cases: [Case; 4] = [
+        // the row of the anchor has another revision
+        (
+            0,
+            false,
+            |s| set(s, vec![R(1, 1), R(CHILD, 0), R(3, 0)], 0..1, 0..1),
+            2,
+            3,
+        ),
+        // it is gone
+        (
+            0,
+            false,
+            |s| set(s, vec![R(CHILD, 0), R(3, 0)], 0..1, 0..0),
+            1,
+            3,
+        ),
+        // it is folded away
+        (1, false, |s| s.set_folded(1, true), 1, 3),
+        // a row between the ends of the selection has another revision
+        (
+            0,
+            true,
+            |s| set(s, vec![R(1, 0), R(CHILD, 1), R(3, 0)], 1..2, 1..2),
+            2,
+            3,
+        ),
+    ];
+    for (from, select, change, at, id) in cases {
+        let heap = Arc::new(HeapBlocks::new());
+        let arena = Arena::new(heap.clone(), 1 << 14);
+        let atlas = Atlas::default();
+        let pool = Pool::inline(Arc::new(FixedShaper), atlas.clone(), arena.clone());
+        let prepare = SelectableText(ev_draw::text::ShapeCache::default());
+        let mut surface = Surface::new(Arc::new(prepare), &pool);
+        let first = Change {
+            old: 0..0,
+            new: 0..3,
+        };
+        let rows = [R(1, 0), R(CHILD, 0), R(3, 0)];
+        surface.set_rows(List(Arc::new(rows.to_vec())), &[first]);
+        surface.scroll_to_top();
+        let mut view = SurfaceView::new(VIEW, surface);
+        view.enable_selection(Paint::indexed(4), copy_text);
+        let view = Rc::new(RefCell::new(view));
+        let copied = Rc::new(RefCell::new(None));
+        let clicked = Rc::new(RefCell::new(Vec::new()));
+        let (v, c, k) = (view.clone(), copied.clone(), clicked.clone());
+        let mut rig = Rig::with_parts(320.0, 180.0, 1.0, (atlas, arena, heap), move |ui| {
+            let response = v.borrow_mut().declare(ui);
+            if let Some((_, text)) = response.selection_copy {
+                *c.borrow_mut() = Some(text);
+            }
+            k.borrow_mut().extend(response.click.map(|c| c.hit.id));
+        });
+        let painted = view.clone();
+        rig.app().paint = Some(Box::new(move |cx| painted.borrow_mut().paint(cx)));
+        rig.send(Event::Visibility(true));
         rig.settle();
-    };
+        // each letter is 6 px wide and the text starts at 8
+        let click = |rig: &mut Rig, x, row: u8, modifiers| {
+            let y = f32::from(row) * ROW + 14.0;
+            rig.send(pointer_with(PointerKind::Down, x, y, 1, modifiers));
+            rig.send(pointer_with(PointerKind::Up, x, y, 1, modifiers));
+            rig.settle();
+        };
 
-    // each letter is 6 px wide and the text starts at 8.
-    click(&mut rig, 8.0, 14.0, Modifiers::NONE);
-    let change = Change {
-        old: 0..1,
-        new: 0..1,
-    };
-    view.borrow_mut()
-        .surface_mut()
-        .set_rows(List(Arc::new(vec![R(1, 1), R(2, 0)])), &[change]);
-    rig.send(Event::Visibility(true));
-    rig.settle();
-    click(&mut rig, 8.0, ROW + 14.0, Modifiers::SHIFT);
-    assert!(!view.borrow().has_selection());
-    click(&mut rig, 38.0, ROW + 14.0, Modifiers::SHIFT);
-    rig.send(key_char('c', Modifiers::META));
-    rig.settle();
-    assert_eq!(copied.borrow().as_deref(), Some("alpha"));
+        click(&mut rig, 8.0, from, Modifiers::NONE);
+        if select {
+            click(&mut rig, 38.0, 2, Modifiers::SHIFT);
+        }
+        assert_eq!(view.borrow().has_selection(), select);
+        assert_eq!(clicked.take(), [rows[usize::from(from)].0]);
+        change(view.borrow_mut().surface_mut());
+        rig.send(Event::Visibility(true));
+        rig.settle();
+        click(&mut rig, 8.0, at, Modifiers::SHIFT);
+        assert!(!view.borrow().has_selection());
+        assert_eq!(clicked.take(), [id], "the row gets the click");
+        click(&mut rig, 38.0, at, Modifiers::SHIFT);
+        rig.send(key_char('c', Modifiers::META));
+        rig.settle();
+        assert_eq!(copied.borrow().as_deref(), Some("alpha"));
+    }
 }
