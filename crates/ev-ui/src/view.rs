@@ -392,11 +392,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
                         }
                     }
                     Event::Key(k) if !e.consumed() && selection.has_range() => {
-                        if e.target == Some(self.full)
-                            && k.state == KeyState::Down
-                            && k.modifiers.meta()
-                            && k.key.base_char() == Some('c')
-                        {
+                        if e.target == Some(self.full) && crate::text_field::is_copy(k) {
                             if let Some(text) = selection.copy(&self.surface) {
                                 selection_copy = Some((e.order, text));
                             } else {
