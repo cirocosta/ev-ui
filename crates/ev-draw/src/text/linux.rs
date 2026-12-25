@@ -206,10 +206,10 @@ impl Shaper for LinuxShaper {
     #[allow(clippy::cast_precision_loss)] // font units are bounded by the font's em and size
     fn shape(&self, text: &str, runs: &[StyleRun], out: &mut Vec<ShapedGlyph>) {
         let mut start = 0;
-        // only tab stops need the pen. other text does not pay for it.
-        let is_control = |b| matches!(b, b'\t' | b'\x0b' | b'\x0c');
-        let controls = text.bytes().any(is_control);
-        let mut pen = 0.0;
+        // Start tracking the pen only at the first control, and only
+        // sum this paragraph's existing glyphs once.
+        let first = out.len();
+        let mut pen = None;
         for (run_no, run) in runs.iter().enumerate() {
             let end = start + run.len as usize;
             let Some(span) = text.get(start..end) else {
@@ -249,8 +249,17 @@ impl Shaper for LinuxShaper {
                             run: run_no,
                         }),
                 );
-                if controls {
-                    self.blank_controls(text, run, &mut out[from..], &mut pen);
+                if span.bytes().any(|b| matches!(b, b'\t' | b'\x0b' | b'\x0c')) {
+                    let pen = pen.get_or_insert_with(|| {
+                        out[first..from]
+                            .iter()
+                            .fold(0.0, |pen, glyph| pen + glyph.advance)
+                    });
+                    self.blank_controls(text, run, &mut out[from..], pen);
+                } else if let Some(pen) = &mut pen {
+                    for glyph in &out[from..] {
+                        *pen += glyph.advance;
+                    }
                 }
                 if short && result.len() <= SCRATCH_LIMIT {
                     let _ = SCRATCH.try_with(|slot| slot.set(Some(result.clear())));
@@ -357,6 +366,10 @@ mod tests {
         let mut runs = Vec::new();
         let mut expected = Vec::new();
         let mut text = String::new();
+        let controls = spans
+            .iter()
+            .any(|span| span.bytes().any(|b| matches!(b, b'\t' | b'\x0b' | b'\x0c')));
+        let mut pen = 0.0;
         for (i, span) in spans.iter().enumerate() {
             let index = (first + i) % (ev_fonts::all().len() + 1);
             let font = FontId(u16::try_from(index).unwrap());
@@ -375,6 +388,7 @@ mod tests {
             let mut input = UnicodeBuffer::new();
             input.push_str(span);
             let direct = rustybuzz::shape(face, &[], input);
+            let from = expected.len();
             for (glyph, pos) in direct.glyph_infos().iter().zip(direct.glyph_positions()) {
                 expected.push(ShapedGlyph {
                     glyph: glyph.glyph_id,
@@ -385,6 +399,11 @@ mod tests {
                     y_offset: -(pos.y_offset as f32) * unit,
                     run: u16::try_from(i).unwrap(),
                 });
+            }
+            // Eager reference pen: visit all runs, just as the original
+            // linear implementation does whenever the paragraph has a control.
+            if controls {
+                shaper.blank_controls(&text, &runs[i], &mut expected[from..], &mut pen);
             }
         }
         let mut actual = Vec::new();
@@ -421,6 +440,28 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn lazy_tab_pen_matches_eager_across_faces_and_scripts() {
+        let shaper = LinuxShaper::new();
+        for start in 0..=ev_fonts::all().len() {
+            check_runs(
+                &shaper,
+                &[
+                    "AV office é",
+                    "",
+                    "مرحبا",
+                    "e\u{301}",
+                    "\t",
+                    "אבג",
+                    "\u{b}00",
+                    "👩‍💻",
+                    "\u{c}\t",
+                ],
+                start,
+            );
+        }
     }
 
     #[test]
@@ -520,7 +561,8 @@ mod tests {
         let shaper = LinuxShaper::new();
         let font = shaper.font(ev_fonts::MONO, 400, false);
         // most runs hold no tab of their own, but still move the pen.
-        let text = "\t0\t00\u{b}\t000\t".repeat(1_000);
+        let dense = "\t0\t00\u{b}\t000\t".repeat(1_000);
+        let late = "0".repeat(10_003) + "\t";
         let run = |len, underline| StyleRun {
             len,
             style: TextStyle {
@@ -528,23 +570,25 @@ mod tests {
                 ..style(font)
             },
         };
-        let shape = |runs: &[StyleRun]| {
-            // the output can already hold another paragraph.
-            let mut out = Vec::new();
-            shaper.shape("00", &[run(2, false)], &mut out);
-            shaper.shape(&text, runs, &mut out);
-            out.split_off(2)
-        };
-        let whole = shape(&[run(u32::try_from(text.len()).unwrap(), false)]);
-        let runs: Vec<_> = (0..text.len()).map(|i| run(1, i % 2 == 0)).collect();
-        let styled = shape(&runs);
-        assert_eq!(styled.len(), text.len());
-        for (at, (one, many)) in whole.iter().zip(&styled).enumerate() {
-            assert_eq!(usize::from(many.run), at);
-            assert_eq!(
-                (many.glyph, many.cluster, many.advance),
-                (one.glyph, one.cluster, one.advance)
-            );
+        for text in [dense, late] {
+            let shape = |runs: &[StyleRun]| {
+                // the output can already hold another paragraph.
+                let mut out = Vec::new();
+                shaper.shape("00", &[run(2, false)], &mut out);
+                shaper.shape(&text, runs, &mut out);
+                out.split_off(2)
+            };
+            let whole = shape(&[run(u32::try_from(text.len()).unwrap(), false)]);
+            let runs: Vec<_> = (0..text.len()).map(|i| run(1, i % 2 == 0)).collect();
+            let styled = shape(&runs);
+            assert_eq!(styled.len(), text.len());
+            for (at, (one, many)) in whole.iter().zip(&styled).enumerate() {
+                assert_eq!(usize::from(many.run), at);
+                assert_eq!(
+                    (many.glyph, many.cluster, many.advance),
+                    (one.glyph, one.cluster, one.advance)
+                );
+            }
         }
     }
 
