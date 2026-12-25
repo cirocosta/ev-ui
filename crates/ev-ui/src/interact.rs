@@ -590,11 +590,11 @@ impl Interaction {
                 .into_iter()
                 .find(|&id| table.find(id).is_some_and(|at| table.has(at, flag::FOCUS)));
         }
-        self.focus_asked = false;
+        let mut asked = None;
         if let Some((id, frames)) = self.pending_focus {
             if table.find(id).is_some() {
-                self.focus_asked = self.focus != Some(id);
-                self.focus = Some(id);
+                asked = Some(id);
+                self.focus = asked;
                 self.pending_focus = None;
             } else {
                 self.pending_focus = frames.checked_sub(1).map(|f| (id, f));
@@ -615,6 +615,9 @@ impl Interaction {
             self.focus = None;
         }
         self.settle_modals(table);
+        // a modal refuses focus to what is outside of it, and an app can ask
+        // again in every frame
+        self.focus_asked = asked.is_some() && self.focus == asked && before.focus != asked;
         if let Some(at) = input.pointer {
             self.retarget(Self::target(table, at));
         }
