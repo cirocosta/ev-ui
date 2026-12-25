@@ -58,6 +58,15 @@ The swatch submits a transient quad. More detailed geometry can use the other [d
 
 Custom drawing inside a floating layer belongs in `App::paint_float`: it runs after that layer's own nodes, unlike `App::paint` which runs underneath floating layers.
 
+## Repeated fixed-pitch text
+
+For general Unicode or contextual shaping, use the ordinary text path. For terminal cells or rapidly changing ASCII measurements, [`GlyphTable`](../crates/ev-draw/src/text/glyph_table.rs) provides two explicitly different policies:
+
+- `GlyphTable<Cell>` keeps placement local to each pixel-snapped cell. A cluster cannot advance its neighbours. Rebuild stale tables and dependent chunks when their scale or atlas epoch changes.
+- `GlyphTable<Quarter>` uses four quarter-pixel variants for independent printable ASCII bytes in a fixed-pitch font; other bytes become `?`. It does not shape ligatures or apply contextual offsets. Prewarm once per scale before painting. When warm, a hit allocates and rasterizes nothing with a reserved output sink. If the atlas rolls, resolve visible glyphs rather than eagerly refilling at the same scale.
+
+For several font sizes, `GlyphTable::quarters_many(&shaper, &atlas, styles)` constructs independent tables while reusing one shaping scratch buffer. When emitting into a retained chunk, call `builder.use_atlas(table.atlas())` **before** glyph lookup so an atlas rollover invalidates the chunk. These are specialised placement and caching policies, not substitutes for a shaped paragraph.
+
 Try enclosing the swatch in a bounded scrolling area. Its shape should remain fixed as only the visible portion changes.
 
 [Next: large lists and surfaces](04-surfaces.md)

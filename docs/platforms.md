@@ -37,6 +37,8 @@ Enable the `linux-preview` feature. A native run needs an X11/XWayland display, 
 
 The Linux `WindowConfig::run` is **unsafe**. Call it on the initial process thread before any Xlib or SDL video use. Until the call returns, the launcher must exclusively own SDL video, event queue/filter, native window and GL context, including in application callbacks and other threads. It rejects an existing SDL event filter and installing its own filter clears queued SDL events; runtime checks cannot prove prior Xlib access did not occur. The [toggle example](../crates/ev-ui/examples/toggle.rs) shows the explicit unsafe boundary.
 
+A standalone executable can instead use `WindowConfig::run_with_close_source` with a caller-owned Unix stream reader, under the same unsafe startup contract. Data on that stream requests an ordinary close; EOF detaches it. The host takes exclusive ownership of the reader and makes it nonblocking. Keep notification writes nonblocking and decide signal policy before SDL startup. This API installs no process-wide signal handlers and does not change signal masks. Ordinary `run` does not use a close stream.
+
 What the preview provides:
 
 - One window; pointer, keyboard, scroll, committed text, preedit and caret geometry, resize and close. SDL 2.0.22 or newer is needed for long preedits. X11 text commits have no originating key ID, so a same-character commit after a shortcut can be ambiguous.

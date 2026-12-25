@@ -59,7 +59,7 @@ cd my-ui
 cargo add ev-ui --path ../ev-ui/crates/ev-ui
 ```
 
-Adjust the path to your checkout. Put the application and the appropriate entry point in `src/main.rs`. For a shared downstream project, use a Git dependency pinned to the revision you intend to build against. The repo's `rust-toolchain.toml` selects the toolchain for this checkout, not for downstream crates. Do not duplicate the toolkit's internal crates at incompatible revisions; see [integration](platforms.md#use-one-toolkit-revision-per-application).
+Adjust the path to your checkout. On Linux, add `--features linux-preview` to the `cargo add` command and use the Linux launcher from the toggle example, not the macOS entry point. Put the application and the appropriate entry point in `src/main.rs`. For a shared downstream project, use a Git dependency pinned to the revision you intend to build against. The repo's `rust-toolchain.toml` selects the toolchain for this checkout, not for downstream crates. Do not duplicate the toolkit's internal crates at incompatible revisions; see [integration](platforms.md#use-one-toolkit-revision-per-application).
 
 ## From one button to a form
 

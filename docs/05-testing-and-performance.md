@@ -111,11 +111,20 @@ Use a fresh trace path, an uncovered visible window and a fixed refresh rate. Co
 Use the [resize probe](../crates/ev-ui/examples/resize_present.rs) to separate static and moving windows:
 
 ```sh
-cargo run --locked --release -p ev-ui --features perf --example resize_present -- hold > hold.csv
-cargo run --locked --release -p ev-ui --features perf --example resize_present -- timer > resize.csv
+cargo run --locked --release -p ev-ui --features perf --example resize_present -- hold hold.json > hold.csv 2> hold.log
+cargo run --locked --release -p ev-ui --features perf --example resize_present -- timer timer.json > timer.csv 2> timer.log
+cargo run --locked --release -p ev-ui --features perf --example resize_present -- drag drag.json > drag.csv 2> drag.log
 ```
 
-`drag` is a manual resize rather than timer-driven motion. Compare actual presentation intervals and the largest gap during movement, not a rate averaged over idle periods.
+Use fresh trace paths, the same visible fixed-refresh display and the same workload. `hold` leaves the window static, `timer` drives size changes, and `drag` uses an actual window-edge gesture. For the drag, continuously move the edge for at least ten seconds, then release and allow the 400 ms feedback drain. The first observed live frame is a lower bound on the start, not the native mouse-down timestamp.
+
+The summary separates active dispatch outcomes from unique presentations inside the half-open observed window; a receipt for an active dispatch can arrive after the gesture ends. The interior target-slot estimate is unknown for variable or irregular cadence. `COMPLETE` means the capture is structurally complete, not that the physical acceptance threshold passed. Compare motion span, first/tail delay and largest observed presentation gap with the original physical target. `ev-profiler spans drag.json` inspects the exported intervals, including drain; it is not a verdict on the active gesture.
+
+Run the probe’s deterministic report tests explicitly (the ordinary example-test list does not include them):
+
+```sh
+cargo test --locked -p ev-ui --features perf --example resize_present
+```
 
 Use the [window opening probe](../crates/ev-ui/examples/window_open.rs) to compare opening after the first window's next frame with opening directly from a timer:
 
