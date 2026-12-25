@@ -20,7 +20,7 @@ use ev_draw::geom::{Point, Rect};
 use ev_draw::instance::Instance;
 use ev_draw::text::{FontId, TextStyle};
 use ev_host::Key;
-use ev_ui::{Align, Anchor, Id, Role, Sizing, Style, Ui};
+use ev_ui::{Align, Anchor, Id, Role, Side, Sizing, Style, Ui};
 
 const MENU_FILL: Rgba = Rgba::new(10, 20, 30, 255);
 
@@ -191,6 +191,52 @@ fn a_clip_node_that_no_frame_knows_hides_the_float() {
     assert!(all.iter().all(|(i, _)| !is_menu_fill(i)));
 }
 
+#[test]
+fn a_float_reaches_a_node_declared_after_it_before_the_window_goes_idle() {
+    let y = Rc::new(Cell::new(20.0));
+    let moving = y.clone();
+    let mut rig = Rig::new(300.0, 200.0, 1.0, move |ui: &mut Ui| {
+        let (tip, panel) = (Id::new("tip"), Id::new("panel"));
+        let small = Style::row().size(Sizing::Fixed(40.0), Sizing::Fixed(10.0));
+        ui.floating(tip, Anchor::below(panel), &small, |_| {});
+        let to = Anchor::Point(Point::new(30.0, moving.get()));
+        ui.floating(panel, to, &small, |_| {});
+        // the panel slides to its place, and nothing else asks for frames
+        if moving.get() < 90.0 {
+            moving.set(moving.get() + 10.0);
+            ui.request_frame();
+        }
+    });
+    rig.settle();
+    let geometry = rig.driver().geometry();
+    let rect = |id| geometry.rect(Id::new(id)).expect("a float");
+    assert_eq!(rect("panel"), Rect::new(30.0, 90.0, 40.0, 10.0));
+    assert_eq!(rect("tip"), Rect::new(30.0, 100.0, 40.0, 10.0));
+}
+
+#[test]
+fn floats_that_wait_for_each_other_let_the_window_go_idle() {
+    // a goes beside b, b shows inside c and c shows inside a; a hidden b
+    // sends a to where it shows c, which shows b again
+    let mut rig = Rig::new(300.0, 200.0, 1.0, |ui: &mut Ui| {
+        let [a, b, c] = ["a", "b", "c"].map(Id::new);
+        let size = |w, h| Style::row().size(Sizing::Fixed(w), Sizing::Fixed(h));
+        let beside = Anchor::Node {
+            id: b,
+            side: Side::Right,
+            align: Align::End,
+            offset: Point::new(-20.0, 40.0),
+        };
+        ui.floating(a, beside, &size(80.0, 40.0), |_| {});
+        let at = Anchor::Point(Point::new(0.0, 70.0));
+        ui.floating_clipped(b, at, c, &size(70.0, 30.0), |_| {});
+        let at = Anchor::Point(Point::new(60.0, 0.0));
+        ui.floating_clipped(c, at, a, &size(80.0, 50.0), |_| {});
+    });
+    rig.send(ev_host::Event::Visibility(true));
+    rig.settle();
+}
+
 /// An atlas of one tiny page, so that a few glyphs start a new epoch.
 fn tiny() -> Atlas {
     Atlas::with_page_limit(32, 1)
@@ -349,7 +395,7 @@ fn inherited_clip_floats_use_paired_current_or_previous_geometry() {
         );
         width.set(60.0);
         rig.send(Event::Visibility(true));
-        rig.settle();
+        assert!(rig.frame());
         assert_eq!(
             clip_of(&rig),
             Some([0.0, 0.0, if later { 100.0 } else { 60.0 }, 100.0])

@@ -506,8 +506,8 @@ pub enum Anchor {
     },
     /// Next to a node. The node's rectangle comes from this frame's
     /// layout when the node is laid out before the float, else from the
-    /// frame on screen; a node that no frame knows places the float at
-    /// the window's top-left corner.
+    /// frame on screen, and another frame follows if the node has moved
+    /// since. A node that no frame knows hides the float.
     Node {
         /// The node, as declared in the scope of the `floating` call.
         id: Id,

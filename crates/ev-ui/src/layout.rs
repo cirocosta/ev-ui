@@ -750,6 +750,9 @@ pub(crate) struct Laid {
     /// The results do not depend on the frame before (no anchor was
     /// placed from it).
     reusable: bool,
+    /// The frames in a row that left a float behind its anchor with
+    /// nothing else changed, and what they were laid out for.
+    chased: Option<(([f32; 2], f32), usize)>,
 }
 
 /// reuse measurements across declared scrolls and layout across same-size
@@ -1064,6 +1067,49 @@ fn finish(table: &mut Table, prev: &Table, env: Env) -> bool {
     }
     snap(table, env.scale);
     used_prev.get()
+}
+
+/// Whether another frame would move a float: it was placed from where a
+/// node of a later float was in `prev`, and that node is elsewhere now.
+///
+/// While nothing else changes, every frame settles one more float of a
+/// chain. Floats that wait for each other may never settle, so they stop
+/// asking after as many frames as there are floats.
+pub(crate) fn chase_anchors(table: &Table, prev: &Table, env: Env, laid: &mut Laid) -> bool {
+    let late = table.floats.iter().enumerate().any(|(k, float)| {
+        [float.anchor.node(), float.clip_to]
+            .into_iter()
+            .flatten()
+            .any(|id| {
+                let Some(j) = table.find(id) else {
+                    return false;
+                };
+                let later = table.floats[k + 1..].iter().any(|f| {
+                    let at = f.node as usize;
+                    (at..table.end(at)).contains(&j)
+                });
+                let place = |t: &Table, i: usize| (t.rect(i), t.clip[i]);
+                later && prev.find(id).map(|i| place(prev, i)) != Some(place(table, j))
+            })
+    });
+    if !late {
+        laid.chased = None;
+        return false;
+    }
+    let key = ([env.window.w, env.window.h], env.scale);
+    let frames = match laid.chased {
+        Some((last, frames))
+            if last == key
+                && table.same_tree(prev)
+                && table.labels == prev.labels
+                && table.same_offsets(prev, env.scale) =>
+        {
+            frames + 1
+        }
+        _ => 1,
+    };
+    laid.chased = Some((key, frames));
+    frames <= table.floats.len()
 }
 
 /// Fills in each unit's origin and clip from the laid out nodes: a

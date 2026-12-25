@@ -384,8 +384,9 @@ pub struct PhaseTimes {
 pub struct Cause {
     /// What asked: `input`, `wake`, `build` (`Ui::request_frame`), `paint`
     /// (`PaintCx::request_frame`), `hover` (the layout moved a node under
-    /// the pointer), `timer`, `event`, `command`, `resize`, `focus`,
-    /// `visible`, `retry`, `start`, `pre_input`, or `host` for a frame nobody asked for.
+    /// the pointer), `anchor` (a float follows a node of a later float),
+    /// `timer`, `event`, `command`, `resize`, `focus`, `visible`,
+    /// `retry`, `start`, `pre_input`, or `host` for a frame nobody asked for.
     pub kind: &'static str,
     /// The call that asked, for `build`, `paint` and `timer`.
     pub at: Option<&'static Location<'static>>,
@@ -1705,6 +1706,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             layout::finish_flows(&mut core.table, &core.prev, env);
             false
         };
+        let anchors = layout::chase_anchors(&core.table, &core.prev, env, &mut self.laid);
         // hover follows the new layout before anything is painted
         let moved = core.inter.refresh(&mut core.table, &core.input);
         phases.layout = nanos(t);
@@ -1861,7 +1863,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
                 .atlas_retry
                 .advance(self.atlas.epoch(), self.frame.atlas_slot_limit());
         // keep explicit requests independent of the painter's own recovery.
-        if self.core.request || paint_request.is_some() || moved {
+        if self.core.request || paint_request.is_some() || moved || anchors {
             self.atlas_retry.reset();
             self.supersede_retry();
         }
@@ -1892,6 +1894,8 @@ impl<A: App, P: Presenter> Driver<A, P> {
             })
         } else if moved {
             Some(Cause::of("hover"))
+        } else if anchors {
+            Some(Cause::of("anchor"))
         } else if uploading {
             Some(Cause::of("atlas"))
         } else {
