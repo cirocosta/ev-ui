@@ -10,7 +10,7 @@
 
 use crate::common;
 
-use common::events::{pointer_down_n, pointer_move, pointer_up_n, pointer_with, resized};
+use common::events::{pointer_down_n, pointer_move, pointer_up_n, pointer_with, resized, scroll};
 use common::field::*;
 use ev_host::{Cursor, Event, Modifiers, PointerKind};
 use std::time::Duration;
@@ -417,4 +417,34 @@ fn a_secondary_press_does_not_move_the_caret() {
     f.send(common::events::right_down(Field::x_of(4), Field::y_of(0)));
     f.send(common::events::right_up(Field::x_of(4), Field::y_of(0)));
     assert_eq!(f.selection(), (2, 2));
+}
+
+#[test]
+fn a_click_lands_on_the_text_drawn_after_a_one_line_field_widens() {
+    let mut f = Field::with(single_style(), 1.0, false);
+    f.focus();
+    f.type_text(&"abcde".repeat(20));
+    // the pointer rests in the field, so the press is the next event
+    let (at, y) = (100.0, Field::y_of(0));
+    f.send(pointer_move(at, y));
+    f.send(resized(400.0, 400.0, 1.0));
+    // the caret is drawn after the hundred characters, so this is where
+    // the first of them starts
+    let start = f.drawn.borrow().caret[0][0] - 600.0;
+    f.send(pointer_down_n(at, y, 1));
+    f.send(pointer_up_n(at, y, 1));
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let under = ((at - start) / 6.0).round() as usize;
+    assert_eq!(f.selection(), (under, under));
+}
+
+#[test]
+fn a_wheel_moves_the_text_drawn_after_a_one_line_field_widens() {
+    let mut f = Field::with(single_style(), 1.0, false);
+    f.focus();
+    f.type_text(&"abcde".repeat(20));
+    f.send(resized(400.0, 400.0, 1.0));
+    let before = f.drawn.borrow().caret[0][0];
+    f.send(scroll(100.0, Field::y_of(0), 10.0, 0.0));
+    assert_eq!(f.drawn.borrow().caret[0][0], before + 10.0);
 }

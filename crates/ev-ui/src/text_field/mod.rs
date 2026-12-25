@@ -1798,12 +1798,20 @@ impl TextFieldState {
         x >= self.scroll && x + CARET_ROOM <= self.scroll + self.room + 0.01
     }
 
+    /// How far a one-line field `room` pixels wide can scroll. A field
+    /// that widened since it was built was drawn scrolled no further than
+    /// this, whatever `scroll` still says.
+    fn line_overflow(&self, room: f32) -> f32 {
+        (self.layout.para(0).shaped.width() + CARET_ROOM - room).max(0.0)
+    }
+
     /// A point of the window in text coordinates, kept inside the viewport
     /// across the scrolling axis: a drag past the edge selects what is at
     /// the edge, and scrolling brings in the rest.
     fn text_point(&mut self, at: (f32, f32), viewport: Rect, cx: &Cx) -> Point {
         self.ensure_layout(cx);
         if cx.style.single_line {
+            self.scroll = self.scroll.min(self.line_overflow(viewport.w));
             let x = at.0.clamp(viewport.x, viewport.x + viewport.w);
             Point::new(x - viewport.x + self.scroll, at.1 - viewport.y)
         } else {
@@ -1971,13 +1979,15 @@ impl TextFieldState {
         };
         let delta = if along.is_finite() { along * unit } else { 0.0 };
         self.ensure_layout(cx);
-        let extent = if single {
-            self.layout.para(0).shaped.width() + CARET_ROOM
-        } else {
-            self.layout.height()
-        };
         let room = viewport.map_or(0.0, |r| if single { r.w } else { r.h });
-        let max = (extent - room).max(0.0);
+        let max = if single {
+            self.line_overflow(room)
+        } else {
+            (self.layout.height() - room).max(0.0)
+        };
+        if single {
+            self.scroll = self.scroll.min(max);
+        }
         let next = (self.scroll - delta).clamp(0.0, max);
         let moved = (next - self.scroll).abs() > 1e-3;
         if moved && !single && self.layout.pending() {
