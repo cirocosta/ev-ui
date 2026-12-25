@@ -1668,6 +1668,42 @@ mod tests {
 
     #[test]
     #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
+    fn color_bitmaps_ignore_the_paint_but_not_the_slot_opacity() {
+        let atlas = Atlas::default();
+        let blocks = Arc::new(RetainedBlocks::default());
+        let arena = Arena::new(blocks.clone(), 256);
+        let mut renderer = RetainedGl::new(blocks, arena, atlas.clone(), 64, 16).unwrap();
+        let red = atlas.image(8, 8, &RED.repeat(64));
+        let mut frame = Frame::new();
+        frame.begin(Size::new(64.0, 16.0), Scale(1.0), Rgba::hex(0x0000_00ff));
+        let full = frame.slot(Slot::new(Point::default(), Rect::default(), 1.0));
+        let half = frame.slot(Slot::new(Point::default(), Rect::default(), 0.5));
+        for (x, paint, slot) in [
+            (0.0, 0x00ff_00ff, full),
+            (8.0, 0x00ff_0080, full),
+            (16.0, 0x00ff_0000, full),
+            (24.0, 0x00ff_0080, half),
+        ] {
+            let paint = Rgba::hex(paint).into();
+            let rect = Rect::new(x, 0.0, 8.0, 8.0);
+            frame.mid(Instance::glyph(rect, red, paint).color_bitmap(), slot);
+            let rect = Rect::new(x + 32.0, 0.0, 8.0, 8.0);
+            frame.mid(Instance::image_glyph(rect, red, paint).color_bitmap(), slot);
+        }
+        renderer.draw(&frame, &Palette::default()).unwrap();
+        let mut pixels = [0; 64 * 16 * 4];
+        renderer.read_rgba(&mut pixels).unwrap();
+        let row = &pixels.as_chunks::<4>().0[12 * 64..];
+        let reds: Vec<u8> = (0..8).map(|i| row[i * 8 + 4][0]).collect();
+        let want = [255, 255, 255, 128, 255, 255, 255, 128];
+        assert!(
+            reds.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 1),
+            "{reds:?} != {want:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
     fn mixed_atlas_pages_grow_without_reuploading_or_losing_old_pixels() {
         use crate::atlas::GlyphKey;
         let atlas = Atlas::with_page_limit(8, 3);

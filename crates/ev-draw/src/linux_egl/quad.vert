@@ -104,7 +104,10 @@ void main() {
         // square top and bottom flags, as in Instance
         mode |= raw.w & (3u << 30u);
     }
-    fill = paint(raw.x, (raw.w & (1u << 24u)) != 0u, scope.opacity);
+    // a color bitmap keeps its own colors; only the slot's opacity applies
+    fill = glyph && (glyph_location & (1u << 16u)) != 0u
+        ? vec4(scope.opacity)
+        : paint(raw.x, (raw.w & (1u << 24u)) != 0u, scope.opacity);
     border = paint(raw.y, (raw.w & (1u << 25u)) != 0u, scope.opacity);
     geometry = vec4(half_size, radius, shadow ? blur : width);
 }
