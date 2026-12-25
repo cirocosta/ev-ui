@@ -751,6 +751,9 @@ pub(crate) struct Unit {
     pub reuse: u32,
 }
 
+/// What the ids of spacers outside cached ranges derive from.
+pub(crate) const SPACER: Id = Id::new("ev-ui.spacer");
+
 /// All inputs that distinguish two ranges, including the exact bits of
 /// the window dimensions and scale.
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
@@ -761,6 +764,19 @@ pub(crate) struct CacheKey {
     pub scale: u32,
     pub in_float: bool,
     pub presentation_visible: bool,
+}
+
+impl CacheKey {
+    /// What the ids of spacers in this range derive from. Ranges that can
+    /// be in one frame together differ in it; the window and its scale are
+    /// the same for all of them.
+    pub fn spacers(&self) -> Id {
+        SPACER
+            .with(self.id.raw())
+            .with(self.key)
+            .with(u64::from(self.in_float))
+            .with(u64::from(self.presentation_visible))
+    }
 }
 
 /// The first record per id answers interaction queries. Most ids have

@@ -27,7 +27,7 @@ use ev_draw::text::{Shaper, TextStyle};
 use ev_host::TextInput;
 use ev_host::{Cursor, Event, Time, WindowId};
 
-use crate::core::{Core, SPACER, Spec};
+use crate::core::{Core, Spec};
 use crate::id::Id;
 use crate::input::{DropState, Input, Response, UiEvent};
 use crate::node::{Label, NONE, flag};
@@ -710,8 +710,7 @@ impl Ui<'_> {
         self.core.claim_current_absolute_scope();
         // a copy keeps its ids when it moves. a spacer outside may then be
         // declared at the position that one in here had.
-        let spacers = SPACER.with(key.id.raw()).with(key.key);
-        let outer = std::mem::replace(&mut self.core.spacers, spacers);
+        let outer = std::mem::replace(&mut self.core.spacers, key.spacers());
         children(self);
         self.core.spacers = outer;
         self.core.record_cached(key, start);
