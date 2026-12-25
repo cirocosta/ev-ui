@@ -154,7 +154,28 @@ impl WindowConfig {
         theme: impl FnOnce(&Context) -> Theme + 'static,
     ) -> Result<(), String> {
         // SAFETY: the caller guarantees fresh, exclusive video startup.
-        unsafe { self.run_with(app, theme, desktop_loop) }
+        unsafe { self.run_with(app, theme, None, desktop_loop) }
+    }
+
+    /// Run with an additional caller-owned close notification stream. Data
+    /// on the stream becomes ordinary `CloseRequested` input; EOF detaches it.
+    /// The reader is made nonblocking and must not have other consumers.
+    ///
+    /// This does not install signal handlers or change process signal masks.
+    /// Standalone callers translating signals must select their own signal
+    /// policy (including SDL's `SDL_NO_SIGNAL_HANDLERS` hint) before startup.
+    ///
+    /// # Safety
+    /// Same startup and ownership requirements as [`Self::run`].
+    #[allow(unsafe_code)]
+    pub unsafe fn run_with_close_source<A: App + 'static>(
+        self,
+        app: impl FnOnce(&Context) -> A + 'static,
+        theme: impl FnOnce(&Context) -> Theme + 'static,
+        reader: std::os::unix::net::UnixStream,
+    ) -> Result<(), String> {
+        // SAFETY: the caller guarantees fresh, exclusive video startup.
+        unsafe { self.run_with(app, theme, Some(reader), desktop_loop) }
     }
 
     // Safety: the caller and loop must uphold the video contract of run.
@@ -167,6 +188,7 @@ impl WindowConfig {
         self,
         app: impl FnOnce(&Context) -> A + 'static,
         theme: impl FnOnce(&Context) -> Theme + 'static,
+        close_source: Option<std::os::unix::net::UnixStream>,
         run_loop: impl FnOnce(
             &mut Driver<A, OpenGl>,
             &mut Desktop,
@@ -216,6 +238,9 @@ impl WindowConfig {
             )?
         };
         let wake = graphics.native_events()?;
+        if let Some(reader) = close_source {
+            graphics.native_close_source(reader)?;
+        }
         let _ = signal.set(wake.clone());
         let paste = Paste::new(wake.clone())?;
         let pending = Arc::new(AtomicBool::new(false));

@@ -3,7 +3,7 @@
 //! does not use SDL's cross-thread wake via X11 `ClientMessage`.
 
 use core::ffi::c_void;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
@@ -46,6 +46,7 @@ pub(super) struct Wait {
     x11: RawFd,
     reader: UnixStream,
     defer_x_until: Cell<Option<Instant>>,
+    close: RefCell<Option<UnixStream>>,
 }
 
 pub(super) struct Signal(UnixStream);
@@ -53,6 +54,7 @@ pub(super) struct Signal(UnixStream);
 pub(super) struct Ready {
     pub any: bool,
     pub x11: bool,
+    pub close: bool,
 }
 
 /// SAFETY: the caller owns the SDL window through use of the display.
@@ -90,9 +92,42 @@ impl Wait {
                 x11,
                 reader,
                 defer_x_until: Cell::new(None),
+                close: RefCell::new(None),
             },
             Arc::new(Signal(writer)),
         ))
+    }
+
+    pub(super) fn set_close_source(&self, reader: UnixStream) -> io::Result<()> {
+        reader.set_nonblocking(true)?;
+        *self.close.borrow_mut() = Some(reader);
+        Ok(())
+    }
+
+    /// One normal close request per bounded batch of bytes. EOF disables
+    /// the source so a closed producer cannot cause an idle spin.
+    pub(super) fn close_pending(&self) -> io::Result<bool> {
+        let mut source = self.close.borrow_mut();
+        let Some(reader) = source.as_ref() else {
+            return Ok(false);
+        };
+        let mut bytes = [0u8; 256];
+        match (&*reader).read(&mut bytes) {
+            Ok(0) => {
+                *source = None;
+                Ok(false)
+            }
+            Ok(_) => Ok(true),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub(super) fn wait(&self, timeout_ms: i32) -> io::Result<Ready> {
@@ -116,21 +151,28 @@ impl Wait {
                 events: INPUT,
                 revents: 0,
             },
+            PollFd {
+                fd: self.close.borrow().as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                events: INPUT,
+                revents: 0,
+            },
         ];
-        // SAFETY: two initialized descriptors remain live throughout.
-        let n = unsafe { poll(fds.as_mut_ptr(), fds.len(), timeout_ms) };
+        // SAFETY: the initialized descriptors remain live throughout.
+        let len = if fds[2].fd < 0 { 2 } else { 3 };
+        let n = unsafe { poll(fds.as_mut_ptr(), len, timeout_ms) };
         if n < 0 {
             let error = io::Error::last_os_error();
             return if error.kind() == io::ErrorKind::Interrupted {
                 Ok(Ready {
                     any: true,
                     x11: false,
+                    close: self.close_pending()?,
                 })
             } else {
                 Err(error)
             };
         }
-        if fds.iter().any(|fd| fd.revents & ERROR_OR_CLOSED != 0) {
+        if fds[..2].iter().any(|fd| fd.revents & ERROR_OR_CLOSED != 0) {
             return Err(io::Error::other("native event descriptor closed"));
         }
         if fds[1].revents & INPUT != 0 {
@@ -150,6 +192,7 @@ impl Wait {
         Ok(Ready {
             any: n > 0,
             x11: fds[0].revents & INPUT != 0,
+            close: fds[2].revents != 0 && self.close_pending()?,
         })
     }
 
@@ -175,6 +218,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn close_source_buffers_and_detaches_at_eof() {
+        let (reader, _writer) = UnixStream::pair().unwrap();
+        let (x, _remote) = UnixStream::pair().unwrap();
+        let wait = Wait {
+            x11: x.as_raw_fd(),
+            reader,
+            defer_x_until: Cell::new(None),
+            close: RefCell::new(None),
+        };
+        let (source, mut notify) = UnixStream::pair().unwrap();
+        wait.set_close_source(source).unwrap();
+        assert!(!wait.close_pending().unwrap());
+        notify.write_all(&[1, 2]).unwrap();
+        assert!(wait.close_pending().unwrap());
+        assert!(!wait.close_pending().unwrap());
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            notify.write_all(&[1]).unwrap();
+        })
+        .join()
+        .unwrap();
+        assert!(wait.wait(100).unwrap().close);
+        assert!(wait.wait(10).unwrap().any); // EOF is consumed once.
+        assert!(wait.close.borrow().is_none());
+        assert!(!wait.wait(10).unwrap().any);
+    }
+
+    #[test]
     fn private_wake_does_not_need_x_traffic() {
         let (reader, writer) = UnixStream::pair().unwrap();
         let (x, _remote) = UnixStream::pair().unwrap();
@@ -184,6 +255,7 @@ mod tests {
             x11: x.as_raw_fd(),
             reader,
             defer_x_until: Cell::new(None),
+            close: RefCell::new(None),
         };
         assert!(!wait.wait(0).unwrap().any);
         let signal = Arc::new(Signal(writer));
