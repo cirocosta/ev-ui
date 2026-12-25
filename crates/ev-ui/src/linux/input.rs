@@ -153,11 +153,16 @@ impl Input {
                     time,
                 })
             }
-            SdlEvent::Wheel { delta, at: (x, y) } => Event::Scroll(Scroll {
+            SdlEvent::Wheel {
+                delta: (right, up),
+                at: (x, y),
+            } => Event::Scroll(Scroll {
                 position: (x as f32, y as f32),
                 modifiers,
                 time,
-                ..Scroll::new(delta, ScrollUnit::Lines)
+                // SDL says where the view goes sideways, and the host
+                // where the content goes. the two agree on the vertical.
+                ..Scroll::new((-right, up), ScrollUnit::Lines)
             }),
             SdlEvent::Close => Event::CloseRequested,
             _ => return None,
@@ -422,6 +427,32 @@ mod tests {
             matches!(input.event(at(SdlEvent::Motion(12,14)), now, false), Some(Event::Pointer(p))
             if p.button.is_none())
         );
+    }
+
+    #[test]
+    fn wheels_report_how_far_the_content_moves() {
+        // SDL counts right and away from the user as positive.
+        for (sdl, content) in [
+            ((1.0, 0.0), (-1.0, 0.0)),
+            ((-0.5, 0.0), (0.5, 0.0)),
+            ((0.0, 1.0), (0.0, 1.0)),
+            ((0.0, -2.0), (0.0, -2.0)),
+        ] {
+            let wheel = SdlStamped {
+                event: SdlEvent::Wheel {
+                    delta: sdl,
+                    at: (3, 4),
+                },
+                modifiers: 0,
+                time: std::time::Instant::now(),
+            };
+            let Some(Event::Scroll(scroll)) = Input::default().event(wheel, Time::default(), false)
+            else {
+                panic!("a wheel event scrolls");
+            };
+            assert_eq!(scroll.delta, content);
+            assert_eq!(scroll.position, (3.0, 4.0));
+        }
     }
 
     #[test]
