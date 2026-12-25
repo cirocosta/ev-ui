@@ -91,6 +91,37 @@ impl LinuxShaper {
         self.faces.get(usize::from(id.0)).unwrap_or(&self.faces[0])
     }
 
+    // the bundled faces map no glyph to these characters. shaping gives
+    // them the missing-glyph box, but layout treats them as whitespace.
+    // move a tab to the next stop from the start of the paragraph. four
+    // figures are four cells in Mono and just as wide in Sans.
+    #[allow(clippy::cast_precision_loss)] // font units are bounded by the font's em
+    fn blank_controls(&self, text: &str, run: &StyleRun, shaped: &mut [ShapedGlyph], from: usize) {
+        let face = self.face(run.style.font);
+        let unit = run.style.size / face.units_per_em() as f32;
+        let space = face.glyph_index(' ').unwrap_or_default();
+        let width = |glyph| f32::from(face.glyph_hor_advance(glyph).unwrap_or(0)) * unit;
+        let stop = 4.0 * face.glyph_index('0').map_or(run.style.size, width);
+        let (before, shaped) = shaped.split_at_mut(from);
+        let mut pen: f32 = before.iter().map(|glyph| glyph.advance).sum();
+        for glyph in shaped {
+            match text.as_bytes()[glyph.cluster as usize] {
+                b'\t' if stop > 0.0 => {
+                    glyph.glyph = space.0.into();
+                    // rounding can leave the pen just short of a stop.
+                    let next = (pen / stop + 0.001).floor() + 1.0;
+                    glyph.advance = next * stop - pen;
+                }
+                b'\t' | b'\x0b' | b'\x0c' => {
+                    glyph.glyph = space.0.into();
+                    glyph.advance = width(space);
+                }
+                _ => {}
+            }
+            pen += glyph.advance;
+        }
+    }
+
     // use the same outline and padding for the bounds and the mask.
     // a bounds query needs neither a path allocation nor a pixmap.
     #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)] // font-space bounds fit i32; output checked before narrowing
@@ -170,6 +201,7 @@ impl Shaper for LinuxShaper {
     #[allow(clippy::cast_precision_loss)] // font units are bounded by the font's em and size
     fn shape(&self, text: &str, runs: &[StyleRun], out: &mut Vec<ShapedGlyph>) {
         let mut start = 0;
+        let first = out.len();
         for (run_no, run) in runs.iter().enumerate() {
             let end = start + run.len as usize;
             let Some(span) = text.get(start..end) else {
@@ -193,6 +225,7 @@ impl Shaper for LinuxShaper {
                 };
                 buffer.push_str(span);
                 let result = font.shape(buffer);
+                let from = out.len() - first;
                 out.extend(
                     result
                         .glyph_infos()
@@ -208,6 +241,9 @@ impl Shaper for LinuxShaper {
                             run: run_no,
                         }),
                 );
+                if span.bytes().any(|b| matches!(b, b'\t' | b'\x0b' | b'\x0c')) {
+                    self.blank_controls(text, run, &mut out[first..], from);
+                }
                 if short && result.len() <= SCRATCH_LIMIT {
                     let _ = SCRATCH.try_with(|slot| slot.set(Some(result.clear())));
                 }
@@ -425,6 +461,47 @@ mod tests {
                         "{key:?}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn tabs_reach_their_stops_and_control_spaces_draw_no_ink() {
+        let shaper = LinuxShaper::new();
+        let glyphs = |text: &str, runs: &[StyleRun]| {
+            let mut out = Vec::new();
+            shaper.shape(text, runs, &mut out);
+            out
+        };
+        for font in ev_fonts::all() {
+            let font = shaper.font(font.family, font.weight, font.italic);
+            let run = |len| StyleRun {
+                len,
+                style: style(font),
+            };
+            let cell = glyphs("0", &[run(1)])[0].advance;
+            // the first tab starts a line, the third is already on a stop.
+            for (text, stops) in [("\tx", 1.0), ("00\tx", 1.0), ("0000\tx", 2.0)] {
+                let len = u32::try_from(text.len()).unwrap();
+                // a stop does not depend on where the style runs meet.
+                for runs in [vec![run(len)], vec![run(len - 2), run(2)]] {
+                    let shaped = glyphs(text, &runs);
+                    let end: f32 = shaped[..shaped.len() - 1].iter().map(|g| g.advance).sum();
+                    assert!((end - stops * 4.0 * cell).abs() < 0.01, "{text:?} {end}");
+                }
+            }
+            let space = glyphs(" ", &[run(1)])[0].advance;
+            for text in ["\t", "\u{b}", "\u{c}"] {
+                let shaped = glyphs(text, &[run(1)]);
+                assert_eq!(shaped.len(), 1);
+                let ink = shaper.glyph_ink_bounds(GlyphKey {
+                    font,
+                    glyph: shaped[0].glyph,
+                    size_q: 64,
+                    subpixel: 0,
+                });
+                assert!(ink.is_empty(), "{text:?} draws {ink:?}");
+                assert!(text == "\t" || shaped[0].advance == space, "{text:?}");
             }
         }
     }
