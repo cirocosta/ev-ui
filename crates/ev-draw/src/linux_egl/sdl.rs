@@ -959,13 +959,55 @@ mod tests {
     #[test]
     fn a_window_leaves_the_compositor_on() {
         unsafe extern "C" {
-            fn SDL_GetHintBoolean(name: *const std::ffi::c_char, default: i32) -> i32;
+            fn SDL_GetHint(name: *const std::ffi::c_char) -> *const std::ffi::c_char;
         }
-        super::keep_the_compositor();
-        // SAFETY: a static string. the default is the one SDL uses.
-        let bypass =
-            unsafe { SDL_GetHintBoolean(c"SDL_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR".as_ptr(), 1) };
-        assert_eq!(bypass, 0);
+        const HINT: &str = "SDL_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR";
+        const CHILD: &str = "EV_DRAW_TEST_COMPOSITOR";
+        if let Ok(expected) = std::env::var(CHILD) {
+            super::keep_the_compositor();
+            // SAFETY: a static string. SDL keeps the value while the hint
+            // is set, and this process runs only this test.
+            let value = unsafe {
+                let hint = SDL_GetHint(c"SDL_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR".as_ptr());
+                assert!(!hint.is_null());
+                std::ffi::CStr::from_ptr(hint)
+            };
+            assert_eq!(value.to_str(), Ok(expected.as_str()));
+            return;
+        }
+        // hints belong to the process and start from its environment, where
+        // a user can set another value
+        let name = "linux_egl::sdl::tests::a_window_leaves_the_compositor_on";
+        for (set, expected) in [(None, "0"), (Some("0"), "0"), (Some("1"), "1")] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", name]).env(CHILD, expected);
+            match set {
+                Some(value) => child.env(HINT, value),
+                None => child.env_remove(HINT),
+            };
+            let child = child.output().unwrap();
+            let output = [child.stdout, child.stderr].concat();
+            let output = String::from_utf8_lossy(&output);
+            assert!(child.status.success(), "{set:?}: {output}");
+            assert!(output.contains("1 passed"), "{set:?}: {output}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
+    fn a_window_does_not_ask_to_bypass_the_compositor() {
+        use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
+
+        // SAFETY: this serial test owns SDL and the window.
+        let (window, _checkout) =
+            unsafe { super::Sdl::new_x11_checkout(420, 360, c"compositor").unwrap() };
+        // SAFETY: the window outlives the use of its X11 id.
+        let (_, xid) = unsafe { super::super::x11_wait::display(window.window) }.unwrap();
+        let (conn, _) = x11rb::connect(None).unwrap();
+        let atom = conn.intern_atom(false, b"_NET_WM_BYPASS_COMPOSITOR");
+        let atom = atom.unwrap().reply().unwrap().atom;
+        let bypass = conn.get_property(false, xid, atom, AtomEnum::ANY, 0, 1);
+        assert_eq!(bypass.unwrap().reply().unwrap().type_, 0, "it has no value");
     }
 
     #[test]
