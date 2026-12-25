@@ -523,6 +523,9 @@ fn a_sideways_wheel_moves_a_row_but_not_a_column() {
         let r = rig.rect(A).unwrap();
         let moved = if row { r.x } else { r.y };
         assert_eq!(moved, expected, "row {row}, wheel {wheel:?}");
+        // the container takes the wheel even when it has nothing to do
+        let left = &rig.app().events;
+        assert!(!left.iter().any(|(_, e)| matches!(e, Event::Scroll(_))));
     }
 }
 
