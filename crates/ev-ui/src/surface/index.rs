@@ -527,6 +527,11 @@ impl<T> HeightIndex<T> {
         }
     }
 
+    /// Whether the height came from a prepare at this width and scale.
+    pub(super) fn is_measured(&self, cursor: &Cursor, key: (u32, u32)) -> bool {
+        self.chunks[cursor.chunk].core[cursor.at].measured == key
+    }
+
     /// The row at `index`.
     pub fn get(&self, index: usize) -> Option<RowRef<'_, T>> {
         (index < self.len).then(|| self.row(&self.cursor(index)))
