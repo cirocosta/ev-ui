@@ -70,6 +70,76 @@ fn the_caret_stays_in_view_after_spaces_that_hang_past_the_edge() {
     }
 }
 
+/// Checks that the application, the input method and the painter get the
+/// same caret, on visual line `line` at the window's `x`.
+#[track_caller]
+fn check_caret(f: &Field, scale: f32, x: f32, line: usize) {
+    let public = f.state.borrow().multiline_caret().expect("one caret");
+    assert!((public.x + PAD - x).abs() < 1e-3, "{public:?} for {x}");
+    assert_eq!(public.y + PAD, Field::y_of(line) - LINE / 2.0);
+    let drawn = f.drawn.borrow();
+    let caret = drawn.caret[0];
+    assert!(inside(caret, drawn.caret_clips[0]), "{caret:?}");
+    // the painter snaps to device pixels, and ends at a line's start
+    let pixel = 1.0 / scale + 1e-3;
+    let painted = if public.x < 0.5 { x - caret[2] } else { x };
+    assert!((caret[0] - painted).abs() <= pixel, "{caret:?} for {x}");
+    assert!((caret[1] - PAD - public.y).abs() <= pixel, "{caret:?}");
+    let told = f.text_input().expect("described").rect;
+    assert_eq!([told.x, told.y, told.width, told.height], caret);
+}
+
+#[test]
+fn every_caret_of_a_wrapped_line_agrees_about_spaces_past_its_edge() {
+    use common::events::resized;
+    use ev_host::Key;
+
+    let text = format!("{}   b", "a".repeat(48));
+    for scale in [1.0, 1.5, 2.0] {
+        let mut f = Field::with(style(), scale, false);
+        f.focus();
+        // the caret keeps 2 px to the edge of 292 px of text
+        let edge = PAD + 290.0;
+        // the end of the text, then left over the wrap and the spaces
+        f.set(&text, text.len(), text.len());
+        check_caret(&f, scale, Field::x_of(1), 1);
+        f.key(Key::Left);
+        assert_eq!(f.selection(), (51, 51));
+        check_caret(&f, scale, PAD, 1);
+        // the same index at the end of the line above, before its spaces
+        f.key(Key::Up);
+        f.key(Key::End);
+        assert_eq!(f.selection(), (51, 51));
+        check_caret(&f, scale, Field::x_of(48), 0);
+        for (at, x) in [(50, edge), (49, edge), (48, Field::x_of(48))] {
+            f.key(Key::Left);
+            assert_eq!(f.selection(), (at, at));
+            check_caret(&f, scale, x, 0);
+        }
+        f.key(Key::Right);
+        check_caret(&f, scale, edge, 0);
+        // narrower lines hold 31 characters: 17 of the word are on the second
+        f.send(resized(200.0, 400.0, scale));
+        check_caret(&f, scale, Field::x_of(17), 1);
+    }
+}
+
+#[test]
+fn a_single_line_scrolls_to_a_caret_after_spaces() {
+    let mut f = Field::single();
+    f.focus();
+    f.type_text(&"a".repeat(48));
+    for n in 49..53_u8 {
+        f.type_text(" ");
+        let scroll = f.state.borrow().scroll_offset();
+        assert_eq!(scroll, f32::from(n) * CHAR + 2.0 - 292.0);
+        assert_eq!(
+            f.drawn.borrow().caret[0][0],
+            Field::x_of(usize::from(n)) - scroll
+        );
+    }
+}
+
 #[test]
 fn a_press_in_the_padding_puts_the_caret_at_the_start() {
     let mut f = Field::new();
