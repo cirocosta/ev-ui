@@ -26,6 +26,7 @@ use crate::theme::Theme;
 
 /// The id of the implicit root node.
 const ROOT_NODE: Id = Id::new("ev-ui.root");
+pub const SPACER: Id = Id::new("ev-ui.spacer");
 
 /// the identity and accepted mark of a field's published text window.
 #[derive(Clone, Copy)]
@@ -274,6 +275,8 @@ pub(crate) struct Core {
     pub frame_time: FrameTime,
     /// Ids that were declared twice under one parent this frame.
     pub duplicate_ids: u32,
+    /// what the ids of spacers declared now derive from
+    pub spacers: Id,
     /// Nodes this frame copied from the one before.
     pub nodes_cached: u32,
 }
@@ -327,6 +330,7 @@ impl Core {
             menus: None,
             frame_time: FrameTime::new(Time::default(), Time::default(), 0),
             duplicate_ids: 0,
+            spacers: SPACER,
             nodes_cached: 0,
         }
     }

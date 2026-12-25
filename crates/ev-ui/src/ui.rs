@@ -27,7 +27,7 @@ use ev_draw::text::{Shaper, TextStyle};
 use ev_host::TextInput;
 use ev_host::{Cursor, Event, Time, WindowId};
 
-use crate::core::{Core, Spec};
+use crate::core::{Core, SPACER, Spec};
 use crate::id::Id;
 use crate::input::{DropState, Input, Response, UiEvent};
 use crate::node::{Label, NONE, flag};
@@ -248,7 +248,7 @@ impl Ui<'_> {
     pub fn spacer(&mut self, width: Sizing, height: Sizing) {
         // ids of spacers come from their position, which is stable while
         // the declaration order is
-        let id = Id::new("ev-ui.spacer").with(self.core.table.len() as u64);
+        let id = self.core.spacers.with(self.core.table.len() as u64);
         let style = Style::default().size(width, height);
         self.core.open(&Self::spec(id, Role::None, 0, &style, ""));
         self.core.close();
@@ -708,7 +708,12 @@ impl Ui<'_> {
         }
         let start = self.core.table.cache_position();
         self.core.claim_current_absolute_scope();
+        // a copy keeps its ids when it moves. a spacer outside may then be
+        // declared at the position that one in here had.
+        let spacers = SPACER.with(key.id.raw()).with(key.key);
+        let outer = std::mem::replace(&mut self.core.spacers, spacers);
         children(self);
+        self.core.spacers = outer;
         self.core.record_cached(key, start);
     }
 
