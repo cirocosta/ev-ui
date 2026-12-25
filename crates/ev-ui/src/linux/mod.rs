@@ -522,7 +522,7 @@ fn reap<A: App>(
 }
 
 fn dispatch<A: App>(
-    sdl: SdlStamped,
+    mut sdl: SdlStamped,
     next: Option<&mut SdlStamped>,
     input: &mut Input,
     driver: &mut Driver<A, OpenGl>,
@@ -577,6 +577,10 @@ fn dispatch<A: App>(
             return Ok(());
         }
     }
+    let typed = next
+        .as_ref()
+        .is_some_and(|next| matches!(next.event, SdlEvent::Text(_)));
+    input::keypad(&mut sdl, typed);
     let press = match sdl.event {
         SdlEvent::Key {
             down: true,
