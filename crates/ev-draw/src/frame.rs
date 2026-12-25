@@ -264,6 +264,24 @@ impl Frame {
         self.slots.reserve(count);
     }
 
+    /// Warm retained submission metadata between uses of a packet, off
+    /// the UI thread. Round only already observed lengths, not predicted
+    /// viewport density or the builder's potentially larger capacity.
+    #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+    pub(crate) fn warm_retained_packet(&mut self) {
+        fn warm<T>(list: &mut Vec<T>) {
+            let len = list.len();
+            let target = len.checked_next_power_of_two().unwrap_or(len);
+            if len != 0 && target > list.capacity() {
+                list.reserve_exact(target - len);
+            }
+        }
+        warm(&mut self.back);
+        warm(&mut self.fore);
+        warm(&mut self.owners);
+        warm(&mut self.slots);
+    }
+
     // copies only metadata. treat the old ranges as comparison keys unless
     // the caller has reserved their lifetime for a later submission.
     #[cfg(any(

@@ -233,6 +233,9 @@ impl GraphicsWorker {
                     let result = draw(&mut renderer, &published, &mut packet, &mut capture);
                     let failed = result.is_err();
                     packet.report = Some(result);
+                    if !failed {
+                        packet.frame.warm_retained_packet();
+                    }
                     // Only two packets exist; there is room to return this one.
                     if outgoing.try_send(packet).is_err() {
                         break;
@@ -577,6 +580,40 @@ mod tests {
                 assert_eq!(allocs, 0);
             }
         }
+    }
+
+    #[test]
+    fn returning_a_packet_warms_observed_retained_capacity_for_the_next_frame() {
+        let arena = Arena::new(Arc::new(crate::arena::HeapBlocks::new()), 64);
+        let mut builder = ChunkBuilder::new();
+        let quad = Instance::quad(
+            Rect::new(0.0, 0.0, 1.0, 1.0),
+            crate::color::Paint::indexed(1),
+        );
+        builder.back(quad);
+        builder.fore(quad);
+        let chunk = builder.finish(Size::new(1.0, 1.0), &arena);
+        let mut scene = Frame::new();
+        let mut packet = Packet::new();
+        let prepare = |scene: &mut Frame, rows| {
+            scene.begin(Size::new(420.0, 360.0), Scale(1.0), Rgba::TRANSPARENT);
+            for _ in 0..rows {
+                let slot = scene.slot(Slot::new(Point::default(), Rect::default(), 1.0));
+                scene.draw(&chunk, slot);
+            }
+        };
+        // Each return runs warm_retained_packet after the GL work is done.
+        prepare(&mut scene, 35);
+        packet.frame.copy_submission_from(&scene);
+        packet.frame.warm_retained_packet();
+        prepare(&mut scene, 57);
+        let before = ev_gauge::alloc::thread_counts();
+        packet.frame.copy_submission_from(&scene);
+        assert_eq!(ev_gauge::alloc::thread_counts(), before);
+        assert_eq!(packet.frame.slots(), scene.slots());
+        assert_eq!(packet.frame.owners, scene.owners);
+        assert_eq!(packet.frame.back(), scene.back());
+        assert_eq!(packet.frame.fore(), scene.fore());
     }
 
     fn start_held(

@@ -957,6 +957,14 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     fn present_rows(&mut self, external: bool) {
         let old = std::mem::replace(&mut self.shown, std::mem::take(&mut self.shown_spare));
         reserve_presentation(&mut self.shown, old.capacity(), self.view.rows.len());
+        // The presentation tables already paid for this density. Let the
+        // pick table share their high-water mark, so a later selection
+        // within it need not grow during scroll.
+        if self.shown.capacity() > self.view.rows.capacity() {
+            self.view
+                .rows
+                .reserve_exact(self.shown.capacity() - self.view.rows.len());
+        }
         self.shown_view = self.viewport;
         self.sampled = self.view.sampled.then(|| Sampled {
             revision: self.external.index_revision(),
