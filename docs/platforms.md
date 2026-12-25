@@ -1,100 +1,53 @@
 # Platforms and integration
 
-## macOS: the native host
+EV UI separates application declarations from the native host and the renderer. The same Rust `App` can run on either supported host; window-system capabilities differ.
 
-`WindowConfig::run` runs one AppKit window on the main thread and sets up
-CoreText and Metal. Set `WindowConfig::fonts` to register your own fonts;
-[ev-fonts] supplies IBM Plex. Text layout is
-currently left-to-right. To expose accessible children in the window group,
-provide a snapshot with [`Ui::set_semantics`] and handle `Event::Semantic`.
-The host exposes only the elements the application describes.
+```mermaid
+flowchart TD
+    A[Application: state and declarations] --> U[ev-ui: driver, widgets, layout and surfaces]
+    U --> D[ev-draw: instances, text and retained chunks]
+    U --> H[ev-host: input, windowing and scheduling]
+    D --> M[macOS: Core Text and Metal]
+    H --> P[macOS: AppKit]
+    D --> G[Linux preview: OpenGL worker]
+    U --> X[Linux preview: SDL2 and X11 integration]
+```
 
-If you own the host loop, use [`WindowConfig::open`] and retain one driver
-per window. Route events by window ID and timers by `driver.frame_timer()`.
-Forward process-wide wakes to each driver's `Handler::wake`.
+`ev-ui` re-exports `draw` and `host` for custom drawing and integration. The workspace also contains `ev-fonts` (bundled fonts), `ev-gauge` (measurement) and an older workspace-specific `profiler` tool.
 
-- Intercept `CloseRequested` so closing one window keeps its peers running.
-  Call [`driver.flush_pending_input(host)`] **before** checking for unsaved
-  edits. A text field can still have a keystroke waiting for its next frame.
-  Call `driver.cancel_frame_timer(host)` before parking or closing the window.
-- Cmd-Q, Quit in the application menu, Quit in the Dock and a logout
-  each deliver `Command::QuitRequested`. The host owns the application
-  menu (About, Hide, Hide Others, Show All, Quit): a menu item of yours on
-  Cmd-Q never runs, unless `host.set_quit_key(false)` frees the key for an
-  application that lets people rebind Quit.
-- The default `App::command` accepts `Command::QuitRequested`. If you need
-  to save or ask first, handle quit centrally. Flush each driver's input,
-  check all windows and save before calling `host.quit()`. Omit that call
-  to keep the app running.
+## macOS
 
-Opening a window builds renderer resources synchronously. If an existing
-window is already animating, the [second-window example] shows how to
-open just after forwarding its next frame. Don't wait for a frame from an
-idle or hidden window. Budget arena blocks and prepare workers per window
-rather than tuning them by guesswork.
+Install Rust and the macOS development toolchain. The normal native launcher is `WindowConfig::run`, called on the main thread. `WindowConfig::fonts` registers your font files before creating the application; rejected fonts fall back to the backend's default. Text layout is currently left-to-right.
 
-## Linux: experimental X11 preview
+For accessibility, supply semantics with `Ui::set_semantics` and handle `Event::Semantic`. The native host exposes the described semantics, not an automatically inferred tree for arbitrary custom painting.
 
-Enable `linux-preview`. The launcher needs an X11 display, SDL2,
-thread-enabled libX11 and OpenGL 4.3. Use the same app and theme factories
-as the Mac, with this difference: `WindowConfig::run` is unsafe on Linux.
+### More than one window
 
-The launcher requests X11, including XWayland on mixed desktops. If
-SDL picks another backend, set `SDL_VIDEODRIVER=x11` before launch.
+When integrating into an existing native loop, retain a `Driver` for each window created using `WindowConfig::open`. Route window events by window ID and driver timers by `driver.frame_timer()`. Deliver process-wide wakes to each driver's `Handler::wake`.
 
-Call it on the initial process thread **before any Xlib or SDL video use**.
-Until it returns, leave SDL video, its event queue and filter, the native
-window and the GL context exclusively to the launcher, including in
-callbacks and other threads. It rejects an existing filter, and setting
-its own filter clears queued SDL events. Runtime checks cannot prove
-that no Xlib call already happened. See the [to-do startup code].
+Opening a window creates resources synchronously. The [window opening example](../crates/ev-ui/examples/window_open.rs) shows how to schedule an open immediately after forwarding an animating window's next frame. Do not wait for a frame from a hidden or idle window. Measure arena and preparation-pool choices per window.
 
-The host can hide, activate, minimize, maximize and toggle desktop
-fullscreen. The window manager controls placement. Fullscreen requires
-a display no larger than 4096 pixels on either axis. Windows ask for the
-same maximum, but still draw if a window manager makes them larger. The
-limit is then the driver's viewport size, up to 16383 pixels per axis.
-Over that limit the app keeps running, but the window keeps its last
-picture until it is small enough again.
+Close and quit are separate actions. Before checking for unsaved text, flush pending input with `driver.flush_pending_input(host)`. Before parking or closing it, call `driver.cancel_frame_timer(host)`. A close should not accidentally quit other open windows.
 
-Text fields support Ctrl-A/C/X/V, Ctrl-Z and Ctrl-Shift-Z. Hold Ctrl to
-move or delete by word with the arrow keys, Backspace and Delete.
-Ctrl-Home and Ctrl-End reach the document edges. Copy and paste
-use the system text clipboard. A worker reads UTF-8 selections up to
-16 MiB with a one-second timeout. New editing input or a focus change
-cancels a pending paste. Use the widget clipboard API. The synchronous
-`Host::clipboard_text` returns `None` on Linux.
-Terminal grids use Ctrl-Shift-C/V
-for copy and paste and still receive plain Ctrl keys.
+The native application menu owns About, Hide, Hide Others, Show All and Quit. Cmd-Q, menu/Dock Quit and logout deliver `Command::QuitRequested`; a custom Cmd-Q menu action will not run unless `host.set_quit_key(false)` released the key. The default `App::command` accepts quit. To implement confirmation or saving, handle this centrally, flush and check all windows, and only then call `host.quit()`. Omit that call to veto quit.
 
-Registered Ctrl and Meta menu shortcuts deliver `Command::Menu` with
-the declared modifiers. Ctrl-Alt stays available for keyboard layouts.
-`Host::open_url` uses `xdg-open` for HTTP, HTTPS and mailto links.
+## Linux (experimental)
 
-Committed text, keyboard, pointer, scroll, resize and close work in this
-preview. The host forwards SDL preedit and caret rectangles. Use SDL
-2.0.22 or later for long preedits. Clipboard images, accessibility, browser views,
-a graphical menu bar, and multi-window `open` do not. Masked fields do not enable
-OS-level secure keyboard input. X11/SDL text commits have no originating
-key ID, so a same-character commit immediately after a shortcut can be
-ambiguous. Input timestamps are in milliseconds. The software frame
-timer follows the XRandR mode at the window center. It falls back to
-SDL's refresh rate or 60 Hz when the mode has no timing. Use it to
-check interaction. It cannot report physical FPS.
+Enable the `linux-preview` feature. A native run needs an X11/XWayland display, SDL2, a thread-enabled libX11, and OpenGL 4.3. In a mixed desktop where SDL selects a different backend, set `SDL_VIDEODRIVER=x11` before launch.
+
+The Linux `WindowConfig::run` is **unsafe**. Call it on the initial process thread before any Xlib or SDL video use. Until the call returns, the launcher must exclusively own SDL video, event queue/filter, native window and GL context, including in application callbacks and other threads. It rejects an existing SDL event filter and installing its own filter clears queued SDL events; runtime checks cannot prove prior Xlib access did not occur. The [toggle example](../crates/ev-ui/examples/toggle.rs) shows the explicit unsafe boundary.
+
+What the preview provides:
+
+- One window; pointer, keyboard, scroll, committed text, preedit and caret geometry, resize and close. SDL 2.0.22 or newer is needed for long preedits. X11 text commits have no originating key ID, so a same-character commit after a shortcut can be ambiguous.
+- Ctrl-A/C/X/V, Ctrl-Z/Shift-Z, word movement/deletion with Ctrl and document edges via Ctrl-Home/End. Terminal grids use Ctrl-Shift-C/V and receive plain Ctrl keys. The system text clipboard is read asynchronously (UTF-8, up to 16 MiB, one-second timeout). A new edit or focus change cancels a pending paste; use the widget clipboard API instead of synchronous `Host::clipboard_text`, which returns `None` here.
+- Activation, hide, minimize, maximize and desktop fullscreen subject to the window manager. Initial sizes and fullscreen display axes are limited to 4096 pixels. If a window manager resizes beyond that, drawing continues within the driver's viewport limit of 16383 pixels per axis; beyond that it keeps the last picture until the size is supported.
+- Registered Ctrl and Meta menu shortcuts produce `Command::Menu`; Ctrl-Alt is left for keyboard layouts. HTTP, HTTPS and mailto URLs use `xdg-open`.
+
+What it does not provide: multiple native windows, a graphical menu bar, native browser views, clipboard images, accessibility, OS-level secure keyboard input, or physical presentation feedback. Masked text fields still mask their content. The software timer tracks the XRandR mode at the window center, falling back to SDL's refresh rate or 60 Hz. SDL input timestamps have millisecond resolution; transparent titlebars, drawable counts, frame lead and sync changes are ignored. Software timer cadence is not physical FPS.
+
+See [the Linux launcher contract](../crates/ev-ui/src/linux/mod.rs) and [testing and performance](05-testing-and-performance.md) for native and headless verification.
 
 ## Use one toolkit revision per application
 
-Prefer the toolkit's `ev_ui::draw` and `ev_ui::host` re-exports. If you
-take direct dependencies on other toolkit crates, pin the same Git URL
-and revision for all of them. For a local cross-repo experiment, patch
-every directly used toolkit crate to the matching local checkout, then
-remove the patches and check your lockfile before publishing.
-
-[`WindowConfig::open`]: ../crates/ev-ui/src/mac/mod.rs
-[`Ui::set_semantics`]: ../crates/ev-ui/src/ui.rs
-[`driver.flush_pending_input(host)`]: ../crates/ev-ui/src/driver.rs
-[ev-fonts]: ../crates/ev-fonts/src/lib.rs
-[second-window example]: ../crates/ev-ui/examples/window_open.rs
-[to-do startup code]: ../crates/ev-ui/examples/todo_list.rs
-
-[Home](../README.md)
+Prefer `ev_ui::draw` and `ev_ui::host` re-exports. If you use other toolkit crates directly, pin all of them to the same Git URL and revision so that shared Rust types are identical. For cross-project development, patch every directly used toolkit dependency to the same local checkout. Remove local patches and check the lockfile before publishing an application.

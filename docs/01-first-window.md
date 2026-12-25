@@ -1,39 +1,25 @@
-# 1. Open a window
+# Build your first window
 
-EV UI uses a Rust `App` for state and a `WindowConfig` to start the native
-host. Begin with a complete example, then remove everything but one button.
+The smallest EV UI application has two parts: a Rust value holding application state, and a window host that calls your application when it needs a frame. You do not create operating-system widgets individually.
 
-## Run and change the to-do app
+## Start with a working example
+
+From the repository root:
 
 ```sh
 # macOS
-cargo run --locked --release -p ev-ui --example todo_list
+cargo run --locked --release -p ev-ui --example toggle
 
-# Linux/X11 preview (see platform requirements)
-cargo run --locked --release -p ev-ui --features linux-preview --example todo_list
+# Linux/X11 preview
+cargo run --locked --release -p ev-ui --features linux-preview --example toggle
 ```
 
-Click the field, type a task, press Enter, then click the row. Focus a row
-and press Space to toggle it without the mouse. In the [example source],
-change the page gap and run it again. The style changes arrangement; the
-task vector and the text field state still belong to `Todo`.
+Read the complete [toggle example](../crates/ev-ui/examples/toggle.rs). It changes one boolean when the button is activated. The Linux entry point has an additional safety contract; read the [platform guide](platforms.md) before embedding that launcher.
 
-![The to-do app selects a draft, types a task and marks it complete on X11](media/todo-x11.gif)
-
-Recorded from the real SDL/X11 launcher using Xvfb and software OpenGL.
-The same Rust app runs on both hosts. Only the [startup contract] differs.
-
-## Make the smallest useful app
-
-In a new Rust 2024 binary crate on macOS, add the dependency with
-`cargo add ev-ui --git https://github.com/cirocosta/ev-ui.git`. You need
-read access to the repository. Use the [tested Rust toolchain]
-(`cargo +1.99.1`); a dependency's toolchain file does not select yours.
-Commit `Cargo.lock` so others get the same revision. Put this in
-`src/main.rs` and run `cargo +1.99.1 run --release`.
+Here is the application portion of the example:
 
 ```rust
-use ev_ui::{App, Context, Id, Style, Ui, WindowConfig};
+use ev_ui::{App, Id, Style, Ui};
 
 struct Toggle(bool);
 
@@ -41,32 +27,38 @@ impl App for Toggle {
     fn build(&mut self, ui: &mut Ui) {
         let page = Style::column().grow().pad(16.0).fill(ui.theme().background);
         ui.container(Id::new("page"), &page, |ui| {
-            let label = if self.0 { "On" } else { "Off" };
-            if ui.button(Id::new("switch"), label).clicks() % 2 == 1 {
+            let text = if self.0 { "On" } else { "Off" };
+            if ui.button(Id::new("switch"), text).clicks() % 2 == 1 {
                 self.0 = !self.0;
                 ui.request_frame();
             }
         });
     }
 }
+```
 
+- `Toggle` owns the boolean. You decide how application state changes and how long it lives.
+- `build` declares a column, its style and a button. It can be called many times; it is not a constructor.
+- `Id` names an interaction target. The button keeps the same ID whether its label is On or Off.
+- `clicks()` reports activations that reached this build. A batch may contain several, so parity determines whether the boolean changes.
+- The label was chosen before reading the clicks; `request_frame` asks to show the updated label on the next frame. No click means no continuous redraw request.
+
+On macOS the entry point can be as small as:
+
+```rust
 fn main() -> Result<(), String> {
-    WindowConfig::default().run(|_| Toggle(false), Context::system_theme)
+    ev_ui::WindowConfig::default().run(|_| Toggle(false), ev_ui::Context::system_theme)
 }
 ```
 
-`build` declares a column and a button. The button's ID stays the same
-when its label changes. The click is read **after** we chose the label, so
-we ask for a follow-up frame. With no click, this app does not keep asking.
+For your own crate, use Rust 2024 and pin the Git dependency to the revision you intend to build against. The repo's `rust-toolchain.toml` selects the toolchain for this checkout, not for downstream crates. Do not duplicate the toolkit's internal crates at incompatible revisions; see [integration](platforms.md#use-one-toolkit-revision-per-application).
 
-Change the label to include a count, but keep the ID fixed. Then look at how
-the [to-do app] declares the checkmark *after* consuming the click: the
-changed decoration can appear in that same frame.
+## From one button to a form
 
-[Next: follow a frame](02-frame-and-input.md) · [Home](../README.md)
+Run the [to-do example](../crates/ev-ui/examples/todo_list.rs) using `todo_list` in place of `toggle`. Enter adds a task; a click or Space on a focused row toggles it. The app now owns a draft and a list of tasks rather than a single boolean. It handles Enter in the field's input hook so multiple submitted drafts in one frame are not lost.
 
-[example source]: ../crates/ev-ui/examples/todo_list.rs
-[to-do app]: ../crates/ev-ui/examples/todo_list.rs
-[startup contract]: platforms.md
+![The to-do example on X11](media/todo-x11.gif)
 
-[tested Rust toolchain]: ../rust-toolchain.toml
+This recording was made on Xvfb with software OpenGL. It illustrates the interaction, not native screen timing.
+
+[Next: frames, state and input](02-frame-and-input.md)

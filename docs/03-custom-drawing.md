@@ -1,17 +1,15 @@
-# 3. Paint your own content
+# Draw custom content
 
-Use widgets for the controls around a chart, editor, or canvas. For the
-custom body, reserve space in `build` and fill it in `paint`. Layout owns
-the rectangle; drawing owns the pixels.
+A chart, canvas or editor can share a window with ordinary widgets. Reserve space using the toolkit's layout, then draw into that space. The rest of the application does not need to know how your geometry is generated.
 
 ```mermaid
 flowchart LR
-    A["build: reserve a node"] --> B["Save its scoped ID"]
-    B --> C["paint: get rect and visible_rect"]
-    C --> D["Place in rect, clip to visible_rect"]
+    B[Reserve in build] --> I[Remember scoped ID]
+    I --> P[Get current rectangle in paint]
+    P --> D[Submit drawing with viewport clip]
 ```
 
-Run this in the macOS crate from the [first window], replacing `src/main.rs`.
+This complete macOS example paints a blue rectangular swatch. The first-window guide shows how to create an application; replace its `main.rs` with this code.
 
 ```rust
 use ev_ui::draw::{color::Rgba, frame::Slot, geom::Point, instance::Instance};
@@ -54,23 +52,12 @@ fn main() -> Result<(), String> {
 }
 ```
 
-Use the ID returned from `reserve`, not the unscoped name. Use the whole
-layout rectangle for placement, even when only a corner is visible. If
-`visible_rect` returns `None`, skip drawing. A zero-size slot clip means
-**no clipping**, not an empty intersection.
+`reserve` returns a response carrying the ID within its actual scope; that is the ID to keep. `rect` describes the full layout rectangle, while `visible_rect` describes its visible intersection. Place the swatch in the first rectangle, clip with the second. Never resize the geometry just because its viewport got smaller. If the visible rectangle is absent, skip the draw: an empty clip in a slot means **no clipping**, not invisibility.
 
-The swatch submits one transient quad. For a chart whose geometry rarely
-changes, retain a [draw chunk] and change the slot's position or clip as
-the viewport moves. Use indexed paints for theme colors so changing the
-palette doesn't require rebuilding retained geometry. Draw custom content
-inside a floating layer with `App::paint_float`, not the main paint hook
-underneath it.
+The swatch submits a transient quad. More detailed geometry can use the other [drawing instances](../crates/ev-draw/src/instance.rs). For content that is expensive to regenerate, keep a retained [draw chunk](../crates/ev-draw/src/frame.rs) and adjust its slot's placement, clip or opacity as the viewport moves. Indexed paints let theme palette changes avoid rebuilding retained geometry. The actual reuse boundary is draw content, not your application data model.
 
-Try wrapping the swatch in a bounded scrolling region and hiding part of
-it. Scrolling should reveal the same rectangle through the clip, not scale
-it to whatever area is visible.
+Custom drawing inside a floating layer belongs in `App::paint_float`: it runs after that layer's own nodes, unlike `App::paint` which runs underneath floating layers.
 
-[first window]: 01-first-window.md
-[draw chunk]: ../crates/ev-draw/src/frame.rs
+Try enclosing the swatch in a bounded scrolling area. Its shape should remain fixed as only the visible portion changes.
 
-[Next: make a large list](04-surfaces.md) · [Home](../README.md)
+[Next: large lists and surfaces](04-surfaces.md)

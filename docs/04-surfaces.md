@@ -1,57 +1,36 @@
-# 4. Make a large list
+# Large lists and surfaces
 
-A short to-do list can use `Ui::scroll` and declare all its rows. A feed
-with 50,000 entries should not rebuild 50,000 widgets just to show eight.
-Use a `SurfaceView` for a virtual list with variable-height rows.
+A viewport might display eight rows from a feed with fifty thousand entries. Declaring a widget for every row would make the cost of an ordinary frame depend on the entire history. Use ordinary widgets for small lists and `SurfaceView` for a large, virtualized list of variable-height rows.
 
-| If you are building… | Start with… |
+| Content | Interface |
 | --- | --- |
-| A few form fields or a short list | Ordinary widgets and `Ui::scroll` |
-| A chat feed, log, or session list | `SurfaceView` over snapshot rows |
-| A chart or other custom canvas | `reserve` and `App::paint` |
+| Form or short list | Widgets inside `Ui::scroll` |
+| Chat history, logs, long list | `SurfaceView` |
+| Chart or canvas | `reserve` and custom `App::paint` |
+
+## The row lifecycle
 
 ```mermaid
-flowchart LR
-    A["App snapshot: rows and revisions"] --> B["Surface height index and anchor"]
-    B --> C["Prepare visible and nearby rows"]
-    C --> D["Height and retained chunk"]
-    D --> E["Paint the viewport"]
+flowchart TD
+    L[Immutable RowList snapshot] --> H[Height index and anchor]
+    H --> Q[Prepare visible and nearby rows]
+    Q --> C[Prepared height and draw chunk]
+    C --> V[Paint viewport]
+    V --> H
 ```
 
-## Give the surface facts, not a tree of widgets
+Implement [`RowList`](../crates/ev-ui/src/surface/mod.rs) over a cheap-to-clone immutable snapshot. A row needs a stable ID and a revision that changes when the row's prepared content changes. Publish a new snapshot and its changes via `set_rows`. Do not use indices as identities for mutable lists.
 
-1. Implement [`RowList`] over a cheap immutable snapshot. Give each `Row`
-   a stable ID and change its revision when its prepared content changes.
-   Publish the new handle with the actual changes through `set_rows`.
-2. Implement [`Prepare`]: turn a row at the requested width into its
-   height and draw chunk. Keep it pure over its inputs so the preparation
-   pool can run it. Visible misses may prepare inline within a cooperative
-   budget; one expensive row can still overrun a frame.
-3. Keep a `SurfaceView` in the app. Call `view.declare(ui)` from `build`
-   to register the viewport and process scrolling; call `view.paint(cx)`
-   from `paint`. The [gallery wiring] and [row renderer] are working
-   examples, including how a snapshot update reaches the view.
+Implement [`Prepare`](../crates/ev-ui/src/surface/mod.rs) to transform a row and preparation inputs into a height and retained drawing. Keep the preparation independent of UI-thread-only mutable state; the pool can run it on a worker. Inline preparation of visible misses is bounded cooperatively, which still allows one expensive row to exceed a budget.
 
-The surface keeps a height index for the list, not a retained widget per
-item. It keeps draw chunks near the viewport. An anchor tracks the row
-being read so a new height above it need not move that row under the reader.
+Store a `SurfaceView` in your app, register it in `build` with `view.declare(ui)`, then call `view.paint(cx)` in `paint`. The [gallery app](../crates/ev-ui/examples/gallery/app.rs) and [row renderer](../crates/ev-ui/examples/gallery/rows.rs) give complete wiring for this pattern.
 
-## Let progress wake the right window
+A height index represents the row sequence, not a widget tree per item. Draw chunks are retained near the viewport. If a measured height changes above the viewport, the anchor keeps the reading position tied to an actual row when possible. The index and snapshots are still real memory costs; use the performance examples to see how changes scale.
 
-With `SurfaceView`, a worker-owned visible row wakes the interested window
-when its result is ready. If you use a raw `Surface`, prefer `layout_in`
-during paint. With separate layout and paint passes, call `request_progress`
-on each visible paint after layout or accepted external placement. Don't
-poll while all remaining work belongs to a worker.
+## Progress and stale hits
 
-Check hits against what was actually painted. If a snapshot removed the
-row since that paint, a hit can still identify the old row but report it as
-no longer present. Treat that as a stale action, not an instruction to
-activate whatever now occupies the index.
+`SurfaceView` arranges for completed visible row preparation to wake the right window. For lower-level `Surface` usage, call `layout_in` while painting, or call `request_progress` on every visible paint after separate layout or accepted external placement. Do not continually request frames while waiting for a worker-owned result.
 
-[`RowList`]: ../crates/ev-ui/src/surface/mod.rs
-[`Prepare`]: ../crates/ev-ui/src/surface/mod.rs
-[gallery wiring]: ../crates/ev-ui/examples/gallery/app.rs
-[row renderer]: ../crates/ev-ui/examples/gallery/rows.rs
+Input can hit an older painted snapshot. A removed row may still be the row identified by the geometry that received the input. If it is no longer present, discard the stale action rather than applying it to the current occupant of its index.
 
-[Next: test and measure](05-testing-and-performance.md) · [Home](../README.md)
+Measure cold opening, warm scrolling, width changes and row changes independently. Their invalidation patterns differ. See [testing and performance](05-testing-and-performance.md).
