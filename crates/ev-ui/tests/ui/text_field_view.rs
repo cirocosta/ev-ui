@@ -416,6 +416,42 @@ fn scroll_x(dx: f32) -> Event {
 }
 
 #[test]
+fn a_single_line_field_shows_its_caret_when_it_first_appears_and_returns() {
+    use std::cell::Cell;
+    // a row resolves the width of the field only after its other children
+    for in_row in [false, true] {
+        let state = Rc::new(RefCell::new(TextFieldState::new()));
+        state.borrow_mut().set_text(&"x".repeat(200));
+        let shown = Rc::new(Cell::new(true));
+        let (st, sh) = (state.clone(), shown.clone());
+        let mut rig = Rig::new(300.0, 100.0, 1.0, move |ui| {
+            if !sh.get() {
+                return;
+            }
+            let field = |ui: &mut Ui| {
+                ui.text_field(FIELD, &mut st.borrow_mut(), "", &single_style());
+            };
+            if in_row {
+                ui.container(Id::new("row"), &ev_ui::Style::row().grow(), field);
+            } else {
+                field(ui);
+            }
+        });
+        // the text and the room for the caret, less the viewport
+        let end = 200.0 * CHAR + 2.0 - 292.0;
+        let scroll = || state.borrow().scroll_offset();
+        assert_eq!(scroll(), end, "first shown, in a row: {in_row}");
+        for show in [false, true] {
+            shown.set(show);
+            rig.send(Event::Visibility(true));
+            rig.settle();
+        }
+        assert_eq!(scroll(), end, "shown again, in a row: {in_row}");
+        assert!(!rig.wants_frame());
+    }
+}
+
+#[test]
 fn a_click_in_a_scrolled_single_line_field_lands_on_the_text_under_it() {
     let mut f = Field::single();
     f.focus();

@@ -1317,17 +1317,23 @@ impl Ui<'_> {
             content
         };
         let room = if single {
-            rect.map_or(f32::INFINITY, |r| r.w)
+            self.core.column_width(&outer).or(previous)
         } else {
-            height
+            Some(height)
         };
-        if state.reveal {
-            state.reveal(room, single);
-        }
-        let limit = (extent - room).max(0.0);
-        state.scroll = state.scroll.clamp(0.0, limit);
-        // and keeps asking for frames until no text is left on that side
-        if (edge < 0.0 && state.scroll > 0.0) || (edge > 0.0 && state.scroll < limit) {
+        if let Some(room) = room {
+            if state.reveal {
+                state.reveal(room, single);
+            }
+            let limit = (extent - room).max(0.0);
+            state.scroll = state.scroll.clamp(0.0, limit);
+            // and keeps asking for frames until no text is left on that side
+            if (edge < 0.0 && state.scroll > 0.0) || (edge > 0.0 && state.scroll < limit) {
+                self.request_frame();
+            }
+        } else if state.reveal || state.scroll > 0.0 {
+            // a field that just appeared in a row has no width before the
+            // layout. keep the scroll and the caret to show for the next frame.
             self.request_frame();
         }
 
