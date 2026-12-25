@@ -303,3 +303,143 @@ fn first_dense_view_does_not_grow_the_presented_table_repeatedly() {
     let (allocs3, bytes3, _) = go(&mut surface, 5);
     assert_eq!((allocs3, bytes3), (0, 0), "already warmed dense view");
 }
+
+mod alternating_density {
+    use super::*;
+    use ev_draw::chunk::{Chunk, ChunkBuilder};
+    use ev_draw::color::{Paint, Palette, Rgba};
+    use ev_draw::frame::{Frame, Slot};
+    use ev_draw::geom::{Point, Rect, Scale, Size};
+    use ev_draw::instance::Instance;
+    use ev_draw::render::{Drawn, Renderer};
+    use ev_ui::surface::{Prepare, PrepareCx, Prepared, Surface};
+    use std::sync::Arc;
+
+    struct Density;
+    impl Prepare for Density {
+        type Row = R;
+        fn estimate(&self, _: &R, _: f32) -> f32 {
+            32.0
+        }
+        fn prepare(&self, row: &R, cx: &mut PrepareCx<'_>) -> Prepared {
+            let height = if row.id == 17 && row.rev == 1 {
+                16.0
+            } else {
+                32.0
+            };
+            cx.builder.back(Instance::quad(
+                Rect::new(0.0, 0.0, cx.width, height),
+                Paint::indexed(1),
+            ));
+            cx.builder.fore(Instance::quad(
+                Rect::new(1.0, 1.0, 2.0, height - 2.0),
+                Paint::indexed(2),
+            ));
+            Prepared {
+                height,
+                chunk: cx.builder.finish(Size::new(cx.width, height), cx.arena),
+            }
+        }
+    }
+    const VIEWPORT: Rect = Rect::new(0.0, 0.0, 400.0, 512.0);
+    type DensitySurface = Surface<TestList, Density>;
+
+    fn paint(frame: &mut Frame, surface: &DensitySurface, filler: &Chunk) {
+        // Fixed other-pane drawing workload uses equally many retained
+        // back/fore spans/owners, not merely extra empty table entries.
+        frame.begin(
+            Size::new(VIEWPORT.w, VIEWPORT.h),
+            Scale(2.0),
+            Rgba::TRANSPARENT,
+        );
+        for at in 0u16..16 {
+            let slot = frame.slot(Slot::new(Point::new(f32::from(at), 0.0), VIEWPORT, 1.0));
+            frame.draw(filler, slot);
+        }
+        surface.paint(frame);
+    }
+
+    type Presentation = (Vec<(u64, Rect)>, Vec<Drawn>);
+    fn arm(delay: bool) -> Vec<Presentation> {
+        let mut rig = Rig::new();
+        let pool = rig.inline_pool();
+        let mut surface = Surface::new(Arc::new(Density), &pool);
+        surface.set_reach(1000.0, 1000.0, 1000.0);
+        let list = rows(64);
+        surface.set_rows(list.clone(), &everything(&list));
+        let mut builder = ChunkBuilder::new();
+        builder.back(Instance::quad(
+            Rect::new(0.0, 0.0, 1.0, 1.0),
+            Paint::indexed(1),
+        ));
+        builder.fore(Instance::quad(
+            Rect::new(0.0, 0.0, 1.0, 1.0),
+            Paint::indexed(2),
+        ));
+        let filler = builder.finish(Size::new(1.0, 1.0), &rig.arena);
+        surface.scroll_to(Anchor::Row { id: 1, offset: 0.0 });
+        for _ in 0..16 {
+            surface.layout(VIEWPORT, Scale(2.0), Duration::ZERO);
+            pool.run_pending(usize::MAX);
+        }
+        assert_eq!(surface.stats().chunks_retained, 64);
+        assert_eq!(pool.queued(), 0);
+        let mut frames = [Frame::new(), Frame::new()];
+        // Warm both real presentation tables and both accepted-frame buffers.
+        for (n, id) in [1, 17, 17, 1, 1, 17, 17, 1].into_iter().enumerate() {
+            surface.scroll_to(Anchor::Row { id, offset: 0.0 });
+            let layout = surface.layout(VIEWPORT, Scale(2.0), Duration::ZERO);
+            assert_eq!((layout.visible_rows, layout.placeholders), (16, 0));
+            let frame = &mut frames[n % 2];
+            paint(frame, &surface, &filler);
+            assert_eq!(
+                (frame.slots().len(), frame.back().len(), frame.fore().len()),
+                (32, 32, 32)
+            );
+            assert!(!rig.renderer.render(frame, &Palette::default()).skipped);
+        }
+        // Update just one row, keeping its old prepared height/chunk until
+        // the actual revise job arrives from the inline pool.
+        let (next, changes) = grow(&list, 16, 1);
+        surface.set_rows(next, &changes);
+        let mut result = Vec::new();
+        for (n, id) in [17, 1, 17, 1, 17, 17, 1, 1, 1, 17, 17, 1, 1, 17, 17, 1]
+            .into_iter()
+            .enumerate()
+        {
+            if !delay || n >= 4 {
+                pool.run_pending(usize::MAX);
+            }
+            surface.scroll_to(Anchor::Row { id, offset: 0.0 });
+            let (la, lb, layout) = counted(|| surface.layout(VIEWPORT, Scale(2.0), Duration::ZERO));
+            let frame = &mut frames[n % 2];
+            let (pa, pb, ()) = counted(|| paint(frame, &surface, &filler));
+            assert_eq!(layout.placeholders, 0);
+            let first_dense = if delay { 4 } else { 2 };
+            let rows = if id == 17 && n >= first_dense { 17 } else { 16 };
+            assert_eq!(layout.visible_rows, rows, "delay={delay} step={n}");
+            let slots = 16 + usize::try_from(rows).unwrap();
+            assert_eq!(
+                (frame.slots().len(), frame.back().len(), frame.fore().len()),
+                (slots, slots, slots)
+            );
+            // Steps 4/5 have submitted the denser view to both frame
+            // builders; subsequent replay must not lose that capacity.
+            if n >= 8 {
+                assert_eq!((la, lb, pa, pb), (0, 0, 0, 0), "delay={delay} step={n}");
+            }
+            assert!(!rig.renderer.render(frame, &Palette::default()).skipped);
+            if n >= 8 {
+                result.push((
+                    surface.shown_rows().map(|row| (row.id, row.rect)).collect(),
+                    rig.renderer.resolved_all(),
+                ));
+            }
+        }
+        result
+    }
+    #[test]
+    fn alternating_frames_keep_capacity_after_delayed_density_growth() {
+        assert_eq!(arm(false), arm(true));
+    }
+}
