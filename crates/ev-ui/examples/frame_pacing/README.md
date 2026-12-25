@@ -4,9 +4,8 @@ This example animates color in a real native window and records dispatch and pre
 
 ```sh
 cargo build -p ev-ui --locked --release --features perf --example frame_pacing
-cargo build -p ev-profiler --locked --release
 target/release/examples/frame_pacing miss --trace miss.json --check
-target/release/profiler load miss.json --track 3 --timeline
+ev-profiler presentation miss.json
 target/release/examples/frame_pacing idle --trace idle.json --check
 target/release/examples/frame_pacing steady --seconds 10 --lead-us 4000 --drawables 2
 ```
@@ -40,6 +39,6 @@ A short run is not proof of a sustained frame-rate guarantee.
 
 The trace includes half a second before the trigger. UI-thread `frame` spans include build, layout, hash, paint and render. Under render, `nextDrawable` identifies time waiting for a layer drawable; counters include GPU call/instance/byte submission work. Display-track spans use actual presentation timestamps and include idle gaps. The inspector labels gaps ≥1.5 refreshes; these may include deliberate pauses or missing feedback. `target_ns` and `presented_ns` use the first dispatch's origin.
 
-Track 3 (**Age at display**) uses each displayed frame's age at presentation to color a bar: over budget is already 2.1 refreshes old. Its width is time until the next presentation. Stable presentation frequency can still show old frames; unknown intervals, missing receipts and duplicate timestamps leave blanks. Track 1 shows render timing, track 2 presentation gaps. `profiler load miss.json --summary` lists the ten longest gaps with the draw ending each.
+The exported trace has three tracks: render timing, presentation gaps, and **Age at display**. The age track records each displayed frame’s age at presentation and the duration until the next presentation; stable frequency can still show old frames. Unknown intervals, missing receipts and duplicate timestamps leave blanks. `ev-profiler presentation miss.json` lists the ten longest gaps with the draw ending each. Install [EV Profiler](https://github.com/cirocosta/ev-profiler) from its own repository; the toolkit only writes traces.
 
 The experiment records elapsed timing, not sampled CPU activity. File output happens after collection. See [testing and performance](../../../../docs/05-testing-and-performance.md) for sampling attribution and other probes.

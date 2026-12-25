@@ -158,23 +158,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ev-profiler"
-version = "0.1.0"
-dependencies = [
- "ev-draw",
- "ev-gauge",
- "ev-host",
- "ev-ui",
- "flate2",
- "png",
- "quick-xml",
- "rustc-demangle",
- "rustc-hash",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "ev-ui"
 version = "0.1.0"
 dependencies = [
@@ -537,15 +520,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "quick-xml"
-version = "0.39.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cdcc8dd4e2f670d309a5f0e83fe36dfdc05af317008fea29144da1a2ac858e5e"
-dependencies = [
- "memchr",
-]
-
-[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -562,12 +536,6 @@ checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
 dependencies = [
  "bitflags",
 ]
-
-[[package]]
-name = "rustc-demangle"
-version = "0.1.28"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b74b56ffa8bb2830709a538c2cbcae9aa062db0d2a42563bfb09bdaae44020eb"
 
 [[package]]
 name = "rustc-hash"

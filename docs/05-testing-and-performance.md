@@ -83,13 +83,12 @@ The injector bypasses physical input and WindowServer delivery. Measurements use
 
 ### Pacing, resizing and adding windows
 
-The [frame pacing experiment](../crates/ev-ui/examples/frame_pacing/README.md) measures real macOS presentation feedback over a steady workload, a deliberately missed target or a wake. The workspace builds a separate trace tool (`profiler`, not the standalone `ev-profiler`).
+The [frame pacing experiment](../crates/ev-ui/examples/frame_pacing/README.md) measures real macOS presentation feedback over a steady workload, a deliberately missed target or a wake. Use the standalone [EV Profiler](https://github.com/cirocosta/ev-profiler) for presentation feedback.
 
 ```sh
 cargo build --locked --release -p ev-ui --features perf --example frame_pacing
-cargo build --locked --release -p ev-profiler
 target/release/examples/frame_pacing miss --check --trace miss.json
-target/release/profiler load miss.json --summary
+ev-profiler presentation miss.json
 ```
 
 Use a fresh trace path, an uncovered visible window and a fixed refresh rate. Compare `steady` with `miss`, `wake` and `idle` using the experiment's documented cadence and receipt gates.
