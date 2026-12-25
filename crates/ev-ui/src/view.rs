@@ -48,7 +48,7 @@ use ev_draw::color::Paint;
 use ev_draw::frame::Slot;
 use ev_draw::geom::{Point, Rect};
 use ev_draw::instance::Instance;
-use ev_host::{Cursor, Event, Key, KeyState, PointerKind, ScrollPhase, ScrollUnit};
+use ev_host::{Cursor, Event, Key, KeyEvent, KeyState, PointerKind, ScrollPhase, ScrollUnit};
 
 use crate::LogicalLayoutCx;
 use crate::id::Id;
@@ -425,7 +425,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
                     e.consume();
                 }
                 Event::Key(k) if scroll_here && k.state == KeyState::Down => {
-                    if self.key(k.key, view_height) {
+                    if self.key(k, view_height) {
                         e.consume();
                     }
                 }
@@ -554,9 +554,15 @@ impl<L: RowList, P: Prepare<Row = L::Row>> SurfaceView<L, P> {
         self.surface.scroll_by(-s.delta.1 * lines);
     }
 
-    /// Applies a key; returns whether the view used it.
-    fn key(&mut self, key: Key, view_height: f32) -> bool {
-        match key {
+    /// Applies a key; returns whether the view used it. Chords belong to
+    /// the application, except the ones that also mean the ends.
+    fn key(&mut self, k: &KeyEvent, view_height: f32) -> bool {
+        let m = k.modifiers;
+        let ends = matches!(k.key, Key::Home | Key::End);
+        if m.alt() || !ends && (m.ctrl() || m.meta()) {
+            return false;
+        }
+        match k.key {
             Key::PageUp => self.surface.scroll_by(-0.9 * view_height),
             Key::PageDown => self.surface.scroll_by(0.9 * view_height),
             Key::Up => self.surface.scroll_by(-self.line_height),
