@@ -543,3 +543,46 @@ fn a_menu_repeat_cannot_take_the_release_of_an_app_press() {
             .is_some()
     );
 }
+
+#[test]
+fn keypad_keys_move_the_caret_while_num_lock_is_off() {
+    const NUM: u16 = 0x1000;
+    let mut query = TextFieldState::new();
+    query.set_text("abcd");
+    let mut script = script(|_, _| Search { open: true, query });
+    let window = script.windows()[0];
+    let mut input = Input::default();
+    let mut tap = |scan: i32, mask: u16, typed: bool| {
+        for down in [true, false] {
+            let mut key = stroke(down, (1 << 30) | scan, scan, mask);
+            keypad(&mut key, down && typed);
+            if let Some(event) = input.event(key, Time::default(), true) {
+                script.send(window, event);
+            }
+        }
+        script.frame(window);
+        let query = &script.handler().app().query;
+        (query.text().to_owned(), query.selection().1)
+    };
+    let at = |text: &str, caret| (text.to_owned(), caret);
+    assert_eq!(tap(0x5f, 0, false), at("abcd", 0), "7 is Home");
+    assert_eq!(tap(0x5e, 0, false), at("abcd", 1), "6 is Right");
+    assert_eq!(tap(0x5e, 0, false), at("abcd", 2));
+    assert_eq!(tap(0x5c, 0, false), at("abcd", 1), "4 is Left");
+    assert_eq!(tap(0x63, 0, false), at("acd", 1), "the period deletes");
+    // a digit is text, with num lock on, or off with Shift.
+    assert_eq!(tap(0x5e, NUM, true), at("acd", 1));
+    assert_eq!(tap(0x5e, SHIFT, true), at("acd", 1));
+    assert_eq!(tap(0x59, 0, false), at("acd", 3), "1 is End");
+    for (scan, key) in [
+        (0x60, Key::Up),
+        (0x5a, Key::Down),
+        (0x61, Key::PageUp),
+        (0x5b, Key::PageDown),
+    ] {
+        let mut sdl = stroke(true, (1 << 30) | scan, scan, 0);
+        keypad(&mut sdl, false);
+        assert!(matches!(Input::default().event(sdl, Time::default(), true),
+            Some(Event::Key(k)) if k.key == key));
+    }
+}

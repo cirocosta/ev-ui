@@ -215,6 +215,40 @@ pub(super) fn pair_text(key: &mut KeyEvent, text: &str, symbol: Option<char>) ->
     true
 }
 
+// SDL names a keypad key by its position alone, whatever num lock says.
+// with num lock off it moves the caret, unless the layout or Shift still
+// `typed` its digit.
+pub(super) fn keypad(sdl: &mut SdlStamped, typed: bool) {
+    const KMOD_NUM: u16 = 0x1000;
+    let SdlEvent::Key {
+        down,
+        scancode,
+        symbol,
+        ..
+    } = &mut sdl.event
+    else {
+        return;
+    };
+    if sdl.modifiers & KMOD_NUM != 0 || *down && typed {
+        return;
+    }
+    // positions 1 to 9, 0 and the period, as the navigation scancodes.
+    // 5 and 0 (Insert) move nothing.
+    let scan = match *scancode {
+        0x59 => 0x4d,
+        0x5a => 0x51,
+        0x5b => 0x4e,
+        0x5c => 0x50,
+        0x5e => 0x4f,
+        0x5f => 0x4a,
+        0x60 => 0x52,
+        0x61 => 0x4b,
+        0x63 => 0x4c,
+        _ => return,
+    };
+    *symbol = (1 << 30) | scan;
+}
+
 fn printable(key: Key) -> bool {
     // dead keys and keypad keys may carry only an SDL scancode. include
     // alphanumeric, punctuation, keypad and international positions.
