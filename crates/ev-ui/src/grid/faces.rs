@@ -559,6 +559,34 @@ mod tests {
     use ev_draw::text::FixedShaper;
 
     #[test]
+    fn a_line_past_the_cell_range_draws_only_the_cells_it_counts() {
+        let heap = Arc::new(HeapBlocks::new());
+        let backend = Backend {
+            shaper: Arc::new(FixedShaper),
+            shapes: Arc::new(ShapeCache::default()),
+            atlas: Atlas::with_page_limit(64, 1),
+            arena: Arena::new(heap.clone(), 1 << 16),
+        };
+        let mut faces = Faces::new(&backend, &GridStyle::default(), 1.0);
+        for piece in ["x", "\u{e9}"] {
+            let mut line = LineBuf::default();
+            let text = piece.repeat(70_005);
+            if piece == "x" {
+                line.push_ascii(0, &text, 0x12_34_56, 0, 0);
+            } else {
+                line.push_text(0, &text, 0x12_34_56, 0, 0, |_| 1);
+            }
+            line.cells = u16::MAX;
+            let chunk = faces.build(&backend, &line, &GridColors::default(), 1);
+            let drawn: u32 = chunk.fore_ranges().map(|r| r.len).sum();
+            assert_eq!(drawn, u32::from(u16::MAX));
+            let last = heap.read(chunk.fore_ranges().last().unwrap());
+            let edge = f32::from(u16::MAX) * faces.metrics.cell_w;
+            assert!(last.last().unwrap().rect[0] < edge);
+        }
+    }
+
+    #[test]
     fn a_cached_cluster_keeps_the_first_four_visible_glyphs_until_an_epoch_change() {
         let heap = Arc::new(HeapBlocks::new());
         let backend = Backend {
