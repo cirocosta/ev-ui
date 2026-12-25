@@ -177,6 +177,46 @@ fn a_clipped_float_blocks_input_only_inside_its_clip() {
 }
 
 #[test]
+fn a_painted_button_in_a_cached_range_takes_keys_again_once_it_fits() {
+    const LIST: Id = Id::new("list");
+    const ROW: Id = Id::new("row");
+    const LINK: Id = Id::new("link");
+    let (offset, focused) = (Rc::new(Cell::new(0.0)), Rc::new(Cell::new(None)));
+    let (to, seen) = (offset.clone(), focused.clone());
+    let fixed = |w, h| Style::column().size(Sizing::Fixed(w), Sizing::Fixed(h));
+    let mut rig = Rig::new(200.0, 200.0, 1.0, move |ui: &mut Ui| {
+        seen.set(ui.focused());
+        ui.set_scroll_offset(LIST, to.get());
+        ui.cached(Id::new("range"), 0, |ui| {
+            ui.scroll(LIST, &fixed(100.0, 50.0), |ui| {
+                ui.container(ROW, &fixed(100.0, 20.0), |_| {});
+                ui.container(Id::new("rest"), &fixed(100.0, 200.0), |_| {});
+            });
+            let anchor = Anchor::Inside {
+                id: Id::within(LIST, ROW),
+                x: Align::Start,
+                y: Align::Start,
+                offset: Point::default(),
+            };
+            ui.painted_button(LINK, "link", anchor, (LIST, None), &fixed(40.0, 20.0));
+        });
+    });
+    let mut tab = |to: f32| {
+        offset.set(to);
+        rig.send(Event::Visibility(true));
+        rig.settle();
+        rig.send(key_down(Key::Tab));
+        rig.settle();
+        rig.send(Event::Visibility(true));
+        rig.settle();
+        focused.get()
+    };
+    assert_eq!(tab(0.0), Some(LINK), "it fits");
+    assert_eq!(tab(10.0), None, "the top edge cuts it");
+    assert_eq!(tab(0.0), Some(LINK), "it fits again");
+}
+
+#[test]
 fn a_clip_node_that_no_frame_knows_hides_the_float() {
     let rig = Rig::new(200.0, 100.0, 1.0, |ui: &mut Ui| {
         ui.floating_clipped(
