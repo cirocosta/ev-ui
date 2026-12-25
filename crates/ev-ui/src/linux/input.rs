@@ -77,9 +77,11 @@ impl Input {
 
     /// SDL names a keypad key by its position alone, whatever num lock says.
     /// it moves the caret with num lock off, or with Shift, unless the
-    /// layout still `typed` a character. a key keeps its meaning until it
-    /// goes up, whatever happens to num lock and Shift meanwhile.
-    pub(super) fn keypad(&mut self, sdl: &mut SdlStamped, typed: bool) {
+    /// layout still typed a character. a key keeps its meaning until it
+    /// goes up, whatever happens to num lock and Shift meanwhile. returns
+    /// whether `text`, queued with the key, is only its digit or separator:
+    /// a repeat that still moves the caret must not type that as well.
+    pub(super) fn keypad(&mut self, sdl: &mut SdlStamped, text: Option<&str>) -> bool {
         const KMOD_NUM: u16 = 0x1000;
         let SdlEvent::Key {
             down,
@@ -89,7 +91,7 @@ impl Input {
             ..
         } = &mut sdl.event
         else {
-            return;
+            return false;
         };
         // positions 1 to 9, 0 and the period, as the navigation scancodes.
         // 5 and 0 (Insert) move nothing.
@@ -103,22 +105,28 @@ impl Input {
             0x60 => 0x52,
             0x61 => 0x4b,
             0x63 => 0x4c,
-            _ => return,
+            _ => return false,
         };
         let bit = 1_u16 << (*scancode - 0x59);
         if *down && !*repeat {
             let moves = sdl.modifiers & KMOD_NUM == 0 || mods(sdl.modifiers).shift();
             self.keypad &= !bit;
-            if moves && !typed {
+            if moves && text.is_none() {
                 self.keypad |= bit;
             }
         }
-        if self.keypad & bit != 0 {
+        let moves = self.keypad & bit != 0;
+        if moves {
             *symbol = (1 << 30) | scan;
         }
         if !*down {
             self.keypad &= !bit;
         }
+        let mut chars = text.unwrap_or_default().chars();
+        moves
+            && *down
+            && matches!((chars.next(), chars.next()), (Some(c), None)
+                if if *scancode == 0x63 { !c.is_alphanumeric() } else { c.is_numeric() })
     }
 
     pub(super) fn event(
