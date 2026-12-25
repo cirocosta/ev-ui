@@ -129,7 +129,8 @@ impl LineBuf {
     /// Adds a run of any text whose clusters the source already knows:
     /// `clusters` gives each one's byte end inside `text` and its width
     /// in cells (a terminal's server decides both). The run's cells are
-    /// the sum of the widths.
+    /// the sum of the widths. Clusters of no width take no room in the
+    /// line, so it is up to the source how many of them it has.
     #[allow(clippy::too_many_arguments)] // a run is these seven facts
     pub fn push_clusters(
         &mut self,
