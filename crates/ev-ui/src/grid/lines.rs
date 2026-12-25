@@ -70,8 +70,8 @@ pub struct LineBuf {
     pub text: String,
     pub runs: Vec<GridRun>,
     pub clusters: Vec<GridCluster>,
-    /// The width of the line in cells. The count stops at 65,535, and
-    /// text past that is not copied.
+    /// The width of the line in cells, at most 65,535. The `push` methods
+    /// drop the first cluster that ends past that and all text after it.
     pub cells: u16,
     /// The last cell with content: copying stops there, unless the line
     /// continues (see below).
@@ -94,6 +94,7 @@ impl LineBuf {
     /// Adds a run of ASCII text, one cell per byte.
     pub fn push_ascii(&mut self, col: u16, text: &str, fg: u32, bg: u32, attrs: u8) {
         debug_assert!(text.is_ascii());
+        let text = text.get(..usize::from(u16::MAX - col)).unwrap_or(text);
         self.text.push_str(text);
         self.runs.push(GridRun {
             col,
@@ -118,27 +119,11 @@ impl LineBuf {
         width_of: impl Fn(&str) -> u8,
     ) {
         use unicode_segmentation::UnicodeSegmentation;
-        let first = u32::try_from(self.clusters.len()).unwrap_or(u32::MAX);
-        let mut cells = 0u16;
-        for (at, cluster) in text.grapheme_indices(true) {
-            let width = width_of(cluster);
-            cells = cells.saturating_add(u16::from(width));
-            self.clusters.push(GridCluster {
-                end: u32::try_from(at + cluster.len()).unwrap_or(u32::MAX),
-                width,
-            });
-        }
-        let last = u32::try_from(self.clusters.len()).unwrap_or(u32::MAX);
-        self.text.push_str(text);
-        self.runs.push(GridRun {
-            col,
-            cells,
-            len: u32::try_from(text.len()).unwrap_or(u32::MAX),
-            fg,
-            bg,
-            attrs,
-            clusters: first..last,
+        let clusters = text.grapheme_indices(true).map(|(at, cluster)| {
+            let end = u32::try_from(at + cluster.len()).unwrap_or(u32::MAX);
+            (end, width_of(cluster))
         });
+        self.push_clusters(col, text, fg, bg, attrs, clusters);
     }
 
     /// Adds a run of any text whose clusters the source already knows:
@@ -156,9 +141,16 @@ impl LineBuf {
         clusters: impl Iterator<Item = (u32, u8)>,
     ) {
         let first = u32::try_from(self.clusters.len()).unwrap_or(u32::MAX);
-        let mut cells = 0u16;
+        let (mut cells, mut kept) = (0u16, 0u32);
+        let mut text = text;
         for (end, width) in clusters {
-            cells = cells.saturating_add(u16::from(width));
+            // both fit in the line so far, so only the width can pass its end
+            if u16::from(width) > u16::MAX - col - cells {
+                text = text.get(..kept as usize).unwrap_or(text);
+                break;
+            }
+            cells += u16::from(width);
+            kept = end;
             self.clusters.push(GridCluster { end, width });
         }
         let last = u32::try_from(self.clusters.len()).unwrap_or(u32::MAX);
@@ -285,4 +277,43 @@ pub trait GridLines {
 
     /// The cursor, or `None` when there is none to show.
     fn cursor(&self) -> Option<GridCursor>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_line_keeps_the_text_that_ends_inside_the_cell_range() {
+        let wide = |c: &str| match c {
+            "\u{6f22}" => 2,
+            "\u{200b}" => 0,
+            _ => 1,
+        };
+        // the first cell, the text, and what is kept of it
+        for (col, text, kept, cells) in [
+            (65_533, "abc", "ab", 2),
+            (65_533, "e\u{301}e\u{301}e\u{301}", "e\u{301}e\u{301}", 2),
+            // a wide character that crosses the end is dropped whole, and
+            // the narrow one after it does not take its place
+            (65_532, "\u{6f22}\u{6f22}x", "\u{6f22}", 2),
+            (65_533, "\u{6f22}x", "\u{6f22}", 2),
+            (65_534, "\u{6f22}x", "", 0),
+            // what takes no cell belongs to the cell before it
+            (65_534, "x\u{200b}\u{200b}y\u{200b}", "x\u{200b}\u{200b}", 1),
+            (u16::MAX, "x", "", 0),
+        ] {
+            let mut line = LineBuf::default();
+            if text.is_ascii() {
+                line.push_ascii(col, text, 0, 0, 0);
+            } else {
+                line.push_text(col, text, 0, 0, 0, wide);
+            }
+            let run = &line.runs[0];
+            assert_eq!((line.text.as_str(), run.cells), (kept, cells), "{text}");
+            assert_eq!(run.len as usize, kept.len());
+            let drawn: String = line.clusters_of().map(|(_, _, piece, _)| piece).collect();
+            assert_eq!(drawn, kept);
+        }
+    }
 }
