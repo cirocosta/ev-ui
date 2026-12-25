@@ -827,4 +827,44 @@ mod tests {
         }
         assert_eq!(surface.row_index(7), None);
     }
+
+    #[test]
+    fn picks_share_the_presentation_high_water_before_they_need_it() {
+        let pool = Pool::inline(
+            Arc::new(FixedShaper),
+            Atlas::default(),
+            Arena::new(Arc::new(HeapBlocks::new()), 64),
+        );
+        let mut surface = Surface::new(Arc::new(Never), &pool);
+        surface.set_rows(
+            List(Arc::new((1..=100).map(R).collect())),
+            &[Change {
+                old: 0..0,
+                new: 0..100,
+            }],
+        );
+        // The Vec<Pick> grows by powers of two, while the presentation
+        // tables warm to 12, 24, then 48. The next 33-row view must fit.
+        for height in [120.0, 240.0, 250.0] {
+            surface.layout(
+                Rect::new(0.0, 0.0, 400.0, height),
+                Scale(1.0),
+                Duration::ZERO,
+            );
+        }
+        let capacity = surface.view.rows.capacity();
+        assert!(surface.shown.capacity() >= 48);
+        assert!(
+            capacity >= surface.shown.capacity(),
+            "picks {capacity}, shown {}",
+            surface.shown.capacity()
+        );
+        let layout = surface.layout(
+            Rect::new(0.0, 0.0, 400.0, 330.0),
+            Scale(1.0),
+            Duration::ZERO,
+        );
+        assert_eq!(layout.visible_rows, 33);
+        assert_eq!(surface.view.rows.capacity(), capacity);
+    }
 }
