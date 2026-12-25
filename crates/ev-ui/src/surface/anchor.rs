@@ -108,13 +108,14 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     }
 
     /// Scrolls the minimum needed to show a row below the reveal inset,
-    /// unfolding its ancestors.
+    /// unfolding its ancestors. A row that is not prepared yet is shown by
+    /// its estimate, and once more by its height, unless the view moves in
+    /// between.
     pub fn reveal(&mut self, id: u64) {
         self.resume_navigation();
         let Some(mut at) = self.index.find(id) else {
             return;
         };
-        let start = at;
         while let Some(parent) = self.index.parent(at) {
             let parent_id = self.index.get(parent).map(|r| r.id);
             if let Some(pid) = parent_id.filter(|p| self.folded.contains(p)) {
@@ -122,10 +123,36 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             }
             at = parent;
         }
-        let Some(row) = self.index.get(start) else {
+        let Some(cursor) = self.index.find_cursor(id) else {
             return;
         };
-        let (top, height) = (self.index.top(start), f64::from(row.height));
+        let estimated = !self.index.is_measured(&cursor, self.keys());
+        self.show(&cursor, estimated);
+        self.revealed = estimated.then_some((id, self.anchor));
+    }
+
+    /// Repeats a reveal that went by an estimate once its row has a height.
+    fn finish_reveal(&mut self) {
+        let Some((id, anchor)) = self.revealed else {
+            return;
+        };
+        let row = self.index.find_cursor(id);
+        let row = row.filter(|_| anchor == self.anchor);
+        let measured = row.filter(|row| self.index.is_measured(row, self.keys()));
+        if let Some(row) = &measured {
+            self.show(row, false);
+        }
+        if row.is_none() || measured.is_some() {
+            self.revealed = None;
+        }
+    }
+
+    /// Scrolls the minimum that shows a row. `hold` keeps a row in place
+    /// that shows already.
+    fn show(&mut self, cursor: &Cursor, hold: bool) {
+        let row = self.index.row(cursor);
+        let (id, height) = (row.id, f64::from(row.height));
+        let top = self.index.top_of(cursor);
         let (scroll, view) = (self.resolve_scroll(), f64::from(self.viewport.h));
         // the part of the viewport a float covers does not show the row
         let inset = f64::from(self.reveal_inset).min(view);
@@ -133,7 +160,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             self.set_scroll(top - inset);
         } else if top + height > scroll + view {
             self.set_scroll(top + height - view);
-        } else {
+        } else if !hold {
             return;
         }
         // the heights between the top of the view and this row can be
@@ -215,6 +242,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     /// Like `resolve_scroll`, and re-anchors when the anchor lies outside
     /// the content (the content shrank) or its row is gone.
     pub(super) fn settle(&mut self) -> f64 {
+        self.finish_reveal();
         if self.keep_external_origin() {
             return 0.0;
         }

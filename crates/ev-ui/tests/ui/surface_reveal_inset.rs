@@ -4,12 +4,19 @@
 use crate::surface_support as common;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use common::*;
+use ev_draw::geom::Scale;
+use ev_ui::surface::Anchor;
 
 const INSET: f32 = 52.0;
 
 fn rows(n: u64) -> TestList {
+    rows_of(n, 2)
+}
+
+fn rows_of(n: u64, words: u32) -> TestList {
     TestList(Arc::new(
         (1..=n)
             .map(|id| {
@@ -17,7 +24,7 @@ fn rows(n: u64) -> TestList {
                     id,
                     rev: 0,
                     depth: 0,
-                    words: 2,
+                    words,
                 }))
             })
             .collect(),
@@ -90,4 +97,68 @@ fn measuring_the_rows_around_a_revealed_row_does_not_move_it() {
             assert_eq!(surface.row_top(id), Some(at), "row {id}, {extra}");
         }
     }
+}
+
+#[test]
+fn a_revealed_row_that_measures_taller_or_shorter_still_shows_whole() {
+    // some lines of text, estimated as twice that, a little less and one
+    for extra in [60.0, -10.0, -40.0] {
+        let list = rows_of(300, 50);
+        let mut prepare = TextPrepare::new();
+        prepare.estimate_extra = extra;
+        let mut rig = Rig::with(prepare);
+        let pool = rig.inline_pool();
+        let mut surface = rig.surface(&pool);
+        surface.set_rows(list.clone(), &everything(&list));
+        surface.set_reveal_inset(INSET);
+        surface.scroll_to_top();
+        settle(&mut rig, &mut surface, &pool, VIEW);
+        // below the view, above it, at the end and just before it
+        for id in [150, 40, 300, 20, 299] {
+            surface.reveal(id);
+            settle(&mut rig, &mut surface, &pool, VIEW);
+            let row = surface.row_rect(id).expect("the row");
+            assert_eq!(row.h, 64.0);
+            assert!(
+                row.y >= INSET - 0.01 && row.y + row.h <= VIEW.h + 0.01,
+                "row {id}, {extra}: {row:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_revealed_row_stays_in_view_when_a_short_list_grows_past_it() {
+    // the estimates fit in the view, so the list is at its tail
+    let list = rows_of(20, 50);
+    let mut prepare = TextPrepare::new();
+    prepare.estimate_extra = -40.0;
+    let mut rig = Rig::with(prepare);
+    let pool = rig.inline_pool();
+    let mut surface = rig.surface(&pool);
+    surface.set_rows(list.clone(), &everything(&list));
+    surface.layout(VIEW, Scale(1.0), Duration::ZERO);
+    assert_eq!(surface.anchor(), Anchor::Tail);
+    surface.reveal(3);
+    settle(&mut rig, &mut surface, &pool, VIEW);
+    let row = surface.row_rect(3).expect("row 3");
+    assert!(row.y >= VIEW.y && row.y + row.h <= VIEW.h, "{row:?}");
+}
+
+#[test]
+fn a_reveal_does_not_come_back_after_the_reader_moves_the_view() {
+    let list = rows_of(300, 50);
+    let mut prepare = TextPrepare::new();
+    prepare.estimate_extra = -40.0;
+    let mut rig = Rig::with(prepare);
+    let pool = rig.inline_pool();
+    let mut surface = rig.surface(&pool);
+    surface.set_rows(list.clone(), &everything(&list));
+    surface.scroll_to_top();
+    settle(&mut rig, &mut surface, &pool, VIEW);
+    surface.reveal(150);
+    surface.scroll_by(-30.0);
+    let before = surface.anchor();
+    settle(&mut rig, &mut surface, &pool, VIEW);
+    assert_eq!(surface.anchor(), before);
 }

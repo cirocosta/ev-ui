@@ -235,6 +235,9 @@ pub struct Surface<L: RowList, P: Prepare<Row = L::Row>> {
     /// External placement keeps a row/origin through empty snapshots;
     /// only explicit normal navigation restores tail-follow policy.
     pub(super) external_anchor: bool,
+    /// The row that `reveal` showed by its estimated height, and the
+    /// anchor it left. Another anchor means the view has moved since.
+    pub(super) revealed: Option<(u64, Anchor)>,
     pub(super) viewport: Rect,
     /// How much of the viewport's top a float covers: a reveal shows a
     /// row below it.
@@ -314,6 +317,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             folded: FxHashSet::default(),
             anchor: Anchor::Tail,
             external_anchor: false,
+            revealed: None,
             viewport: Rect::default(),
             reveal_inset: 0.0,
             scale: Scale::default(),
