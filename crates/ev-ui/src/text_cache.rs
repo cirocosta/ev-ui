@@ -31,8 +31,7 @@
 //! again when the width changes. The cut is redone only when the width
 //! (clamped to the natural width) changes.
 //!
-//! Limits: text is left to right; the minimum width is computed from the
-//! same break rules as `ev_draw::text` (whitespace, hyphen, CJK).
+//! Limits: text is left to right.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -242,41 +241,6 @@ pub(crate) struct TextCache {
     pub wrapped: u32,
     /// The style runs of a marked label being shaped, reused.
     runs: Vec<StyleRun>,
-}
-
-/// True when a line may break after `c`.
-fn breaks_after(c: char) -> bool {
-    c.is_whitespace()
-        || c == '-'
-        || matches!(u32::from(c),
-            0x1100..=0x11FF | 0x2E80..=0x303E | 0x3041..=0xA4CF | 0xAC00..=0xD7A3
-            | 0xF900..=0xFAFF | 0xFF00..=0xFF60 | 0x20000..=0x3FFFD)
-}
-
-/// The width of the longest run of glyphs between break opportunities;
-/// spaces at a break hang and do not count.
-fn min_content(text: &str, shaped: &Shaped) -> f32 {
-    let (mut widest, mut run) = (0.0f32, 0.0f32);
-    for g in shaped.glyphs() {
-        let at = g.cluster as usize;
-        // a newline between two glyphs ends the run
-        if at > 0 && text.as_bytes().get(at - 1) == Some(&b'\n') {
-            widest = widest.max(run);
-            run = 0.0;
-        }
-        let c = text[at..].chars().next().unwrap_or(' ');
-        if c.is_whitespace() {
-            widest = widest.max(run);
-            run = 0.0;
-        } else {
-            run += g.advance;
-            if breaks_after(c) {
-                widest = widest.max(run);
-                run = 0.0;
-            }
-        }
-    }
-    widest.max(run)
 }
 
 impl TextCache {
@@ -602,7 +566,7 @@ impl TextCache {
         };
         let glyphs = shape(shaper, &e.text, runs);
         e.natural = glyphs.width();
-        e.min_content = min_content(&e.text, &glyphs);
+        e.min_content = glyphs.min_width();
         e.shaped = Arc::new(glyphs);
         e.wrap = wrap;
         // the natural lines; a narrower width wraps in the layout pass
@@ -1277,6 +1241,30 @@ mod tests {
             sizes.min_content
         );
         assert!((sizes.natural - 84.0).abs() < 1e-3);
+        // the breaks are the ones wrapping makes: none at a no-break
+        // space, one after a zero-width space
+        for (text, longest, lines) in [
+            ("aa 10\u{a0}MB", "10\u{a0}MB", 2),
+            ("aaa\u{200b}bbbb", "bbbb", 2),
+        ] {
+            let sizes = cache.label(&FixedShaper, Id::new(text), None, text, &style(), true);
+            let held = cache.label(
+                &FixedShaper,
+                Id::new(longest),
+                None,
+                longest,
+                &style(),
+                false,
+            );
+            assert!(
+                (sizes.min_content - held.natural).abs() < 1e-3,
+                "{text:?}: {} for {}",
+                sizes.min_content,
+                held.natural
+            );
+            cache.wrap_to(sizes.slot, sizes.min_content);
+            assert_eq!(cache.parts(sizes.slot).1.lines.len(), lines, "{text:?}");
+        }
         let across_lines =
             cache.label(&FixedShaper, Id::new("b"), None, "abcd\nef", &style(), true);
         assert!((across_lines.min_content - 24.0).abs() < 1e-3);
