@@ -106,6 +106,9 @@ pub(crate) struct Interaction {
     /// A focus request for a node that may be declared later, with the
     /// frames it may still wait for.
     pub pending_focus: Option<(Id, u8)>,
+    /// The last frame moved focus because the application asked, and not
+    /// because of what became of a node.
+    pub focus_asked: bool,
     pub painted_return: Option<(Id, Id)>,
     /// The modal float that Escape asked to close, until the frame's end.
     pub dismissed: Option<Id>,
@@ -155,6 +158,7 @@ impl Interaction {
             focus: None,
             focus_visible: false,
             pending_focus: None,
+            focus_asked: false,
             painted_return: None,
             dismissed: None,
             secondary: None,
@@ -569,8 +573,10 @@ impl Interaction {
                 .into_iter()
                 .find(|&id| table.find(id).is_some_and(|at| table.has(at, flag::FOCUS)));
         }
+        self.focus_asked = false;
         if let Some((id, frames)) = self.pending_focus {
             if table.find(id).is_some() {
+                self.focus_asked = self.focus != Some(id);
                 self.focus = Some(id);
                 self.pending_focus = None;
             } else {
