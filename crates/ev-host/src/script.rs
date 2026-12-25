@@ -571,6 +571,7 @@ impl Host for ScriptHost {
         let next = self.windows.iter_mut().next_back();
         if let (true, Some((id, w))) = (was_key, next) {
             w.focused = true;
+            w.sync_secure();
             self.queue.push_back((*id, Event::Focus(true)));
         }
     }
