@@ -15,7 +15,7 @@ use common::events::{
 };
 use common::field::{BUTTON, META, single_style};
 use ev_host::{Event, Host, Key, TextEvent, TextInput};
-use ev_ui::{Id, Role, Sizing, Style, TextFieldState, Ui};
+use ev_ui::{Id, Role, Sizing, Style, TextFieldHook, TextFieldState, Ui};
 
 mod interception;
 mod transactions;
@@ -51,12 +51,26 @@ struct Two {
 
 /// Two single-line fields one above the other, and a button below them.
 fn two() -> Two {
+    two_with(Pass)
+}
+
+/// Leaves every event to the field.
+struct Pass;
+
+impl TextFieldHook for Pass {
+    fn event(&mut self, _: usize, _: &Event, _: &mut TextFieldState) -> bool {
+        false
+    }
+}
+
+/// Like [`two`], with a hook on A.
+fn two_with(mut hook: impl TextFieldHook + 'static) -> Two {
     let a = Rc::new(RefCell::new(TextFieldState::new()));
     let b = Rc::new(RefCell::new(TextFieldState::new()));
     let (sa, sb) = (a.clone(), b.clone());
     let style = single_style();
     let rig = Rig::new(300.0, 400.0, 1.0, move |ui: &mut Ui| {
-        ui.text_field(A, &mut sa.borrow_mut(), "a", &style);
+        ui.text_field_with_hook(A, &mut sa.borrow_mut(), "a", &style, &mut hook);
         ui.text_field(B, &mut sb.borrow_mut(), "b", &style);
         let size = Style::row().size(Sizing::Fixed(80.0), Sizing::Fixed(30.0));
         ui.clickable(BUTTON, Role::Button, "go", &size, |_, _| {});
@@ -514,7 +528,11 @@ fn send_then_click_b(f: &mut Two, events: impl IntoIterator<Item = Event>) {
 
 /// A focused, with `text` and the caret at its end.
 fn ready(text: &str) -> Two {
-    let mut f = two();
+    ready_with(text, Pass)
+}
+
+fn ready_with(text: &str, hook: impl TextFieldHook + 'static) -> Two {
+    let mut f = two_with(hook);
     f.click_a();
     f.a.borrow_mut().set_text(text);
     f.rig.script.host_mut().clipboard = Some("clip".into());
@@ -596,4 +614,45 @@ fn commands_do_not_run_in_a_marked_secret_or_replaced_field_after_a_blur() {
     f.a.borrow_mut().set_text("new");
     send_then_click_b(&mut f, []);
     assert_eq!(Two::text(&f.a), "new");
+}
+
+#[test]
+fn a_hook_that_replaces_the_text_ends_the_commands_before_a_blur() {
+    /// Puts "new" in the field at the first Backspace, or hides its text.
+    struct Replace {
+        done: bool,
+        secret: bool,
+    }
+    impl TextFieldHook for Replace {
+        fn event(&mut self, _: usize, event: &Event, state: &mut TextFieldState) -> bool {
+            let backspace = matches!(event, Event::Key(k) if k.key == Key::Backspace);
+            let first = backspace && !self.done;
+            self.done |= first;
+            if first && self.secret {
+                state.set_secret(true);
+            } else if first {
+                state.set_text("new");
+            }
+            first
+        }
+    }
+    for (secret, kept) in [(false, "new"), (true, "abc")] {
+        for later in [
+            vec![key_down(Key::Backspace)],
+            vec![key_char('a', META), key_char('c', META)],
+            vec![key_char('a', META), key_char('x', META)],
+        ] {
+            let mut f = ready_with(
+                "abc",
+                Replace {
+                    done: false,
+                    secret,
+                },
+            );
+            let batch = std::iter::once(key_down(Key::Backspace)).chain(later);
+            send_then_click_b(&mut f, batch);
+            assert_eq!(Two::text(&f.a), kept);
+            assert_eq!(f.rig.script.host().clipboard.as_deref(), Some("clip"));
+        }
+    }
 }
