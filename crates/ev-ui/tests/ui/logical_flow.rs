@@ -3,6 +3,7 @@
 use crate::common::events;
 use crate::logical_flow_support::*;
 use ev_draw::geom::Rect;
+use ev_host::{Event, ScrollPhase};
 use ev_ui::Id;
 
 #[test]
@@ -300,6 +301,20 @@ fn a_wheel_without_a_vertical_part_is_not_page_navigation() {
         w.send(events::scroll(20.0, 20.0, dx, 0.0));
         let app = w.script.handler().app();
         assert_eq!((app.navigations, app.delivered_scrolls), (0, 0), "{dx}");
+    }
+    // fingers that only rest on the trackpad, and a gesture taken back
+    for phase in [ScrollPhase::MayBegin, ScrollPhase::Cancelled] {
+        let mut event = events::scroll(20.0, 20.0, 0.0, 5.0);
+        if let Event::Scroll(s) = &mut event {
+            s.phase = phase;
+        }
+        w.send(event);
+        let app = w.script.handler().app();
+        assert_eq!(
+            (app.navigations, app.delivered_scrolls),
+            (0, 0),
+            "{phase:?}"
+        );
     }
     w.send(events::scroll(20.0, 20.0, 0.0, 5.0));
     assert_eq!(w.script.handler().app().navigations, 1);

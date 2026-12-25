@@ -4,7 +4,7 @@
 //! logical flow does not virtualize their children or widen ordinary layout.
 
 use ev_draw::geom::{Point, Rect, Size};
-use ev_host::{Event, ScrollUnit, Time};
+use ev_host::{Event, ScrollPhase, ScrollUnit, Time};
 use std::panic::Location;
 use std::time::{Duration, Instant};
 
@@ -639,9 +639,11 @@ impl Ui<'_> {
                     1.0
                 };
                 let delta = s.delta.1 * unit;
-                // a sideways swipe or a gesture's empty last event is not
-                // the user moving through the page
-                if delta.is_finite() && delta != 0.0 {
+                // a sideways swipe, a gesture's empty last event, or one that
+                // did not begin or was cancelled is not the user moving
+                // through the page
+                let idle = matches!(s.phase, ScrollPhase::MayBegin | ScrollPhase::Cancelled);
+                if delta.is_finite() && delta != 0.0 && !idle {
                     at = (at - f64::from(delta))
                         .max(0.0)
                         .min((flow.extent - f64::from(height)).max(0.0));
