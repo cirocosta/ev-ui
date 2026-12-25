@@ -591,6 +591,11 @@ fn every_programmatic_move_of_the_view_asks_for_one_frame() {
 fn a_jump_to_latest_from_a_command_draws_exactly_one_frame() {
     let mut env = inline_env(1000);
     assert_eq!(env.scroll(), 0.0);
+    // the budget is real time: a preempted test must not defer rows to a
+    // second frame
+    let ample = Duration::from_mins(1);
+    env.rig.script.set_refresh_interval(ample);
+    env.view.borrow_mut().set_budget(ample, Duration::ZERO);
     let view = env.view.clone();
     env.rig.app().on_command = Some(Box::new(move |cx, _| view.borrow_mut().jump_to_latest(cx)));
     let frames = env.rig.frames();
