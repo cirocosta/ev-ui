@@ -204,7 +204,9 @@ impl LogicalFlow {
     }
 
     /// Converts a document offset through the last presented block prefixes.
+    /// An offset above the page is its top.
     pub fn anchor_at(&self, offset: f64) -> Option<FlowAnchor> {
+        let offset = offset.max(0.0);
         let block = self
             .blocks
             .iter()

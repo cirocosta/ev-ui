@@ -280,6 +280,23 @@ fn page_wheel_is_consumed_once_and_inner_details_keep_their_wheel() {
 }
 
 #[test]
+fn an_offset_above_the_page_anchors_to_its_top() {
+    let mut w = Window::new(1000.0, 1.0);
+    let app = w.script.handler_mut().app_mut();
+    // a page up from here asks for a position above the first block
+    app.flow.set_offset(30.0);
+    for offset in [30.0 - 240.0, f64::NEG_INFINITY] {
+        let anchor = app.flow.anchor_at(offset).unwrap();
+        assert_eq!((anchor.block, anchor.within), (BEFORE, 0.0), "{offset}");
+    }
+    let end = app.flow.extent() + 10.0;
+    assert_eq!(app.flow.anchor_at(end).unwrap().block, AFTER);
+    app.anchor = app.flow.anchor_at(30.0 - 240.0);
+    w.frame();
+    assert_eq!(w.script.handler().app().flow.offset(), 0.0);
+}
+
+#[test]
 fn same_frame_wheel_steps_clamp_in_arrival_order_against_presented_extent() {
     let mut w = Window::new(16_777_216.5, 2.0);
     let max = w.script.handler().app().flow.extent() - 240.0;
