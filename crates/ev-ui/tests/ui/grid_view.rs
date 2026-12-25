@@ -14,8 +14,8 @@ use crate::grid_support;
 use std::time::Duration;
 
 use common::events::{
-    key_char, key_coded, key_down, key_down_with, pointer_down, pointer_up, pointer_with, scroll,
-    scroll_lines, text_commit,
+    key_char, key_coded, key_down, key_down_with, pointer_down, pointer_move, pointer_up,
+    pointer_with, scroll, scroll_lines, text_commit,
 };
 use ev_draw::color::{Paint, Rgba};
 use ev_draw::geom::Point;
@@ -222,6 +222,33 @@ fn a_click_selects_nothing_and_clears_what_was_selected() {
     g.send(pointer_with(PointerKind::Up, 40.0, 5.0, 1, Modifiers::NONE));
     assert!(!g.response().has_selection);
     assert!(g.drawn().mid.is_empty());
+}
+
+#[test]
+fn a_fractional_scroll_selects_the_row_cut_by_the_bottom_edge() {
+    let mut g = Grid::new(Lines::numbered(40));
+    g.focus();
+    // one and a half rows up: the grid holds 14 rows and shows part of 15
+    g.send(scroll(10.0, 10.0, 0.0, 1.5 * LINE));
+    let stats = g.view.borrow().stats();
+    assert_eq!((stats.top, stats.visible), (24, 15));
+    let select = |g: &mut Grid, y: f32| {
+        g.send(pointer_down(1.0, y));
+        g.send(pointer_move(6.5 * CELL, y));
+        g.send(pointer_up(6.5 * CELL, y));
+        g.view.borrow_mut().selection_text(&*g.lines.borrow())
+    };
+    // rows start at -7, 7, ... 175, 189 and the window ends at 200
+    assert_eq!(select(&mut g, 1.0).as_deref(), Some("line 24"));
+    assert_eq!(select(&mut g, 188.0).as_deref(), Some("line 37"));
+    assert_eq!(select(&mut g, 190.0).as_deref(), Some("line 38"));
+    assert_eq!(g.drawn().mid[0].0[1], 189.0, "tinted under the pointer");
+    // half a row more: 14 whole rows end at 196, and the strip below them
+    // belongs to the last one
+    g.send(scroll(10.0, 10.0, 0.0, 0.5 * LINE));
+    let stats = g.view.borrow().stats();
+    assert_eq!((stats.top, stats.visible), (24, 14));
+    assert_eq!(select(&mut g, 198.0).as_deref(), Some("line 37"));
 }
 
 #[test]
