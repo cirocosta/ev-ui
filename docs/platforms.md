@@ -13,7 +13,7 @@ flowchart TD
     U --> X[Linux preview: SDL2 and X11 integration]
 ```
 
-`ev-ui` re-exports `draw` and `host` for custom drawing and integration. The workspace also contains `ev-fonts` (bundled fonts), `ev-gauge` (measurement) and an older workspace-specific `profiler` tool.
+`ev-ui` re-exports `draw` and `host` for custom drawing and integration. The workspace also contains `ev-fonts` (bundled fonts) and `ev-gauge` (measurement). The standalone [EV Profiler](https://github.com/cirocosta/ev-profiler) reads and analyzes recordings from the toolkit.
 
 ## macOS
 
