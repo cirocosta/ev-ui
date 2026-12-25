@@ -115,7 +115,7 @@ use ev_host::{
 
 use crate::core::Spec;
 use crate::id::Id;
-use crate::input::{ImeBinding, KeyPress, Response};
+use crate::input::{ImeBinding, KeyPress, Response, UiEvent};
 use crate::node::{Label, NONE, UnitKind, flag};
 use crate::style::{Direction, Edges, Role, Sizing, Style};
 use crate::surface::Pool;
@@ -705,6 +705,23 @@ pub(crate) fn is_replayable_edit(key: &KeyEvent) -> bool {
         )
 }
 
+/// Whether an event of a field that then lost focus still runs in it. None
+/// has no bearing on the text. After the first `false`, a later command
+/// could act on text the field does not have, so none of them run.
+fn runs_before_blur(event: &UiEvent) -> Option<bool> {
+    use ev_host::Key;
+
+    match &event.event {
+        Event::Key(k) if k.state == KeyState::Down && !event.consumed() => match k.key {
+            Key::Shift | Key::Control | Key::Alt | Key::Meta | Key::CapsLock => None,
+            _ => Some(is_replayable_edit(k)),
+        },
+        // unbound text at a blurred target goes to the application
+        Event::Text(..) => Some(false),
+        _ => None,
+    }
+}
+
 /// Identifies a deferred copy in the window that requested it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClipboardRequest(u64);
@@ -1041,12 +1058,25 @@ impl Ui<'_> {
             single_line: single,
             wants_tabs: style.wants_tabs,
         };
+        // commands that arrived before focus left in the same batch belong
+        // to the text they were aimed at. marks and secrets end at the blur.
+        let mut before_blur = lost_focus
+            && owns_snapshot
+            && !self.core.input_suppressed
+            && !state.secret
+            && snapshot.is_some_and(|s| s.mark.is_none());
         for (at, e) in events.iter_mut().filter(|e| e.is_public()).enumerate() {
             if e.claimed_mark.is_some() {
                 state.end_composition(now);
+                before_blur = false;
             }
             let mine = e.target == Some(full);
-            let keyboard = mine && (focused || e.forwarded);
+            let command = mine && before_blur && {
+                let runs = runs_before_blur(e);
+                before_blur = runs != Some(false);
+                runs == Some(true)
+            };
+            let keyboard = mine && (focused || e.forwarded || command);
             if let Some(binding) = e.ime {
                 if !mine {
                     continue;
