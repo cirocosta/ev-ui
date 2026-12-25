@@ -1207,11 +1207,46 @@ mod tests {
         );
     }
 
+    /// What a child of [`in_children`] is to find.
+    const EXPECTED: &str = "EV_DRAW_TEST_EXPECTED";
+
+    /// Runs the test `name` again in child processes, with values of `hint`
+    /// in the environment and what each must find. hints belong to the
+    /// process and start from its environment, where a user can set them.
+    fn in_children(name: &str, hint: &str, cases: &[(Option<&str>, &str)]) {
+        let name = format!("linux_egl::sdl::tests::{name}");
+        for (set, expected) in cases {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--include-ignored", "--exact", &name])
+                .env(EXPECTED, expected);
+            match set {
+                Some(value) => child.env(hint, value),
+                None => child.env_remove(hint),
+            };
+            let child = child.output().unwrap();
+            let output = [child.stdout, child.stderr].concat();
+            let output = String::from_utf8_lossy(&output);
+            assert!(child.status.success(), "{set:?}: {output}");
+            assert!(output.contains("1 passed"), "{set:?}: {output}");
+        }
+    }
+
     #[test]
     #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
     fn each_close_of_the_window_is_one_event() {
         use x11rb::connection::Connection;
         use x11rb::protocol::xproto::{ClientMessageEvent, ConnectionExt, EventMask};
+
+        let Ok(expected) = std::env::var(EXPECTED) else {
+            // SDL adds a quit of its own when the user asks for that
+            in_children(
+                "each_close_of_the_window_is_one_event",
+                "SDL_QUIT_ON_LAST_WINDOW_CLOSE",
+                &[(None, "1"), (Some("1"), "2")],
+            );
+            return;
+        };
 
         // SAFETY: this serial test owns SDL and the window.
         let (mut window, _checkout) =
@@ -1241,7 +1276,7 @@ mod tests {
                 .check()
                 .unwrap();
             conn.flush().unwrap();
-            assert_eq!(closes(&mut window), 1);
+            assert_eq!(closes(&mut window).to_string(), expected);
         }
     }
 
@@ -1250,9 +1285,7 @@ mod tests {
         unsafe extern "C" {
             fn SDL_GetHint(name: *const std::ffi::c_char) -> *const std::ffi::c_char;
         }
-        const HINT: &str = "SDL_QUIT_ON_LAST_WINDOW_CLOSE";
-        const CHILD: &str = "EV_DRAW_TEST_CLOSE";
-        if let Ok(expected) = std::env::var(CHILD) {
+        if let Ok(expected) = std::env::var(EXPECTED) {
             super::close_without_quit();
             // SAFETY: a static string. SDL keeps the value while the hint
             // is set, and this process runs only this test.
@@ -1264,22 +1297,11 @@ mod tests {
             assert_eq!(value.to_str(), Ok(expected.as_str()));
             return;
         }
-        // hints belong to the process and start from its environment, where
-        // a user can set another value
-        let name = "linux_egl::sdl::tests::sdl_is_asked_not_to_quit_with_the_last_window";
-        for (set, expected) in [(None, "0"), (Some("0"), "0"), (Some("1"), "1")] {
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-            child.args(["--exact", name]).env(CHILD, expected);
-            match set {
-                Some(value) => child.env(HINT, value),
-                None => child.env_remove(HINT),
-            };
-            let child = child.output().unwrap();
-            let output = [child.stdout, child.stderr].concat();
-            let output = String::from_utf8_lossy(&output);
-            assert!(child.status.success(), "{set:?}: {output}");
-            assert!(output.contains("1 passed"), "{set:?}: {output}");
-        }
+        in_children(
+            "sdl_is_asked_not_to_quit_with_the_last_window",
+            "SDL_QUIT_ON_LAST_WINDOW_CLOSE",
+            &[(None, "0"), (Some("0"), "0"), (Some("1"), "1")],
+        );
     }
 
     #[test]
