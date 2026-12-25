@@ -212,6 +212,8 @@ pub(crate) struct Core {
     pub chain: Vec<Id>,
     /// The first retained ancestor inside the current absolute identity scope.
     pub chain_start: usize,
+    /// How many nodes were open where the innermost cached range began.
+    range_depth: Option<usize>,
     /// Scratch: style indices of the frame on screen to this frame's.
     style_map: Vec<u16>,
     /// The events since the last frame, in arrival order.
@@ -300,6 +302,7 @@ impl Core {
             scope: ROOT,
             chain: Vec::new(),
             chain_start: 0,
+            range_depth: None,
             style_map: Vec::new(),
             events: VecDeque::new(),
             request: false,
@@ -343,6 +346,7 @@ impl Core {
         self.unit_stack.clear();
         self.chain.clear();
         self.chain_start = 0;
+        self.range_depth = None;
         self.focus_requests_suppressed = false;
         self.presentation_visible = true;
         self.scope = ROOT;
@@ -454,15 +458,30 @@ impl Core {
         self.scope = id;
         self.chain_start = self.chain.len();
         self.chain.push(id);
-        self.table.absolute_claims.push(id);
+        self.table.state_claims.push(id);
         saved
     }
 
     pub fn claim_current_absolute_scope(&mut self) {
         if self.chain_start > 0 {
-            self.table
-                .absolute_claims
-                .push(self.chain[self.chain_start]);
+            self.table.state_claims.push(self.chain[self.chain_start]);
+        }
+    }
+
+    /// Marks where a cached range begins; returns the range around it.
+    pub fn enter_range(&mut self) -> Option<usize> {
+        self.range_depth.replace(self.open.len())
+    }
+
+    pub fn leave_range(&mut self, outer: Option<usize>) {
+        self.range_depth = outer;
+    }
+
+    /// Records state that a copy of the innermost cached range has to keep.
+    /// under a node of the range, that node's id already leads to it.
+    pub fn claim_state(&mut self, id: Id) {
+        if self.range_depth == Some(self.open.len()) {
+            self.table.state_claims.push(id);
         }
     }
 
@@ -886,9 +905,9 @@ impl Core {
             self.states.retain(prev.decl[at].id);
             at = prev.end(at);
         }
-        for &scope in &prev.absolute_claims[rec.start.claim as usize..rec.end.claim as usize] {
+        for &scope in &prev.state_claims[rec.start.claim as usize..rec.end.claim as usize] {
             self.states.retain(scope);
-            self.table.absolute_claims.push(scope);
+            self.table.state_claims.push(scope);
         }
     }
 

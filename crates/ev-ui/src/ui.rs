@@ -716,9 +716,11 @@ impl Ui<'_> {
         self.core.claim_current_absolute_scope();
         // a copy keeps its ids when it moves. a spacer outside may then be
         // declared at the position that one in here had.
-        let outer = std::mem::replace(&mut self.core.spacers, key.spacers());
+        let outer_spacers = std::mem::replace(&mut self.core.spacers, key.spacers());
+        let outer_range = self.core.enter_range();
         children(self);
-        self.core.spacers = outer;
+        self.core.leave_range(outer_range);
+        self.core.spacers = outer_spacers;
         self.core.record_cached(key, start);
     }
 
@@ -747,6 +749,7 @@ impl Ui<'_> {
     pub fn state<T: Default + 'static>(&mut self, id: Id) -> &mut T {
         let full = self.core.scoped(id);
         let core = &mut *self.core;
+        core.claim_state(full);
         core.states.get::<T>(&core.chain[core.chain_start..], full)
     }
 
@@ -758,6 +761,7 @@ impl Ui<'_> {
     /// calls stop, the state is dropped after the usual grace period.
     pub fn retain_scope(&mut self, id: Id) {
         let full = self.core.scoped(id);
+        self.core.claim_state(full);
         self.core.states.retain(full);
     }
 
@@ -765,6 +769,7 @@ impl Ui<'_> {
     /// hidden. The id is absolute even when called inside another scope.
     /// Stop calling this after close to release the state after its grace.
     pub fn retain_absolute_scope(&mut self, id: Id) {
+        self.core.table.state_claims.push(id);
         self.core.states.retain(id);
     }
 

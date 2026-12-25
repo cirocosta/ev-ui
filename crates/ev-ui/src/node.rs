@@ -329,8 +329,10 @@ pub(crate) struct Table {
     /// them, with the rectangle and clip it used.
     pub late: Vec<(Id, Option<(Rect, Rect)>)>,
     pub cached: CachedRanges,
-    /// Absolute namespaces declared or claimed by cached ranges this frame.
-    pub absolute_claims: Vec<Id>,
+    /// Ids whose state a copied range keeps although no node of the range
+    /// leads to it: absolute namespaces, and what its closure read or
+    /// retained outside its nodes.
+    pub state_claims: Vec<Id>,
     pub spans: Vec<Span>,
     /// Layout results, indexed by node and sized by layout. Axis arrays
     /// are indexed 0 for x and 1 for y.
@@ -370,7 +372,7 @@ impl Table {
             floats: Vec::new(),
             late: Vec::new(),
             cached: CachedRanges::new(),
-            absolute_claims: Vec::new(),
+            state_claims: Vec::new(),
             spans: Vec::new(),
             intrinsic: Vec::new(),
             min: Vec::new(),
@@ -400,7 +402,7 @@ impl Table {
         self.floats.clear();
         self.late.clear();
         self.cached.clear();
-        self.absolute_claims.clear();
+        self.state_claims.clear();
         self.spans.clear();
         // An unfinished duplicate repair cannot seed the next frame.
         if self.map.len != self.order.len() {
@@ -422,7 +424,7 @@ impl Table {
             self.floats.len(),
             self.scrolls.len(),
             self.flow_overlays.len(),
-            self.absolute_claims.len(),
+            self.state_claims.len(),
         ];
         // check all seven lengths together. any high bit survives the OR.
         let combined = lengths.into_iter().fold(0, |a, b| a | b);
