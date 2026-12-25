@@ -1125,14 +1125,36 @@ mod tests {
         unsafe extern "C" {
             fn SDL_GetHint(name: *const std::ffi::c_char) -> *const std::ffi::c_char;
         }
-        super::double_click_distance();
-        // SAFETY: a static string. SDL keeps the value while the hint is
-        // set, and no other test changes it.
-        let distance = unsafe {
-            let hint = SDL_GetHint(c"SDL_MOUSE_DOUBLE_CLICK_RADIUS".as_ptr());
-            (!hint.is_null()).then(|| std::ffi::CStr::from_ptr(hint))
-        };
-        assert_eq!(distance, Some(c"5"));
+        const HINT: &str = "SDL_MOUSE_DOUBLE_CLICK_RADIUS";
+        const CHILD: &str = "EV_DRAW_TEST_DOUBLE_CLICK";
+        if let Ok(expected) = std::env::var(CHILD) {
+            super::double_click_distance();
+            // SAFETY: a static string. SDL keeps the value while the hint
+            // is set, and this process runs only this test.
+            let value = unsafe {
+                let hint = SDL_GetHint(c"SDL_MOUSE_DOUBLE_CLICK_RADIUS".as_ptr());
+                assert!(!hint.is_null());
+                std::ffi::CStr::from_ptr(hint)
+            };
+            assert_eq!(value.to_str(), Ok(expected.as_str()));
+            return;
+        }
+        // hints belong to the process and start from its environment, where
+        // a user can set another value
+        let name = "linux_egl::sdl::tests::a_double_click_stays_on_one_spot";
+        for (set, expected) in [(None, "5"), (Some("20"), "20")] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", name]).env(CHILD, expected);
+            match set {
+                Some(value) => child.env(HINT, value),
+                None => child.env_remove(HINT),
+            };
+            let child = child.output().unwrap();
+            let output = [child.stdout, child.stderr].concat();
+            let output = String::from_utf8_lossy(&output);
+            assert!(child.status.success(), "{set:?}: {output}");
+            assert!(output.contains("1 passed"), "{set:?}: {output}");
+        }
     }
 
     #[test]
