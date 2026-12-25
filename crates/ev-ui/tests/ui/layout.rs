@@ -501,6 +501,31 @@ fn a_scroll_container_offsets_and_clamps() {
     assert_eq!(ys(&rig)[0], Some(-40.0));
 }
 
+#[test]
+fn a_sideways_wheel_moves_a_row_but_not_a_column() {
+    for (row, wheel, expected) in [
+        (false, (-30.0, 0.0), 0.0),
+        (false, (-30.0, -4.0), -4.0),
+        (true, (-30.0, 0.0), -30.0),
+        // a plain vertical wheel also drives a row
+        (true, (0.0, -30.0), -30.0),
+    ] {
+        let mut rig = rig(move |ui| {
+            let style = if row { Style::row() } else { Style::column() };
+            ui.scroll(
+                BOX,
+                &style.size(Sizing::Fixed(50.0), Sizing::Fixed(50.0)),
+                |ui| leaf(ui, A, 200.0, 200.0),
+            );
+        });
+        rig.send(scroll(10.0, 10.0, wheel.0, wheel.1));
+        rig.settle();
+        let r = rig.rect(A).unwrap();
+        let moved = if row { r.x } else { r.y };
+        assert_eq!(moved, expected, "row {row}, wheel {wheel:?}");
+    }
+}
+
 fn scroll_batch(scale: f32, row: bool, start: f32, delta: f32, grouped: bool) -> (f32, f32) {
     let offset = Rc::new(Cell::new(0.0));
     let seen = offset.clone();
