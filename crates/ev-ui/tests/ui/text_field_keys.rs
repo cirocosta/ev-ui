@@ -343,6 +343,17 @@ fn ctrl_k_kills_to_the_paragraph_end() {
 }
 
 #[test]
+fn ctrl_k_takes_the_selection_like_every_other_delete() {
+    // whichever end the caret is at
+    for (anchor, head) in [(4, 7), (7, 4)] {
+        let mut f = field("one two three", anchor, head);
+        f.shortcut('k', CTRL);
+        assert_eq!(f.text(), "one  three", "selected {anchor} to {head}");
+        assert_eq!(f.selection(), (4, 4));
+    }
+}
+
+#[test]
 fn cmd_a_selects_all_by_character_and_by_code() {
     let mut f = field("abc def", 1, 1);
     f.shortcut('a', META);
