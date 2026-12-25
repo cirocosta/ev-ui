@@ -720,3 +720,28 @@ fn sibling_flows_resolve_and_scroll_independently() {
         assert_eq!(script.handler().stats().nodes_cached, copied);
     }
 }
+
+#[test]
+fn a_page_in_a_floating_layer_follows_it_in_the_same_frame() {
+    let mut w = Window::new(16_777_216.5, 2.0);
+    let settled = |w: &Window, at: Rect| {
+        let app = w.script.handler().app();
+        let first = app.spans[0].expect("final first span");
+        assert_eq!(first.origin_x, at.x);
+        assert_eq!(first.clip, Rect::new(at.x, at.y, at.w, 40.0));
+        assert_eq!(first.clip, w.rect(FIRST));
+        let middle = w.rect(MIDDLE);
+        assert_eq!((middle.x, middle.y), (at.x, at.y + 40.0));
+    };
+    settled(&w, Rect::new(0.0, 0.0, 320.0, 240.0));
+    for at in [
+        Rect::new(20.0, 30.0, 200.0, 160.0),
+        Rect::new(60.0, 10.0, 200.0, 160.0),
+    ] {
+        let app = w.script.handler_mut().app_mut();
+        app.floating = true;
+        app.float_rect = at;
+        w.frame();
+        settled(&w, at);
+    }
+}

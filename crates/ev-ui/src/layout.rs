@@ -63,6 +63,8 @@
 // of every pass; longer names would hide the symmetry between them.
 #![allow(clippy::many_single_char_names)]
 
+use std::ops::Range;
+
 use ev_draw::geom::{Point, Rect, Size};
 
 use crate::id::Id;
@@ -974,6 +976,23 @@ pub(crate) fn place_flow(table: &mut Table, index: usize) {
     }
 }
 
+/// Places the floats a logical page is in, and those they may be anchored
+/// to, before the page resolves: its blocks go where its root is.
+pub(crate) fn place_flow_floats(table: &mut Table, prev: &Table, env: Env, index: usize) {
+    let root = table.flows.active()[index].root as usize;
+    if !table.has(root, flag::IN_FLOAT) {
+        return;
+    }
+    let before = table.floats.partition_point(|f| f.node as usize <= root);
+    for k in 0..before {
+        // a painted button gives up its focus when it does not fit, which
+        // only the final placement may decide
+        if !table.has(table.floats[k].node as usize, flag::PAINTED_BUTTON) {
+            place_floats(table, prev, env, k..k + 1);
+        }
+    }
+}
+
 /// Finishes floats and retained units once after all logical pages are placed.
 pub(crate) fn finish_flows(table: &mut Table, prev: &Table, env: Env) {
     finish(table, prev, env);
@@ -982,9 +1001,17 @@ pub(crate) fn finish_flows(table: &mut Table, prev: &Table, env: Env) {
 }
 
 fn finish(table: &mut Table, prev: &Table, env: Env) -> bool {
+    let floats = 0..table.floats.len();
+    let used_prev = place_floats(table, prev, env, floats);
+    snap(table, env.scale);
+    used_prev
+}
+
+/// Positions the trees of these floats. Returns whether an anchor used `prev`.
+fn place_floats(table: &mut Table, prev: &Table, env: Env, floats: Range<usize>) -> bool {
     let used_prev = std::cell::Cell::new(false);
     let full = Rect::new(0.0, 0.0, env.window.w, env.window.h);
-    for k in 0..table.floats.len() {
+    for k in floats {
         let (at, anchor) = (table.floats[k].node as usize, table.floats[k].anchor);
         let own = Size::new(table.size[at][0], table.size[at][1]);
         // a node in a later float has no position yet
@@ -998,12 +1025,12 @@ fn finish(table: &mut Table, prev: &Table, env: Env) -> bool {
         // where it was; a node of no frame there is nothing to anchor to
         let lookup = |id: Id| {
             let j = table.find(id)?;
-            if table.flows.containing(table, j).is_some()
-                && (!placed(table, j) || table.clip[j].is_empty())
-            {
+            let flow = table.flows.containing(table, j);
+            if flow.is_some() && (!placed(table, j) || table.clip[j].is_empty()) {
                 return None;
             }
-            if placed(table, j) {
+            // a page that is not resolved yet has only local positions
+            if placed(table, j) && flow.is_none_or(|flow| flow.resolved) {
                 let rect = table.rect(j);
                 let rect = if table.has(at, flag::PAINTED_BUTTON) {
                     snap_rect(rect, env.scale)
@@ -1062,7 +1089,6 @@ fn finish(table: &mut Table, prev: &Table, env: Env) -> bool {
         };
         position_tree(table, at, env.scale);
     }
-    snap(table, env.scale);
     used_prev.get()
 }
 

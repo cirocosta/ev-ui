@@ -1694,6 +1694,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
                 &mut self.laid,
             );
             for index in 0..core.table.flows.active().len() {
+                layout::place_flow_floats(&mut core.table, &core.prev, env, index);
                 self.app.logical_layout(&mut crate::LogicalLayoutCx {
                     table: &mut core.table,
                     index,

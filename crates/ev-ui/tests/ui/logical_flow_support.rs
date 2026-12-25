@@ -30,6 +30,7 @@ pub(crate) const POPUP: Id = Id::new("popup");
 pub(crate) const DETAILS: Id = Id::new("details");
 pub(crate) const OTHER: Id = Id::new("other");
 pub(crate) const ANCESTOR: Id = Id::new("ancestor");
+pub(crate) const FLOAT: Id = Id::new("floating-page");
 
 // independent scenario switches, not a product state machine
 #[allow(clippy::struct_excessive_bools)]
@@ -67,6 +68,7 @@ pub(crate) struct Page {
     pub(crate) work_areas: [Option<ev_ui::surface::SurfaceWorkArea>; 2],
     pub(crate) ancestor_pad: f32,
     pub(crate) floating: bool,
+    pub(crate) float_rect: Rect,
     pub(crate) first_from_work: Option<f64>,
 }
 
@@ -110,6 +112,7 @@ impl Page {
             work_areas: [None, None],
             ancestor_pad: 0.0,
             floating: false,
+            float_rect: Rect::new(0.0, 0.0, 320.0, 240.0),
             first_from_work: None,
         }
     }
@@ -145,10 +148,11 @@ impl App for Page {
             );
         }
         if self.floating {
+            let r = self.float_rect;
             ui.floating(
-                Id::new("floating-page"),
-                Anchor::Point(ev_draw::geom::Point::new(0.0, 0.0)),
-                &Style::column().size(Sizing::Fixed(320.0), Sizing::Fixed(240.0)),
+                FLOAT,
+                Anchor::Point(ev_draw::geom::Point::new(r.x, r.y)),
+                &Style::column().size(Sizing::Fixed(r.w), Sizing::Fixed(r.h)),
                 |ui| self.build_flow(ui),
             );
         } else if let Some((width, height)) = self.ancestor_clip {
@@ -252,10 +256,15 @@ impl Window {
     }
 
     pub(crate) fn rect(&self, id: Id) -> Rect {
+        let page = if self.script.handler().app().floating {
+            Id::within(FLOAT, PAGE)
+        } else {
+            PAGE
+        };
         self.script
             .handler()
             .geometry()
-            .rect(Id::within(PAGE, id))
+            .rect(Id::within(page, id))
             .expect("block")
     }
 
