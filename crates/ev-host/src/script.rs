@@ -567,8 +567,10 @@ impl Host for ScriptHost {
             w.focused
         });
         self.queue.retain(|(id, _)| *id != window);
-        // the next window in line becomes key.
-        let next = self.windows.iter_mut().next_back();
+        // the next window in line becomes key. one that is hidden or in the
+        // Dock stays there.
+        let next = self.windows.iter_mut().rev();
+        let next = next.into_iter().find(|(_, w)| w.is_visible());
         if let (true, Some((id, w))) = (was_key, next) {
             w.focused = true;
             w.sync_secure();

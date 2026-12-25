@@ -833,6 +833,36 @@ fn closing_the_key_window_gives_secure_input_to_the_next_that_wants_it() {
 }
 
 #[test]
+fn closing_the_key_window_passes_over_windows_that_are_not_shown() {
+    let mut script = Script::new(Rec::default());
+    let one = first(&script);
+    let host = script.host_mut();
+    let hidden = host.open_window(WindowOptions::default());
+    let docked = host.open_window(WindowOptions::default());
+    for id in [hidden, docked] {
+        host.window(id).expect("open").set_secure_input(true);
+    }
+    host.window(hidden).expect("open").hide();
+    host.window(docked).expect("open").minimize();
+    let key = host.open_window(WindowOptions::default());
+    let balance = |host: &ScriptHost| {
+        let secure = host.secure_input();
+        assert!(!secure.active());
+        assert_eq!(secure.enables(), secure.disables());
+    };
+    balance(host);
+    host.close_window(key);
+    assert!(host.window(one).expect("open").is_focused());
+    balance(host);
+    // with nothing left on screen no window is key
+    host.close_window(one);
+    for id in [hidden, docked] {
+        assert!(!host.window(id).expect("open").is_focused());
+    }
+    balance(host);
+}
+
+#[test]
 fn minimizing_and_full_screen_tell_the_handler() {
     let mut script = Script::new(Rec::default());
     let id = first(&script);
