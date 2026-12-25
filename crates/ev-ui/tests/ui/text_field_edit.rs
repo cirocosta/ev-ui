@@ -107,6 +107,15 @@ fn a_byte_limit_counts_the_newlines_the_field_keeps() {
     f.state.borrow_mut().insert("g");
     assert_eq!(f.text(), "d\ne\nf");
     assert!(f.state.borrow_mut().take_limit_hit());
+
+    // the selection makes room for exactly what it held
+    for (text, fits) in [("\r\n\r\n\r\n", true), ("\r\n\r\n\r\nx", false)] {
+        f.set("abcde", 1, 4);
+        set_clipboard(&mut f, text);
+        f.shortcut('v', META);
+        assert_eq!(f.text(), if fits { "a\n\n\ne" } else { "abcde" });
+        assert_eq!(f.state.borrow_mut().take_limit_hit(), !fits);
+    }
 }
 
 #[test]

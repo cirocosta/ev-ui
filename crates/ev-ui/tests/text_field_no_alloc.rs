@@ -298,3 +298,30 @@ fn painting_a_selection_and_marks_skips_hanging_spaces() {
         }
     }
 }
+
+#[test]
+fn refusing_text_over_the_byte_limit_copies_none_of_it() {
+    // every other byte goes away, so the length alone does not decide
+    let text = "\r\n".repeat(4 * 1024);
+    let mut state = ev_ui::TextFieldState::bounded(4 * 1024 + 2);
+    for kept in ["", "ab", "abcd"] {
+        state.set_text(kept);
+        state.select(kept.len(), kept.len());
+        let before = thread_counts().1;
+        state.insert(&text);
+        let copied = thread_counts().1 - before;
+        let fits = kept.len() < 4;
+        assert_eq!(state.take_limit_hit(), !fits);
+        assert_eq!(copied == 0, !fits, "{copied} bytes");
+        assert_eq!(state.text().len(), if fits { kept.len() + 4096 } else { 4 });
+    }
+    // far too much text of any kind, and one byte too many
+    state.set_text("");
+    for text in [text.repeat(8), "a".repeat(4099), "a\r\n".repeat(2050)] {
+        let before = thread_counts().1;
+        state.insert(&text);
+        assert_eq!(thread_counts().1, before);
+        assert!(state.take_limit_hit());
+        assert_eq!(state.text(), "");
+    }
+}

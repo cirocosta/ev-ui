@@ -281,7 +281,9 @@ impl TextFieldState {
             Cmd::Paste => {
                 if let Some(text) = cx.clipboard {
                     let range = self.buf.range();
-                    self.replace(range, &clean(text, single), Kind::Other, now);
+                    if self.fits_cleaned(range.len(), text) {
+                        self.replace(range, &clean(text, single), Kind::Other, now);
+                    }
                 }
             }
             Cmd::Undo => self.undo(now),
