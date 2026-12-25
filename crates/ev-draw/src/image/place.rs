@@ -189,7 +189,7 @@ pub fn place_image_with(
         ImageState::Pending { size } => {
             builder.back(placeholder());
             draw(size, builder);
-            store.watch(key);
+            store.watch_placed(key, size);
             Placed::Pending {
                 reprepare: size.is_none(),
             }
