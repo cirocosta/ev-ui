@@ -1025,6 +1025,31 @@ mod tests {
         parse_text,
     };
 
+    /// What a child of [`in_children`] is to find.
+    const EXPECTED: &str = "EV_DRAW_TEST_EXPECTED";
+
+    /// Runs the test `name` again in child processes, with values of `hint`
+    /// in the environment and what each must find. hints belong to the
+    /// process and start from its environment, where a user can set them.
+    fn in_children(name: &str, hint: &str, cases: &[(Option<&str>, &str)]) {
+        let name = format!("linux_egl::sdl::tests::{name}");
+        for (set, expected) in cases {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--include-ignored", "--exact", &name])
+                .env(EXPECTED, expected);
+            match set {
+                Some(value) => child.env(hint, value),
+                None => child.env_remove(hint),
+            };
+            let child = child.output().unwrap();
+            let output = [child.stdout, child.stderr].concat();
+            let output = String::from_utf8_lossy(&output);
+            assert!(child.status.success(), "{set:?}: {output}");
+            assert!(output.contains("1 passed"), "{set:?}: {output}");
+        }
+    }
+
     #[test]
     #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
     fn exposure_is_distinct_from_becoming_visible() {
@@ -1273,31 +1298,6 @@ mod tests {
                 (-2.0, -3.0)
             }
         );
-    }
-
-    /// What a child of [`in_children`] is to find.
-    const EXPECTED: &str = "EV_DRAW_TEST_EXPECTED";
-
-    /// Runs the test `name` again in child processes, with values of `hint`
-    /// in the environment and what each must find. hints belong to the
-    /// process and start from its environment, where a user can set them.
-    fn in_children(name: &str, hint: &str, cases: &[(Option<&str>, &str)]) {
-        let name = format!("linux_egl::sdl::tests::{name}");
-        for (set, expected) in cases {
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-            child
-                .args(["--include-ignored", "--exact", &name])
-                .env(EXPECTED, expected);
-            match set {
-                Some(value) => child.env(hint, value),
-                None => child.env_remove(hint),
-            };
-            let child = child.output().unwrap();
-            let output = [child.stdout, child.stderr].concat();
-            let output = String::from_utf8_lossy(&output);
-            assert!(child.status.success(), "{set:?}: {output}");
-            assert!(output.contains("1 passed"), "{set:?}: {output}");
-        }
     }
 
     #[test]
