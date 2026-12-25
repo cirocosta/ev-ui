@@ -354,6 +354,26 @@ fn ctrl_k_takes_the_selection_like_every_other_delete() {
 }
 
 #[test]
+fn ctrl_k_over_lines_and_clusters_can_be_undone_and_redone() {
+    let selected = format!("{MIXED}\n東京");
+    let text = format!("pre {selected} post");
+    let (head, anchor) = (4, 4 + selected.len());
+    let mut f = field(&text, anchor, head);
+    f.shortcut('k', CTRL);
+    assert_eq!(
+        (f.text().as_str(), f.selection()),
+        ("pre  post", (head, head))
+    );
+    f.shortcut('z', META);
+    assert_eq!((f.text(), f.selection()), (text, (anchor, head)));
+    f.shortcut('z', META | SHIFT);
+    assert_eq!(
+        (f.text().as_str(), f.selection()),
+        ("pre  post", (head, head))
+    );
+}
+
+#[test]
 fn cmd_a_selects_all_by_character_and_by_code() {
     let mut f = field("abc def", 1, 1);
     f.shortcut('a', META);
