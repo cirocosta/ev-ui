@@ -9,8 +9,8 @@
 //! application keeps its state alive by marking the scope it lives in with
 //! `retain_scope` in every frame: an entry whose scope chain includes a
 //! retained scope is kept, and counts as touched, until the scope stops
-//! being retained; the grace period then starts. `keep` touches one
-//! node's entries without reading them.
+//! being retained; the grace period then starts. Retaining an id also
+//! keeps the entries of that id itself.
 //!
 //! Each entry remembers the chain of scope ids it was created under. The
 //! table holds at most [`LIMIT`] entries: past that, the ones touched
@@ -98,7 +98,8 @@ impl StateStore {
         }
     }
 
-    /// Keeps the entries created under `scope` alive this frame.
+    /// Keeps the entries of `scope` and those created under it alive this
+    /// frame.
     pub fn retain(&mut self, scope: Id) {
         if self.unseen != 0 {
             self.retained.insert(scope);
@@ -113,8 +114,10 @@ impl StateStore {
         }
         let (epoch, grace) = (self.epoch, self.grace);
         let retained = &self.retained;
-        self.map.retain(|_, e| {
-            if !retained.is_empty() && e.ancestors.iter().any(|a| retained.contains(a)) {
+        self.map.retain(|(id, _), e| {
+            if !retained.is_empty()
+                && (retained.contains(id) || e.ancestors.iter().any(|a| retained.contains(a)))
+            {
                 e.seen = epoch;
             }
             epoch - e.seen < grace

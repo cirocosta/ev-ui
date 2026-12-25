@@ -233,6 +233,76 @@ fn retained_state_under_a_copied_subtree_stays_alive() {
 }
 
 #[test]
+fn state_read_outside_the_nodes_of_a_copied_range_stays_alive() {
+    const OPEN: Id = Id::new("open");
+    let key = Rc::new(Cell::new(0));
+    let seen = Rc::new(Cell::new([0; 3]));
+    let (revision, out) = (key.clone(), seen.clone());
+    let mut rig = Rig::new(400.0, 300.0, 1.0, move |ui: &mut Ui| {
+        ui.cached(Id::new("range"), revision.get(), |ui| {
+            // beside the node, under its id, and in a plain scope
+            let mut counts = [0; 3];
+            let mut count = |ui: &mut Ui, at: usize, id| {
+                let n = ui.state::<u32>(id);
+                *n += 1;
+                counts[at] = *n;
+            };
+            count(ui, 0, OPEN);
+            count(ui, 1, PANEL);
+            ui.scope(Id::new("row"), |ui| count(ui, 2, OPEN));
+            ui.container(PANEL, &size(30.0, 20.0), |_| {});
+            out.set(counts);
+        });
+    });
+    assert_eq!(seen.get(), [1; 3]);
+    for _ in 0..10 {
+        again(&mut rig);
+        assert_eq!(rig.stats().nodes_cached, 1);
+    }
+    key.set(1);
+    again(&mut rig);
+    assert_eq!(seen.get(), [2; 3], "the copies kept the state");
+}
+
+#[test]
+fn a_copied_range_goes_on_retaining_its_hidden_scopes() {
+    const TAB: Id = Id::new("tab");
+    const RESOURCE: Id = Id::new("resource");
+    let tick = Rc::new(Cell::new(0));
+    let seen = Rc::new(Cell::new((0, 0)));
+    let (now, out) = (tick.clone(), seen.clone());
+    let mut rig = Rig::new(400.0, 300.0, 1.0, move |ui: &mut Ui| {
+        let hidden = now.get() == 1;
+        ui.cached(Id::new("range"), now.get(), |ui| {
+            ui.container(PANEL, &size(30.0, 20.0), |_| {});
+            if hidden {
+                ui.retain_scope(TAB);
+                ui.retain_absolute_scope(RESOURCE);
+                return;
+            }
+            let count = |ui: &mut Ui| {
+                let n = ui.state::<u32>(BTN);
+                *n += 1;
+                *n
+            };
+            let (mut tab, mut resource) = (0, 0);
+            ui.scope(TAB, |ui| tab = count(ui));
+            ui.absolute_scope(RESOURCE, |ui| resource = count(ui));
+            out.set((tab, resource));
+        });
+    });
+    assert_eq!(seen.get(), (1, 1));
+    tick.set(1);
+    for _ in 0..10 {
+        again(&mut rig);
+    }
+    assert_eq!(rig.stats().nodes_cached, 1);
+    tick.set(2);
+    again(&mut rig);
+    assert_eq!(seen.get(), (2, 2), "the copies kept the hidden state");
+}
+
+#[test]
 fn duplicate_range_ids_keep_the_first_matching_record_and_first_interaction_target() {
     const SCOPE: Id = Id::new("scope");
     const CACHE: Id = Id::new("cache");
