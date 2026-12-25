@@ -16,8 +16,8 @@ use crate::input::{Input, KeyPress, Response, UiEvent};
 use crate::interact::Interaction;
 use crate::latency::LatencyRing;
 use crate::node::{
-    CacheKey, CachePosition, CachedRec, Decl, Float, Hot, Label, NONE, ScrollNode, Table, Unit,
-    UnitKind, flag,
+    CacheKey, CachePosition, CachedRec, Decl, Float, Hot, Label, NONE, SPACER, ScrollNode, Table,
+    Unit, UnitKind, flag,
 };
 use crate::state::{ScrollState, StateStore};
 use crate::style::{Anchor, Direction, Role, Sizing, Style};
@@ -26,7 +26,6 @@ use crate::theme::Theme;
 
 /// The id of the implicit root node.
 const ROOT_NODE: Id = Id::new("ev-ui.root");
-pub const SPACER: Id = Id::new("ev-ui.spacer");
 
 /// the identity and accepted mark of a field's published text window.
 #[derive(Clone, Copy)]

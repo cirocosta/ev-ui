@@ -8,8 +8,9 @@ use std::rc::Rc;
 use common::events::{pointer_down, pointer_move, pointer_up, resized};
 use common::{Rig, assert_rect};
 use ev_draw::color::Paint;
+use ev_draw::geom::Point;
 use ev_host::Event;
-use ev_ui::{Id, Role, Sizing, Style, Ui};
+use ev_ui::{Anchor, Id, Role, Sizing, Style, Ui};
 
 const PANEL: Id = Id::new("panel");
 const BTN: Id = Id::new("btn");
@@ -111,6 +112,35 @@ fn a_spacer_can_take_the_place_of_one_in_a_copied_subtree() {
         assert_eq!(rig.stats().nodes_cached, 3);
         assert_eq!(rig.stats().duplicate_ids, 0);
         assert_rect(&rig, PANEL, [0.0, 5.0 * (f32::from(n) + 4.0), 100.0, 50.0]);
+    }
+}
+
+#[test]
+fn a_spacer_in_a_hidden_variant_can_take_the_place_of_one_in_a_copied_subtree() {
+    // ranges of one id and key are variants when only one is visible or
+    // only one is in a float
+    for float in [false, true] {
+        let both = Rc::new(Cell::new(false));
+        let show = both.clone();
+        let mut rig = Rig::new(400.0, 300.0, 1.0, move |ui: &mut Ui| {
+            let range = |ui: &mut Ui| {
+                ui.absolute_scope(Id::new("shared"), |ui| {
+                    ui.cached(Id::new("range"), 0, |ui| {
+                        ui.spacer(Sizing::Fixed(10.0), Sizing::Fixed(5.0));
+                    });
+                });
+            };
+            if show.get() && float {
+                let at = Anchor::Point(Point::new(0.0, 0.0));
+                ui.floating(Id::new("float"), at, &size(20.0, 20.0), range);
+            } else if show.get() {
+                ui.with_presentation_visible(false, range);
+            }
+            range(ui);
+        });
+        both.set(true);
+        again(&mut rig);
+        assert_eq!(rig.stats().duplicate_ids, 0, "in a float: {float}");
     }
 }
 
