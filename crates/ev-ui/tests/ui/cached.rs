@@ -88,6 +88,33 @@ fn a_copied_subtree_moves_with_its_parents_layout() {
 }
 
 #[test]
+fn a_spacer_can_take_the_place_of_one_in_a_copied_subtree() {
+    let above = Rc::new(Cell::new(0_u8));
+    let count = above.clone();
+    let mut rig = Rig::new(400.0, 300.0, 1.0, move |ui: &mut Ui| {
+        let spacer = |ui: &mut Ui| ui.spacer(Sizing::Fixed(10.0), Sizing::Fixed(5.0));
+        for _ in 0..count.get() {
+            spacer(ui);
+        }
+        ui.cached(Id::new("outer"), 0, |ui| {
+            spacer(ui);
+            ui.cached(Id::new("inner"), 0, spacer);
+            spacer(ui);
+        });
+        spacer(ui);
+        ui.container(PANEL, &size(100.0, 50.0), |_| {});
+    });
+    // every count puts spacers where the copied ones were declared
+    for n in [0, 1, 2, 3, 4, 2, 0] {
+        above.set(n);
+        again(&mut rig);
+        assert_eq!(rig.stats().nodes_cached, 3);
+        assert_eq!(rig.stats().duplicate_ids, 0);
+        assert_rect(&rig, PANEL, [0.0, 5.0 * (f32::from(n) + 4.0), 100.0, 50.0]);
+    }
+}
+
+#[test]
 fn interaction_works_on_copied_nodes() {
     let shared = Rc::new(Shared::default());
     let mut rig = rig(&shared);
