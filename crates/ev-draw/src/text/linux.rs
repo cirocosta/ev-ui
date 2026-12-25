@@ -94,23 +94,28 @@ impl LinuxShaper {
     // the bundled faces map no glyph to these characters. shaping gives
     // them the missing-glyph box, but layout treats them as whitespace.
     // move a tab to the next stop from the start of the paragraph. four
-    // figures are four cells in Mono and just as wide in Sans.
+    // figures are four cells in Mono and just as wide in Sans. the pen
+    // enters at the end of the earlier runs and leaves at the end of this one.
     #[allow(clippy::cast_precision_loss)] // font units are bounded by the font's em
-    fn blank_controls(&self, text: &str, run: &StyleRun, shaped: &mut [ShapedGlyph], from: usize) {
+    fn blank_controls(
+        &self,
+        text: &str,
+        run: &StyleRun,
+        shaped: &mut [ShapedGlyph],
+        pen: &mut f32,
+    ) {
         let face = self.face(run.style.font);
         let unit = run.style.size / face.units_per_em() as f32;
         let space = face.glyph_index(' ').unwrap_or_default();
         let width = |glyph| f32::from(face.glyph_hor_advance(glyph).unwrap_or(0)) * unit;
         let stop = 4.0 * face.glyph_index('0').map_or(run.style.size, width);
-        let (before, shaped) = shaped.split_at_mut(from);
-        let mut pen: f32 = before.iter().map(|glyph| glyph.advance).sum();
         for glyph in shaped {
             match text.as_bytes()[glyph.cluster as usize] {
                 b'\t' if stop > 0.0 => {
                     glyph.glyph = space.0.into();
                     // rounding can leave the pen just short of a stop.
-                    let next = (pen / stop + 0.001).floor() + 1.0;
-                    glyph.advance = next * stop - pen;
+                    let next = (*pen / stop + 0.001).floor() + 1.0;
+                    glyph.advance = next * stop - *pen;
                 }
                 b'\t' | b'\x0b' | b'\x0c' => {
                     glyph.glyph = space.0.into();
@@ -118,7 +123,7 @@ impl LinuxShaper {
                 }
                 _ => {}
             }
-            pen += glyph.advance;
+            *pen += glyph.advance;
         }
     }
 
@@ -201,7 +206,10 @@ impl Shaper for LinuxShaper {
     #[allow(clippy::cast_precision_loss)] // font units are bounded by the font's em and size
     fn shape(&self, text: &str, runs: &[StyleRun], out: &mut Vec<ShapedGlyph>) {
         let mut start = 0;
-        let first = out.len();
+        // only tab stops need the pen. other text does not pay for it.
+        let is_control = |b| matches!(b, b'\t' | b'\x0b' | b'\x0c');
+        let controls = text.bytes().any(is_control);
+        let mut pen = 0.0;
         for (run_no, run) in runs.iter().enumerate() {
             let end = start + run.len as usize;
             let Some(span) = text.get(start..end) else {
@@ -225,7 +233,7 @@ impl Shaper for LinuxShaper {
                 };
                 buffer.push_str(span);
                 let result = font.shape(buffer);
-                let from = out.len() - first;
+                let from = out.len();
                 out.extend(
                     result
                         .glyph_infos()
@@ -241,8 +249,8 @@ impl Shaper for LinuxShaper {
                             run: run_no,
                         }),
                 );
-                if span.bytes().any(|b| matches!(b, b'\t' | b'\x0b' | b'\x0c')) {
-                    self.blank_controls(text, run, &mut out[first..], from);
+                if controls {
+                    self.blank_controls(text, run, &mut out[from..], &mut pen);
                 }
                 if short && result.len() <= SCRATCH_LIMIT {
                     let _ = SCRATCH.try_with(|slot| slot.set(Some(result.clear())));
@@ -504,6 +512,39 @@ mod tests {
                 let extra = (line[0].advance - space).abs();
                 assert!(text == "\t" || extra < 0.01, "{text:?}");
             }
+        }
+    }
+
+    #[test]
+    fn tab_stops_do_not_depend_on_the_number_of_style_runs() {
+        let shaper = LinuxShaper::new();
+        let font = shaper.font(ev_fonts::MONO, 400, false);
+        // most runs hold no tab of their own, but still move the pen.
+        let text = "\t0\t00\u{b}\t000\t".repeat(1_000);
+        let run = |len, underline| StyleRun {
+            len,
+            style: TextStyle {
+                underline,
+                ..style(font)
+            },
+        };
+        let shape = |runs: &[StyleRun]| {
+            // the output can already hold another paragraph.
+            let mut out = Vec::new();
+            shaper.shape("00", &[run(2, false)], &mut out);
+            shaper.shape(&text, runs, &mut out);
+            out.split_off(2)
+        };
+        let whole = shape(&[run(u32::try_from(text.len()).unwrap(), false)]);
+        let runs: Vec<_> = (0..text.len()).map(|i| run(1, i % 2 == 0)).collect();
+        let styled = shape(&runs);
+        assert_eq!(styled.len(), text.len());
+        for (at, (one, many)) in whole.iter().zip(&styled).enumerate() {
+            assert_eq!(usize::from(many.run), at);
+            assert_eq!(
+                (many.glyph, many.cluster, many.advance),
+                (one.glyph, one.cluster, one.advance)
+            );
         }
     }
 
