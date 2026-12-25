@@ -415,39 +415,95 @@ fn scroll_x(dx: f32) -> Event {
     scroll(50.0, 10.0, dx, 0.0)
 }
 
+/// A single line in a 300 px window, at first with its caret at the end of
+/// 200 characters. A row resolves the width of the field only after its
+/// other children.
+fn long_line(in_row: bool) -> (Rig, Rc<RefCell<TextFieldState>>, Rc<std::cell::Cell<bool>>) {
+    let state = Rc::new(RefCell::new(TextFieldState::new()));
+    state.borrow_mut().set_text(&"x".repeat(200));
+    let shown = Rc::new(std::cell::Cell::new(true));
+    let (st, sh) = (state.clone(), shown.clone());
+    let rig = Rig::new(300.0, 100.0, 1.0, move |ui| {
+        if !sh.get() {
+            return;
+        }
+        let field = |ui: &mut Ui| {
+            ui.text_field(FIELD, &mut st.borrow_mut(), "", &single_style());
+        };
+        if in_row {
+            ui.container(Id::new("row"), &ev_ui::Style::row().grow(), field);
+        } else {
+            field(ui);
+        }
+    });
+    (rig, state, shown)
+}
+
+/// The scroll that shows the end of `long_line` and the caret after it.
+fn end_at(window: f32) -> f32 {
+    200.0 * CHAR + 2.0 - (window - 2.0 * PAD)
+}
+
 #[test]
 fn a_single_line_field_shows_its_caret_when_it_first_appears_and_returns() {
-    use std::cell::Cell;
-    // a row resolves the width of the field only after its other children
     for in_row in [false, true] {
-        let state = Rc::new(RefCell::new(TextFieldState::new()));
-        state.borrow_mut().set_text(&"x".repeat(200));
-        let shown = Rc::new(Cell::new(true));
-        let (st, sh) = (state.clone(), shown.clone());
-        let mut rig = Rig::new(300.0, 100.0, 1.0, move |ui| {
-            if !sh.get() {
-                return;
-            }
-            let field = |ui: &mut Ui| {
-                ui.text_field(FIELD, &mut st.borrow_mut(), "", &single_style());
-            };
-            if in_row {
-                ui.container(Id::new("row"), &ev_ui::Style::row().grow(), field);
-            } else {
-                field(ui);
-            }
-        });
-        // the text and the room for the caret, less the viewport
-        let end = 200.0 * CHAR + 2.0 - 292.0;
+        for width in [300.0, 200.0, 400.0] {
+            let (mut rig, state, shown) = long_line(in_row);
+            let scroll = || state.borrow().scroll_offset();
+            assert_eq!(scroll(), end_at(300.0), "first shown, in a row: {in_row}");
+            shown.set(false);
+            rig.send(resized(width, 100.0, 1.0));
+            rig.settle();
+            shown.set(true);
+            rig.send(Event::Visibility(true));
+            assert!(rig.settle() <= if in_row { 2 } else { 1 });
+            assert_eq!(
+                scroll(),
+                end_at(width),
+                "back at {width}, in a row: {in_row}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_single_line_field_keeps_its_caret_in_view_as_it_changes_width() {
+    for in_row in [false, true] {
+        let (mut rig, state, _) = long_line(in_row);
         let scroll = || state.borrow().scroll_offset();
-        assert_eq!(scroll(), end, "first shown, in a row: {in_row}");
-        for show in [false, true] {
-            shown.set(show);
+        for width in [200.0, 400.0, 250.0] {
+            rig.send(resized(width, 100.0, 1.0));
+            assert_eq!(rig.settle(), if in_row { 2 } else { 1 });
+            assert_eq!(scroll(), end_at(width), "at {width}, in a row: {in_row}");
+        }
+        // the whole text fits before and after, so the row needs no second look
+        state.borrow_mut().set_text("short");
+        rig.send(Event::Visibility(true));
+        rig.settle();
+        rig.send(resized(200.0, 100.0, 1.0));
+        assert_eq!(rig.settle(), 1);
+        assert_eq!(scroll(), 0.0);
+    }
+}
+
+#[test]
+fn a_single_line_field_does_not_scroll_back_to_a_caret_out_of_view() {
+    for in_row in [false, true] {
+        for hide in [false, true] {
+            let (mut rig, state, shown) = long_line(in_row);
+            let scroll = || state.borrow().scroll_offset();
+            rig.send(scroll_x(100.0));
+            rig.settle();
+            let left = end_at(300.0) - 100.0;
+            assert_eq!(scroll(), left);
+            shown.set(!hide);
+            rig.send(resized(200.0, 100.0, 1.0));
+            rig.settle();
+            shown.set(true);
             rig.send(Event::Visibility(true));
             rig.settle();
+            assert_eq!(scroll(), left, "hidden: {hide}, in a row: {in_row}");
         }
-        assert_eq!(scroll(), end, "shown again, in a row: {in_row}");
-        assert!(!rig.wants_frame());
     }
 }
 

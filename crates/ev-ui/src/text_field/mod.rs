@@ -343,6 +343,8 @@ pub struct TextFieldState {
     affinity: Affinity,
     preferred_x: Option<f32>,
     scroll: f32,
+    /// The last width of a single-line viewport.
+    room: f32,
     /// rows in the last declared viewport, for queued page keys
     page_lines: usize,
     layout: Layout,
@@ -1274,11 +1276,8 @@ impl Ui<'_> {
         // queued input belonged to the previous frame. resolve the new
         // width only for the lines and geometry we are about to publish.
         let outer = style.outer(focused);
-        let wrap_to = if single {
-            None
-        } else {
-            self.core.column_width(&outer).or(previous)
-        };
+        let width = self.core.column_width(&outer).or(previous);
+        let wrap_to = width.filter(|_| !single);
         let (min_lines, max_lines) = if single {
             (1, 1)
         } else {
@@ -1316,25 +1315,24 @@ impl Ui<'_> {
         } else {
             content
         };
-        let room = if single {
-            self.core.column_width(&outer).or(previous)
-        } else {
-            Some(height)
-        };
+        let room = if single { width } else { Some(height) };
+        // a field that just appeared in a row has no width before the
+        // layout. the scroll and the caret to show wait for the next frame.
         if let Some(room) = room {
+            if single {
+                // a narrower field keeps a caret in view that it showed
+                state.reveal |= room < state.room && state.shows_caret();
+                state.room = room;
+            }
             if state.reveal {
                 state.reveal(room, single);
             }
             let limit = (extent - room).max(0.0);
             state.scroll = state.scroll.clamp(0.0, limit);
-            // and keeps asking for frames until no text is left on that side
+            // keep requesting frames until no text remains on that side
             if (edge < 0.0 && state.scroll > 0.0) || (edge > 0.0 && state.scroll < limit) {
                 self.request_frame();
             }
-        } else if state.reveal || state.scroll > 0.0 {
-            // a field that just appeared in a row has no width before the
-            // layout. keep the scroll and the caret to show for the next frame.
-            self.request_frame();
         }
 
         // a wrapped paragraph sums its line heights. that sum can differ
@@ -1392,7 +1390,7 @@ impl Ui<'_> {
             state.published = None;
         }
         if self.core.presentation_visible {
-            self.overlay(state, style, viewport, wrap_to, caret, height);
+            self.overlay(state, style, viewport, width, caret, height);
         }
         self.core.texts.shaped += state.work.shaped;
         self.core.texts.wrapped += state.work.wrapped;
@@ -1571,15 +1569,15 @@ impl Ui<'_> {
         state: &mut TextFieldState,
         style: &TextFieldStyle,
         viewport: Id,
-        wrapped_to: Option<f32>,
+        width: Option<f32>,
         caret: Option<Caret>,
         height: f32,
     ) {
-        let single = style.single_line;
-        let visible = if single {
-            0..1
+        let (visible, whole) = if style.single_line {
+            let text = state.layout.para(0).shaped.width();
+            (0..1, text + CARET_ROOM)
         } else {
-            state.layout.visible(state.scroll, height)
+            (state.layout.visible(state.scroll, height), f32::INFINITY)
         };
         // a pill reaches a little past its glyphs on each side, less than
         // the space between words
@@ -1611,8 +1609,8 @@ impl Ui<'_> {
                 caret: None,
                 selection: paint,
                 caret_paint: paint,
-                wrapped_to,
-                wraps: !single,
+                width,
+                whole,
                 radius: state.mark_radius,
                 bleed,
                 marks: true,
@@ -1633,8 +1631,8 @@ impl Ui<'_> {
             caret,
             selection: style.selection,
             caret_paint: style.caret,
-            wrapped_to,
-            wraps: !single,
+            width,
+            whole,
             radius: 0.0,
             bleed: 0.0,
             marks: false,
@@ -1792,6 +1790,12 @@ impl TextFieldState {
         // use the same subtraction order as the prepared viewport.
         // adding to a large absolute y first can expose another row.
         self.scroll = self.scroll.clamp(lo - (room - size).max(0.0), lo);
+    }
+
+    /// Whether the caret of a single line is in view at its last width.
+    fn shows_caret(&self) -> bool {
+        let x = self.caret_rect().x;
+        x >= self.scroll && x + CARET_ROOM <= self.scroll + self.room + 0.01
     }
 
     /// A point of the window in text coordinates, kept inside the viewport
