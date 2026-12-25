@@ -473,9 +473,6 @@ impl TextFieldState {
     /// Replaces the selection with `text`, as typing does.
     pub fn insert(&mut self, text: &str) {
         let range = self.buf.range();
-        if !self.fits(range.len(), text.len()) {
-            return;
-        }
         let text = edit::clean(text, false);
         self.replace(range, &text, edit::Kind::Typing, self.clock);
     }
