@@ -130,6 +130,11 @@ fn a_spacer_in_a_hidden_variant_can_take_the_place_of_one_in_a_copied_subtree() 
                     });
                 });
             };
+            if float && !show.get() {
+                // the float takes a place of its own. fill it before, or the
+                // spacers would differ by that alone.
+                ui.spacer(Sizing::Fixed(10.0), Sizing::Fixed(5.0));
+            }
             if show.get() && float {
                 let at = Anchor::Point(Point::new(0.0, 0.0));
                 ui.floating(Id::new("float"), at, &size(20.0, 20.0), range);
@@ -142,6 +147,22 @@ fn a_spacer_in_a_hidden_variant_can_take_the_place_of_one_in_a_copied_subtree() 
         again(&mut rig);
         assert_eq!(rig.stats().duplicate_ids, 0, "in a float: {float}");
     }
+}
+
+#[test]
+fn a_spacer_in_a_new_revision_can_take_the_place_of_one_in_a_copied_subtree() {
+    let both = Rc::new(Cell::new(false));
+    let show = both.clone();
+    let mut rig = Rig::new(400.0, 300.0, 1.0, move |ui: &mut Ui| {
+        let spacer = |ui: &mut Ui| ui.spacer(Sizing::Fixed(10.0), Sizing::Fixed(5.0));
+        if show.get() {
+            ui.cached(Id::new("range"), 1, spacer);
+        }
+        ui.cached(Id::new("range"), 0, spacer);
+    });
+    both.set(true);
+    again(&mut rig);
+    assert_eq!(rig.stats().duplicate_ids, 0);
 }
 
 #[test]
