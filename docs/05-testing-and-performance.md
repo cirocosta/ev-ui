@@ -1,56 +1,50 @@
-# 5. Test and measure
+# Testing and measuring performance
 
-Start with a promise you can observe: “Enter only submits the text before
-it,” or “a wheel event moves the visible row without a long frame.” Test the
-behavior first, then use the smallest tool that measures the right boundary.
+A UI that handles a click correctly but takes several refresh intervals to show its response still has a problem. Start by proving behavior, then choose a measurement that covers the path you changed.
 
-| Question | Tool | What it can prove |
-| --- | --- | --- |
-| Did the right row receive input? | Scripted host and `NullPresenter` | State, input order, geometry and redraw demand without a display |
-| What changed in render cost? | `make perf` on macOS | Headless CPU work and offscreen Metal work, not display cadence |
-| When did the response to an event reach the screen? | Visible native window and presentation timestamps | Observed input-to-presentation latency and gaps between presented frames |
-| Which code ran during the slow frames? | Time Profiler recording with `EV_UI_SIGNPOSTS=1`, on macOS | CPU samples per frame and phase, not presentation |
+| Question | Appropriate experiment |
+| --- | --- |
+| Did the correct widget receive the right events? | Scripted host and `NullPresenter`: assert input order, state, geometry and demand. |
+| Did a cached frame allocate or do extra CPU work? | Headless release benchmark with allocation counts. |
+| Does the native renderer produce the expected pixels? | Native capture or Linux Xvfb renderer test, separate from timing. |
+| Did the frame reach the screen on time? | A visible native window with presentation feedback. |
+| Where did CPU time go during slow frames? | A sampling profile with named phase intervals. |
 
-From the checkout:
+## Correctness and headless performance
 
 ```sh
 cargo test --locked -p ev-ui --test ui todo_list
-make check                # formatting, lints, rustdoc and tests
-make native               # Linux on Xvfb or macOS visible and unlocked
-make perf                 # headless cases plus Xvfb gallery or Metal
+make check
+make native
+make perf
 ```
 
-On Linux, install Xvfb, xauth, xrandr, xdotool, xclip, Mesa software OpenGL,
-SDL2 and Python 3 with Pillow's XCB support. `make native` runs the
-OpenGL pixel tests and a 60/120 Hz mode switch serially, then drives the release to-do example on
-a private display. It checks the clipboard against another process and
-checks visible window pixels before and after a click and resize.
-Look in `target/x11/` for the PNGs. This verifies software rendering,
-not hardware performance or physical presentation.
+The [to-do tests](../crates/ev-ui/tests/ui/todo_list.rs) demonstrate a scripted host and multiple queued input events. Use deterministic tests for geometry, focus, clipping, ordering and retained behavior. Keep native checks separate: macOS needs a visible unlocked display. Linux `make native` uses Xvfb, xauth, xrandr, xdotool, xclip, Mesa software OpenGL, SDL2 and Python 3 with Pillow/XCB. It checks OpenGL output, mode switching, the to-do application's pixels, resizing and external clipboard exchange on a private display. Screenshots go to `target/x11/`.
 
-On Linux, `make perf` checks the headless CPU and allocation budgets,
-then runs the release gallery on a private Xvfb display. To measure
-the UI thread on your own X11 display, run the gallery directly.
-The script checks idle redraws and counts UI allocations during steady
-frames, scrolling and sidebar motion. Callback gaps refer to software timer
-intervals. Render submit covers submission to the render worker.
+On Linux the gallery can also run on your own X11 display:
 
 ```sh
 cargo run --locked --release -p ev-ui --features linux-preview --example gallery -- --auto
 ```
 
-The [to-do tests] use a scripted clock to queue multiple events in one
-frame. Use the same style to check focus, overflow, or an input arriving
-during a pending update. Pixels or a screenshot complement those state
-assertions, not replace them.
+Its callbacks use the software timer, and render submission means work sent to the rendering worker, not presentation. Add `--screenshot target/gallery` after `--auto` to request captures. The renderer reads the back buffer before swapping; `App::captured` gets the result. A capture over 64 MiB is refused via `App::capture_failed` without preventing drawing. Keep PNG encoding out of timing runs.
 
-## Profile cached frames on Linux
+### Compare warm frame work
 
-Use the [standalone ev-profiler](https://github.com/cirocosta/ev-profiler)
-on your PATH. The workspace also builds an older tool named `profiler`.
-For a user-space CPU recording, install gperftools (`libprofiler.so.0`),
-Go and binutils. Build with debug information so `go tool pprof` can
-resolve Rust functions against the exact executable that ran.
+Discover benchmarks with `--list`; use an isolated baseline file for each experiment. The rows below exercise warm retained trees rather than the cost of opening a window or preparing a cold font cache.
+
+```sh
+# macOS; on Linux use --features perf,linux-preview instead.
+cargo build --locked --release -p ev-ui --features perf --example perf
+EV_UI_BASELINE=target/ui-baseline.json target/release/examples/perf \
+  ui.frame.rows_cached ui.frame.big_cached ui.frame.cached ui.frame.steady --rounds=5
+EV_UI_BASELINE=target/ui-baseline.json target/release/examples/perf \
+  ui.frame.rows_scroll ui.frame.rows_reorder --rounds=5
+```
+
+The scroll and reorder cases exercise 600 cached rows. Scrolling moves six logical pixels per frame and reverses every 20 frames; reorder swaps adjacent rows near the end of the list outside the viewport. `cached` counts copied nodes, `emitted` counts instances in rebuilt chunks, and `submitted` counts instances sent to the renderer, including retained instances. Submission is not equivalent to rebuilding; scrolling may submit many instances without emitting any new ones. These workloads use a null renderer. The gauge reports p50/p95 from its best round; p99, maximum and threshold counts pool all timed rounds. Keep that aggregation distinction when comparing runs.
+
+For a CPU sampling profile on Linux, build a separate symbol-bearing binary and record with the standalone [EV Profiler](https://github.com/cirocosta/ev-profiler) when `perf` is permitted. For environments using gperftools, this alternative records the user-space CPU stack profile (requires libprofiler, Go and binutils):
 
 ```sh
 CARGO_PROFILE_RELEASE_DEBUG=1 cargo build --locked --release \
@@ -62,210 +56,75 @@ EV_UI_BASELINE=target/ui-baseline.json LD_PRELOAD=libprofiler.so.0 \
   target/profile/ui-symbols ui.frame.rows_cached --rounds=80
 go tool pprof -proto -output=target/profile/rows.pb.gz \
   target/profile/ui-symbols target/profile/rows.cpu
-ev-profiler target/profile/rows.pb.gz
 ev-profiler top target/profile/rows.pb.gz --focus sample --limit 10
-ev-profiler tree target/profile/rows.pb.gz --min 5
 ```
 
-Check the summary for unresolved addresses. The recording includes setup
-and warmup. In the tree, look for the benchmark's `sample` stack before
-using `--focus sample`, which matches names by substring. The weights
-estimate CPU work across frames. To compare latency, rebuild without the
-debug override and run the same cases without the sampler on both revisions.
+Check unresolved symbols and the call tree before trusting `--focus sample`; this substring filter isolates the benchmark stack only if it actually exists. The sampled weights are estimates. Use matching unprofiled release binaries to compare latency.
 
-```sh
-cargo build --locked --release -p ev-ui --features perf,linux-preview --example perf
-EV_UI_BASELINE=target/ui-baseline.json target/release/examples/perf \
-  ui.frame.rows_cached ui.frame.big_cached ui.frame.cached ui.frame.steady --rounds=5
-```
-
-A steady list can reuse every part. Measure two changes separately.
-
-```sh
-EV_UI_BASELINE=target/ui-baseline.json target/release/examples/perf \
-  ui.frame.rows_scroll ui.frame.rows_reorder --rounds=5
-```
-
-Both cases use 600 cached rows. The first scrolls six logical pixels per
-frame and reverses every 20 frames. The second swaps adjacent rows near
-the end of the list, outside the viewport. To profile either change,
-replace `ui.frame.rows_cached` in the recording command with that case.
-
-Check p95 and allocations alongside the final frame's counts. `cached`
-counts nodes copied from the previous declaration. `emitted` counts
-instances in rebuilt chunks. `submitted` counts instances sent to the
-renderer, including retained ones. A scroll can submit thousands of
-instances without emitting any. A jump can change which parts are
-visible and require a new index list even when all parts are warm.
-
-These cases use a null renderer. Run `make native` separately to check
-Linux output pixels.
-
-## Use a frame budget, not just an FPS average
+## Follow an event to the screen
 
 ```mermaid
 flowchart LR
-    A["Input timestamp"] --> B["App, layout and paint"]
-    B --> C["Renderer submission"]
-    C --> D["GPU / compositor"]
-    D --> E["Presentation timestamp"]
+    I[Input timestamp] --> B[Build, layout and paint]
+    B --> S[Renderer submission]
+    S --> G[GPU and compositor]
+    G --> P[Presentation feedback]
 ```
 
-For screenshots on Linux, add `--screenshot target/gallery` after
-`--auto`. The GL thread reads the back buffer before swap only on
-request. The UI thread receives the pixels in `App::captured` when
-the worker returns. A frame over 64 MiB, such as an 8K window, still
-shows but is not captured. `App::capture_failed` then gets the request's
-tag instead, and prints on stderr unless the application overrides it.
-Run timing comparisons without PNG encoding.
+At 60 Hz the entire refresh interval is 16.67 ms; at 120 Hz it is 8.33 ms. Report active motion separately from idle or startup. A render median or FPS average can hide missed refreshes and old queued frames. Report gaps, p95/p99 latency and the count of known and unknown receipts. Missing feedback means unknown presentation, not proof of a drop or success.
 
-Run the gallery on a visible Mac to measure synthetic scroll latency.
+On a visible Mac, the gallery can inject synthetic wheel events:
 
 ```sh
 cargo run --locked --release -p ev-ui --features perf --example gallery -- --latency
 ```
 
-The [injector] sends timestamped wheel events to the native view, bypassing
-physical input and WindowServer delivery. It measures the oldest routed
-input to known presentation for input-bearing draws with feedback, not
-one sample per injection. Post-warm injection attempts, input-bearing
-frame attempts, known pairs and unobserved receipts are separate; frames
-carrying warm input (including mixed batches) or no input do not enter
-the input statistics. The drain waits for the final delivery attempt's
-main-queue acknowledgement and the receipt window after the last input. Fixed late means more than 1.5 refresh
-intervals behind the clock target, using each draw's interval. Median-relative
-late means more than half that draw's refresh interval above the run's
-median clock lag, not gaps between presentations. Immediate/resize estimates are excluded from both late
-counts. A timed-out run is labelled explicitly and exits unsuccessfully.
+The injector bypasses physical input and WindowServer delivery. Measurements use the oldest routed input in an input-bearing frame with known feedback. They are not one measurement per injection. Attempts, known pairs and missing receipts are separate; warm or mixed warm input frames and no-input frames are excluded. The drain waits for the last main-queue acknowledgment and the receipt window. Fixed-late counts use clock lag above 1.5 refreshes; relative-late counts compare against median clock lag plus half a refresh, not intervals between presentations. Immediate/resize estimates are excluded from late counts. A timeout fails the run.
 
-Compare Release builds with the same workload and display settings.
-At 60 Hz one interval is about 16.7 ms; at 120 Hz it is about 8.3 ms.
-Report the worst presentation gap during motion as well as a percentile.
-A fast draw call is not a presented frame. Missing feedback does not prove
-either a drop or a successful presentation. Keep idle, startup, and active
-movement in separate buckets.
+### Pacing, resizing and adding windows
 
-For a recent regression, check where the time moved: app work and
-allocations, drawable wait, GPU work, or presentation. Keep I/O and
-unbounded preparation off the UI thread; measure the cost of adopting the
-result as well as creating it.
-
-## Give the samples to a frame
-
-A time profile says which functions are hot, not which frame or phase a
-sample fell in. On macOS the driver marks every frame it builds with
-signpost intervals: `frame`, labelled `serial=N`, and inside it `build`,
-`layout`, `hash`, `paint` and `render`, over the stretches that
-`FrameStats::phases` times. They are off unless the process starts with
-`EV_UI_SIGNPOSTS=1`. Record with the Time Profiler template and that
-variable. The intervals appear as points of interest, on the clock and
-the thread of the samples.
-
-```sh
-xcrun xctrace record --template 'Time Profiler' --env EV_UI_SIGNPOSTS=1 --time-limit 30s --output app.trace --launch -- target/release/your-app
-```
-
-`--output` must name a bundle that does not exist yet. Without
-`--time-limit` the recording runs until the application quits. Where
-`xcrun` finds only the command line tools (`unable to find utility
-"xctrace"`), point it at Xcode:
-`DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`.
-
-A process started without the variable shows no intervals when a tool
-attaches to it later.
-
-One sample per millisecond rarely lands in one paint. Pool them: ask
-where the time went over every paint longer than 4 ms. The standalone
-`ev-profiler`, which is not the `profiler` binary built here, selects
-samples by interval.
-
-```sh
-ev-profiler spans app.trace
-ev-profiler top app.trace --during paint --longer 4ms
-```
-
-`spans` lists the intervals that the recording holds, and how long each
-took: an empty list means the variable did not reach the process. The
-bundle is read through `xctrace export`, which takes a few seconds.
-
-`N` counts the frames of one driver from 1 and equals `FrameStats::frames`
-once the frame is done. The `serial` of the `perf` draw trace is another
-number, the presenter's submission: a frame that was reused or not
-submitted has a frame number and no submission.
-
-Six phases do not say which part of your own build or paint is slow. Open
-an interval of your own around it:
-
-```rust
-let rows = ev_ui::signpost::interval(c"rows");
-declare_rows(ui);
-drop(rows);
-```
-
-Name it with a C string literal and not with one of the driver's six
-names. An interval that opens inside another of the same name must end
-first. An idle window emits nothing. Without the variable an interval
-costs one atomic load. With it, the six of a frame cost about 2 us at
-the median and 10 us for one frame in twenty, whether or not a tool
-records. An interval's guard stays on the thread that opened it. See
-the [signpost module].
-
-## Follow a missed refresh
-
-Keep the [frame pacing example] visible on macOS to record one minute of
-redraws with one deliberate miss. Use a new trace file for each run.
+The [frame pacing experiment](../crates/ev-ui/examples/frame_pacing/README.md) measures real macOS presentation feedback over a steady workload, a deliberately missed target or a wake. The workspace builds a separate trace tool (`profiler`, not the standalone `ev-profiler`).
 
 ```sh
 cargo build --locked --release -p ev-ui --features perf --example frame_pacing
 cargo build --locked --release -p ev-profiler
 target/release/examples/frame_pacing miss --check --trace miss.json
-target/release/profiler load miss.json --track 1 --timeline
 target/release/profiler load miss.json --summary
 ```
 
-The `--summary` section lists the ten longest gaps, each with the draw
-that ended it.
-Use `steady` as a control. Compare `wake`, where the immediate draw already
-requested another frame, with `idle`, where only the update requests one.
-Both runs report which draw showed the new color and how long it took
-from the wake to that presentation.
+Use a fresh trace path, an uncovered visible window and a fixed refresh rate. Compare `steady` with `miss`, `wake` and `idle` using the experiment's documented cadence and receipt gates.
 
-## Measure resize and window opening
-
-On a visible Mac, run the [resize probe] twice. The first run holds the size
-fixed. The second changes it on a timer. Each writes a CSV to stdout and a
-summary to stderr.
+Use the [resize probe](../crates/ev-ui/examples/resize_present.rs) to separate static and moving windows:
 
 ```sh
 cargo run --locked --release -p ev-ui --features perf --example resize_present -- hold > hold.csv
 cargo run --locked --release -p ev-ui --features perf --example resize_present -- timer > resize.csv
 ```
 
-For a hand drag, use `drag` and move a corner through the sweep. Compare
-presentation rates and the largest gap during motion separately from the
-time the window spent at rest. A timer sweep and a hand drag exercise
-different paths.
+`drag` is a manual resize rather than timer-driven motion. Compare actual presentation intervals and the largest gap during movement, not a rate averaged over idle periods.
 
-Keep both windows visible on a quiet, fixed-refresh display for the
-[second-window probe]. The default waits for the animated window's next
-frame before opening its peer. Compare it with opening from a timer.
+Use the [window opening probe](../crates/ev-ui/examples/window_open.rs) to compare opening after the first window's next frame with opening directly from a timer:
 
 ```sh
 cargo run --locked --release -p ev-ui --example window_open -- --serials
 cargo run --locked --release -p ev-ui --example window_open -- --direct --serials
 ```
 
-Compare the synchronous open cost, the first window's gaps and the delay
-to the second window's first presentation. The serials identify the draws
-that reached the display. Use the [profiler] to find expensive calls, then
-verify the timing again without sampling.
+Record synchronous open work, gaps in the already-animating window and first presentation of the second. Keep both windows visible; measurement without sampling and attribution with sampling are separate runs.
 
-[injector]: ../crates/ev-host/src/mac/synth.rs
-[to-do tests]: ../crates/ev-ui/tests/ui/todo_list.rs
-[frame pacing example]: ../crates/ev-ui/examples/frame_pacing/README.md
-[resize probe]: ../crates/ev-ui/examples/resize_present.rs
-[second-window probe]: ../crates/ev-ui/examples/window_open.rs
-[Profiler]: ../crates/ev-profiler/README.md
-[signpost module]: ../crates/ev-ui/src/signpost.rs
+## Attribute CPU samples to frame phases
 
-[Platform details](platforms.md) · [Home](../README.md)
+On macOS, set `EV_UI_SIGNPOSTS=1` at process startup to emit intervals named `frame` (labelled `serial=N`), `build`, `layout`, `hash`, `paint` and `render`. These are on the recording's thread and clock, so samples can be selected by phase rather than averaged across unrelated work.
+
+```sh
+xcrun xctrace record --template 'Time Profiler' --env EV_UI_SIGNPOSTS=1 \
+  --time-limit 30s --output app.trace --launch -- target/release/your-app
+ev-profiler spans app.trace
+ev-profiler top app.trace --during paint --longer 4ms
+```
+
+Replace `your-app` with a real workload and use a nonexistent output bundle. Xcode is required; if command-line tools do not find `xctrace`, set `DEVELOPER_DIR` to the installed Xcode's Developer directory. Attaching to a process that did not start with the signpost variable cannot recover absent intervals. The standalone EV Profiler can read the exported trace and aggregate samples over all matching paint intervals, even when individual intervals contain few samples. Empty span output can indicate the recording lacks such intervals; inspect coverage rather than assuming no work happened.
+
+Driver frame serials count builds; presenter trace serials count submissions. A reused or unsubmitted build need not have a submission. Keep this distinction when correlating data. Application phases can use `ev_ui::signpost::interval(c"rows")` around their own code; keep the guard on the originating thread and avoid using the driver's reserved names. Nest identical names in proper scope order. The [signpost implementation](../crates/ev-ui/src/signpost.rs) defines this contract. Instrumentation itself costs something, so validate a proposed speedup without instrumentation too.
+
+See [CONTRIBUTING](../CONTRIBUTING.md) for what to include with performance changes.

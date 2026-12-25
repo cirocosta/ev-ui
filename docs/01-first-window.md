@@ -51,7 +51,15 @@ fn main() -> Result<(), String> {
 }
 ```
 
-For your own crate, use Rust 2024 and pin the Git dependency to the revision you intend to build against. The repo's `rust-toolchain.toml` selects the toolchain for this checkout, not for downstream crates. Do not duplicate the toolkit's internal crates at incompatible revisions; see [integration](platforms.md#use-one-toolkit-revision-per-application).
+For a separate example crate, create it next to your EV UI checkout and add a path dependency:
+
+```sh
+cargo new --edition 2024 my-ui
+cd my-ui
+cargo add ev-ui --path ../ev-ui/crates/ev-ui
+```
+
+Adjust the path to your checkout. Put the application and the appropriate entry point in `src/main.rs`. For a shared downstream project, use a Git dependency pinned to the revision you intend to build against. The repo's `rust-toolchain.toml` selects the toolchain for this checkout, not for downstream crates. Do not duplicate the toolkit's internal crates at incompatible revisions; see [integration](platforms.md#use-one-toolkit-revision-per-application).
 
 ## From one button to a form
 
