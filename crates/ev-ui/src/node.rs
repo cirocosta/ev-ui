@@ -325,6 +325,9 @@ pub(crate) struct Table {
     pub strings: String,
     pub units: Vec<Unit>,
     pub floats: Vec<Float>,
+    /// The nodes that a float was placed by where the frame before had
+    /// them, with the rectangle and clip it used.
+    pub late: Vec<(Id, Option<(Rect, Rect)>)>,
     pub cached: CachedRanges,
     /// Absolute namespaces declared or claimed by cached ranges this frame.
     pub absolute_claims: Vec<Id>,
@@ -365,6 +368,7 @@ impl Table {
             strings: String::new(),
             units: Vec::new(),
             floats: Vec::new(),
+            late: Vec::new(),
             cached: CachedRanges::new(),
             absolute_claims: Vec::new(),
             spans: Vec::new(),
@@ -394,6 +398,7 @@ impl Table {
         self.strings.clear();
         self.units.clear();
         self.floats.clear();
+        self.late.clear();
         self.cached.clear();
         self.absolute_claims.clear();
         self.spans.clear();

@@ -63,8 +63,6 @@
 // of every pass; longer names would hide the symmetry between them.
 #![allow(clippy::many_single_char_names)]
 
-use std::ops::Range;
-
 use ev_draw::geom::{Point, Rect, Size};
 
 use crate::id::Id;
@@ -976,21 +974,53 @@ pub(crate) fn place_flow(table: &mut Table, index: usize) {
     }
 }
 
-/// Places the floats a logical page is in, and those they may be anchored
-/// to, before the page resolves: its blocks go where its root is.
-pub(crate) fn place_flow_floats(table: &mut Table, prev: &Table, env: Env, index: usize) {
+/// Places the float a logical page is in before the page resolves: its
+/// blocks go where its root is.
+pub(crate) fn place_flow_float(table: &mut Table, prev: &Table, env: Env, index: usize) {
     let root = table.flows.active()[index].root as usize;
-    if !table.has(root, flag::IN_FLOAT) {
+    if let Some(k) = float_around(table, root) {
+        place_early(table, prev, env, k);
+    }
+}
+
+/// The innermost float a node is in.
+fn float_around(table: &Table, node: usize) -> Option<usize> {
+    if !table.has(node, flag::IN_FLOAT) {
+        return None;
+    }
+    let last = table.floats.partition_point(|f| f.node as usize <= node);
+    (0..last)
+        .rev()
+        .find(|&k| node < table.end(table.floats[k].node as usize))
+}
+
+/// Places a float for good, after the earlier ones it goes by.
+fn place_early(table: &mut Table, prev: &Table, env: Env, k: usize) {
+    if table.flows.early.len() <= k {
+        table.flows.early.resize(k + 1, false);
+    }
+    if std::mem::replace(&mut table.flows.early[k], true) {
         return;
     }
-    let before = table.floats.partition_point(|f| f.node as usize <= root);
-    for k in 0..before {
-        // a painted button gives up its focus when it does not fit, which
-        // only the final placement may decide
-        if !table.has(table.floats[k].node as usize, flag::PAINTED_BUTTON) {
-            place_floats(table, prev, env, k..k + 1);
+    let float = table.floats[k];
+    for id in [float.anchor.node(), float.clip_to].into_iter().flatten() {
+        let node = table.find(id);
+        let other = node.and_then(|node| float_around(table, node));
+        if let Some(other) = other.filter(|&other| other < k) {
+            place_early(table, prev, env, other);
         }
     }
+    place_float(table, prev, env, k);
+}
+
+/// Whether another frame would move a float: it was placed from where the
+/// frame before had a node, and that node is elsewhere now. Call it once
+/// the layout is final.
+pub(crate) fn late_anchors(table: &Table) -> bool {
+    table.late.iter().any(|&(id, was)| {
+        let now = table.find(id).map(|j| (table.rect(j), table.clip[j]));
+        now != was
+    })
 }
 
 /// Finishes floats and retained units once after all logical pages are placed.
@@ -1001,95 +1031,96 @@ pub(crate) fn finish_flows(table: &mut Table, prev: &Table, env: Env) {
 }
 
 fn finish(table: &mut Table, prev: &Table, env: Env) -> bool {
-    let floats = 0..table.floats.len();
-    let used_prev = place_floats(table, prev, env, floats);
+    for k in 0..table.floats.len() {
+        if table.flows.early.get(k) != Some(&true) {
+            place_float(table, prev, env, k);
+        }
+    }
     snap(table, env.scale);
-    used_prev
+    !table.late.is_empty()
 }
 
-/// Positions the trees of these floats. Returns whether an anchor used `prev`.
-fn place_floats(table: &mut Table, prev: &Table, env: Env, floats: Range<usize>) -> bool {
-    let used_prev = std::cell::Cell::new(false);
+/// Positions the tree of a float.
+fn place_float(table: &mut Table, prev: &Table, env: Env, k: usize) {
+    let late = std::cell::RefCell::new(std::mem::take(&mut table.late));
     let full = Rect::new(0.0, 0.0, env.window.w, env.window.h);
-    for k in floats {
-        let (at, anchor) = (table.floats[k].node as usize, table.floats[k].anchor);
-        let own = Size::new(table.size[at][0], table.size[at][1]);
-        // a node in a later float has no position yet
-        let placed = |t: &Table, j: usize| {
-            !t.floats[k + 1..]
-                .iter()
-                .any(|g| (g.node as usize..t.end(g.node as usize)).contains(&j))
-        };
-        // a node of this frame is where this layout put it; one inside a
-        // later float is not placed yet, and the frame on screen knows
-        // where it was; a node of no frame there is nothing to anchor to
-        let lookup = |id: Id| {
-            let j = table.find(id)?;
-            let flow = table.flows.containing(table, j);
-            if flow.is_some() && (!placed(table, j) || table.clip[j].is_empty()) {
-                return None;
-            }
-            // a page that is not resolved yet has only local positions
-            if placed(table, j) && flow.is_none_or(|flow| flow.resolved) {
-                let rect = table.rect(j);
-                let rect = if table.has(at, flag::PAINTED_BUTTON) {
-                    snap_rect(rect, env.scale)
-                } else {
-                    rect
-                };
-                return Some((rect, table.clip[j]));
-            }
-            used_prev.set(true);
-            let j = prev.find(id)?;
-            Some((prev.rect(j), prev.clip[j]))
-        };
-        // the clip and rect belong to the same presentation, including fallback.
-        let clip = match table.floats[k].clip_to {
-            Some(id) => lookup(id)
-                .filter(|(rect, _)| {
-                    table.floats[k]
-                        .painted_width
-                        .is_none_or(|width| (width - rect.w).abs() < 0.01)
-                })
-                .map(|(rect, clip)| rect.intersect(clip).intersect(full))
-                .filter(|clip| !clip.is_empty()),
-            None => Some(full),
-        };
-        let place = anchor_position(&anchor, own, env.window, |id| {
-            lookup(id).map(|(rect, _)| rect)
-        });
-        let (Some(p), Some(clip)) = (place, clip) else {
-            // the anchor's node is gone: the float is not shown this frame
-            table.pos[at] = [0.0, 0.0];
-            table.clip[at] = Rect::default();
-            if table.has(at, flag::PAINTED_BUTTON) {
-                table.hot[at].flags &= !flag::FOCUS;
-            }
-            position_tree(table, at, env.scale);
-            continue;
-        };
-        // keep the far edges in the window when the float fits, then the
-        // near edges in regardless
-        if table.has(at, flag::PAINTED_BUTTON) {
-            table.pos[at] = [p.x, p.y];
-            let button = snap_rect(table.rect(at), env.scale);
-            let clip = snap_rect(clip, env.scale);
-            if button.is_empty() || button.intersect(clip) != button {
-                table.hot[at].flags &= !flag::FOCUS;
-            }
-        } else {
-            let x = p.x.min(env.window.w - own.w).max(0.0);
-            let y = p.y.min(env.window.h - own.h).max(0.0);
-            table.pos[at] = [x, y];
+    let (at, anchor) = (table.floats[k].node as usize, table.floats[k].anchor);
+    let own = Size::new(table.size[at][0], table.size[at][1]);
+    // a node in a later float has no position yet
+    let placed = |t: &Table, j: usize| {
+        !t.floats[k + 1..]
+            .iter()
+            .any(|g| (g.node as usize..t.end(g.node as usize)).contains(&j))
+    };
+    // a node of this frame is where this layout put it; one inside a
+    // later float is not placed yet, and the frame on screen knows
+    // where it was; a node of no frame there is nothing to anchor to
+    let lookup = |id: Id| {
+        let j = table.find(id)?;
+        let flow = table.flows.containing(table, j);
+        if flow.is_some() && (!placed(table, j) || table.clip[j].is_empty()) {
+            return None;
         }
-        table.clip[at] = if table.hot[at].flags & flag::CLIP != 0 {
-            clip.intersect(table.rect(at))
-        } else {
-            clip
-        };
+        // a page that is not resolved yet has only local positions
+        if placed(table, j) && flow.is_none_or(|flow| flow.resolved) {
+            let rect = table.rect(j);
+            let rect = if table.has(at, flag::PAINTED_BUTTON) {
+                snap_rect(rect, env.scale)
+            } else {
+                rect
+            };
+            return Some((rect, table.clip[j]));
+        }
+        let was = prev.find(id).map(|j| (prev.rect(j), prev.clip[j]));
+        late.borrow_mut().push((id, was));
+        was
+    };
+    // the clip and rect belong to the same presentation, including fallback.
+    let clip = match table.floats[k].clip_to {
+        Some(id) => lookup(id)
+            .filter(|(rect, _)| {
+                table.floats[k]
+                    .painted_width
+                    .is_none_or(|width| (width - rect.w).abs() < 0.01)
+            })
+            .map(|(rect, clip)| rect.intersect(clip).intersect(full))
+            .filter(|clip| !clip.is_empty()),
+        None => Some(full),
+    };
+    let place = anchor_position(&anchor, own, env.window, |id| {
+        lookup(id).map(|(rect, _)| rect)
+    });
+    table.late = late.into_inner();
+    let (Some(p), Some(clip)) = (place, clip) else {
+        // the anchor's node is gone: the float is not shown this frame
+        table.pos[at] = [0.0, 0.0];
+        table.clip[at] = Rect::default();
+        if table.has(at, flag::PAINTED_BUTTON) {
+            table.hot[at].flags &= !flag::FOCUS;
+        }
         position_tree(table, at, env.scale);
+        return;
+    };
+    // keep the far edges in the window when the float fits, then the
+    // near edges in regardless
+    if table.has(at, flag::PAINTED_BUTTON) {
+        table.pos[at] = [p.x, p.y];
+        let button = snap_rect(table.rect(at), env.scale);
+        let clip = snap_rect(clip, env.scale);
+        if button.is_empty() || button.intersect(clip) != button {
+            table.hot[at].flags &= !flag::FOCUS;
+        }
+    } else {
+        let x = p.x.min(env.window.w - own.w).max(0.0);
+        let y = p.y.min(env.window.h - own.h).max(0.0);
+        table.pos[at] = [x, y];
     }
-    used_prev.get()
+    table.clip[at] = if table.hot[at].flags & flag::CLIP != 0 {
+        clip.intersect(table.rect(at))
+    } else {
+        clip
+    };
+    position_tree(table, at, env.scale);
 }
 
 /// Fills in each unit's origin and clip from the laid out nodes: a

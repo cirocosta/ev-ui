@@ -349,7 +349,7 @@ fn inherited_clip_floats_use_paired_current_or_previous_geometry() {
         );
         width.set(60.0);
         rig.send(Event::Visibility(true));
-        rig.settle();
+        assert!(rig.frame());
         assert_eq!(
             clip_of(&rig),
             Some([0.0, 0.0, if later { 100.0 } else { 60.0 }, 100.0])

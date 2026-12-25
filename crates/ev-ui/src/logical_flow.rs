@@ -240,11 +240,15 @@ pub(crate) struct FrameFlows {
     count: usize,
     pub local_pos: Vec<[f32; 2]>,
     pub local_clip: Vec<Rect>,
+    /// The floats that were placed for a page to resolve in. Their pages
+    /// keep that place, so the floats are not placed again.
+    pub early: Vec<bool>,
 }
 
 impl FrameFlows {
     pub fn clear(&mut self) {
         self.count = 0;
+        self.early.clear();
     }
 
     pub fn open(&mut self, root: u32, offset: f64) {
