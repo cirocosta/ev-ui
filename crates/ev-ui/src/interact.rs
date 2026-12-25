@@ -288,7 +288,6 @@ impl Interaction {
         self.pressed = target.map(|i| table.id(i));
         self.press_clicks = clicks;
         self.hover = self.pressed;
-        self.dropped = None;
         let immediate = target.is_some_and(|i| table.has(i, flag::DRAG_HANDLE));
         self.drag = self.pressed.map(|id| DragState {
             id,

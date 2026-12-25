@@ -416,6 +416,32 @@ fn a_drag_with_a_payload_resolves_drop_targets_and_survives_its_source() {
 }
 
 #[test]
+fn a_press_before_the_next_frame_keeps_the_drop_before_it() {
+    let drops: Rc<RefCell<Vec<u64>>> = Rc::default();
+    let sink = drops.clone();
+    let mut rig = Rig::new(400.0, 300.0, 1.0, move |ui: &mut Ui| {
+        if button(ui, A).drag.is_some() {
+            ui.set_drag_payload(42);
+        }
+        button(ui, B);
+        if let Some(drop) = ui.drop_target(B).filter(|drop| drop.released) {
+            sink.borrow_mut().push(drop.payload);
+        }
+    });
+    // drag from A (0..40) onto B (40..80)
+    rig.send(pointer_down(50.0, 20.0));
+    rig.send(pointer_move(50.0, 60.0));
+    rig.settle();
+    // the release and a new press both arrive before a frame
+    rig.send(pointer_up(50.0, 60.0));
+    rig.send(pointer_down(50.0, 60.0));
+    rig.settle();
+    rig.send(pointer_up(50.0, 60.0));
+    rig.settle();
+    assert_eq!(*drops.borrow(), [42], "one drop, seen once");
+}
+
+#[test]
 fn text_input_follows_the_focused_node() {
     let mut rig = Rig::new(400.0, 300.0, 1.0, |ui: &mut Ui| {
         let r = ui.clickable(
