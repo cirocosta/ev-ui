@@ -42,6 +42,7 @@ impl Images {
 
     pub(super) fn empty_frame(&mut self, gl: &glow::Context, store: Option<&ImageStore>) {
         self.resolved.begin_frame(store);
+        self.textures.refused.clear();
         // no entry is protected for this frame, and no serial is this large.
         self.textures.trim(gl, u64::MAX);
     }
@@ -88,6 +89,11 @@ impl Images {
                 entry.protected = serial;
             }
         }
+        // the frame already holds these images, so this keeps no pixels.
+        let resolved = &self.resolved;
+        self.textures
+            .refused
+            .retain(|old| resolved.all().iter().any(|item| item.image.same(old)));
         self.textures.trim(gl, serial);
     }
 
@@ -98,6 +104,11 @@ impl Images {
     #[cfg(test)]
     pub(super) fn resident_bytes(&self) -> usize {
         self.textures.bytes
+    }
+
+    #[cfg(test)]
+    pub(super) fn faults(&mut self) -> &mut Faults {
+        &mut self.textures.faults
     }
 
     #[allow(clippy::too_many_arguments)] // pass the layer, draw state, and texture budget without repacking them
@@ -167,9 +178,68 @@ struct Textures {
     entries: Vec<Entry>,
     bytes: usize,
     completed: u64,
+    /// Visible images that the driver had no memory for. Try one again
+    /// only after it leaves view or another texture gives memory back.
+    refused: Vec<Image>,
+    #[cfg(test)]
+    faults: Faults,
+}
+
+/// Lets a test refuse storage without exhausting the driver's memory.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct Faults {
+    pub(super) error: Option<u32>,
+    pub(super) opened: Vec<glow::Texture>,
 }
 
 impl Textures {
+    /// Allocates immutable storage. If the driver has no memory for it,
+    /// records the refusal and returns `None`, so the frame can go on
+    /// without the image. The name never outlives a failure.
+    fn open(&mut self, gl: &glow::Context, image: &Image) -> Result<Option<glow::Texture>, String> {
+        let (w, h) = image.size();
+        // SAFETY: current context, and this function owns the new name.
+        unsafe {
+            // GL keeps an error until someone reads it. do not blame this
+            // texture for an earlier command.
+            let earlier = gl.get_error();
+            if earlier != glow::NO_ERROR {
+                return Err(format!("GL error {earlier:#x} before an image texture"));
+            }
+            let id = gl.create_texture()?;
+            gl.bind_texture(glow::TEXTURE_2D, Some(id));
+            gl.tex_storage_2d(
+                glow::TEXTURE_2D,
+                1,
+                glow::RGBA8,
+                w.cast_signed(),
+                h.cast_signed(),
+            );
+            let error = gl.get_error();
+            #[cfg(test)]
+            let error = {
+                self.faults.opened.push(id);
+                self.faults.error.unwrap_or(error)
+            };
+            if error != glow::NO_ERROR {
+                gl.delete_texture(id);
+                if error != glow::OUT_OF_MEMORY {
+                    return Err(format!("image texture storage: GL error {error:#x}"));
+                }
+                self.refused.push(image.clone());
+                return Ok(None);
+            }
+            for p in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, p, glow::LINEAR.cast_signed());
+            }
+            for p in [glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, p, glow::CLAMP_TO_EDGE.cast_signed());
+            }
+            Ok(Some(id))
+        }
+    }
+
     /// Drops the texture drawn longest ago that no frame still needs.
     fn evict(&mut self, gl: &glow::Context, serial: u64) -> bool {
         let Some((oldest, _)) = self
@@ -187,6 +257,7 @@ impl Textures {
         unsafe {
             gl.delete_texture(entry.name);
         }
+        self.refused.clear();
         true
     }
 
@@ -226,6 +297,9 @@ impl Textures {
         let at = if let Some(at) = self.entries.iter().position(|e| e.image.same(image)) {
             at
         } else {
+            if self.refused.iter().any(|old| old.same(image)) {
+                return Ok(None);
+            }
             if work.budget < step || work.opened == TEXTURE_OPENS_PER_FRAME {
                 work.pending = true;
                 return Ok(None);
@@ -245,36 +319,12 @@ impl Textures {
                 // this frame draws everything that is left.
                 break;
             }
-            // SAFETY: current context. Allocate immutable
-            // storage; no image bytes until a later sliced upload.
-            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-            // MAX_SIDE bounds both dimensions
-            let name = unsafe {
-                let id = gl.create_texture()?;
-                gl.bind_texture(glow::TEXTURE_2D, Some(id));
-                gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::RGBA8, w as i32, h as i32);
-                for p in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
-                    gl.tex_parameter_i32(glow::TEXTURE_2D, p, glow::LINEAR.cast_signed());
-                }
-                for p in [glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T] {
-                    gl.tex_parameter_i32(glow::TEXTURE_2D, p, glow::CLAMP_TO_EDGE.cast_signed());
-                }
-                // the driver may refuse what the budget does not bound.
-                // leave that image out instead of failing the frame.
-                if self.bytes + bytes > MAX_TEXTURE_BYTES {
-                    match gl.get_error() {
-                        glow::NO_ERROR => {}
-                        glow::OUT_OF_MEMORY => {
-                            gl.delete_texture(id);
-                            return Ok(None);
-                        }
-                        error => return Err(format!("image texture: GL error {error:#x}")),
-                    }
-                }
-                id
+            // a refused allocation costs driver time too.
+            work.opened += 1;
+            let Some(name) = self.open(gl, image)? else {
+                return Ok(None);
             };
             self.bytes += bytes;
-            work.opened += 1;
             self.entries.push(Entry {
                 image: image.clone(),
                 name,
