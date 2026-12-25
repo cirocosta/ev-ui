@@ -266,6 +266,13 @@ impl Entry {
             scoped_watch: ScopedWatch::None,
         }
     }
+
+    fn watch(&mut self) {
+        self.watched = true;
+        if self.owners != 0 && self.scoped_watch == ScopedWatch::None {
+            self.scoped_watch = ScopedWatch::Failure;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1127,11 +1134,27 @@ impl ImageStore {
     /// [`place_image`](super::place_image) asks for every pending image.
     pub fn watch(&self, key: ImageKey) {
         if let Some(entry) = self.shared().table.write().map.get_mut(&key) {
-            entry.watched = true;
-            if entry.owners != 0 && entry.scoped_watch == ScopedWatch::None {
-                entry.scoped_watch = ScopedWatch::Failure;
-            }
+            entry.watch();
         }
+    }
+
+    /// [`Self::watch`] for a placement that found `key` pending with `size`.
+    /// a worker may have changed the key since, too early for this watch to
+    /// notice, so report such a change now.
+    pub(super) fn watch_placed(&self, key: ImageKey, size: Option<(u32, u32)>) {
+        let s = self.shared();
+        {
+            let mut table = s.table.write();
+            let Some(entry) = table.map.get_mut(&key) else {
+                return;
+            };
+            entry.watch();
+            if entry.kind != Kind::Failed && entry.size == size {
+                return;
+            }
+            table.changed_watched(key);
+        }
+        s.notify();
     }
 
     /// Moves the watched keys that changed since the last call into `out`

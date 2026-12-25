@@ -515,3 +515,33 @@ fn place_image_tells_the_row_when_to_prepare_again() {
     assert_eq!((failed.images().len(), backgrounds(&failed)), (0, 0));
     let _: SlotId = SlotId(0);
 }
+
+#[test]
+fn a_load_that_ends_during_placement_is_reported() {
+    let store = ImageStore::new();
+    let rect = Rect::new(0.0, 0.0, 100.0, 50.0);
+    let mut changed = Vec::new();
+    // vary the pause so that some loads end while the image is placed
+    for n in 1..=4000_u64 {
+        let key = ImageKey(n);
+        store.request(key, move |_| {
+            if n % 2 == 0 {
+                Err("bad".into())
+            } else {
+                Ok(solid(1, 1, [0; 4]))
+            }
+        });
+        for _ in 0..n % 400 {
+            std::hint::spin_loop();
+        }
+        let placed = place_image(&mut ChunkBuilder::new(), rect, key, &store);
+        assert!(store.wait_idle(WAIT));
+        changed.clear();
+        store.drain_changed(&mut changed);
+        assert!(
+            !placed.needs_prepare() || changed == [key],
+            "placement {n} was never told that its load ended"
+        );
+        store.remove(key);
+    }
+}
