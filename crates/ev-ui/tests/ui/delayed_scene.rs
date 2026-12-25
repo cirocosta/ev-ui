@@ -13,6 +13,19 @@ use ev_ui::{Align, Anchor, App, Driver, EventCx, Id, Presenter, Role, Sizing, St
 
 const A: Id = Id::new("a");
 const B: Id = Id::new("b");
+/// A control in a decoration.
+const CLOSE: Id = Id::new("close");
+
+/// What floats over the button.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Over {
+    #[default]
+    Nothing,
+    Decoration,
+    /// A decoration with a control of its own.
+    Control,
+    Layer,
+}
 
 #[derive(Default)]
 #[allow(
@@ -22,7 +35,7 @@ const B: Id = Id::new("b");
 struct View {
     show_b: bool,
     background_height: f32,
-    decorated: bool,
+    over: Over,
     intercept: bool,
     early: Vec<Id>,
     early_releases: Vec<Id>,
@@ -45,14 +58,25 @@ impl App for View {
         }
         // Change a different part of the scene without moving the button.
         ui.spacer(Sizing::Fixed(5.0), Sizing::Fixed(self.background_height));
-        if self.decorated {
-            let over = Anchor::Inside {
-                id,
-                x: Align::Start,
-                y: Align::Start,
-                offset: Point::default(),
-            };
-            ui.floating_decoration(Id::new("badge"), over, &style, |_| {});
+        let (over, badge) = (self.over, Id::new("badge"));
+        let at = Anchor::Inside {
+            id,
+            x: Align::Start,
+            y: Align::Start,
+            offset: Point::default(),
+        };
+        match over {
+            Over::Nothing => {}
+            Over::Layer => ui.floating(badge, at, &style, |_| {}),
+            Over::Decoration | Over::Control => ui.floating_decoration(badge, at, &style, |ui| {
+                if over == Over::Control
+                    && ui
+                        .clickable(CLOSE, Role::Button, "close", &style, |_, _| {})
+                        .clicked()
+                {
+                    self.clicked.push(CLOSE);
+                }
+            }),
         }
     }
 
@@ -280,15 +304,32 @@ fn both_routes_keep_a_stable_button_when_an_unrelated_frame_is_queued() {
 }
 
 #[test]
-fn a_decoration_over_a_stable_button_does_not_block_an_earlier_scene() {
-    let mut rig = Rig::new(false);
-    rig.script.handler_mut().app_mut().decorated = true;
-    rig.rebuild(false);
-    rig.display(20);
-    rig.click(21); // the scene on screen is the latest one
-    assert_eq!(rig.finish(), (&[][..], &[A][..]));
-    rig.click(25); // the same click while a newer frame waits
-    assert_eq!(rig.finish(), (&[][..], &[A, A][..]));
+fn an_earlier_scene_gives_input_to_what_the_latest_would() {
+    let close = Id::within(Id::new("badge"), CLOSE);
+    for intercept in [false, true] {
+        for (over, early, clicked) in [
+            (Over::Decoration, Some(A), Some(A)),
+            (Over::Control, Some(close), Some(CLOSE)),
+            // a layer is no control, and still covers the button
+            (Over::Layer, None, None),
+        ] {
+            let mut rig = Rig::new(intercept);
+            rig.script.handler_mut().app_mut().over = over;
+            rig.rebuild(false);
+            rig.display(20);
+            // the scene on screen is the latest one, and then a newer waits
+            for (n, at) in [21, 25].into_iter().enumerate() {
+                rig.click(at);
+                let seen = |id: Option<Id>| vec![id; n + 1].into_iter().flatten().collect();
+                let expected: (Vec<_>, Vec<_>) = if intercept {
+                    (seen(early), Vec::new())
+                } else {
+                    (Vec::new(), seen(clicked))
+                };
+                assert_eq!(rig.finish(), (&expected.0[..], &expected.1[..]));
+            }
+        }
+    }
 }
 
 #[test]
