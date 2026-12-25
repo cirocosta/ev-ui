@@ -287,6 +287,8 @@ fn modified_keys_pass_a_focused_view_to_the_application() {
         (Key::PageDown, Modifiers::CTRL),
         (Key::Up, Modifiers::ALT),
         (Key::Down, Modifiers::META),
+        (Key::Home, Modifiers::ALT),
+        (Key::End, Modifiers::ALT),
     ] {
         env.rig.send(key_down_with(key, modifiers));
         env.rig.settle();
@@ -298,12 +300,14 @@ fn modified_keys_pass_a_focused_view_to_the_application() {
         );
     }
     // the ends are where these lead in lists and documents alike
-    env.rig.send(key_down_with(Key::End, Modifiers::CTRL));
-    env.rig.settle();
-    assert_eq!(env.scroll(), 1000.0 * ROW - 300.0);
-    env.rig.send(key_down_with(Key::Home, Modifiers::CTRL));
-    env.rig.settle();
-    assert_eq!(env.scroll(), 0.0);
+    for modifiers in [Modifiers::CTRL, Modifiers::META] {
+        env.rig.send(key_down_with(Key::End, modifiers));
+        env.rig.settle();
+        assert_eq!(env.scroll(), 1000.0 * ROW - 300.0, "{modifiers:?}");
+        env.rig.send(key_down_with(Key::Home, modifiers));
+        env.rig.settle();
+        assert_eq!(env.scroll(), 0.0, "{modifiers:?}");
+    }
     env.rig.send(key_down_with(Key::Down, Modifiers::SHIFT));
     env.rig.settle();
     assert_eq!(env.scroll(), 40.0, "shift alone changes nothing");
