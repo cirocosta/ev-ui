@@ -1940,6 +1940,10 @@ impl TextFieldState {
         self.edge_at = Some(cx.now);
         // faster the farther the pointer is, in pixels per second
         let speed = 200.0 + 20.0 * past.abs();
+        if single {
+            self.ensure_layout(cx);
+            self.scroll = self.scroll.min(self.line_overflow(size));
+        }
         let before = self.scroll;
         let delta = past.signum() * speed.min(3000.0) * dt;
         let measuring = !single && self.layout.pending();
