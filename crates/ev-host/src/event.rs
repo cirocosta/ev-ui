@@ -272,7 +272,7 @@ pub enum ScrollPhase {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Scroll {
     /// How far the content should move, after the user's natural-scrolling
-    /// setting; positive y moves content down.
+    /// setting; positive x moves content right, positive y down.
     pub delta: (f32, f32),
     /// The unit of `delta`.
     pub unit: ScrollUnit,
