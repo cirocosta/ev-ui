@@ -265,6 +265,73 @@ fn state_read_outside_the_nodes_of_a_copied_range_stays_alive() {
 }
 
 #[test]
+fn a_copied_range_keeps_only_the_values_its_closure_read() {
+    const VALUE: Id = Id::new("value");
+    // the third frame builds the range again and reads the others
+    let phase = Rc::new(Cell::new(0));
+    let seen = Rc::new(Cell::new([0; 3]));
+    let (now, out) = (phase.clone(), seen.clone());
+    let mut rig = Rig::new(400.0, 300.0, 1.0, move |ui: &mut Ui| {
+        let phase = now.get();
+        let mut counts = [0; 3];
+        if phase != 1 {
+            // another type with the id, and what lives in a scope of the id
+            let mut count = |ui: &mut Ui, at: usize| {
+                let n = ui.state::<u64>(VALUE);
+                *n += 1;
+                counts[at] = *n;
+            };
+            count(ui, 0);
+            ui.scope(VALUE, |ui| count(ui, 1));
+        }
+        let key = u64::from(phase == 2);
+        ui.cached(Id::new("range"), key, |ui| {
+            let n = ui.state::<u32>(VALUE);
+            *n += 1;
+            counts[2] = u64::from(*n);
+            ui.container(PANEL, &size(30.0, 20.0), |_| {});
+        });
+        out.set(counts);
+    });
+    phase.set(1);
+    for _ in 0..7 {
+        again(&mut rig);
+        assert_eq!(rig.stats().nodes_cached, 1);
+    }
+    phase.set(2);
+    again(&mut rig);
+    assert_eq!(seen.get(), [1, 1, 2]);
+}
+
+#[test]
+fn each_of_two_ranges_keeps_the_value_both_read() {
+    const VALUE: Id = Id::new("value");
+    let phase = Rc::new(Cell::new(0));
+    let seen = Rc::new(Cell::new(0));
+    let (now, out) = (phase.clone(), seen.clone());
+    let mut rig = Rig::new(400.0, 300.0, 1.0, move |ui: &mut Ui| {
+        let read = |ui: &mut Ui| {
+            let n = ui.state::<u32>(VALUE);
+            *n += 1;
+            out.set(*n);
+            ui.spacer(Sizing::Fixed(10.0), Sizing::Fixed(5.0));
+        };
+        if now.get() == 0 {
+            ui.cached(Id::new("first"), 0, read);
+        }
+        ui.cached(Id::new("second"), u64::from(now.get() == 2), read);
+    });
+    phase.set(1);
+    for _ in 0..7 {
+        again(&mut rig);
+    }
+    assert_eq!(seen.get(), 2, "the second range is a copy");
+    phase.set(2);
+    again(&mut rig);
+    assert_eq!(seen.get(), 3);
+}
+
+#[test]
 fn a_copied_range_goes_on_retaining_its_hidden_scopes() {
     const TAB: Id = Id::new("tab");
     const RESOURCE: Id = Id::new("resource");

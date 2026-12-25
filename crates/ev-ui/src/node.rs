@@ -329,10 +329,9 @@ pub(crate) struct Table {
     /// them, with the rectangle and clip it used.
     pub late: Vec<(Id, Option<(Rect, Rect)>)>,
     pub cached: CachedRanges,
-    /// Ids whose state a copied range keeps although no node of the range
-    /// leads to it: absolute namespaces, and what its closure read or
-    /// retained outside its nodes.
-    pub state_claims: Vec<Id>,
+    /// State that a copied range keeps although no node of the range leads
+    /// to it.
+    pub state_claims: Vec<StateClaim>,
     pub spans: Vec<Span>,
     /// Layout results, indexed by node and sized by layout. Axis arrays
     /// are indexed 0 for x and 1 for y.
@@ -877,6 +876,15 @@ impl CachedRanges {
 }
 
 /// These tables advance together during a declaration or copy.
+/// State that the closure of a cached range used outside the range's nodes.
+#[derive(Copy, Clone, PartialEq)]
+pub(crate) enum StateClaim {
+    /// A value that it read. Others of the same id are not its business.
+    Value(Id, std::any::TypeId),
+    /// A namespace that it declared or retained, with all that is in it.
+    Scope(Id),
+}
+
 /// A nested range records its own pair of positions inside its parent's.
 #[derive(Copy, Clone)]
 pub(crate) struct CachePosition {
