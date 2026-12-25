@@ -370,15 +370,37 @@ impl GlyphTable<Quarter> {
     /// uses its first shaped glyph and advance, without contextual offsets or
     /// shaping with neighbours. Use the ordinary text path for other faces.
     pub fn quarters(shaper: Arc<dyn Shaper>, atlas: Atlas, style: TextStyle) -> Self {
+        Self::quarters_with_scratch(shaper, atlas, style, &mut Vec::new())
+    }
+
+    /// Construct independent tables for several styles in order, reusing
+    /// one shaping scratch buffer across the set. Each table keeps the same
+    /// owning atlas and its own per-scale prewarm state.
+    pub fn quarters_many<const N: usize>(
+        shaper: &Arc<dyn Shaper>,
+        atlas: &Atlas,
+        styles: [TextStyle; N],
+    ) -> [Self; N] {
+        let mut scratch = Vec::new();
+        styles.map(|style| {
+            Self::quarters_with_scratch(shaper.clone(), atlas.clone(), style, &mut scratch)
+        })
+    }
+
+    fn quarters_with_scratch(
+        shaper: Arc<dyn Shaper>,
+        atlas: Atlas,
+        style: TextStyle,
+        out: &mut Vec<ShapedGlyph>,
+    ) -> Self {
         let mut glyphs = Vec::with_capacity(PRINTABLE);
-        let mut out = Vec::new();
         let mut utf8 = [0; 4];
         for byte in FIRST..=LAST {
             out.clear();
             shaper.shape(
                 char::from(byte).encode_utf8(&mut utf8),
                 &[StyleRun { len: 1, style }],
-                &mut out,
+                out,
             );
             glyphs.push(out.first().copied().map(Glyph::from));
         }
