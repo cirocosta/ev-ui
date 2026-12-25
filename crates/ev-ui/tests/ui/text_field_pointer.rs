@@ -13,6 +13,7 @@ use crate::common;
 use common::events::{pointer_down_n, pointer_move, pointer_up_n, pointer_with, resized, scroll};
 use common::field::*;
 use ev_host::{Cursor, Event, Modifiers, PointerKind};
+use ev_ui::TextFieldState;
 use std::time::Duration;
 
 fn field(text: &str) -> Field {
@@ -447,4 +448,51 @@ fn a_wheel_moves_the_text_drawn_after_a_one_line_field_widens() {
     let before = f.drawn.borrow().caret[0][0];
     f.send(scroll(100.0, Field::y_of(0), 10.0, 0.0));
     assert_eq!(f.drawn.borrow().caret[0][0], before + 10.0);
+}
+
+#[test]
+fn a_held_edge_drag_moves_on_the_first_frame_after_a_field_widens() {
+    let mut f = Field::with(single_style(), 1.0, false);
+    f.focus();
+    f.type_text(&"abcde".repeat(20));
+    f.rig.send(pointer_down_n(1.0, Field::y_of(0), 1));
+    assert!(f.rig.frame());
+    f.rig.send(resized(400.0, 400.0, 1.0));
+    // the frame of the new size still scrolls by the old width
+    assert!(f.rig.frame());
+    let widest = 600.0 + 2.0 - 392.0;
+    assert!(f.state.borrow().scroll_offset() > widest);
+    assert!(f.rig.frame());
+    assert!(f.state.borrow().scroll_offset() < widest);
+}
+
+#[test]
+fn a_restored_draft_keeps_its_own_scroll_under_the_wheel() {
+    // the field shows a short text, and then a long one that was put away
+    let mut f = Field::single();
+    f.focus();
+    f.type_text(&"abcde".repeat(20));
+    let mut other = TextFieldState::new();
+    other.set_text("short");
+    std::mem::swap(&mut *f.state.borrow_mut(), &mut other);
+    f.rig.send(ev_host::Event::Visibility(true));
+    f.rig.settle();
+    let end = other.scroll_offset();
+    assert_eq!(end, 600.0 + 2.0 - 292.0);
+    *f.state.borrow_mut() = other;
+    f.send(scroll(100.0, Field::y_of(0), 10.0, 0.0));
+    assert_eq!(f.state.borrow().scroll_offset(), end - 10.0);
+}
+
+#[test]
+fn a_field_that_widens_to_fit_its_text_leaves_the_wheel_to_its_owner() {
+    let mut f = Field::with(single_style(), 1.0, false);
+    f.focus();
+    f.type_text(&"abcde".repeat(20));
+    f.send(resized(700.0, 400.0, 1.0));
+    f.rig.app().events.clear();
+    f.send(scroll(100.0, Field::y_of(0), 10.0, 0.0));
+    assert_eq!(f.state.borrow().scroll_offset(), 0.0);
+    let wheel = |(_, e): &(_, ev_host::Event)| matches!(e, ev_host::Event::Scroll(_));
+    assert_eq!(f.rig.app().events.iter().filter(|e| wheel(e)).count(), 1);
 }
