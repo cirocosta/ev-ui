@@ -1059,4 +1059,25 @@ fn a_focused_view_copies_with_the_shortcuts_a_field_accepts() {
         assert_eq!(control, None);
     }
     assert_eq!(press(events::key_char('c', Modifiers::NONE)), None);
+
+    // other chords of the key belong to the application, and so does the
+    // place of the C on a layout that has another Latin letter there
+    let meta = Modifiers::META;
+    for event in [
+        events::key_char('c', meta | Modifiers::SHIFT),
+        events::key_char('c', meta | Modifiers::ALT),
+        events::key_char('c', meta | Modifiers::CTRL),
+        events::key_coded('j', code::C, meta),
+    ] {
+        rig.app().events.clear();
+        rig.send(event.clone());
+        rig.settle();
+        assert_eq!(copied.borrow_mut().take(), None, "{event:?}");
+        let seen = &rig.app().events[..];
+        assert!(
+            matches!((seen, &event), ([(_, Event::Key(got))], Event::Key(sent))
+                if (got.key, got.modifiers) == (sent.key, sent.modifiers)),
+            "{event:?} arrived as {seen:?}"
+        );
+    }
 }
