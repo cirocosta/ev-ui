@@ -92,6 +92,42 @@ fn numeric_matches_chunk(shaper: Arc<impl Shaper + 'static>, font: FontId) {
 }
 
 #[test]
+fn quarter_batch_reuses_shape_scratch_and_matches_individual_tables() {
+    let shaper: Arc<dyn Shaper> = Arc::new(FixedShaper);
+    let atlas = Atlas::new(1024);
+    let styles = [10.0, 11.0, 12.0, 13.0].map(|size| style(FontId(0), size));
+
+    let before = thread_counts().0;
+    let empty = GlyphTable::quarters_many(&shaper, &atlas, []);
+    assert_eq!(thread_counts().0 - before, 0);
+    assert_eq!(empty.len(), 0);
+
+    let before = thread_counts().0;
+    let mut batch = GlyphTable::quarters_many(&shaper, &atlas, styles);
+    assert_eq!(
+        thread_counts().0 - before,
+        5,
+        "four tables and one reused shaping buffer"
+    );
+
+    for (table, style) in batch.iter_mut().zip(styles) {
+        let mut single = GlyphTable::quarters(shaper.clone(), atlas.clone(), style);
+        assert_eq!(table.advance().to_bits(), single.advance().to_bits());
+        for scale in [1.0, 1.25, 2.0, 1.0] {
+            table.prewarm(scale);
+            single.prewarm(scale);
+            for phase in [-0.875, -0.625, -0.375, -0.125, 0.125, 0.375, 0.625, 0.875] {
+                let pen = Point::new(phase / scale, 21.625);
+                assert_eq!(
+                    draw(table, " 12,345.67 -8.90 +0.00% ", pen, scale),
+                    draw(&single, " 12,345.67 -8.90 +0.00% ", pen, scale),
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn numeric_runs_match_chunk_at_every_phase_and_scale() {
     numeric_matches_chunk(Arc::new(FixedShaper), FontId(0));
 }
