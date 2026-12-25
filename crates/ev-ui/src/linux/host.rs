@@ -172,6 +172,13 @@ impl NativeWindow {
             .graphics
             .borrow_mut()
             .native_configure((valid && self.visible).then_some(size.pixels))?;
+        let (max_w, max_h) = self.graphics.borrow().max_drawable();
+        if drawable_changed && self.visible && (pw > max_w || ph > max_h) {
+            eprintln!(
+                "ev-ui: the window is {pw}x{ph} pixels. drawing stops until it is at most \
+                 {max_w}x{max_h}"
+            );
+        }
         if valid {
             self.size = (w as f32, h as f32);
             self.scale = pw as f32 / w as f32;

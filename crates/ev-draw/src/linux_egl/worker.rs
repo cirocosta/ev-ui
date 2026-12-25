@@ -5,7 +5,7 @@ use std::thread::JoinHandle;
 
 use super::{
     RetainedBlocks,
-    draw::RetainedGl,
+    draw::{RetainedGl, capture_bytes},
     sdl::{Sdl, SdlCursor, SdlSize, SdlStamped, SdlWake},
     surface::{Configure, Surface},
 };
@@ -48,6 +48,14 @@ pub struct Readback {
     pub bgra: Vec<u8>,
 }
 
+/// A frame that was drawn but is too large to copy to the CPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaptureTooLarge {
+    pub tag: u64,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// GL completion and resource retirement, not display presentation.
 pub struct SubmissionReport {
     pub serial: u64,
@@ -55,7 +63,7 @@ pub struct SubmissionReport {
     /// an atlas discard made progress. submit the newest scene again.
     pub atlas_upload_pending: bool,
     pub image_upload_pending: bool,
-    pub capture: Option<Readback>,
+    pub capture: Option<Result<Readback, CaptureTooLarge>>,
     #[cfg(test)]
     pixel_size: (i32, i32),
     #[cfg(test)]
@@ -98,6 +106,7 @@ pub struct GraphicsWorker {
     thread: Option<JoinHandle<()>>,
     free: [Option<Box<Packet>>; SLOTS],
     window: Sdl,
+    max_drawable: (i32, i32),
     images: ImageStore,
     newest: u64,
     swapped: Option<Configure>,
@@ -211,7 +220,7 @@ impl GraphicsWorker {
                         return;
                     }
                 };
-                if boot.send(Ok(())).is_err() {
+                if boot.send(Ok(renderer.max_drawable())).is_err() {
                     return;
                 }
                 // carry the latest request across discarded frames, including
@@ -236,7 +245,7 @@ impl GraphicsWorker {
             })
             .map_err(|e| e.to_string())?;
         match checked.recv() {
-            Ok(Ok(())) => Ok(Self {
+            Ok(Ok(max_drawable)) => Ok(Self {
                 arena,
                 _claim: claim,
                 surface,
@@ -244,6 +253,7 @@ impl GraphicsWorker {
                 rx,
                 thread: Some(thread),
                 window,
+                max_drawable,
                 images: image_store,
                 newest: 0,
                 swapped: None,
@@ -309,8 +319,19 @@ impl GraphicsWorker {
         self.window.dimensions()
     }
 
+    /// The largest drawable that the GL driver can draw to. A window
+    /// manager can impose a larger window.
+    pub fn max_drawable(&self) -> (i32, i32) {
+        self.max_drawable
+    }
+
+    /// Publishes the drawable size, or `None` while nothing can be drawn.
+    /// A size over [`Self::max_drawable`] also stops drawing. Smaller
+    /// windows draw again.
     pub fn native_configure(&mut self, size: Option<(i32, i32)>) -> Result<bool, String> {
-        self.surface.publish(size)
+        let max = self.max_drawable;
+        self.surface
+            .publish(size.filter(|&(w, h)| w <= max.0 && h <= max.1))
     }
 
     /// Whether a submission packet is free. Only the owner thread
@@ -467,18 +488,25 @@ fn draw(
     {
         #[allow(clippy::cast_sign_loss)] // checked positive by Surface
         let (width, height) = (size.0 as u32, size.1 as u32);
+        if capture_bytes(size).is_none() {
+            // still show the frame. a later one would be refused as well.
+            *capture = None;
+            report.capture = Some(Err(CaptureTooLarge { tag, width, height }));
+            renderer.swap_window()?;
+            return Ok(report);
+        }
         let bgra = renderer.capture_bgra()?;
         if surface.current() != packet.configure {
             report.discarded = Some(DiscardCause::Surface);
             return Ok(report);
         }
         *capture = None;
-        report.capture = Some(Readback {
+        report.capture = Some(Ok(Readback {
             tag,
             width,
             height,
             bgra,
-        });
+        }));
     }
     renderer.swap_window()?;
     Ok(report)
@@ -771,7 +799,7 @@ mod tests {
             let report = worker.reclaim(packet).unwrap();
             assert_eq!(submitted, Some(report.serial));
             if report.serial == 2 {
-                let readback = report.capture.unwrap();
+                let readback = report.capture.unwrap().unwrap();
                 assert_eq!(
                     (readback.tag, readback.width, readback.height),
                     (42, 16, 16)
@@ -892,54 +920,150 @@ mod tests {
         assert_eq!(&pixels[at..at + 4], &[255, 0, 0, 255]);
     }
 
-    #[test]
-    #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
-    fn a_window_forced_past_its_maximum_still_draws() {
+    // act as a window manager that ignores the size hints.
+    fn force_size(worker: &GraphicsWorker, width: u32, height: u32) -> (i32, i32) {
         use super::super::SdlEvent;
         use x11rb::connection::Connection;
         use x11rb::protocol::xproto::{ConfigureWindowAux, ConnectionExt};
 
+        let (client, _) = x11rb::connect(None).unwrap();
+        let size = ConfigureWindowAux::new().width(width).height(height);
+        client
+            .configure_window(worker.window.xid().unwrap(), &size)
+            .unwrap();
+        client.flush().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(std::time::Instant::now() < deadline, "no resize event");
+            if let Some(event) = worker.window_event(20).unwrap()
+                && let SdlEvent::Resize(size) = event.event
+            {
+                return size.pixels;
+            }
+        }
+    }
+
+    // draw and capture a ground with one distinct square per corner. a
+    // clamped or stale viewport would move or lose the far ones.
+    fn draw_corners(
+        worker: &mut GraphicsWorker,
+        w: u16,
+        h: u16,
+        tag: Option<u64>,
+    ) -> SubmissionReport {
+        const SIDE: f32 = 8.0;
+        let (width, height) = (f32::from(w), f32::from(h));
+        let mut frame = Frame::new();
+        frame.begin(Size::new(width, height), Scale(1.0), Rgba::hex(0x573d_25ff));
+        let slot = frame.slot(Slot::new(Point::default(), Rect::default(), 1.0));
+        let (right, bottom) = (width - SIDE, height - SIDE);
+        for (x, y, color) in [
+            (0.0, 0.0, 0xff00_00ff),
+            (right, 0.0, 0x00ff_00ff),
+            (0.0, bottom, 0x0000_ffff),
+            (right, bottom, 0xffff_ffff),
+        ] {
+            let rect = Rect::new(x, y, SIDE, SIDE);
+            frame.mid(Instance::quad(rect, Rgba::hex(color).into()), slot);
+        }
+        let submitted = worker
+            .try_submit_with_capture(&frame, &Palette::default(), tag)
+            .unwrap();
+        assert!(submitted.is_some());
+        let packet = worker.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let report = worker.reclaim(packet).unwrap();
+        assert_eq!(report.discarded, None);
+        assert_eq!(report.pixel_size, (i32::from(w), i32::from(h)));
+        report
+    }
+
+    fn check_corners(readback: &Readback, w: u16, h: u16) {
+        assert_eq!((readback.width, readback.height), (w.into(), h.into()));
+        let (w, h) = (usize::from(w), usize::from(h));
+        assert_eq!(readback.bgra.len(), w * h * 4);
+        for (at, pixel) in readback.bgra.as_chunks::<4>().0.iter().enumerate() {
+            let (x, y) = (at % w, at / w);
+            let want = match (x < 8, x >= w - 8, y < 8, y >= h - 8) {
+                (true, _, true, _) => [0, 0, 255, 255],
+                (_, true, true, _) => [0, 255, 0, 255],
+                (true, _, _, true) => [255, 0, 0, 255],
+                (_, true, _, true) => [255; 4],
+                _ => [0x25, 0x3d, 0x57, 0xff],
+            };
+            assert_eq!(*pixel, want, "{x},{y}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
+    fn a_window_forced_past_its_maximum_still_draws() {
         assert_eq!(std::env::var("EV_UI_TEST_XVFB").as_deref(), Ok("1"));
         let blocks = Arc::new(RetainedBlocks::default());
         let arena = Arena::new(blocks.clone(), 256);
         let mut worker =
             start_held(blocks, arena, Atlas::default(), (420, 360), || {}, || {}).unwrap();
         worker.native_events().unwrap();
-        let draw = |worker: &mut GraphicsWorker, w: u16, h: u16| {
-            let mut frame = Frame::new();
-            let size = Size::new(f32::from(w), f32::from(h));
-            frame.begin(size, Scale(1.0), Rgba::hex(0x573d_25ff));
-            let submitted = worker.try_submit(&frame, &Palette::default()).unwrap();
-            assert!(submitted.is_some());
-            let packet = worker.rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            let report = worker.reclaim(packet).unwrap();
-            assert_eq!(report.discarded, None);
-            let pixels = report.pixels.unwrap();
-            assert_eq!(pixels.len(), usize::from(w) * usize::from(h) * 4);
-            let (pixels, _) = pixels.as_chunks::<4>();
-            assert!(pixels.iter().all(|&p| p == [0x57, 0x3d, 0x25, 0xff]));
-        };
-        draw(&mut worker, 420, 360);
+        let report = draw_corners(&mut worker, 420, 360, Some(1));
+        check_corners(&report.capture.unwrap().unwrap(), 420, 360);
 
-        // the maximum is a hint. a tiling window manager need not keep it.
-        let (client, _) = x11rb::connect(None).unwrap();
-        let size = ConfigureWindowAux::new().width(5120).height(400);
-        client
-            .configure_window(worker.window.xid().unwrap(), &size)
-            .unwrap();
-        client.flush().unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        let resized = loop {
-            assert!(std::time::Instant::now() < deadline, "no resize event");
-            if let Some(event) = worker.window_event(20).unwrap()
-                && let SdlEvent::Resize(size) = event.event
-            {
-                break size.pixels;
-            }
-        };
+        let resized = force_size(&worker, 5120, 400);
         assert_eq!(resized, (5120, 400));
         assert_eq!(worker.native_configure(Some(resized)), Ok(true));
-        draw(&mut worker, 5120, 400);
+        let report = draw_corners(&mut worker, 5120, 400, Some(2));
+        check_corners(&report.capture.unwrap().unwrap(), 5120, 400);
+    }
+
+    #[test]
+    #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
+    fn a_window_over_the_driver_limit_pauses_until_it_fits() {
+        assert_eq!(std::env::var("EV_UI_TEST_XVFB").as_deref(), Ok("1"));
+        let blocks = Arc::new(RetainedBlocks::default());
+        let arena = Arena::new(blocks.clone(), 256);
+        let mut worker =
+            start_held(blocks, arena, Atlas::default(), (420, 360), || {}, || {}).unwrap();
+        worker.native_events().unwrap();
+        draw_corners(&mut worker, 420, 360, None);
+        // stand in for a driver with a small viewport.
+        worker.max_drawable = (600, 500);
+        let big = force_size(&worker, 640, 400);
+        assert_eq!(worker.native_configure(Some(big)), Ok(true));
+        assert_eq!(worker.native_configure(Some((20_000, 400))), Ok(false));
+        let mut frame = Frame::new();
+        frame.begin(Size::new(640.0, 400.0), Scale(1.0), Rgba::hex(0x573d_25ff));
+        assert_eq!(worker.try_submit(&frame, &Palette::default()), Ok(None));
+        let fits = force_size(&worker, 600, 400);
+        assert_eq!(worker.native_configure(Some(fits)), Ok(true));
+        let report = draw_corners(&mut worker, 600, 400, Some(1));
+        check_corners(&report.capture.unwrap().unwrap(), 600, 400);
+    }
+
+    #[test]
+    #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
+    fn a_capture_over_its_limit_is_refused_but_the_frame_shows() {
+        assert_eq!(std::env::var("EV_UI_TEST_XVFB").as_deref(), Ok("1"));
+        let blocks = Arc::new(RetainedBlocks::default());
+        let arena = Arena::new(blocks.clone(), 256);
+        let mut worker =
+            start_held(blocks, arena, Atlas::default(), (420, 360), || {}, || {}).unwrap();
+        worker.native_events().unwrap();
+        // just over 64 MiB, on a window that the driver can draw.
+        let wide = force_size(&worker, 8200, 2050);
+        assert_eq!(wide, (8200, 2050));
+        assert_eq!(worker.native_configure(Some(wide)), Ok(true));
+        let report = draw_corners(&mut worker, 8200, 2050, Some(7));
+        let refused = CaptureTooLarge {
+            tag: 7,
+            width: 8200,
+            height: 2050,
+        };
+        assert_eq!(report.capture.unwrap().err(), Some(refused));
+        // the frame was swapped, and the refused request does not linger.
+        assert_eq!(worker.swapped, Some(worker.surface.current()));
+        let small = force_size(&worker, 420, 360);
+        assert_eq!(worker.native_configure(Some(small)), Ok(true));
+        assert!(draw_corners(&mut worker, 420, 360, None).capture.is_none());
+        let report = draw_corners(&mut worker, 420, 360, Some(8));
+        check_corners(&report.capture.unwrap().unwrap(), 420, 360);
     }
 
     #[test]

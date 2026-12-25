@@ -129,12 +129,24 @@ enum DrawGroup {
     Images(usize),
 }
 
+/// The most bytes one capture may copy to the CPU. This is a 4096 pixel
+/// square, or a 7680 by 2160 window.
+const MAX_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
+
+/// The bytes in a capture of this size, unless it is over the limit.
+pub(super) fn capture_bytes((width, height): (i32, i32)) -> Option<usize> {
+    let (width, height) = (usize::try_from(width).ok()?, usize::try_from(height).ok()?);
+    let bytes = width.checked_mul(height)?.checked_mul(4)?;
+    (bytes <= MAX_CAPTURE_BYTES).then_some(bytes)
+}
+
 /// Actual retained Frame to pixels. Diagnostic source only: the exposed
 /// completion is GL, not a compositor or display report.
 pub(super) struct RetainedGl {
     context: Gl,
     width: i32,
     height: i32,
+    max_drawable: (i32, i32),
     program: glow::Program,
     vao: glow::VertexArray,
     first_ref: glow::UniformLocation,
@@ -203,6 +215,13 @@ impl RetainedGl {
     ) -> Result<Self, String> {
         let context = Gl::x11_worker(checkout)?;
         let gl = &context.gl;
+        let mut max = [0; 2];
+        // SAFETY: the context is current and the query writes two integers.
+        unsafe { gl.get_parameter_i32_slice(glow::MAX_VIEWPORT_DIMS, &mut max) };
+        let max_drawable = (max[0].min(MAX_SIDE), max[1].min(MAX_SIDE));
+        if width > max_drawable.0 || height > max_drawable.1 {
+            return Err(over_viewport((width, height), max_drawable));
+        }
         let program = program(gl, include_str!("quad.vert"), include_str!("quad.frag"))?;
         // SAFETY: setup owns all resources and GL context is current.
         #[allow(clippy::cast_precision_loss)] // the viewport shader uniform takes f32 dimensions
@@ -239,6 +258,7 @@ impl RetainedGl {
             context,
             width,
             height,
+            max_drawable,
             program,
             vao,
             first_ref,
@@ -274,15 +294,23 @@ impl RetainedGl {
         })
     }
 
+    /// The largest width and height that this driver and `Surface` support.
+    pub(super) fn max_drawable(&self) -> (i32, i32) {
+        self.max_drawable
+    }
+
     /// Match a newly configured native default framebuffer without
     /// rebuilding buffers or atlas textures. Called on the GL owner only.
     pub(super) fn configure(&mut self, size: (i32, i32)) -> Result<(), String> {
         if (self.width, self.height) == size {
             return Ok(());
         }
-        let sides = 1..=MAX_SIDE;
-        if self.in_flight() != 0 || !sides.contains(&size.0) || !sides.contains(&size.1) {
+        if self.in_flight() != 0 || size.0 < 1 || size.1 < 1 {
             return Err("cannot configure drawable with in-flight GL work or invalid size".into());
+        }
+        // GL would clamp the viewport and scale the frame to fit it.
+        if size.0 > self.max_drawable.0 || size.1 > self.max_drawable.1 {
+            return Err(over_viewport(size, self.max_drawable));
         }
         self.context.make_current()?;
         let gl = &self.context.gl;
@@ -761,9 +789,10 @@ impl RetainedGl {
 
     /// Read before swap on the GL thread. GL starts at the bottom left.
     pub(super) fn capture_bgra(&self) -> Result<Vec<u8>, String> {
+        let bytes = capture_bytes((self.width, self.height)).ok_or("capture over its limit")?;
         #[allow(clippy::cast_sign_loss)] // configured drawable dimensions are 1..=MAX_SIDE
         let (stride, rows) = (self.width as usize * 4, self.height as usize);
-        let mut pixels = vec![0; stride * rows];
+        let mut pixels = vec![0; bytes];
         self.read_pixels(glow::BGRA, &mut pixels)?;
         let (top, bottom) = pixels.split_at_mut(stride * (rows / 2));
         for (a, b) in top
@@ -803,6 +832,10 @@ impl RetainedGl {
         }
         Ok(())
     }
+}
+
+fn over_viewport((w, h): (i32, i32), (max_w, max_h): (i32, i32)) -> String {
+    format!("a {w}x{h} pixel window is over this driver's {max_w}x{max_h} viewport limit")
 }
 
 pub(super) fn program(
@@ -961,6 +994,38 @@ mod tests {
                 .iter()
                 .all(|pixel| *pixel == [0, 0, 0x33, 0xff])
         );
+    }
+
+    #[test]
+    fn captures_are_bounded_by_bytes_not_by_sides() {
+        assert_eq!(capture_bytes((5120, 1440)), Some(5120 * 1440 * 4));
+        assert_eq!(capture_bytes((7680, 2160)), Some(7680 * 2160 * 4));
+        assert_eq!(capture_bytes((4096, 4096)), Some(MAX_CAPTURE_BYTES));
+        assert_eq!(capture_bytes((MAX_SIDE, 1)), Some(65_532));
+        for size in [(4097, 4096), (MAX_SIDE, MAX_SIDE), (i32::MAX, i32::MAX)] {
+            assert_eq!(capture_bytes(size), None, "{size:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
+    fn a_drawable_over_the_viewport_limit_is_an_error() {
+        let blocks = Arc::new(RetainedBlocks::default());
+        let arena = Arena::new(blocks.clone(), 256);
+        let mut renderer = RetainedGl::new(blocks, arena, Atlas::default(), 64, 48).unwrap();
+        let mut reported = [0; 2];
+        let gl = &renderer.context.gl;
+        // SAFETY: the new renderer left its context current on this thread.
+        unsafe { gl.get_parameter_i32_slice(glow::MAX_VIEWPORT_DIMS, &mut reported) };
+        let [w, h] = reported.map(|side| side.min(MAX_SIDE));
+        assert_eq!(renderer.max_drawable(), (w, h));
+        renderer.max_drawable = (600, 500);
+        assert_eq!(renderer.configure((600, 500)), Ok(()));
+        for size in [(601, 48), (64, 501)] {
+            let error = renderer.configure(size).unwrap_err();
+            assert!(error.contains("600x500 viewport limit"), "{error}");
+        }
+        assert_eq!((renderer.width, renderer.height), (600, 500));
     }
 
     #[test]

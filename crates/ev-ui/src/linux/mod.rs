@@ -489,15 +489,20 @@ fn reap<A: App>(
     while let Some(report) = graphics.try_reap()? {
         returned = true;
         host.window.frames.worker |= driver.atlas_retry.allows(newest, demand, &report);
-        if let Some(pixels) = report.capture {
-            driver.app_mut().captured(
+        match report.capture {
+            Some(Ok(pixels)) => driver.app_mut().captured(
                 pixels.tag,
                 &crate::Capture {
                     width: pixels.width,
                     height: pixels.height,
                     bgra: pixels.bgra,
                 },
-            );
+            ),
+            Some(Err(frame)) => eprintln!(
+                "ev-ui: capture {} of a {}x{} pixel window is too large",
+                frame.tag, frame.width, frame.height
+            ),
+            None => {}
         }
     }
     // The image-capacity wake may precede the worker return that records
