@@ -547,7 +547,7 @@ fn clusters_of_run<'a>(
         let piece = text.get(byte..c.end as usize)?;
         let at = col;
         byte = c.end as usize;
-        col += u16::from(c.width);
+        col = col.saturating_add(u16::from(c.width));
         Some((at, c.width, piece, run))
     })
 }

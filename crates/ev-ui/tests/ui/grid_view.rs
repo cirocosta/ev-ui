@@ -19,7 +19,7 @@ use common::events::{
 use ev_draw::color::{Paint, Rgba};
 use ev_host::{Event, Key, Modifiers, PointerKind};
 use ev_ui::grid::{CursorShape, GridEvent, LineOrigin, attr};
-use grid_support::{BG, CELL, FG, Grid, LINE, Lines, TLine, cursor};
+use grid_support::{BG, CELL, FG, Grid, LINE, Lines, Seg, TLine, cursor};
 
 fn rgb(c: u32) -> Paint {
     Paint::Literal(Rgba::new(
@@ -266,6 +266,40 @@ fn copied_text_joins_wrapped_rows_and_keeps_wide_characters_whole() {
             .as_deref(),
         Some("cdefghij")
     );
+}
+
+#[test]
+fn a_line_longer_than_the_cell_range_draws_and_copies_its_start() {
+    // past the 65,535 cells a line can count, in both run forms
+    for rest in ["x", "\u{e9}"] {
+        let text = format!("start{}", rest.repeat(70_000));
+        let lines = Lines {
+            lines: vec![TLine {
+                cells: u16::MAX,
+                copy: u16::MAX,
+                segs: vec![Seg {
+                    col: 0,
+                    text,
+                    fg: FG,
+                    bg: BG,
+                    attrs: 0,
+                }],
+                ..TLine::plain(1, "")
+            }],
+            ..Lines::texts(&[])
+        };
+        let mut g = Grid::new(lines);
+        g.focus();
+        g.drag((0, 0), (4, 0));
+        assert_eq!(
+            g.view
+                .borrow_mut()
+                .selection_text(&*g.lines.borrow())
+                .as_deref(),
+            Some("start"),
+            "{rest}"
+        );
+    }
 }
 
 #[test]
