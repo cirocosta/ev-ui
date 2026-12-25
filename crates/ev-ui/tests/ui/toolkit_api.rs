@@ -386,6 +386,63 @@ fn a_drag_within_one_frame_still_drops() {
 }
 
 #[test]
+fn a_window_that_loses_focus_keeps_a_finished_drop_only() {
+    for (released, expected) in [(true, &[42][..]), (false, &[])] {
+        let drops: Rc<RefCell<Vec<u64>>> = Rc::default();
+        let sink = drops.clone();
+        let mut rig = Rig::new(400.0, 300.0, 1.0, move |ui: &mut Ui| {
+            if button(ui, A).drag.is_some() {
+                ui.set_drag_payload(42);
+            }
+            button(ui, B);
+            if let Some(drop) = ui.drop_target(B).filter(|drop| drop.released) {
+                sink.borrow_mut().push(drop.payload);
+            }
+        });
+        rig.send(pointer_down(50.0, 20.0));
+        rig.send(pointer_move(50.0, 60.0));
+        if released {
+            rig.send(pointer_up(50.0, 60.0));
+        }
+        rig.send(Event::Focus(false));
+        if !released {
+            rig.send(pointer_up(50.0, 60.0));
+        }
+        rig.settle();
+        rig.send(Event::Visibility(true));
+        rig.settle();
+        assert_eq!(*drops.borrow(), expected, "released first: {released}");
+    }
+}
+
+#[test]
+fn every_target_learns_of_a_drag_that_starts_over_nothing() {
+    let seen: Rc<Cell<[Option<DropState>; 2]>> = Rc::default();
+    let sink = seen.clone();
+    let mut rig = Rig::new(400.0, 300.0, 1.0, move |ui: &mut Ui| {
+        let before = ui.drop_target(B);
+        if button(ui, A).drag.is_some() {
+            ui.set_drag_payload(42);
+        }
+        button(ui, B);
+        sink.set([before, ui.drop_target(B)]);
+    });
+    rig.send(pointer_down(50.0, 20.0));
+    rig.settle();
+    rig.send(pointer_move(300.0, 200.0));
+    // the frame that names the payload, and one for the target before it
+    assert!(rig.frame());
+    assert!(rig.frame());
+    assert!(!rig.wants_frame());
+    let drag = Some(DropState {
+        hovered: false,
+        released: false,
+        payload: 42,
+    });
+    assert_eq!(seen.get(), [drag; 2]);
+}
+
+#[test]
 fn a_target_reached_by_the_first_motion_is_hovered() {
     let seen: Rc<Cell<Option<DropState>>> = Rc::default();
     let sink = seen.clone();
