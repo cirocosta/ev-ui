@@ -46,7 +46,7 @@ pub(super) enum Cmd {
     },
     DeleteBack(Unit),
     DeleteForward(Unit),
-    /// Ctrl-K: to the end of the paragraph.
+    /// Ctrl-K: the selection, or to the end of the paragraph.
     Kill,
     SelectAll,
     Copy,

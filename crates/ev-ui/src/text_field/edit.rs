@@ -249,14 +249,15 @@ impl TextFieldState {
             Cmd::DeleteBack(unit) => self.delete(unit, false, cx),
             Cmd::DeleteForward(unit) => self.delete(unit, true, cx),
             Cmd::Kill => {
-                let head = self.buf.head;
-                let end = self.buf.paragraph_end(head);
-                let to = if end == head {
-                    self.buf.next(head)
-                } else {
-                    end
-                };
-                self.replace(head..to, "", Kind::Other, now);
+                let mut range = self.buf.range();
+                if range.is_empty() {
+                    let head = range.start;
+                    range.end = self.buf.paragraph_end(head);
+                    if range.is_empty() {
+                        range.end = self.buf.next(head);
+                    }
+                }
+                self.replace(range, "", Kind::Other, now);
             }
             Cmd::SelectAll => {
                 let len = self.buf.len();
