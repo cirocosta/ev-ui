@@ -85,6 +85,31 @@ fn paste_turns_carriage_returns_into_newlines() {
 }
 
 #[test]
+fn a_byte_limit_counts_the_newlines_the_field_keeps() {
+    let mut f = Field::new();
+    *f.state.borrow_mut() = TextFieldState::bounded(5);
+    f.focus();
+    // seven bytes on the clipboard, five in the field
+    set_clipboard(&mut f, "a\r\nb\r\nc");
+    f.shortcut('v', META);
+    assert_eq!(f.text(), "a\nb\nc");
+    assert!(!f.state.borrow_mut().take_limit_hit());
+
+    f.set("", 0, 0);
+    f.state.borrow_mut().insert("d\r\ne\r\nf");
+    assert_eq!(f.text(), "d\ne\nf");
+    assert!(!f.state.borrow_mut().take_limit_hit());
+
+    // one byte too many is still refused whole
+    f.shortcut('v', META);
+    assert_eq!(f.text(), "d\ne\nf");
+    assert!(f.state.borrow_mut().take_limit_hit());
+    f.state.borrow_mut().insert("g");
+    assert_eq!(f.text(), "d\ne\nf");
+    assert!(f.state.borrow_mut().take_limit_hit());
+}
+
+#[test]
 fn a_single_line_field_pastes_newlines_as_spaces() {
     let mut f = Field::single();
     f.focus();
