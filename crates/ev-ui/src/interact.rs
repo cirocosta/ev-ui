@@ -536,9 +536,9 @@ impl Interaction {
             1.0
         };
         let (dx, dy) = s.delta;
-        let along = if axis == 0 { dx } else { dy };
-        // a plain vertical wheel also drives a horizontal scroller
-        let along = if along == 0.0 { dx + dy } else { along };
+        // a plain vertical wheel also drives a horizontal scroller, but a
+        // sideways swipe does not move a vertical one
+        let along = if axis == 0 && dx != 0.0 { dx } else { dy };
         let delta = if along.is_finite() { along * unit } else { 0.0 };
         let scroll = table.scroll_of(i).expect("scroll container");
         let state = states.get::<ScrollState>(&[], table.id(i));
