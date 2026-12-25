@@ -33,7 +33,7 @@ pub(super) fn text(
         }
         let mut at = begin;
         for (col, width, piece, _) in buf.clusters_of() {
-            let last = col + u16::from(width);
+            let last = col.saturating_add(u16::from(width));
             if col >= end || last <= begin {
                 continue;
             }

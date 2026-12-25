@@ -70,7 +70,8 @@ pub struct LineBuf {
     pub text: String,
     pub runs: Vec<GridRun>,
     pub clusters: Vec<GridCluster>,
-    /// The width of the line in cells.
+    /// The width of the line in cells. The count stops at 65,535, and
+    /// text past that is not copied.
     pub cells: u16,
     /// The last cell with content: copying stops there, unless the line
     /// continues (see below).
@@ -121,7 +122,7 @@ impl LineBuf {
         let mut cells = 0u16;
         for (at, cluster) in text.grapheme_indices(true) {
             let width = width_of(cluster);
-            cells += u16::from(width);
+            cells = cells.saturating_add(u16::from(width));
             self.clusters.push(GridCluster {
                 end: u32::try_from(at + cluster.len()).unwrap_or(u32::MAX),
                 width,
@@ -157,7 +158,7 @@ impl LineBuf {
         let first = u32::try_from(self.clusters.len()).unwrap_or(u32::MAX);
         let mut cells = 0u16;
         for (end, width) in clusters {
-            cells += u16::from(width);
+            cells = cells.saturating_add(u16::from(width));
             self.clusters.push(GridCluster { end, width });
         }
         let last = u32::try_from(self.clusters.len()).unwrap_or(u32::MAX);
@@ -223,7 +224,7 @@ impl<'a> Iterator for ClusterIter<'a> {
         let text = self.text.get(self.byte..end)?;
         let col = self.col;
         self.byte = end;
-        self.col += u16::from(width);
+        self.col = col.saturating_add(u16::from(width));
         Some((col, width, text, self.run))
     }
 }
