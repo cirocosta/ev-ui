@@ -298,6 +298,7 @@ impl Sdl {
         if unsafe { XInitThreads() } == 0 {
             return Err("X11 did not enable threaded use".into());
         }
+        keep_the_compositor();
         // SAFETY: the caller owns SDL startup. prefer XWayland on mixed
         // desktops without mutating the process environment. open checks
         // the actual backend before creating a window or GL context.
@@ -808,6 +809,16 @@ pub struct SdlStamped {
     pub time: Instant,
 }
 
+/// SDL asks the window manager to stop compositing for each window, as a
+/// game would. on KDE that drops the effects of the whole desktop while the
+/// window is open. SDL reads this when it creates the window.
+fn keep_the_compositor() {
+    const BYPASS: &CStr = c"SDL_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR";
+    // SAFETY: the strings are static, and the default priority leaves a
+    // hint from the caller or the environment in place.
+    unsafe { SDL_SetHintWithPriority(BYPASS.as_ptr(), c"0".as_ptr(), 0) };
+}
+
 #[derive(Default)]
 struct EventClock {
     last: Cell<Option<(u32, Instant)>>,
@@ -944,6 +955,18 @@ mod tests {
         EventClock, QueuedInput, RawEvent, SdlEvent, WheelFields, decode_wheel, keysym_char,
         parse_text,
     };
+
+    #[test]
+    fn a_window_leaves_the_compositor_on() {
+        unsafe extern "C" {
+            fn SDL_GetHintBoolean(name: *const std::ffi::c_char, default: i32) -> i32;
+        }
+        super::keep_the_compositor();
+        // SAFETY: a static string. the default is the one SDL uses.
+        let bypass =
+            unsafe { SDL_GetHintBoolean(c"SDL_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR".as_ptr(), 1) };
+        assert_eq!(bypass, 0);
+    }
 
     #[test]
     #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
