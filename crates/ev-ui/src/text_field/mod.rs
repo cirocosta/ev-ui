@@ -1097,6 +1097,8 @@ impl Ui<'_> {
                 // and has already adjusted any pending named ranges.
                 if state.published.as_ref().map(|p| p.generation) != before_hook {
                     accepts_ime = false;
+                    // the commands behind this one were for the old text
+                    before_blur = false;
                     if state.composition.is_some() {
                         state.end_composition(now);
                         ended_composition = true;
