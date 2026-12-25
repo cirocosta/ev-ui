@@ -271,6 +271,25 @@ fn floats_that_wait_for_each_other_let_the_window_go_idle() {
 }
 
 #[test]
+fn focus_that_a_modal_refuses_gives_late_anchors_no_frames() {
+    const FIELD: Id = Id::new("focused");
+    let seen = Rc::new(Cell::new(None));
+    let focused = seen.clone();
+    let mut rig = Rig::new(400.0, 300.0, 1.0, move |ui: &mut Ui| {
+        focused.set(ui.focused());
+        let small = Style::row().size(Sizing::Fixed(10.0), Sizing::Fixed(10.0));
+        ui.control(FIELD, Role::Button, "f", &small, |_, _| {});
+        ui.focus(FIELD);
+        floats_that_wait_for_each_other(ui);
+        let at = Anchor::Point(Point::new(360.0, 260.0));
+        ui.modal(Id::new("modal"), at, &small, |_| {});
+    });
+    rig.send(Event::Visibility(true));
+    rig.settle();
+    assert_eq!(seen.get(), None);
+}
+
+#[test]
 fn focus_that_the_app_moves_gives_late_anchors_their_frames_back() {
     const FIELD: Id = Id::new("focused");
     let ask = Rc::new(Cell::new(false));
