@@ -1301,6 +1301,125 @@ mod tests {
 
     #[test]
     #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
+    fn refused_image_storage_is_released_and_not_retried_every_frame() {
+        const LARGE: (usize, usize) = (3000, 2900);
+        let blocks = Arc::new(RetainedBlocks::default());
+        let arena = Arena::new(blocks.clone(), 256);
+        let store = ImageStore::new();
+        let mut renderer = RetainedGl::new(blocks, arena, Atlas::default(), 64, 48)
+            .unwrap()
+            .with_images(store.clone());
+        for (key, (w, h), color) in [(1, LARGE, GREEN), (2, (4, 4), RED), (3, (4, 4), WHITE)] {
+            let (width, height) = (u32::try_from(w).unwrap(), u32::try_from(h).unwrap());
+            store
+                .insert_rgba(ImageKey(key), width, height, color.repeat(w * h))
+                .unwrap();
+        }
+        let preview = |key| ImageDraw::new(PREVIEW, ImageKey(key));
+        let extra = |key| ImageDraw::new(EXTRA, ImageKey(key));
+        // images missing, pixels under both rectangles, textures opened.
+        let show = |renderer: &mut RetainedGl, images: &[ImageDraw]| {
+            let mut frame = preview_frame();
+            draw_images(&mut frame, images.iter().copied());
+            for _ in 0..200 {
+                let (stats, t) = renderer.draw(&frame, &Palette::default())?;
+                if !t.image_upload_pending {
+                    let mut pixels = [0; 64 * 48 * 4];
+                    renderer.read_rgba(&mut pixels)?;
+                    let pixels = pixels.as_chunks::<4>().0;
+                    let opened = &renderer.images.as_mut().unwrap().faults().opened;
+                    return Ok::<_, String>((
+                        stats.images_missing,
+                        [pixels[24 * 64 + 32], pixels[45 * 64 + 2]],
+                        opened.len(),
+                    ));
+                }
+            }
+            panic!("the upload did not finish");
+        };
+        let refuse = |renderer: &mut RetainedGl, error| {
+            renderer.images.as_mut().unwrap().faults().error = error;
+        };
+        let last_is_live = |renderer: &mut RetainedGl| {
+            let name = *renderer
+                .images
+                .as_mut()
+                .unwrap()
+                .faults()
+                .opened
+                .last()
+                .unwrap();
+            // SAFETY: the draw left this thread's context current.
+            unsafe { renderer.context.gl.is_texture(name) }
+        };
+
+        let large = show(&mut renderer, &[preview(1)]);
+        assert_eq!(large, Ok((0, [GREEN, CLEAR], 1)));
+        // an image within the budget can be refused too.
+        refuse(&mut renderer, Some(glow::OUT_OF_MEMORY));
+        for _ in 0..3 {
+            let refused = show(&mut renderer, &[preview(1), extra(2)]);
+            assert_eq!(refused, Ok((1, [GREEN, CLEAR], 2)));
+            assert!(!last_is_live(&mut renderer));
+            assert_eq!(renderer.allocated_image_bytes(), LARGE.0 * LARGE.1 * 4);
+        }
+        // other images still load, and do not ask for the refused one.
+        refuse(&mut renderer, None);
+        let other = [preview(1), extra(2), ImageDraw::new(PREVIEW, ImageKey(3))];
+        assert_eq!(show(&mut renderer, &other), Ok((1, [WHITE, CLEAR], 3)));
+        assert!(last_is_live(&mut renderer));
+        // the large texture leaves view and gives its memory back.
+        assert_eq!(show(&mut renderer, &[extra(2)]), Ok((0, [CLEAR, RED], 4)));
+
+        // leaving view also ends a refusal, even with nothing evicted.
+        store
+            .insert_rgba(ImageKey(4), 4, 4, GREEN.repeat(16))
+            .unwrap();
+        refuse(&mut renderer, Some(glow::OUT_OF_MEMORY));
+        assert_eq!(show(&mut renderer, &[extra(4)]), Ok((1, [CLEAR; 2], 5)));
+        show(&mut renderer, &[extra(2)]).unwrap();
+        refuse(&mut renderer, None);
+        assert_eq!(show(&mut renderer, &[extra(4)]), Ok((0, [CLEAR, GREEN], 6)));
+
+        // no other storage error may leak the name.
+        store
+            .insert_rgba(ImageKey(5), 4, 4, WHITE.repeat(16))
+            .unwrap();
+        refuse(&mut renderer, Some(glow::INVALID_VALUE));
+        let error = show(&mut renderer, &[extra(5)]).unwrap_err();
+        assert_eq!(error, "image texture storage: GL error 0x501");
+        assert!(!last_is_live(&mut renderer));
+    }
+
+    #[test]
+    #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
+    fn an_earlier_gl_error_is_not_blamed_on_an_image() {
+        let blocks = Arc::new(RetainedBlocks::default());
+        let arena = Arena::new(blocks.clone(), 256);
+        let store = ImageStore::new();
+        let mut renderer = RetainedGl::new(blocks, arena, Atlas::default(), 64, 48)
+            .unwrap()
+            .with_images(store.clone());
+        store.insert_rgba(ImageKey(1), 1, 1, RED.to_vec()).unwrap();
+        renderer
+            .draw(&preview_frame(), &Palette::default())
+            .unwrap();
+        // SAFETY: the draw left this thread's context current. an unknown
+        // capability only records GL_INVALID_ENUM.
+        unsafe { renderer.context.gl.enable(0xffff) };
+        let mut frame = preview_frame();
+        draw_images(&mut frame, [ImageDraw::new(PREVIEW, ImageKey(1))]);
+        let result = renderer.draw(&frame, &Palette::default());
+        assert_eq!(
+            result.err().as_deref(),
+            Some("GL error 0x500 before an image texture")
+        );
+        assert_eq!(renderer.images.as_mut().unwrap().faults().opened.len(), 0);
+        assert_eq!(renderer.allocated_image_bytes(), 0);
+    }
+
+    #[test]
+    #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
     fn only_current_needed_thumbnail_is_protected() {
         for primary_ready in [false, true] {
             let (mut renderer, store) = warm_thumbnail_cache();
