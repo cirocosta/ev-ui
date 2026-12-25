@@ -14,7 +14,7 @@ use crate::grid_support;
 use std::time::Duration;
 
 use common::events::{
-    key_char, key_down, key_down_with, pointer_with, scroll, scroll_lines, text_commit,
+    key_char, key_coded, key_down, key_down_with, pointer_with, scroll, scroll_lines, text_commit,
 };
 use ev_draw::color::{Paint, Rgba};
 use ev_host::{Event, Key, Modifiers, PointerKind};
@@ -626,6 +626,34 @@ fn command_v_hands_over_the_clipboard_and_a_copy_without_selection_is_not_taken(
         g.rig.app().events.len() > seen,
         "with nothing selected Cmd-C is the application's"
     );
+}
+
+#[test]
+fn copy_and_paste_follow_the_physical_keys_of_another_layout() {
+    use ev_host::code;
+
+    let mut chords = vec![Modifiers::META];
+    if cfg!(all(target_os = "linux", feature = "linux-preview")) {
+        chords.push(Modifiers::CTRL | Modifiers::SHIFT);
+    }
+    for modifiers in chords {
+        let mut g = Grid::new(Lines::texts(&["first", "second"]));
+        g.focus();
+        g.drag((0, 0), (4, 0));
+        // Cyrillic letters at the places of the Latin C and V
+        g.send(key_coded('с', code::C, modifiers));
+        assert_eq!(
+            g.rig.script.host().clipboard.as_deref(),
+            Some("first"),
+            "{modifiers:?}"
+        );
+        g.send(key_coded('м', code::V, modifiers));
+        assert_eq!(
+            g.events(),
+            [GridEvent::Paste("first".into())],
+            "{modifiers:?}"
+        );
+    }
 }
 
 #[test]

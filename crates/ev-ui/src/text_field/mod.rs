@@ -671,6 +671,11 @@ const DEFAULT_KEY_RULES: keys::Rules = keys::Rules {
     wants_tabs: false,
 };
 
+/// The Latin letter a shortcut key stands for on any keyboard layout.
+pub(crate) fn shortcut_letter(key: &KeyEvent) -> Option<char> {
+    keys::letter(key)
+}
+
 /// Whether a key press resolves to the standard text-field Copy command.
 pub(crate) fn is_copy(key: &KeyEvent) -> bool {
     key.state == KeyState::Down && keys::resolve(key, DEFAULT_KEY_RULES) == Some(keys::Cmd::Copy)

@@ -579,7 +579,9 @@ impl GridView {
                     if k.modifiers.meta() || clipboard.is_some() {
                         // Command belongs to the application, except the
                         // copy and the paste of the grid's own
-                        if k.key.base_char() == Some('c') && self.has_selection() {
+                        if crate::text_field::shortcut_letter(k) == Some('c')
+                            && self.has_selection()
+                        {
                             if let Some(text) = self.selection_text(lines) {
                                 copy = Some((e.order, text));
                             }
