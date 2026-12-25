@@ -827,6 +827,12 @@ impl Core {
                 node: shift(f.node),
                 ..*f
             });
+            // layout takes the focus stop away while the button does not
+            // fit. start from the declared one, as a rebuild does.
+            let hot = &mut self.table.hot[shift(f.node) as usize];
+            if hot.flags & flag::PAINTED_BUTTON != 0 {
+                hot.flags |= flag::FOCUS;
+            }
         }
         for s in &prev.scrolls[rec.start.scroll as usize..rec.end.scroll as usize] {
             let id = prev.decl[s.node as usize].id;
