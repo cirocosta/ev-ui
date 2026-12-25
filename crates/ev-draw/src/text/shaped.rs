@@ -513,6 +513,46 @@ mod tests {
     }
 
     #[test]
+    fn the_minimum_width_is_the_least_that_cuts_no_word() {
+        use crate::text::Lines;
+
+        // whether every line fits and ends where a line may
+        let fits = |s: &Shaped, width: f32| {
+            let mut lines = Lines::default();
+            s.wrap(Some(width), &mut lines);
+            lines.lines.iter().all(|line| {
+                let end = line.glyphs.end as usize;
+                line.width <= width + 1e-3
+                    && (s.paragraphs.iter().any(|p| p.glyphs.end as usize == end)
+                        || s.flags[end - 1] & BREAK_AFTER != 0)
+            })
+        };
+        for (text, grouped) in [
+            ("ffi", 0),
+            ("a ffi-bb c", 2),
+            ("abc-", 1),
+            ("one   two\t three", 6),
+            ("\n\nab cde\n\nfghijk\n", 6),
+            ("ab 漢字漢 10\u{a0}MB aaa\u{200b}bbbb", 13),
+        ] {
+            let mut s = shaped(text);
+            // make one cluster of three glyphs, as a font can for a letter
+            // or a ligature. only the last of them can end a line.
+            let first = s.glyphs[grouped].cluster;
+            s.glyphs[grouped + 1].cluster = first;
+            s.glyphs[grouped + 2].cluster = first;
+            s.flags.clear();
+            let (mut splits, mut starts) = (Vec::new(), Vec::new());
+            for p in &s.paragraphs {
+                classify(text, p, &s.glyphs, &mut s.flags, &mut splits, &mut starts);
+            }
+            let width = s.min_width();
+            assert!(fits(&s, width), "{text:?} at {width}");
+            assert!(!fits(&s, width - 1.0), "{text:?} below {width}");
+        }
+    }
+
+    #[test]
     fn join_flag_can_mark_the_first_glyph_inside_a_grapheme() {
         let text = "a\u{301}";
         let mut s = shaped(text);
