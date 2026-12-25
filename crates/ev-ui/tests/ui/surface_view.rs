@@ -1001,3 +1001,62 @@ fn alternate_copy_candidates_follow_selection_and_field_shortcut_order() {
         assert_eq!(rig.script.host().clipboard.as_deref(), Some("alpha"));
     }
 }
+
+#[test]
+fn a_focused_view_copies_with_the_shortcuts_a_field_accepts() {
+    use common::events;
+    use ev_draw::text::ShapeCache;
+    use ev_host::{Modifiers, code};
+
+    let heap = Arc::new(HeapBlocks::new());
+    let arena = Arena::new(heap.clone(), 1 << 14);
+    let atlas = Atlas::default();
+    let pool = Pool::inline(Arc::new(FixedShaper), atlas.clone(), arena.clone());
+    let mut surface = Surface::new(Arc::new(SelectableText(ShapeCache::default())), &pool);
+    surface.set_rows(
+        List(Arc::new(vec![R(1, 0)])),
+        &[Change {
+            old: 0..0,
+            new: 0..1,
+        }],
+    );
+    let mut view = SurfaceView::new(VIEW, surface);
+    view.enable_selection(Paint::indexed(4), copy_text);
+    let view = Rc::new(RefCell::new(view));
+    let copied = Rc::new(RefCell::new(None));
+    let (v, c) = (view.clone(), copied.clone());
+    let mut rig = Rig::with_parts(320.0, 180.0, 1.0, (atlas, arena, heap), move |ui| {
+        let response = v.borrow_mut().declare(ui);
+        if let Some((_, text)) = response.selection_copy {
+            *c.borrow_mut() = Some(text);
+        }
+    });
+    let painted = view.clone();
+    rig.app().paint = Some(Box::new(move |cx| painted.borrow_mut().paint(cx)));
+    rig.send(Event::Visibility(true));
+    rig.settle();
+    rig.send(events::pointer_down_n(18.0, 16.0, 2));
+    rig.send(events::pointer_up_n(18.0, 16.0, 2));
+    rig.settle();
+    assert!(view.borrow().has_selection());
+
+    let mut press = |event| {
+        rig.send(event);
+        rig.settle();
+        copied.borrow_mut().take()
+    };
+    let alpha = Some("alpha".to_owned());
+    assert_eq!(press(events::key_char('c', Modifiers::META)), alpha);
+    // a Cyrillic layout types 'с' at the place of the Latin C
+    assert_eq!(
+        press(events::key_coded('с', code::C, Modifiers::META)),
+        alpha
+    );
+    let control = press(events::key_char('c', Modifiers::CTRL));
+    if cfg!(all(target_os = "linux", feature = "linux-preview")) {
+        assert_eq!(control, alpha);
+    } else {
+        assert_eq!(control, None);
+    }
+    assert_eq!(press(events::key_char('c', Modifiers::NONE)), None);
+}
