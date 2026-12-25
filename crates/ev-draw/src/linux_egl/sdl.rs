@@ -345,8 +345,7 @@ impl Sdl {
         // Keep committed text separate from physical key events. SDL
         // collects XKB/dead-key text on the video owner, not the GL thread.
         unsafe {
-            // request whole preedits on SDL 2.0.22+, respecting caller hints.
-            SDL_SetHintWithPriority(c"SDL_IME_SUPPORT_EXTENDED_TEXT".as_ptr(), c"1".as_ptr(), 0);
+            input_hints();
             SDL_StartTextInput();
             // Loading a theme cursor may talk to the window server. Do it
             // once before input; a missing shape falls back to the arrow.
@@ -624,6 +623,19 @@ impl Sdl {
         // SAFETY: owner thread and live display as above. no round trip.
         unsafe { XFlush(display) };
         Ok(())
+    }
+}
+
+// ask for the input a desktop application expects, respecting caller hints.
+fn input_hints() {
+    // SAFETY: the strings are static, and the default priority leaves a
+    // hint from the caller or the environment in place.
+    unsafe {
+        // request whole preedits on SDL 2.0.22+.
+        SDL_SetHintWithPriority(c"SDL_IME_SUPPORT_EXTENDED_TEXT".as_ptr(), c"1".as_ptr(), 0);
+        // deliver the click that activates the window, as macOS does here.
+        // SDL drops a press within 10 ms of the focus change otherwise.
+        SDL_SetHintWithPriority(c"SDL_MOUSE_FOCUS_CLICKTHROUGH".as_ptr(), c"1".as_ptr(), 0);
     }
 }
 
@@ -1262,6 +1274,18 @@ mod tests {
         assert!(parse(&[b'a'; 32]).is_none());
         assert!(parse(&[0]).is_none());
         assert!(parse(&[0xf0, 0x9f, 0]).is_none());
+    }
+
+    #[test]
+    fn the_click_that_activates_a_window_is_delivered() {
+        unsafe extern "C" {
+            fn SDL_GetHintBoolean(name: *const std::ffi::c_char, default: i32) -> i32;
+        }
+        super::input_hints();
+        // SDL reads this hint for each press that follows a focus change.
+        // SAFETY: a static string. hints need no video.
+        let delivered = unsafe { SDL_GetHintBoolean(c"SDL_MOUSE_FOCUS_CLICKTHROUGH".as_ptr(), 0) };
+        assert_eq!(delivered, 1);
     }
 
     #[test]
