@@ -1225,14 +1225,13 @@ impl Ui<'_> {
             clipboard: None,
         };
 
-        // a drag past the edge scrolls, and keeps asking for frames
+        // a drag past the edge scrolls
         let pointer = self.core.input.pointer;
-        if self.core.presentation_visible
-            && !self.core.input_suppressed
-            && state.edge_scroll(pointer, rect, &cx)
-        {
-            self.request_frame();
-        }
+        let edge = if self.core.presentation_visible && !self.core.input_suppressed {
+            state.edge_scroll(pointer, rect, &cx)
+        } else {
+            0.0
+        };
 
         // queued input belonged to the previous frame. resolve the new
         // width only for the lines and geometry we are about to publish.
@@ -1287,7 +1286,12 @@ impl Ui<'_> {
         if state.reveal {
             state.reveal(room, single);
         }
-        state.scroll = state.scroll.clamp(0.0, (extent - room).max(0.0));
+        let limit = (extent - room).max(0.0);
+        state.scroll = state.scroll.clamp(0.0, limit);
+        // and keeps asking for frames until no text is left on that side
+        if (edge < 0.0 && state.scroll > 0.0) || (edge > 0.0 && state.scroll < limit) {
+            self.request_frame();
+        }
 
         // a wrapped paragraph sums its line heights. that sum can differ
         // from the product used for the viewport, so keep the row count.
@@ -1841,12 +1845,12 @@ impl TextFieldState {
     }
 
     /// While a drag is held outside the viewport, scrolls toward the
-    /// pointer and extends the selection; returns whether it needs the
-    /// next frame to go on.
-    fn edge_scroll(&mut self, pointer: Option<Point>, viewport: Option<Rect>, cx: &Cx) -> bool {
+    /// pointer and extends the selection; returns how far past the edge
+    /// the pointer is, negative before the start and zero inside.
+    fn edge_scroll(&mut self, pointer: Option<Point>, viewport: Option<Rect>, cx: &Cx) -> f32 {
         let (Some(_), Some(p), Some(vp)) = (&self.drag, pointer, viewport) else {
             self.edge_at = None;
-            return false;
+            return 0.0;
         };
         let single = cx.style.single_line;
         let (pos, lo, size) = if single {
@@ -1863,7 +1867,7 @@ impl TextFieldState {
         };
         if past == 0.0 {
             self.edge_at = None;
-            return false;
+            return 0.0;
         }
         let dt = self
             .edge_at
@@ -1889,7 +1893,7 @@ impl TextFieldState {
             let at = self.text_point((p.x, p.y), vp, cx);
             self.drag_to(at);
         }
-        true
+        past
     }
 
     /// A wheel step over the viewport. Returns whether the field scrolled

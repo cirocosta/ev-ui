@@ -283,6 +283,46 @@ fn dragging_past_the_top_edge_scrolls_up() {
     assert!(f.state.borrow().scroll_offset() < start);
 }
 
+/// Draws up to `limit` frames, and returns how many the driver wanted.
+fn frames(f: &mut Field, limit: usize) -> usize {
+    (0..limit).take_while(|_| f.rig.frame()).count()
+}
+
+#[test]
+fn a_press_held_in_the_padding_draws_no_frames_without_text_to_scroll_to() {
+    for single in [false, true] {
+        let mut f = if single {
+            Field::single()
+        } else {
+            Field::new()
+        };
+        f.focus();
+        f.set("hello", 0, 0);
+        // the padding above, below, before and after the text
+        for (x, y) in [(20.0, 1.0), (20.0, 21.0), (1.0, 11.0), (299.0, 11.0)] {
+            f.rig.send(pointer_down_n(x, y, 1));
+            assert!(frames(&mut f, 10) < 10, "single {single}: held at {x}, {y}");
+            f.send(pointer_up_n(x, y, 1));
+        }
+    }
+}
+
+#[test]
+fn a_drag_held_past_an_edge_stops_drawing_at_the_end_of_the_text() {
+    let text: String = (0..20).map(|i| format!("line {i}\n")).collect();
+    let mut f = field(&text);
+    f.send(pointer_down_n(Field::x_of(2), Field::y_of(0), 1));
+    f.rig.send(pointer_move(Field::x_of(2), 200.0));
+    assert!(frames(&mut f, 200) < 200, "at the last line");
+    assert_eq!(f.state.borrow().scroll_offset(), 17.0 * LINE);
+    assert_eq!(f.selection(), (2, text.len()));
+    // the same press goes on in the other direction
+    f.rig.send(pointer_move(Field::x_of(4), -200.0));
+    assert!(frames(&mut f, 200) < 200, "at the first line");
+    assert_eq!(f.state.borrow().scroll_offset(), 0.0);
+    assert_eq!(f.selection(), (2, 4));
+}
+
 #[test]
 fn the_cursor_is_an_i_beam_over_the_field_only() {
     let mut f = Field::with(style(), 1.0, true);
