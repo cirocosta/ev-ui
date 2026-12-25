@@ -45,6 +45,20 @@ fn copy_puts_the_selection_on_the_clipboard() {
 }
 
 #[test]
+fn copy_targeted_at_a_field_precedes_a_later_button_click() {
+    let mut f = Field::with(style(), 1.0, true);
+    f.focus();
+    f.set("hello world", 6, 11);
+    let button = f.rig.rect(BUTTON).unwrap();
+    let (x, y) = (button.x + 5.0, button.y + 5.0);
+    f.rig.send(common::events::key_char('c', META));
+    f.rig.send(common::events::pointer_down(x, y));
+    f.rig.send(common::events::pointer_up(x, y));
+    f.rig.settle();
+    assert_eq!(clipboard(&f).as_deref(), Some("world"));
+}
+
+#[test]
 fn cut_copies_and_deletes() {
     let mut f = field("hello world", 0, 6);
     f.shortcut('x', META);

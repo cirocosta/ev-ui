@@ -10,8 +10,10 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use common::Rig;
-use common::events::{cancel_compose, compose, key_down, pointer_down, pointer_up, text_commit};
-use common::field::{BUTTON, single_style};
+use common::events::{
+    cancel_compose, compose, key_char, key_down, pointer_down, pointer_up, text_commit,
+};
+use common::field::{BUTTON, META, single_style};
 use ev_host::{Event, Host, Key, TextEvent, TextInput};
 use ev_ui::{Id, Role, Sizing, Style, TextFieldState, Ui};
 
@@ -498,4 +500,100 @@ fn handing_over_input_must_not_discard_a_new_native_mark() {
     assert_eq!(t.ends(), 0, "the native mark now belongs to B");
     t.send(text_commit("な"));
     assert_eq!(Two::text(&t.b), "な");
+}
+
+/// Sends `events` and a click on B before one frame, with A focused.
+fn send_then_click_b(f: &mut Two, events: impl IntoIterator<Item = Event>) {
+    for event in events {
+        f.rig.send(event);
+    }
+    f.rig.send(pointer_down(5.0, 30.0));
+    f.rig.send(pointer_up(5.0, 30.0));
+    f.rig.settle();
+}
+
+/// A focused, with `text` and the caret at its end.
+fn ready(text: &str) -> Two {
+    let mut f = two();
+    f.click_a();
+    f.a.borrow_mut().set_text(text);
+    f.rig.script.host_mut().clipboard = Some("clip".into());
+    f.send(key_down(Key::End));
+    f.rig.app().events.clear();
+    f
+}
+
+#[test]
+fn commands_before_a_blur_run_in_the_field_they_were_aimed_at() {
+    let mut f = ready("abc");
+    let batch = [
+        key_down(Key::Backspace),
+        key_down(Key::Meta),
+        key_char('v', META),
+    ];
+    send_then_click_b(&mut f, batch);
+    assert_eq!(Two::text(&f.a), "abclip");
+    assert_eq!(Two::text(&f.b), "");
+    let events = f.rig.app().events.iter();
+    let left = events.filter(|(_, e)| matches!(e, Event::Key(k) if k.key != Key::Meta));
+    assert_eq!(left.count(), 0, "the field used every command");
+    // later input belongs to the new owner
+    f.send(text_commit("x"));
+    assert_eq!(Two::text(&f.a), "abclip");
+    assert_eq!(Two::text(&f.b), "x");
+
+    // the paste takes the cut before it, and Tab blurs like a click
+    let mut f = ready("word");
+    for event in [
+        key_char('a', META),
+        key_char('x', META),
+        key_char('v', META),
+        key_char('v', META),
+        key_down(Key::Tab),
+    ] {
+        f.rig.send(event);
+    }
+    f.rig.settle();
+    assert_eq!(Two::text(&f.a), "wordword");
+    assert_eq!(f.rig.script.host().clipboard.as_deref(), Some("word"));
+}
+
+#[test]
+fn input_that_stays_out_of_a_blurred_field_ends_the_commands_before_it() {
+    // deleting what the skipped input would have added is not an option,
+    // so the second Backspace must not run
+    for skipped in [
+        text_commit("x"),
+        compose("x", (1, 1), None),
+        key_down(Key::Enter),
+        key_down(Key::Escape),
+        key_down(Key::F(5)),
+    ] {
+        let mut f = ready("abc");
+        let batch = [key_down(Key::Backspace), skipped, key_down(Key::Backspace)];
+        send_then_click_b(&mut f, batch);
+        assert_eq!(Two::text(&f.a), "ab");
+        assert_eq!(Two::text(&f.b), "");
+    }
+}
+
+#[test]
+fn commands_do_not_run_in_a_marked_secret_or_replaced_field_after_a_blur() {
+    let mut f = two();
+    f.compose_in_a();
+    send_then_click_b(&mut f, [key_down(Key::Backspace)]);
+    assert_eq!(Two::text(&f.a), "\u{304b}", "the mark is kept as typed");
+
+    let mut f = ready("ab");
+    f.a.borrow_mut().set_secret(true);
+    f.send(key_down(Key::End));
+    send_then_click_b(&mut f, [key_down(Key::Backspace)]);
+    assert_eq!(Two::text(&f.a), "ab");
+
+    let mut f = ready("ab");
+    f.rig.send(key_down(Key::Backspace));
+    *f.a.borrow_mut() = TextFieldState::new();
+    f.a.borrow_mut().set_text("new");
+    send_then_click_b(&mut f, []);
+    assert_eq!(Two::text(&f.a), "new");
 }
