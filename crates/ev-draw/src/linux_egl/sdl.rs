@@ -1307,11 +1307,12 @@ mod tests {
         use x11rb::protocol::xproto::{ClientMessageEvent, ConnectionExt, EventMask};
 
         let Ok(expected) = std::env::var(EXPECTED) else {
-            // SDL adds a quit of its own when the user asks for that
+            // a user can ask SDL for a quit as well, so count without that.
+            // with it, the count depends on SDL having another window.
             in_children(
                 "each_close_of_the_window_is_one_event",
                 "SDL_QUIT_ON_LAST_WINDOW_CLOSE",
-                &[(None, "1"), (Some("1"), "2")],
+                &[(None, "1")],
             );
             return;
         };
