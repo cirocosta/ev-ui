@@ -51,6 +51,7 @@ pub(crate) struct Page {
     pub(crate) field_visible: bool,
     pub(crate) drawn_caret: Option<Rect>,
     pub(crate) delivered_scrolls: usize,
+    pub(crate) navigations: usize,
     pub(crate) focused: Option<Id>,
     pub(crate) outside_height: f32,
     pub(crate) immediate_height: f32,
@@ -93,6 +94,7 @@ impl Page {
             field_visible: true,
             drawn_caret: None,
             delivered_scrolls: 0,
+            navigations: 0,
             focused: None,
             outside_height: 0.0,
             immediate_height: 96.0,
@@ -181,7 +183,9 @@ impl App for Page {
             .work_areas
             .each_ref()
             .map(|a| a.as_ref().map(ev_ui::surface::SurfaceWorkArea::full_width));
-        cx.resolve(&mut self.flow, self.anchor.take());
+        let navigation = self.flow.take_navigation();
+        self.navigations += usize::from(navigation.is_some());
+        cx.resolve(&mut self.flow, self.anchor.take().or(navigation));
         self.spans = [cx.span(FIRST), cx.span(SECOND)];
     }
 
