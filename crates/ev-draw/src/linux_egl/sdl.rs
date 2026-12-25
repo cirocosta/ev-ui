@@ -956,14 +956,37 @@ mod tests {
         parse_text,
     };
 
+    /// What a child of [`in_children`] is to find.
+    const EXPECTED: &str = "EV_DRAW_TEST_EXPECTED";
+
+    /// Runs the test `name` again in child processes, with values of `hint`
+    /// in the environment and what each must find. hints belong to the
+    /// process and start from its environment, where a user can set them.
+    fn in_children(name: &str, hint: &str, cases: &[(Option<&str>, &str)]) {
+        let name = format!("linux_egl::sdl::tests::{name}");
+        for (set, expected) in cases {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--include-ignored", "--exact", &name])
+                .env(EXPECTED, expected);
+            match set {
+                Some(value) => child.env(hint, value),
+                None => child.env_remove(hint),
+            };
+            let child = child.output().unwrap();
+            let output = [child.stdout, child.stderr].concat();
+            let output = String::from_utf8_lossy(&output);
+            assert!(child.status.success(), "{set:?}: {output}");
+            assert!(output.contains("1 passed"), "{set:?}: {output}");
+        }
+    }
+
     #[test]
     fn a_window_leaves_the_compositor_on() {
         unsafe extern "C" {
             fn SDL_GetHint(name: *const std::ffi::c_char) -> *const std::ffi::c_char;
         }
-        const HINT: &str = "SDL_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR";
-        const CHILD: &str = "EV_DRAW_TEST_COMPOSITOR";
-        if let Ok(expected) = std::env::var(CHILD) {
+        if let Ok(expected) = std::env::var(EXPECTED) {
             super::keep_the_compositor();
             // SAFETY: a static string. SDL keeps the value while the hint
             // is set, and this process runs only this test.
@@ -975,28 +998,26 @@ mod tests {
             assert_eq!(value.to_str(), Ok(expected.as_str()));
             return;
         }
-        // hints belong to the process and start from its environment, where
-        // a user can set another value
-        let name = "linux_egl::sdl::tests::a_window_leaves_the_compositor_on";
-        for (set, expected) in [(None, "0"), (Some("0"), "0"), (Some("1"), "1")] {
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-            child.args(["--exact", name]).env(CHILD, expected);
-            match set {
-                Some(value) => child.env(HINT, value),
-                None => child.env_remove(HINT),
-            };
-            let child = child.output().unwrap();
-            let output = [child.stdout, child.stderr].concat();
-            let output = String::from_utf8_lossy(&output);
-            assert!(child.status.success(), "{set:?}: {output}");
-            assert!(output.contains("1 passed"), "{set:?}: {output}");
-        }
+        in_children(
+            "a_window_leaves_the_compositor_on",
+            "SDL_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR",
+            &[(None, "0"), (Some("0"), "0"), (Some("1"), "1")],
+        );
     }
 
     #[test]
     #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
     fn a_window_does_not_ask_to_bypass_the_compositor() {
         use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
+
+        let Ok(expected) = std::env::var(EXPECTED) else {
+            in_children(
+                "a_window_does_not_ask_to_bypass_the_compositor",
+                "SDL_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR",
+                &[(None, "[]"), (Some("1"), "[1]")],
+            );
+            return;
+        };
 
         // SAFETY: this serial test owns SDL and the window.
         let (window, _checkout) =
@@ -1007,7 +1028,9 @@ mod tests {
         let atom = conn.intern_atom(false, b"_NET_WM_BYPASS_COMPOSITOR");
         let atom = atom.unwrap().reply().unwrap().atom;
         let bypass = conn.get_property(false, xid, atom, AtomEnum::ANY, 0, 1);
-        assert_eq!(bypass.unwrap().reply().unwrap().type_, 0, "it has no value");
+        let bypass = bypass.unwrap().reply().unwrap();
+        let values: Vec<u32> = bypass.value32().into_iter().flatten().collect();
+        assert_eq!(format!("{values:?}"), expected);
     }
 
     #[test]
