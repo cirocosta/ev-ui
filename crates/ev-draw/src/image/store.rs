@@ -1127,7 +1127,8 @@ impl ImageStore {
     }
 
     /// Asks to be told when a row that placed `key` must be prepared
-    /// again: `key` then appears once in [`ImageStore::drain_changed`]. That
+    /// again: `key` then appears once in [`ImageStore::drain_changed`], or
+    /// once more for a row that placed it after an earlier change. That
     /// is when the load fails, when the size becomes known or turns out
     /// different from the one the row placed, and not when the image
     /// arrives at the size the row already holds.
@@ -1319,6 +1320,58 @@ mod tests {
         assert_eq!((stats.ready, stats.evictions), (3, 0));
         assert!(stats.texture_bytes > 2 * IMG && stats.decoded_bytes > 2 * IMG);
         (store, keys)
+    }
+
+    /// Watches a key by the pending state it had before its load ended, and
+    /// returns what the store reports. `known` is the size it had then.
+    fn overtaken(
+        known: Option<(u32, u32)>,
+        end: impl FnOnce(&LoadCtx<'_>) -> Result<Pixels, String> + Send + 'static,
+    ) -> Vec<ImageKey> {
+        let store = ImageStore::with_threads(Budgets::default(), 1);
+        let (sized, wait) = std::sync::mpsc::channel();
+        let (go, gate) = std::sync::mpsc::channel::<()>();
+        // the store wants a loader it can call again, for a reload
+        let once = Mutex::new(Some((sized, gate, end)));
+        store.request(key(1), move |ctx: &LoadCtx<'_>| {
+            let (sized, gate, end) = once.lock().take().ok_or("loaded twice")?;
+            if let Some((w, h)) = known {
+                ctx.set_size(w, h);
+            }
+            sized.send(()).unwrap();
+            gate.recv().unwrap();
+            end(ctx)
+        });
+        let limit = Duration::from_secs(10);
+        wait.recv_timeout(limit).unwrap();
+        let ImageState::Pending { size } = store.peek(key(1)) else {
+            panic!("the loader has not returned");
+        };
+        assert_eq!(size, known);
+        go.send(()).unwrap();
+        assert!(store.wait_idle(limit));
+        let (mut changed, before) = (Vec::new(), store.generation());
+        store.drain_changed(&mut changed);
+        assert_eq!(changed, [], "nobody watched the key");
+        store.watch_placed(key(1), size);
+        store.drain_changed(&mut changed);
+        assert_eq!(
+            store.generation() - before,
+            changed.len() as u64,
+            "a change wakes the application, and nothing else does"
+        );
+        changed
+    }
+
+    #[test]
+    fn a_load_that_ends_before_the_watch_is_reported_when_the_row_must_change() {
+        // the loader makes an image of 16x16
+        assert_eq!(overtaken(None, loader), [key(1)]);
+        assert_eq!(overtaken(Some((8, 8)), loader), [key(1)]);
+        assert_eq!(overtaken(Some((16, 16)), loader), []);
+        for known in [None, Some((16, 16))] {
+            assert_eq!(overtaken(known, |_| Err("bad".into())), [key(1)]);
+        }
     }
 
     #[test]
