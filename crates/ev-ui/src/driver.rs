@@ -1629,7 +1629,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
         let frame_wake = self.frame_wakes.begin(host.waker());
         self.core.window_visible = self.frame_wakes.visible();
         #[cfg(feature = "perf")]
-        crate::selection_measure::frame_start(window, || host.now());
+        crate::selection_measure::frame_start(window, || host.now(), || host.waker());
         let now = time.now;
         let mut phases = PhaseTimes {
             input: std::mem::take(&mut self.input_nanos),
@@ -1964,7 +1964,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
     ) {
         #[cfg(feature = "perf")]
         let measure_begin = crate::selection_measure::observing(window, None).then(|| {
-            crate::selection_measure::poll(window, &self.presenter);
+            crate::selection_measure::poll(window, &self.presenter, || host.waker());
             host.now()
         });
         let palette = &self.core.theme.palette;
@@ -2062,7 +2062,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
                 render_timing,
                 repeats,
             );
-            crate::selection_measure::draw(window, draw);
+            crate::selection_measure::draw(window, &draw);
         }
         self.account_frame(host, window, disposition, submitted, accepted || elided);
     }
@@ -2555,7 +2555,7 @@ impl<A: App, P: Presenter> Handler for Driver<A, P> {
         if command == Command::Timer(crate::selection_measure::DRAIN_TIMER)
             && let Some(window) = self.window
         {
-            crate::selection_measure::poll(window, &self.presenter);
+            crate::selection_measure::poll(window, &self.presenter, || host.waker());
             self.with_cx(host, (window, "selection measure"), false, |app, cx| {
                 app.command(cx, command);
             });

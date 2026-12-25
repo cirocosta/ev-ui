@@ -85,6 +85,18 @@ The injector bypasses physical input and WindowServer delivery. Measurements use
 
 The [frame pacing experiment](../crates/ev-ui/examples/frame_pacing/README.md) measures real macOS presentation feedback over a steady workload, a deliberately missed target or a wake. Use the standalone [EV Profiler](https://github.com/cirocosta/ev-profiler) for presentation feedback.
 
+For contention across windows on one UI thread, start a draw-only capture with
+`selection_measure::start_draws_for_windows(host, &windows, limit)` (two to four unique open windows).
+Each window has its own reserved draw limit and 32 pending presentation receipts. Drain a window with
+its own host and presenter; `stop_window` freezes only that window. After the final drains,
+`stop_windows` returns one capture for `write_chrome_trace`. Do not replace a presenter during capture.
+
+The multi-window trace retains a shared UI track with window-tagged draw markers, independent display
+tracks, and one monotonic clock. Use a standalone EV Profiler version supporting multi-window traces;
+older readers intentionally have no combined presentation verdict. A recorded build-to-render
+interval is observed work, not a CPU sample or proof of what caused a later dispatch. Nested frames,
+missing timing, incomplete captures and overflow cannot establish an unambiguous attribution.
+
 ```sh
 cargo build --locked --release -p ev-ui --features perf --example frame_pacing
 target/release/examples/frame_pacing miss --check --trace miss.json

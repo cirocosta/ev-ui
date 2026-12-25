@@ -22,6 +22,12 @@ impl Waker {
         Self { pending, signal }
     }
 
+    /// Whether both handles wake through the same host-owned flag and
+    /// platform signal. A host's clones keep this identity across callbacks.
+    pub fn same_source(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.pending, &other.pending) && Arc::ptr_eq(&self.signal, &other.signal)
+    }
+
     /// Asks the main thread to call `Handler::wake`. Many calls before the
     /// main thread runs give one callback.
     pub fn wake(&self) {
