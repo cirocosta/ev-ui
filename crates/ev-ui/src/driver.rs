@@ -212,6 +212,13 @@ pub trait App {
     /// asked for, with the tag given there. Only a presenter that can
     /// read pixels back delivers it, even when the window is covered.
     fn captured(&mut self, _tag: u64, _capture: &Capture) {}
+
+    /// The frame of a capture has more pixels than the presenter reads
+    /// back, so [`App::captured`] will not come for `tag`. By default this
+    /// is only printed. Ask again once the window is smaller.
+    fn capture_failed(&mut self, tag: u64, (width, height): (u32, u32)) {
+        eprintln!("ev-ui: capture {tag} of a {width}x{height} pixel window is too large");
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

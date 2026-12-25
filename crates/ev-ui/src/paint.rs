@@ -1101,7 +1101,8 @@ impl PaintCx<'_> {
 
     /// Asks for the pixels of this frame, delivered to `App::captured`
     /// with `tag`. As with [`crate::Ui::capture`], the latest request
-    /// follows the next ready scene. Readback waits for the GPU.
+    /// follows the next ready scene, and a frame too large to read goes to
+    /// `App::capture_failed`. Readback waits for the GPU.
     pub fn capture(&mut self, tag: u64) {
         *self.capture = Some(tag);
     }
