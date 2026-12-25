@@ -442,6 +442,37 @@ fn a_press_before_the_next_frame_keeps_the_drop_before_it() {
 }
 
 #[test]
+fn a_drag_that_starts_before_the_next_frame_follows_the_drop_before_it() {
+    let payload = Rc::new(std::cell::Cell::new(42));
+    let drops: Rc<RefCell<Vec<u64>>> = Rc::default();
+    let (carried, sink) = (payload.clone(), drops.clone());
+    let mut rig = Rig::new(400.0, 300.0, 1.0, move |ui: &mut Ui| {
+        if button(ui, A).drag.is_some() {
+            ui.set_drag_payload(carried.get());
+        }
+        button(ui, B);
+        if let Some(drop) = ui.drop_target(B).filter(|drop| drop.released) {
+            sink.borrow_mut().push(drop.payload);
+        }
+    });
+    rig.send(pointer_down(50.0, 20.0));
+    rig.send(pointer_move(50.0, 60.0));
+    rig.settle();
+    // the release, and a second drag from A onto B, before a frame
+    rig.send(pointer_up(50.0, 60.0));
+    payload.set(43);
+    rig.send(pointer_down(50.0, 20.0));
+    rig.send(pointer_move(50.0, 60.0));
+    rig.settle();
+    assert_eq!(*drops.borrow(), [42]);
+    rig.send(pointer_up(50.0, 60.0));
+    rig.settle();
+    rig.send(Event::Visibility(true));
+    rig.settle();
+    assert_eq!(*drops.borrow(), [42, 43], "in order, once each");
+}
+
+#[test]
 fn text_input_follows_the_focused_node() {
     let mut rig = Rig::new(400.0, 300.0, 1.0, |ui: &mut Ui| {
         let r = ui.clickable(
