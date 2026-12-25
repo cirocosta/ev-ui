@@ -18,13 +18,13 @@
 use std::sync::Arc;
 
 use ev_draw::arena::Arena;
-use ev_draw::atlas::{Atlas, GlyphKey, GlyphSlot};
+use ev_draw::atlas::Atlas;
 use ev_draw::chunk::{Chunk, ChunkBuilder};
 use ev_draw::color::{Paint, Rgba};
 use ev_draw::geom::{Rect, Size};
 use ev_draw::instance::Instance;
-use ev_draw::text::{FontId, ShapeCache, Shaper, StyleRun, TextStyle};
-use rustc_hash::FxHashMap;
+use ev_draw::text::glyph_table::{Cell, GlyphTable};
+use ev_draw::text::{ShapeCache, Shaper, StyleRun, TextStyle};
 
 use super::lines::{GridRun, LineBuf, attr};
 use super::{GridColors, GridStyle};
@@ -37,59 +37,6 @@ pub struct Metrics {
     /// From the top of a line to the baseline.
     pub baseline: f32,
     pub scale: f32,
-}
-
-/// One drawn glyph of a cluster: the atlas slot and the rectangle of its
-/// bitmap relative to the cell's top-left corner.
-struct Placed {
-    slot: GlyphSlot,
-    rect: [f32; 4],
-    color: bool,
-}
-
-const MAX_GLYPHS_PER_CLUSTER: usize = 4;
-
-enum Entry {
-    /// Draws nothing (a space).
-    Blank,
-    One(Placed),
-    Many(Box<[Placed]>),
-}
-
-impl Entry {
-    #[inline]
-    fn emit(&self, builder: &mut ChunkBuilder, x: f32, color: Rgba) {
-        let mut draw = |p: &Placed| {
-            let r = Rect::new(x + p.rect[0], p.rect[1], p.rect[2], p.rect[3]);
-            let i = Instance::glyph(r, p.slot, Paint::Literal(color));
-            builder.fore(if p.color { i.color_bitmap() } else { i });
-        };
-        match self {
-            Self::Blank => {}
-            Self::One(p) => draw(p),
-            Self::Many(many) => {
-                for p in many {
-                    draw(p);
-                }
-            }
-        }
-    }
-}
-
-struct Face {
-    font: FontId,
-    ascii: Box<[Option<Entry>; 128]>,
-    other: FxHashMap<Box<str>, Entry>,
-}
-
-impl Face {
-    fn new(font: FontId) -> Self {
-        Self {
-            font,
-            ascii: Box::new(std::array::from_fn(|_| None)),
-            other: FxHashMap::default(),
-        }
-    }
 }
 
 /// What the builder shares with its owner.
@@ -113,7 +60,7 @@ pub struct BuildStats {
 pub struct Faces {
     pub metrics: Metrics,
     size: f32,
-    by_face: [Face; 4],
+    by_face: [GlyphTable<Cell>; 4],
     epoch: u64,
     pub stats: BuildStats,
     builder: ChunkBuilder,
@@ -141,13 +88,13 @@ impl Faces {
     /// `style.line_height` rounded up to whole device pixels.
     pub fn new(backend: &Backend, style: &GridStyle, scale: f32) -> Self {
         let shaper = &*backend.shaper;
-        let faces = [
-            Face::new(shaper.font(&style.family, 400, false)),
-            Face::new(shaper.font(&style.family, 700, false)),
-            Face::new(shaper.font(&style.family, 400, true)),
-            Face::new(shaper.font(&style.family, 700, true)),
+        let fonts = [
+            shaper.font(&style.family, 400, false),
+            shaper.font(&style.family, 700, false),
+            shaper.font(&style.family, 400, true),
+            shaper.font(&style.family, 700, true),
         ];
-        let regular = faces[0].font;
+        let regular = fonts[0];
         let probe = TextStyle {
             font: regular,
             size: style.size,
@@ -185,7 +132,20 @@ impl Faces {
                 scale,
             },
             size: style.size,
-            by_face: faces,
+            by_face: fonts.map(|font| {
+                GlyphTable::cells(
+                    backend.shaper.clone(),
+                    backend.shapes.clone(),
+                    backend.atlas.clone(),
+                    TextStyle {
+                        font,
+                        line_height: line_h,
+                        ..probe
+                    },
+                    scale,
+                    baseline,
+                )
+            }),
             epoch: backend.atlas.epoch(),
             stats: BuildStats::default(),
             builder: ChunkBuilder::new(),
@@ -204,93 +164,8 @@ impl Faces {
         self.epoch != atlas.epoch()
     }
 
-    /// Shapes `cluster` in face `face` and finds its atlas slots.
-    #[cold]
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // clamped
-    fn entry(&mut self, backend: &Backend, face: usize, cluster: &str) -> Entry {
-        self.stats.shaped += 1;
-        let m = self.metrics;
-        let style = TextStyle {
-            font: self.by_face[face].font,
-            size: self.size,
-            line_height: m.line_h,
-            paint: Paint::indexed(0),
-            underline: false,
-            strike: false,
-            background: None,
-        };
-        let runs = [StyleRun {
-            len: u32::try_from(cluster.len()).unwrap_or(u32::MAX),
-            style,
-        }];
-        let shaped = backend.shapes.shape(&*backend.shaper, cluster, &runs);
-        let s = m.scale;
-        let size_q = (self.size * s * 4.0).round().clamp(0.0, 65535.0) as u16;
-        let mut placed = shaped.glyphs().iter().filter_map(|g| {
-            let key = GlyphKey {
-                font: g.font,
-                glyph: g.glyph,
-                size_q,
-                subpixel: 0,
-            };
-            let (slot, e) = backend.atlas.glyph_entry(key, &mut |bitmap| {
-                backend.shaper.rasterize(key, bitmap);
-            });
-            if e.w == 0 || e.h == 0 {
-                return None;
-            }
-            let pen_y = ((m.baseline + g.y_offset) * s).round();
-            Some(Placed {
-                slot,
-                rect: [
-                    g.x_offset + f32::from(e.left) / s,
-                    (pen_y - f32::from(e.top)) / s,
-                    f32::from(e.w) / s,
-                    f32::from(e.h) / s,
-                ],
-                color: e.kind == 1,
-            })
-        });
-        let Some(first) = placed.next() else {
-            return Entry::Blank;
-        };
-        let Some(second) = placed.next() else {
-            return Entry::One(first);
-        };
-        // resolve every slot even past the drawing limit. a lookup can
-        // start a new atlas epoch and invalidate this chunk.
-        let mut many = Vec::with_capacity(MAX_GLYPHS_PER_CLUSTER);
-        many.extend([first, second]);
-        for p in placed {
-            if many.len() < MAX_GLYPHS_PER_CLUSTER {
-                many.push(p);
-            }
-        }
-        Entry::Many(many.into())
-    }
-
-    fn ascii(&mut self, backend: &Backend, face: usize, byte: u8, x: f32, color: Rgba) {
-        let at = usize::from(byte);
-        let entry = if let Some(entry) = &self.by_face[face].ascii[at] {
-            entry
-        } else {
-            // only a miss needs the byte as a string.
-            let entry = self.entry(backend, face, char::from(byte).encode_utf8(&mut [0; 4]));
-            self.by_face[face].ascii[at].insert(entry)
-        };
-        entry.emit(&mut self.builder, x, color);
-    }
-
-    fn cluster(&mut self, backend: &Backend, face: usize, cluster: &str, x: f32, color: Rgba) {
-        if let &[byte] = cluster.as_bytes() {
-            self.ascii(backend, face, byte, x, color);
-        } else if let Some(entry) = self.by_face[face].other.get(cluster) {
-            entry.emit(&mut self.builder, x, color);
-        } else {
-            let entry = self.entry(backend, face, cluster);
-            entry.emit(&mut self.builder, x, color);
-            self.by_face[face].other.insert(cluster.into(), entry);
-        }
+    fn cluster(&mut self, face: usize, cluster: &str, x: f32, color: Rgba) {
+        self.by_face[face].cell_cluster(&mut self.builder, cluster, x, color);
     }
 
     /// Builds the chunk of one line: backgrounds, glyphs, decorations.
@@ -308,9 +183,10 @@ impl Faces {
         for run in &line.runs {
             let text = &line.text[at..at + run.len as usize];
             at += run.len as usize;
-            self.run(backend, run, text, line, background);
+            self.run(run, text, line, background);
         }
         self.stats.chunks += 1;
+        self.stats.shaped = self.by_face.iter().map(GlyphTable::shaped).sum();
         let width = m.cell_w * f32::from(cols.max(line.cells));
         self.builder
             .finish(Size::new(width, m.line_h), &backend.arena)
@@ -318,7 +194,7 @@ impl Faces {
 
     #[allow(clippy::cast_precision_loss)] // a cell index in a line of at most 500
     #[allow(clippy::too_many_lines)] // one run: backgrounds, glyphs, lines
-    fn run(&mut self, backend: &Backend, run: &GridRun, text: &str, line: &LineBuf, pane: u32) {
+    fn run(&mut self, run: &GridRun, text: &str, line: &LineBuf, pane: u32) {
         let m = self.metrics;
         let inverse = run.attrs & attr::INVERSE != 0;
         let (fg, bg) = if inverse {
@@ -337,18 +213,12 @@ impl Faces {
         let color = rgba(fg);
         let face = face_index(run.attrs);
         if run.clusters.is_empty() {
-            for (i, &byte) in text.as_bytes().iter().enumerate() {
-                if byte == b' ' {
-                    continue;
-                }
-                let x = x0 + i as f32 * m.cell_w;
-                self.ascii(backend, face, byte, x, color);
-            }
+            self.by_face[face].ascii_cells(&mut self.builder, text.as_bytes(), x0, m.cell_w, color);
         } else {
             let mut x = x0;
             for (_, width, cluster, _) in clusters_of_run(line, run, text) {
                 if cluster != " " && !self.cell_drawing(cluster, x, fg) {
-                    self.cluster(backend, face, cluster, x, color);
+                    self.cluster(face, cluster, x, color);
                 }
                 x += f32::from(width) * m.cell_w;
             }

@@ -138,6 +138,18 @@ pub const CASES: &[Case] = &[
     Case::new("draw.metal.upload", 300, crate::perf_metal::upload),
     #[cfg(target_os = "macos")]
     Case::new("draw.metal.cards", 150, crate::perf_metal::cards).zero_alloc(),
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", feature = "linux-preview")
+    ))]
+    Case::new("draw.numeric.shape", 0, native_text::numeric::<false>).report_only(),
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", feature = "linux-preview")
+    ))]
+    Case::new("draw.numeric.table", 0, native_text::numeric::<true>)
+        .report_only()
+        .zero_alloc(),
     #[cfg(target_os = "macos")]
     Case::new("draw.coretext.shape", 1500, native_text::shape).zero_alloc(),
     #[cfg(target_os = "macos")]
@@ -807,6 +819,73 @@ mod native_text {
             run.sample(|| shaper.shape(&labels[i], &runs[i], &mut out));
         }
         run.note("glyphs", out.len() as f64);
+    }
+
+    // Match one changed numeric pane: 60 rows of 12 printable bytes,
+    // same native monospace font, atlas, chunk builder and retained storage.
+    // Precompute the incoming strings outside the timed region.
+    pub fn numeric<const TABLE: bool>(run: &mut Run) {
+        use crate::text::glyph_table::GlyphTable;
+        const ROWS: usize = 60;
+        const FRAMES: usize = 300;
+        let shaper = Arc::new(NativeShaper::new());
+        let atlas = Atlas::new(1024);
+        let mut style = style(13.0);
+        style.font = shaper.font("ui-monospace", 400, false);
+        let shape = |text: &str| {
+            shape_text(
+                &*shaper,
+                text,
+                &[StyleRun {
+                    len: text.len() as u32,
+                    style,
+                }],
+            )
+        };
+        let rows: Vec<_> = (0..ROWS * FRAMES)
+            .map(|n| format!("{:06}.{:02} +%", n / 100, n % 100))
+            .collect();
+        let mut table = GlyphTable::quarters(shaper.clone(), atlas.clone(), style);
+        table.prewarm(2.0);
+        let mut lines = Lines::default();
+        shape(&rows[0]).wrap(None, &mut lines);
+        let baseline = lines.lines[0].baseline;
+        let arena = Arena::new(Arc::new(HeapBlocks::new()), 4096);
+        let mut builder = ChunkBuilder::new();
+        let mut chunk = None;
+        let mut paint = |frame: usize| {
+            builder.use_atlas(&atlas);
+            for (row, text) in rows[frame * ROWS..][..ROWS].iter().enumerate() {
+                let origin = Point::new(0.125, row as f32 * 18.0);
+                if TABLE {
+                    table.ascii_run(
+                        Point::new(origin.x, origin.y + baseline),
+                        text,
+                        style.paint,
+                        2.0,
+                        |ink| builder.fore(ink),
+                    );
+                } else {
+                    let glyphs = shape(text);
+                    glyphs.wrap(None, &mut lines);
+                    builder.text_lines(origin, &glyphs, &lines.lines, &*shaper, &atlas, Scale(2.0));
+                }
+            }
+            chunk = Some(builder.finish_reusing(
+                Size::new(180.0, ROWS as f32 * 18.0),
+                &arena,
+                chunk.take(),
+            ));
+            std::hint::black_box(chunk.as_ref().unwrap().instance_count())
+        };
+        paint(0);
+        paint(1);
+        for frame in 0..FRAMES {
+            let count = run.sample(|| paint(frame));
+            assert_eq!(count, (ROWS * 11) as u32);
+        }
+        run.note("rows", ROWS as f64);
+        run.note("glyphs", (ROWS * 11) as f64);
     }
 
     // Glyph IDs are local to a face. Shape the same printable ASCII on

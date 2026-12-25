@@ -251,3 +251,81 @@ fn scrolled_cards_keep_the_full_extent_at_large_local_coordinates() {
         capture(&card).assert_same(&expected, &format!("scrolled from {y} with height {h}"));
     }
 }
+
+#[test]
+fn prewarmed_numeric_transients_match_native_text_pixels() {
+    use std::sync::Arc;
+
+    use ev_draw::geom::{Point, Scale};
+    use ev_draw::text::glyph_table::GlyphTable;
+    use ev_draw::text::{CoreTextShaper, Lines, Shaper, StyleRun, TextStyle, shape};
+
+    let Some(mut env) = env(256, 1024) else {
+        return;
+    };
+    let shaper = Arc::new(CoreTextShaper::new());
+    for font in ev_fonts::all() {
+        shaper.register(font.data).unwrap();
+    }
+    let font = shaper.font("IBM Plex Mono", 400, false);
+    let style = TextStyle {
+        font,
+        size: 13.0,
+        line_height: 17.0,
+        paint: Paint::Literal(RED),
+        underline: false,
+        strike: false,
+        background: None,
+    };
+    let text = "12,345.67 -89.0 +1%";
+    let glyphs = shape(
+        &*shaper,
+        text,
+        &[StyleRun {
+            len: u32::try_from(text.len()).unwrap(),
+            style,
+        }],
+    );
+    let mut lines = Lines::default();
+    glyphs.wrap(None, &mut lines);
+    let mut table = GlyphTable::quarters(shaper.clone(), env.atlas.clone(), style);
+    for scale in [1.0, 1.25, 2.0] {
+        table.prewarm(scale);
+        let mut builder = ChunkBuilder::new();
+        for (row, phase) in [0.125, 0.375, 0.625, 0.875].into_iter().enumerate() {
+            let origin = Point::new(
+                5.0 + phase / scale,
+                f32::from(u16::try_from(row).unwrap()) * 20.0,
+            );
+            builder.text_lines(
+                origin,
+                &glyphs,
+                &lines.lines,
+                &*shaper,
+                &env.atlas,
+                Scale(scale),
+            );
+        }
+        let chunk = builder.finish(Size::new(200.0, 80.0), &env.arena);
+        env.begin(200.0, 80.0, scale, WHITE);
+        let slot = env.slot(0.0, 0.0);
+        env.frame.draw(&chunk, slot);
+        let (reference, _) = env.render(&Palette::default());
+        // A nonempty rendering is the control: blank vs. blank would pass.
+        assert!((0..reference.h).any(|y| (0..reference.w).any(|x| reference.at(x, y) != WHITE)));
+        env.begin(200.0, 80.0, scale, WHITE);
+        let slot = env.slot(0.0, 0.0);
+        for (row, phase) in [0.125, 0.375, 0.625, 0.875].into_iter().enumerate() {
+            let baseline = f32::from(u16::try_from(row).unwrap()) * 20.0 + lines.lines[0].baseline;
+            table.ascii_run(
+                Point::new(5.0 + phase / scale, baseline),
+                text,
+                style.paint,
+                scale,
+                |ink| env.frame.mid(ink, slot),
+            );
+        }
+        let (actual, _) = env.render(&Palette::default());
+        actual.assert_same(&reference, "prewarmed ASCII vs CoreText retained chunk");
+    }
+}
