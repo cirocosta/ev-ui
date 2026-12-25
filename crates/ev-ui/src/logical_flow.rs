@@ -639,13 +639,15 @@ impl Ui<'_> {
                     1.0
                 };
                 let delta = s.delta.1 * unit;
-                if delta.is_finite() {
+                // a sideways swipe or a gesture's empty last event is not
+                // the user moving through the page
+                if delta.is_finite() && delta != 0.0 {
                     at = (at - f64::from(delta))
                         .max(0.0)
                         .min((flow.extent - f64::from(height)).max(0.0));
+                    moved = true;
                 }
                 e.consume();
-                moved = true;
             }
         }
         if moved {

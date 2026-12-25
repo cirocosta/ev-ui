@@ -293,6 +293,19 @@ fn same_frame_wheel_steps_clamp_in_arrival_order_against_presented_extent() {
 }
 
 #[test]
+fn a_wheel_without_a_vertical_part_is_not_page_navigation() {
+    let mut w = Window::new(1000.0, 1.0);
+    // a sideways swipe, and the empty event that ends a gesture
+    for dx in [-12.0, 0.0] {
+        w.send(events::scroll(20.0, 20.0, dx, 0.0));
+        let app = w.script.handler().app();
+        assert_eq!((app.navigations, app.delivered_scrolls), (0, 0), "{dx}");
+    }
+    w.send(events::scroll(20.0, 20.0, 0.0, 5.0));
+    assert_eq!(w.script.handler().app().navigations, 1);
+}
+
+#[test]
 fn cached_whole_and_fractional_moves_use_final_slots_and_keep_measurements() {
     for scale in [1.0, 2.0] {
         let mut w = Window::new(16_777_216.5, scale);
