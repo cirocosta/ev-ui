@@ -3,8 +3,9 @@
 use std::fmt;
 use std::io::{self, Write};
 
-use super::{Draw, Report};
+use super::{Draw, MultiReport, Report};
 use crate::Cause;
+use ev_host::WindowId;
 
 struct Micros(u128);
 
@@ -48,15 +49,19 @@ fn span(
 }
 
 // what the render call did, as arguments of its span.
-struct Counters<'a>(&'a Draw);
+struct Counters<'a>(&'a Draw, Option<WindowId>);
 
 impl fmt::Display for Counters<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = &self.0.render_stats;
+        f.write_str(r#","args":{"#)?;
+        if let Some(window) = self.1 {
+            write!(f, r#""window_id":{},"#, window.0)?;
+        }
         write!(
             f,
             concat!(
-                r#","args":{{"draw_calls":{},"instances":{},"index_bytes":{},"#,
+                r#""draw_calls":{},"instances":{},"index_bytes":{},"#,
                 r#""index_list_reused":{},"slot_bytes":{},"atlas_bytes":{}}}"#,
             ),
             s.draw_calls,
@@ -66,6 +71,17 @@ impl fmt::Display for Counters<'_> {
             s.slot_bytes,
             s.atlas_bytes,
         )
+    }
+}
+
+struct WindowArgs(Option<WindowId>);
+
+impl fmt::Display for WindowArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(window) = self.0 {
+            write!(f, r#","args":{{"window_id":{}}}"#, window.0)?;
+        }
+        Ok(())
     }
 }
 
@@ -97,7 +113,12 @@ impl fmt::Display for Annotations<'_> {
 // and before the render call. a draw whose phases do not fit there, as
 // when the clock stood still or recording began mid-frame, keeps only
 // its render.
-fn write_phases(out: &mut impl Write, draw: &Draw, origin: u128) -> io::Result<()> {
+fn write_phases(
+    out: &mut impl Write,
+    draw: &Draw,
+    origin: u128,
+    window: Option<WindowId>,
+) -> io::Result<()> {
     let now = u128::from(draw.time.now.as_nanos());
     let build_begin = u128::from(draw.build_begin.as_nanos());
     let begin = u128::from(draw.begin.as_nanos());
@@ -113,11 +134,56 @@ fn write_phases(out: &mut impl Write, draw: &Draw, origin: u128) -> io::Result<(
         return Ok(());
     }
     let end = u128::from(draw.end.as_nanos());
-    span(out, 1, "frame", build_begin - origin, end - origin, "")?;
+    span(
+        out,
+        1,
+        "frame",
+        build_begin - origin,
+        end - origin,
+        WindowArgs(window),
+    )?;
     let mut at = build_begin - origin;
     for (name, ns) in phases {
-        span(out, 1, name, at, at + u128::from(ns), "")?;
+        span(out, 1, name, at, at + u128::from(ns), WindowArgs(window))?;
         at += u128::from(ns);
+    }
+    Ok(())
+}
+
+// The host-clock render interval and the timed renderer stages that fit
+// inside it. A renderer on another clock can only omit its stage spans.
+fn write_render(
+    out: &mut impl Write,
+    draw: &Draw,
+    origin: u128,
+    window: Option<WindowId>,
+) -> io::Result<()> {
+    let begin = u128::from(draw.begin.as_nanos());
+    let end = u128::from(draw.end.as_nanos());
+    span(
+        out,
+        1,
+        "render",
+        begin - origin,
+        end - origin,
+        Counters(draw, window),
+    )?;
+    if let Some(timing) = draw.render_timing {
+        for (name, stage) in [
+            ("atlas upload", timing.atlas),
+            ("nextDrawable", timing.drawable),
+            ("command buffer", timing.command_buffer),
+            ("encode", timing.encode),
+            ("commit", timing.commit),
+            ("waitUntilScheduled", timing.resize_wait),
+        ] {
+            if let Some(stage) = stage {
+                let (a, b) = (stage.begin.as_nanos(), stage.end.as_nanos());
+                if begin <= a && a < b && b <= end {
+                    span(out, 1, name, a - origin, b - origin, WindowArgs(window))?;
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -170,6 +236,8 @@ fn write_display(
     out: &mut impl Write,
     shown: &mut [Shown<'_>],
     budget: Option<u32>,
+    track: u8,
+    window: Option<WindowId>,
 ) -> io::Result<()> {
     // repeated timestamps count once. use the slower refresh when
     // feedback straddles a display change.
@@ -184,15 +252,16 @@ fn write_display(
             } else {
                 "presentation interval"
             };
-            span(out, 2, name, last.at, at, "")?;
+            span(out, track, name, last.at, at, WindowArgs(window))?;
             if let Some(budget) = budget {
                 write_age(out, budget, previous, current)?;
             }
         }
         writeln!(
             out,
-            r#",{{"ph":"i","s":"t","pid":1,"tid":2,"name":"presented","ts":{}}}"#,
+            r#",{{"ph":"i","s":"t","pid":1,"tid":{track},"name":"presented","ts":{}{}}}"#,
             Micros(at),
+            WindowArgs(window),
         )?;
         previous = current;
     }
@@ -291,32 +360,8 @@ impl Report {
                 draw.phases.input,
                 Annotations(draw),
             )?;
-            write_phases(&mut out, draw, origin)?;
-            span(
-                &mut out,
-                1,
-                "render",
-                begin - origin,
-                end - origin,
-                Counters(draw),
-            )?;
-            if let Some(timing) = draw.render_timing {
-                for (name, stage) in [
-                    ("atlas upload", timing.atlas),
-                    ("nextDrawable", timing.drawable),
-                    ("command buffer", timing.command_buffer),
-                    ("encode", timing.encode),
-                    ("commit", timing.commit),
-                    ("waitUntilScheduled", timing.resize_wait),
-                ] {
-                    if let Some(stage) = stage {
-                        let (a, b) = (stage.begin.as_nanos(), stage.end.as_nanos());
-                        if begin <= a && a < b && b <= end {
-                            span(&mut out, 1, name, a - origin, b - origin, "")?;
-                        }
-                    }
-                }
-            }
+            write_phases(&mut out, draw, origin, None)?;
+            write_render(&mut out, draw, origin, None)?;
             if let Some(at) = presented {
                 shown.push(Shown { at, order, draw });
             }
@@ -326,7 +371,210 @@ impl Report {
                 order += 1;
             }
         }
-        write_display(&mut out, &mut shown, budget)?;
+        write_display(&mut out, &mut shown, budget, 2, None)?;
+        out.write_all(b"]}\n")
+    }
+}
+
+// An observed work hull, not a CPU cost or a proof of causal delay.
+// The phases must fit the host's clock, and a finish must have arrived.
+// A scripted clock that stands still provides no work interval.
+fn work_hull(draw: &Draw, origin: u128) -> Option<(u128, u128)> {
+    draw.driver_ns?;
+    let now = u128::from(draw.time.now.as_nanos());
+    let build = u128::from(draw.build_begin.as_nanos());
+    let begin = u128::from(draw.begin.as_nanos());
+    let end = u128::from(draw.end.as_nanos());
+    let p = draw.phases;
+    let phases_end = build
+        + [p.build, p.layout, p.hash, p.paint]
+            .into_iter()
+            .map(u128::from)
+            .sum::<u128>();
+    (build >= now && phases_end <= begin && end > build).then(|| (build - origin, end - origin))
+}
+
+fn validate_multi_draw(draw: &Draw) -> io::Result<()> {
+    if draw.begin < draw.time.now
+        || draw.end < draw.begin
+        || draw.presented.is_some_and(|at| at < draw.time.now)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "inconsistent draw clock",
+        ));
+    }
+    if draw.serial == Some(0)
+        || (draw.skipped && draw.serial.is_some())
+        || (draw.dropped && (draw.serial.is_none() || draw.skipped || draw.presented.is_some()))
+        || (draw.presented.is_some() && (draw.serial.is_none() || draw.skipped))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "contradictory presentation report",
+        ));
+    }
+    Ok(())
+}
+
+fn relative_presented(draw: &Draw, origin: u128) -> Option<u128> {
+    draw.presented
+        .filter(|&time| time >= draw.time.now)
+        .map(|time| u128::from(time.as_nanos()) - origin)
+}
+
+fn multi_dispatch(
+    out: &mut impl Write,
+    window: WindowId,
+    draw: &Draw,
+    sequence: usize,
+    origin: u128,
+    hull: Option<(u128, u128)>,
+) -> io::Result<()> {
+    // Reserved marker, intentionally NOT named "* dispatch": older
+    // profiler versions must not combine receipts from different windows.
+    writeln!(
+        out,
+        concat!(
+            r#",{{"ph":"i","s":"t","pid":1,"tid":1,"name":"ev_ui.multi_frame","ts":{},"#,
+            r#""args":{{"window_id":{},"frame_seq":{},"kind":"{:?}","target_ns":{},"#,
+            r#""interval_ns":{},"serial":{},"presented_ns":{},"skipped":{},"dropped":{},"repeats":{},"#,
+            r#""cause":{},"next":{},"input_ns":{},"annotations":{{{}}},"#,
+            r#""build_begin_ns":{},"render_end_ns":{}}}}}"#,
+        ),
+        Micros(u128::from(draw.time.now.as_nanos()) - origin),
+        window.0,
+        sequence,
+        draw.time.kind,
+        i128::from(draw.time.target.as_nanos()) - i128::try_from(origin).expect("u64 origin"),
+        draw.time.interval,
+        Optional(draw.serial.map(u128::from)),
+        Optional(relative_presented(draw, origin)),
+        draw.skipped,
+        draw.dropped,
+        draw.repeats,
+        Kind(Some(draw.cause).filter(|cause| !cause.kind.is_empty())),
+        Kind(draw.next.filter(|cause| !cause.kind.is_empty())),
+        draw.phases.input,
+        Annotations(draw),
+        Optional(hull.map(|pair| pair.0)),
+        Optional(hull.map(|pair| pair.1)),
+    )
+}
+
+fn display_track(index: usize) -> u8 {
+    u8::try_from(index + 2).expect("at most four windows")
+}
+
+impl MultiReport {
+    fn write_metadata(&self, out: &mut impl Write, origin: u128) -> io::Result<()> {
+        out.write_all(
+            br#"{"traceEvents":[
+{"ph":"M","pid":1,"tid":1,"name":"process_name","args":{"name":"ev-ui"}},
+{"ph":"M","pid":1,"tid":1,"name":"thread_name","args":{"name":"UI thread"}}
+"#,
+        )?;
+        write!(
+            out,
+            concat!(
+                r#",{{"ph":"M","pid":1,"tid":1,"name":"ev_ui.multi_window","args":{{"#,
+                r#""version":1,"clock":"shared_monotonic","origin_ns":{},"incomplete":{},"windows":["#,
+            ),
+            origin, self.incomplete,
+        )?;
+        for (index, window) in self.windows.iter().enumerate() {
+            let comma = if index == 0 { "" } else { "," };
+            write!(
+                out,
+                r#"{comma}{{"window_id":{},"draws":{},"overflow":{},"evicted":{},"incomplete":{}}}"#,
+                window.window.0,
+                window.report.draws.len(),
+                window.report.overflow,
+                window.report.evicted,
+                window.incomplete,
+            )?;
+        }
+        writeln!(out, "]}}}}")?;
+        // A timed anchor also makes a zero-draw capture readable as a
+        // Chrome trace without giving a legacy reader a dispatch table.
+        out.write_all(
+            br#"
+,{"ph":"i","s":"t","pid":1,"tid":1,"name":"ev_ui.multi_capture","ts":0}
+"#,
+        )?;
+        for (index, window) in self.windows.iter().enumerate() {
+            writeln!(
+                out,
+                r#",{{"ph":"M","pid":1,"tid":{},"name":"thread_name","args":{{"name":"Display window {}"}}}}"#,
+                display_track(index),
+                window.window.0,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Writes one shared UI timeline and a separate display track for
+    /// each requested window. All dispatch, target and presentation times
+    /// are relative to the earliest captured dispatch on the common host
+    /// clock. Serial values are meaningful only within their window.
+    ///
+    /// Work hulls are paired nullable timing arguments, not CPU samples:
+    /// incomplete, nested, or clockless observations cannot prove that
+    /// another window was the cause of a late dispatch. The metadata
+    /// preserves selected windows and any evictions, overflow or missing
+    /// completion so a reader can report unknown instead of inventing data.
+    /// A clock-domain mismatch makes the export invalid.
+    pub fn write_chrome_trace(&self, mut out: impl Write) -> io::Result<()> {
+        if self.mixed_clock {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "mixed host clocks",
+            ));
+        }
+        let records = || {
+            self.order
+                .iter()
+                .map(|&(window, row)| (window, &self.windows[window].report.draws[row]))
+        };
+        let origin = records()
+            .map(|(_, draw)| u128::from(draw.time.now.as_nanos()))
+            .min()
+            .unwrap_or_default();
+        for (_, draw) in records() {
+            validate_multi_draw(draw)?;
+        }
+        self.write_metadata(&mut out, origin)?;
+        let mut shown: Vec<Vec<Shown<'_>>> = self.windows.iter().map(|_| Vec::new()).collect();
+        let mut order = [0; 4];
+        for (sequence, (window, draw)) in records().enumerate() {
+            let id = self.windows[window].window;
+            let hull = work_hull(draw, origin);
+            multi_dispatch(&mut out, id, draw, sequence + 1, origin, hull)?;
+            if hull.is_some() {
+                write_phases(&mut out, draw, origin, Some(id))?;
+            }
+            write_render(&mut out, draw, origin, Some(id))?;
+            let presented = relative_presented(draw, origin);
+            if let Some(at) = presented {
+                shown[window].push(Shown {
+                    at,
+                    order: order[window],
+                    draw,
+                });
+            }
+            if presented.is_some() || !(draw.dropped || draw.skipped) {
+                order[window] += 1;
+            }
+        }
+        for (index, shown) in shown.iter_mut().enumerate() {
+            write_display(
+                &mut out,
+                shown,
+                None,
+                display_track(index),
+                Some(self.windows[index].window),
+            )?;
+        }
         out.write_all(b"]}\n")
     }
 }
