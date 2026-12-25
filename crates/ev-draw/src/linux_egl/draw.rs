@@ -1356,6 +1356,107 @@ mod tests {
 
     #[test]
     #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
+    fn masks_take_the_paint_beside_bitmaps_that_ignore_it() {
+        use crate::atlas::GlyphKey;
+        use crate::color::{Paint, PaletteIndex};
+        use crate::text::FontId;
+
+        const GROUND: [u8; 4] = [0x40, 0x20, 0x60, 0xff];
+        // premultiplied, translucent and unlike either paint.
+        const TEXEL: [u8; 4] = [90, 30, 60, 120];
+        const LITERAL: [u8; 4] = [0x30, 0x80, 0xc0, 0xa0];
+        const INDEXED: [u8; 4] = [200, 100, 50, 192];
+        let unit = |color: [u8; 4]| color.map(|c| f32::from(c) / 255.0);
+        let color = |[r, g, b, a]: [u8; 4]| Rgba::new(r, g, b, a);
+
+        let atlas = Atlas::default();
+        let mask = |id, coverage| {
+            let key = GlyphKey {
+                font: FontId(0),
+                glyph: id,
+                size_q: 32,
+                subpixel: 0,
+            };
+            atlas.glyph(key, &mut |b| {
+                (b.width, b.height) = (8, 8);
+                b.data.resize(64, coverage);
+            })
+        };
+        // the source of a mask is its coverage. a bitmap has its own.
+        let sources = [
+            (mask(1, 255), Some(255_u8)),
+            (mask(2, 128), Some(128)),
+            (atlas.image(8, 8, &TEXEL.repeat(64)), None),
+        ];
+        let mut palette = Palette::default();
+        palette.set(PaletteIndex(7), color(INDEXED));
+        let paints: [(Paint, [f32; 4]); 2] = [(color(LITERAL).into(), unit(LITERAL)), {
+            let [r, g, b, a] = unit(INDEXED);
+            let paint = Paint::Indexed {
+                index: PaletteIndex(7),
+                alpha: 128,
+            };
+            (paint, [r, g, b, a * 128.0 / 255.0])
+        }];
+
+        let blocks = Arc::new(RetainedBlocks::default());
+        let arena = Arena::new(blocks.clone(), 256);
+        let mut renderer = RetainedGl::new(blocks, arena, atlas.clone(), 64, 24).unwrap();
+        let mut frame = Frame::new();
+        frame.begin(Size::new(64.0, 24.0), Scale(1.0), color(GROUND));
+        let slots = [1.0, 0.5].map(|opacity| {
+            let slot = Slot::new(Point::default(), Rect::default(), opacity);
+            (frame.slot(slot), opacity)
+        });
+        let mut want = Vec::new();
+        for (y, (source, coverage)) in [0.0, 8.0, 16.0].into_iter().zip(sources) {
+            let mut x = 0.0;
+            for filtered in [false, true] {
+                for (paint, [r, g, b, a]) in paints {
+                    for (slot, opacity) in slots {
+                        let rect = Rect::new(x, y, 8.0, 8.0);
+                        x += 8.0;
+                        let item = if filtered {
+                            Instance::image_glyph(rect, source, paint)
+                        } else {
+                            Instance::glyph(rect, source, paint)
+                        };
+                        let (item, texel) = match coverage {
+                            Some(coverage) => {
+                                let k = f32::from(coverage) / 255.0;
+                                (item, [r * a, g * a, b * a, a].map(|c| c * k))
+                            }
+                            None => (item.color_bitmap(), unit(TEXEL)),
+                        };
+                        frame.mid(item, slot);
+                        let ground = unit(GROUND);
+                        let over: [f32; 4] = std::array::from_fn(|i| {
+                            let below = ground[i] * (1.0 - texel[3] * opacity);
+                            (texel[i] * opacity + below) * 255.0
+                        });
+                        want.push(over);
+                    }
+                }
+            }
+        }
+        renderer.draw(&frame, &palette).unwrap();
+        let mut pixels = [0; 64 * 24 * 4];
+        renderer.read_rgba(&mut pixels).unwrap();
+        // GL rows start at the bottom.
+        let mut wrong = Vec::new();
+        for (at, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+            let cell = (23 - at / 64) / 8 * 8 + at % 64 / 8;
+            let near = |(&got, want): (&u8, f32)| (f32::from(got) - want).abs() <= 1.0;
+            if !pixel.iter().zip(want[cell]).all(near) {
+                wrong.push((cell, *pixel, want[cell]));
+            }
+        }
+        wrong.dedup_by_key(|(cell, ..)| *cell);
+        assert!(wrong.is_empty(), "cell, got, want: {wrong:?}");
+    }
+
+    #[test]
+    #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
     fn mixed_atlas_pages_grow_without_reuploading_or_losing_old_pixels() {
         use crate::atlas::GlyphKey;
         let atlas = Atlas::with_page_limit(8, 3);
