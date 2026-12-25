@@ -372,7 +372,8 @@ impl Interaction {
     /// Sets the payload of the drag in progress. The first one comes after
     /// the pointer was resolved, so it catches up with a target already
     /// under the pointer or the release. Returns whether that needs a
-    /// frame, for targets declared earlier in this one.
+    /// frame, for targets declared earlier in this one: every target can
+    /// show that a drag goes on, wherever the pointer is.
     pub fn set_payload(&mut self, payload: u64, pointer_inside: bool) -> bool {
         let Some(d) = &mut self.drag else {
             return false;
@@ -384,7 +385,7 @@ impl Interaction {
             return d.released_on.is_some();
         }
         self.drop_hover = self.under.filter(|_| pointer_inside);
-        self.drop_hover.is_some()
+        d.started
     }
 
     /// What a drop target at `id` sees: `None` when no drag carries a
@@ -681,13 +682,15 @@ impl Interaction {
         }
     }
 
-    /// Cancels the press, as when the window loses key focus.
+    /// Cancels the press, as when the window loses key focus. A release
+    /// over a node that came before the payload is no press any more, and
+    /// still becomes a drop.
     pub fn cancel_press(&mut self) -> bool {
         let before = self.snapshot();
         self.pressed = None;
         self.secondary = None;
         self.middle = None;
-        self.drag = None;
+        self.drag = self.drag.filter(|d| d.released_on.is_some());
         self.drop_hover = None;
         before != self.snapshot()
     }
