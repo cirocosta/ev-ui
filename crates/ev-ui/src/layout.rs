@@ -750,9 +750,6 @@ pub(crate) struct Laid {
     /// The results do not depend on the frame before (no anchor was
     /// placed from it).
     reusable: bool,
-    /// The frames in a row that left a float behind its anchor with
-    /// nothing else changed, and what they were laid out for.
-    chased: Option<(([f32; 2], f32), usize)>,
 }
 
 /// reuse measurements across declared scrolls and layout across same-size
@@ -985,7 +982,7 @@ pub(crate) fn finish_flows(table: &mut Table, prev: &Table, env: Env) {
 }
 
 fn finish(table: &mut Table, prev: &Table, env: Env) -> bool {
-    let used_prev = std::cell::Cell::new(false);
+    let late = std::cell::RefCell::new(std::mem::take(&mut table.late));
     let full = Rect::new(0.0, 0.0, env.window.w, env.window.h);
     for k in 0..table.floats.len() {
         let (at, anchor) = (table.floats[k].node as usize, table.floats[k].anchor);
@@ -1015,9 +1012,9 @@ fn finish(table: &mut Table, prev: &Table, env: Env) -> bool {
                 };
                 return Some((rect, table.clip[j]));
             }
-            used_prev.set(true);
-            let j = prev.find(id)?;
-            Some((prev.rect(j), prev.clip[j]))
+            let was = prev.find(id).map(|j| (prev.rect(j), prev.clip[j]));
+            late.borrow_mut().push((id, was));
+            was
         };
         // the clip and rect belong to the same presentation, including fallback.
         let clip = match table.floats[k].clip_to {
@@ -1066,50 +1063,18 @@ fn finish(table: &mut Table, prev: &Table, env: Env) -> bool {
         position_tree(table, at, env.scale);
     }
     snap(table, env.scale);
-    used_prev.get()
+    table.late = late.into_inner();
+    !table.late.is_empty()
 }
 
-/// Whether another frame would move a float: it was placed from where a
-/// node of a later float was in `prev`, and that node is elsewhere now.
-///
-/// While nothing else changes, every frame settles one more float of a
-/// chain. Floats that wait for each other may never settle, so they stop
-/// asking after as many frames as there are floats.
-pub(crate) fn chase_anchors(table: &Table, prev: &Table, env: Env, laid: &mut Laid) -> bool {
-    let late = table.floats.iter().enumerate().any(|(k, float)| {
-        [float.anchor.node(), float.clip_to]
-            .into_iter()
-            .flatten()
-            .any(|id| {
-                let Some(j) = table.find(id) else {
-                    return false;
-                };
-                let later = table.floats[k + 1..].iter().any(|f| {
-                    let at = f.node as usize;
-                    (at..table.end(at)).contains(&j)
-                });
-                let place = |t: &Table, i: usize| (t.rect(i), t.clip[i]);
-                later && prev.find(id).map(|i| place(prev, i)) != Some(place(table, j))
-            })
-    });
-    if !late {
-        laid.chased = None;
-        return false;
-    }
-    let key = ([env.window.w, env.window.h], env.scale);
-    let frames = match laid.chased {
-        Some((last, frames))
-            if last == key
-                && table.same_tree(prev)
-                && table.labels == prev.labels
-                && table.same_offsets(prev, env.scale) =>
-        {
-            frames + 1
-        }
-        _ => 1,
-    };
-    laid.chased = Some((key, frames));
-    frames <= table.floats.len()
+/// Whether another frame would move a float: it was placed from where the
+/// frame before had a node, and that node is elsewhere now. Call it once
+/// the layout is final.
+pub(crate) fn late_anchors(table: &Table) -> bool {
+    table.late.iter().any(|&(id, was)| {
+        let now = table.find(id).map(|j| (table.rect(j), table.clip[j]));
+        now != was
+    })
 }
 
 /// Fills in each unit's origin and clip from the laid out nodes: a

@@ -634,6 +634,9 @@ pub struct Driver<A: App, P: Presenter> {
     timer: Option<(Time, &'static Location<'static>)>,
     /// What first asked for the next frame.
     cause: Option<Cause>,
+    /// The frames that late anchors asked for since anything else did. A
+    /// change in the tree does not count: it can come from those frames.
+    chases: usize,
     input_nanos: u64,
     oldest_input: Option<ev_host::Time>,
     pending: Option<PendingSubmission>,
@@ -704,6 +707,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             text_owner: None,
             timer: None,
             cause: None,
+            chases: 0,
             input_nanos: 0,
             oldest_input: None,
             pending: None,
@@ -907,6 +911,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
     fn want(&mut self, host: &mut dyn Host, cause: Cause) {
         // input and wakes can coalesce with an already queued retry.
         self.renew_retries();
+        self.chases = 0;
         self.request_frame(host, cause);
     }
 
@@ -1638,6 +1643,9 @@ impl<A: App, P: Presenter> Driver<A, P> {
             self.core.claimed_mark,
         );
         self.core.begin(self.size, self.scale, now, window);
+        if self.cause.is_none() {
+            self.chases = 0;
+        }
         self.stats.cause = self.cause.take().unwrap_or(Cause::of("host"));
         self.core.stats = self.stats;
         self.core.frame_time = *time;
@@ -1706,7 +1714,9 @@ impl<A: App, P: Presenter> Driver<A, P> {
             layout::finish_flows(&mut core.table, &core.prev, env);
             false
         };
-        let anchors = layout::chase_anchors(&core.table, &core.prev, env, &mut self.laid);
+        // every frame settles one more float of a chain. floats that wait for
+        // each other may never settle, so they get as many frames as a chain
+        let anchors = layout::late_anchors(&core.table) && self.chases < core.table.floats.len();
         // hover follows the new layout before anything is painted
         let moved = core.inter.refresh(&mut core.table, &core.input);
         phases.layout = nanos(t);
@@ -1866,6 +1876,11 @@ impl<A: App, P: Presenter> Driver<A, P> {
         if self.core.request || paint_request.is_some() || moved || anchors {
             self.atlas_retry.reset();
             self.supersede_retry();
+        }
+        if self.core.request || paint_request.is_some() {
+            self.chases = 0;
+        } else if anchors {
+            self.chases += 1;
         }
         if self.painter.needs_frame(&self.atlas, &self.frame) && self.frame_wakes.visible() {
             paint_request.get_or_insert(Location::caller());
