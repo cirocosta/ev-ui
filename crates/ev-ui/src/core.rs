@@ -16,8 +16,8 @@ use crate::input::{Input, KeyPress, Response, UiEvent};
 use crate::interact::Interaction;
 use crate::latency::LatencyRing;
 use crate::node::{
-    CacheKey, CachePosition, CachedRec, Decl, Float, Hot, Label, NONE, SPACER, ScrollNode, Table,
-    Unit, UnitKind, flag,
+    CacheKey, CachePosition, CachedRec, Decl, Float, Hot, Label, NONE, SPACER, ScrollNode,
+    StateClaim, Table, Unit, UnitKind, flag,
 };
 use crate::state::{ScrollState, StateStore};
 use crate::style::{Anchor, Direction, Role, Sizing, Style};
@@ -212,8 +212,9 @@ pub(crate) struct Core {
     pub chain: Vec<Id>,
     /// The first retained ancestor inside the current absolute identity scope.
     pub chain_start: usize,
-    /// How many nodes were open where the innermost cached range began.
-    range_depth: Option<usize>,
+    /// How many nodes were open where the innermost cached range began, and
+    /// how many claims there were.
+    range: Option<(usize, usize)>,
     /// Scratch: style indices of the frame on screen to this frame's.
     style_map: Vec<u16>,
     /// The events since the last frame, in arrival order.
@@ -302,7 +303,7 @@ impl Core {
             scope: ROOT,
             chain: Vec::new(),
             chain_start: 0,
-            range_depth: None,
+            range: None,
             style_map: Vec::new(),
             events: VecDeque::new(),
             request: false,
@@ -346,7 +347,7 @@ impl Core {
         self.unit_stack.clear();
         self.chain.clear();
         self.chain_start = 0;
-        self.range_depth = None;
+        self.range = None;
         self.focus_requests_suppressed = false;
         self.presentation_visible = true;
         self.scope = ROOT;
@@ -458,30 +459,38 @@ impl Core {
         self.scope = id;
         self.chain_start = self.chain.len();
         self.chain.push(id);
-        self.table.state_claims.push(id);
+        self.table.state_claims.push(StateClaim::Scope(id));
         saved
     }
 
     pub fn claim_current_absolute_scope(&mut self) {
         if self.chain_start > 0 {
-            self.table.state_claims.push(self.chain[self.chain_start]);
+            let scope = self.chain[self.chain_start];
+            self.table.state_claims.push(StateClaim::Scope(scope));
         }
     }
 
     /// Marks where a cached range begins; returns the range around it.
-    pub fn enter_range(&mut self) -> Option<usize> {
-        self.range_depth.replace(self.open.len())
+    pub fn enter_range(&mut self) -> Option<(usize, usize)> {
+        self.range
+            .replace((self.open.len(), self.table.state_claims.len()))
     }
 
-    pub fn leave_range(&mut self, outer: Option<usize>) {
-        self.range_depth = outer;
+    pub fn leave_range(&mut self, outer: Option<(usize, usize)>) {
+        self.range = outer;
     }
 
     /// Records state that a copy of the innermost cached range has to keep.
-    /// under a node of the range, that node's id already leads to it.
-    pub fn claim_state(&mut self, id: Id) {
-        if self.range_depth == Some(self.open.len()) {
-            self.table.state_claims.push(id);
+    /// under a node of the range, that node's id already leads to it. a
+    /// value that is read again and again needs one claim, but each range
+    /// needs its own.
+    pub fn claim_state(&mut self, claim: StateClaim) {
+        let claims = &mut self.table.state_claims;
+        if let Some((open, start)) = self.range
+            && open == self.open.len()
+            && claims[start..].last() != Some(&claim)
+        {
+            claims.push(claim);
         }
     }
 
@@ -905,9 +914,12 @@ impl Core {
             self.states.retain(prev.decl[at].id);
             at = prev.end(at);
         }
-        for &scope in &prev.state_claims[rec.start.claim as usize..rec.end.claim as usize] {
-            self.states.retain(scope);
-            self.table.state_claims.push(scope);
+        for &claim in &prev.state_claims[rec.start.claim as usize..rec.end.claim as usize] {
+            match claim {
+                StateClaim::Value(id, kind) => self.states.touch(id, kind),
+                StateClaim::Scope(id) => self.states.retain(id),
+            }
+            self.table.state_claims.push(claim);
         }
     }
 
@@ -1155,6 +1167,25 @@ mod tests {
         fn to_vec(&self) -> Vec<u8> {
             panic!("image admission must not copy the bytes")
         }
+    }
+
+    #[test]
+    fn a_range_claims_a_value_once_however_often_it_is_read() {
+        let mut core = Core::new(Theme::dark(&ev_draw::text::FixedShaper));
+        let value = |id| StateClaim::Value(Id::new(id), std::any::TypeId::of::<u32>());
+        let outer = core.enter_range();
+        for _ in 0..100 {
+            core.claim_state(value("a"));
+        }
+        // a range inside has claims of its own
+        let inner = core.enter_range();
+        for _ in 0..100 {
+            core.claim_state(value("a"));
+        }
+        core.leave_range(inner);
+        core.claim_state(value("b"));
+        core.leave_range(outer);
+        assert!(core.table.state_claims == [value("a"), value("a"), value("b")]);
     }
 
     #[test]

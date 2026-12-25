@@ -30,7 +30,7 @@ use ev_host::{Cursor, Event, Time, WindowId};
 use crate::core::{Core, Spec};
 use crate::id::Id;
 use crate::input::{DropState, Input, Response, UiEvent};
-use crate::node::{Label, NONE, flag};
+use crate::node::{Label, NONE, StateClaim, flag};
 use crate::style::{Anchor, Edges, Role, Sizing, Style, Truncate};
 use crate::theme::Theme;
 use ev_draw::geom::Rect;
@@ -749,7 +749,7 @@ impl Ui<'_> {
     pub fn state<T: Default + 'static>(&mut self, id: Id) -> &mut T {
         let full = self.core.scoped(id);
         let core = &mut *self.core;
-        core.claim_state(full);
+        core.claim_state(StateClaim::Value(full, std::any::TypeId::of::<T>()));
         core.states.get::<T>(&core.chain[core.chain_start..], full)
     }
 
@@ -761,7 +761,7 @@ impl Ui<'_> {
     /// calls stop, the state is dropped after the usual grace period.
     pub fn retain_scope(&mut self, id: Id) {
         let full = self.core.scoped(id);
-        self.core.claim_state(full);
+        self.core.claim_state(StateClaim::Scope(full));
         self.core.states.retain(full);
     }
 
@@ -769,7 +769,7 @@ impl Ui<'_> {
     /// hidden. The id is absolute even when called inside another scope.
     /// Stop calling this after close to release the state after its grace.
     pub fn retain_absolute_scope(&mut self, id: Id) {
-        self.core.table.state_claims.push(id);
+        self.core.table.state_claims.push(StateClaim::Scope(id));
         self.core.states.retain(id);
     }
 
