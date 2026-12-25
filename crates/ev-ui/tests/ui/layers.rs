@@ -22,6 +22,9 @@ use ev_draw::text::{FontId, TextStyle};
 use ev_host::{Event, Key};
 use ev_ui::{Align, Anchor, Id, Role, Side, Sizing, Style, Ui};
 
+const LIST: Id = Id::new("list");
+const ROW: Id = Id::new("row");
+const LINK: Id = Id::new("link");
 const MENU_FILL: Rgba = Rgba::new(10, 20, 30, 255);
 
 fn text() -> TextStyle {
@@ -176,32 +179,42 @@ fn a_clipped_float_blocks_input_only_inside_its_clip() {
     assert!(!hovered.get());
 }
 
-#[test]
-fn a_painted_button_in_a_cached_range_takes_keys_again_once_it_fits() {
-    const LIST: Id = Id::new("list");
-    const ROW: Id = Id::new("row");
-    const LINK: Id = Id::new("link");
+/// A list with a painted button on its first row, scrolled to the shared
+/// offset. The second cell has the focused node of the last build.
+#[allow(clippy::type_complexity)]
+fn linked_row(cached: bool) -> (Rig, Rc<Cell<f32>>, Rc<Cell<Option<Id>>>) {
     let (offset, focused) = (Rc::new(Cell::new(0.0)), Rc::new(Cell::new(None)));
     let (to, seen) = (offset.clone(), focused.clone());
     let fixed = |w, h| Style::column().size(Sizing::Fixed(w), Sizing::Fixed(h));
-    let mut rig = Rig::new(200.0, 200.0, 1.0, move |ui: &mut Ui| {
+    let list = move |ui: &mut Ui| {
+        ui.scroll(LIST, &fixed(100.0, 50.0), |ui| {
+            ui.container(ROW, &fixed(100.0, 20.0), |_| {});
+            ui.container(Id::new("rest"), &fixed(100.0, 200.0), |_| {});
+        });
+        let anchor = Anchor::Inside {
+            id: Id::within(LIST, ROW),
+            x: Align::Start,
+            y: Align::Start,
+            offset: Point::default(),
+        };
+        ui.painted_button(LINK, "link", anchor, (LIST, None), &fixed(40.0, 20.0));
+    };
+    let rig = Rig::new(200.0, 200.0, 1.0, move |ui: &mut Ui| {
         seen.set(ui.focused());
         ui.set_scroll_offset(LIST, to.get());
-        ui.cached(Id::new("range"), 0, |ui| {
-            ui.scroll(LIST, &fixed(100.0, 50.0), |ui| {
-                ui.container(ROW, &fixed(100.0, 20.0), |_| {});
-                ui.container(Id::new("rest"), &fixed(100.0, 200.0), |_| {});
-            });
-            let anchor = Anchor::Inside {
-                id: Id::within(LIST, ROW),
-                x: Align::Start,
-                y: Align::Start,
-                offset: Point::default(),
-            };
-            ui.painted_button(LINK, "link", anchor, (LIST, None), &fixed(40.0, 20.0));
-        });
+        if cached {
+            ui.cached(Id::new("range"), 0, list);
+        } else {
+            list(ui);
+        }
     });
-    let mut tab = |to: f32| {
+    (rig, offset, focused)
+}
+
+#[test]
+fn a_painted_button_in_a_cached_range_takes_keys_again_once_it_fits() {
+    let (mut rig, offset, focused) = linked_row(true);
+    let mut tab = |to| {
         offset.set(to);
         rig.send(Event::Visibility(true));
         rig.settle();
@@ -214,6 +227,32 @@ fn a_painted_button_in_a_cached_range_takes_keys_again_once_it_fits() {
     assert_eq!(tab(0.0), Some(LINK), "it fits");
     assert_eq!(tab(10.0), None, "the top edge cuts it");
     assert_eq!(tab(0.0), Some(LINK), "it fits again");
+}
+
+#[test]
+fn an_unchanged_frame_keeps_its_layout_with_a_painted_button_cut() {
+    for cached in [false, true] {
+        let (mut rig, offset, _) = linked_row(cached);
+        // the offset, whether the button takes keys, and how often a frame
+        // that changed the offset and the ones after it place the rows
+        for (to, fits) in [(0.0, true), (10.0, false), (12.0, false), (0.0, true)] {
+            let moved = offset.replace(to) != to;
+            for calls in [u32::from(moved), 0, 0, 0] {
+                let before = rig.script.handler().app().builds;
+                rig.send(Event::Visibility(true));
+                rig.settle();
+                let driver = rig.script.handler();
+                assert_eq!(driver.app().builds, before + 1, "one frame");
+                let link = driver.geometry().get(LINK).unwrap();
+                assert_eq!(link.focusable(), fits, "cached {cached} at {to}");
+                assert_eq!(
+                    driver.position_children_calls(LIST),
+                    Some(calls),
+                    "cached {cached} at {to}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
