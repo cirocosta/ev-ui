@@ -271,6 +271,44 @@ fn floats_that_wait_for_each_other_let_the_window_go_idle() {
 }
 
 #[test]
+fn focus_that_the_app_moves_gives_late_anchors_their_frames_back() {
+    const FIELD: Id = Id::new("focused");
+    let ask = Rc::new(Cell::new(false));
+    let asked = ask.clone();
+    let mut rig = Rig::new(400.0, 300.0, 1.0, move |ui: &mut Ui| {
+        let focused = ui.focused() == Some(FIELD);
+        let small = Style::row().size(Sizing::Fixed(10.0), Sizing::Fixed(10.0));
+        ui.control(FIELD, Role::Button, "f", &small, |_, _| {});
+        if asked.replace(false) {
+            ui.focus(FIELD);
+        }
+        if !focused {
+            floats_that_wait_for_each_other(ui);
+        }
+        ui.floating(
+            Id::new("tip"),
+            Anchor::below(Id::new("panel")),
+            &small,
+            |_| {},
+        );
+        let y = if focused { 90.0 } else { 20.0 };
+        let at = Anchor::Point(Point::new(250.0, y));
+        ui.floating(Id::new("panel"), at, &small, |_| {});
+    });
+    // use up the frames, as many as there are floats, and focus in the last
+    rig.send(Event::Visibility(true));
+    for _ in 0..5 {
+        assert!(rig.frame());
+    }
+    ask.set(true);
+    assert!(rig.frame());
+    rig.settle();
+    let y = |id| rig.rect(id).map(|r| r.y);
+    assert_eq!(y(Id::new("panel")), Some(90.0));
+    assert_eq!(y(Id::new("tip")), Some(100.0));
+}
+
+#[test]
 fn a_layout_that_changes_with_every_frame_of_such_floats_goes_idle_too() {
     let button = Id::new("button");
     let mut rig = Rig::new(400.0, 300.0, 1.0, move |ui: &mut Ui| {

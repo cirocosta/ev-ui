@@ -1877,7 +1877,7 @@ impl<A: App, P: Presenter> Driver<A, P> {
             self.atlas_retry.reset();
             self.supersede_retry();
         }
-        if self.core.request || paint_request.is_some() {
+        if self.core.request || paint_request.is_some() || self.core.inter.focus_asked {
             self.chases = 0;
         } else if anchors {
             self.chases += 1;
