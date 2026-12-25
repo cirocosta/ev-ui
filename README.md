@@ -1,41 +1,35 @@
 # EV UI
 
-Build native Rust windows with widgets and custom drawing in the same frame.
-Describe the UI you want now; the driver reuses layout and draw work where it
-can. An idle window does not need a redraw loop.
+EV UI is a Rust toolkit for building native desktop interfaces with custom GPU drawing. Applications own their state and describe the interface each time a frame is needed. The toolkit handles layout, input, text, retained drawing and presentation. A window at rest does not need to render continuously.
 
-Start with the [to-do app](crates/ev-ui/examples/todo_list.rs): one source file,
-with text input, Enter to add a task, and click or Space to toggle it.
+The native host on macOS uses AppKit, Core Text and Metal. An experimental Linux host uses SDL2, X11 and OpenGL 4.3. See [platform support](docs/platforms.md) for prerequisites and differences.
+
+## Try it
+
+With Rust installed, clone this repository and run its to-do example from the repository root. The checkout selects its Rust toolchain automatically.
 
 ```sh
 # macOS
 cargo run --locked --release -p ev-ui --example todo_list
 
-# Linux with X11 or XWayland, SDL2 and OpenGL 4.3
+# Linux (X11 or XWayland; SDL2 and OpenGL 4.3 required)
 cargo run --locked --release -p ev-ui --features linux-preview --example todo_list
 ```
 
-Try `field_demo`, `toggle` or `gallery` in place of `todo_list` on either platform.
+Type a task, press Enter, and click a row to mark it complete.
 
-[Watch the same app on Linux/X11](https://github.com/cirocosta/ev-ui/blob/0687f88f72369eac1cf2b452ca66341000d65462/x11-todo-final/selection-33b83273.gif).
-That recording uses SDL2, Xvfb and software OpenGL. It shows interaction, not
-physical display timing.
+![To-do example running on the Linux X11 host](docs/media/todo-x11.gif)
 
-## Learn by building
+The recording shows interaction on Xvfb with software OpenGL, not physical display performance.
 
-1. [Open a window](docs/01-first-window.md). Run the to-do app, then make a
-   button from scratch.
-2. [Follow a frame](docs/02-frame-and-input.md). Learn which state you own,
-   what a widget remembers, and when to ask for another frame.
-3. [Paint your own content](docs/03-custom-drawing.md). Give a chart a place
-   in the layout, then draw only inside it.
-4. [Make a large list](docs/04-surfaces.md). Replace a growing widget tree
-   with a window onto immutable rows.
-5. [Test and measure](docs/05-testing-and-performance.md). Separate input,
-   app work, renderer submission, and what actually reaches the screen.
+## Learn more
 
-[Platform and integration guide](docs/platforms.md): macOS, experimental
-Linux/X11, dependency pins, and hosting more than one window.
+- [Build your first window](docs/01-first-window.md)
+- [Understand frames, state and input](docs/02-frame-and-input.md)
+- [Draw custom content](docs/03-custom-drawing.md)
+- [Build a virtualized list](docs/04-surfaces.md)
+- [Test and measure](docs/05-testing-and-performance.md)
+- [Platforms and integration](docs/platforms.md)
+- [Contributing](CONTRIBUTING.md)
 
-The API is evolving. Use the [shipped examples](crates/ev-ui/examples) and
-source links in the guides for this checkout's API.
+The API is evolving. The [examples](crates/ev-ui/examples) and documentation describe the current checkout.
