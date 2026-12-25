@@ -820,6 +820,19 @@ fn hide_retains_the_window_and_balances_secure_input_across_reopen() {
 }
 
 #[test]
+fn closing_the_key_window_gives_secure_input_to_the_next_that_wants_it() {
+    let mut script = Script::new(Rec::default());
+    let one = first(&script);
+    let host = script.host_mut();
+    host.window(one).expect("open").set_secure_input(true);
+    let two = host.open_window(WindowOptions::default());
+    assert!(!host.secure_input().active());
+    host.close_window(two);
+    assert!(host.window(one).expect("open").is_focused());
+    assert!(host.secure_input().active());
+}
+
+#[test]
 fn minimizing_and_full_screen_tell_the_handler() {
     let mut script = Script::new(Rec::default());
     let id = first(&script);
