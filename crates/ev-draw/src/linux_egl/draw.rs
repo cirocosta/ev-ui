@@ -617,7 +617,7 @@ impl RetainedGl {
             // Keep the GL image pipeline lazy, but do not keep CPU pixels
             // from the last image frame alive when its owner is gone.
             if let Some(pass) = &mut self.images {
-                pass.empty_frame(self.image_store.as_ref());
+                pass.empty_frame(&self.context.gl, self.image_store.as_ref());
             }
             ImageWork::default()
         } else {
@@ -655,7 +655,7 @@ impl RetainedGl {
         if !frame.image_draws().is_empty()
             && let (Some(pass), Some(store)) = (&mut self.images, &self.image_store)
         {
-            pass.protect(store, serial);
+            pass.protect(gl, store, serial);
         }
         let color = rgba(frame.clear());
         #[cfg(test)]
@@ -989,8 +989,8 @@ mod tests {
         renderer.draw(&frame, &Palette::default()).unwrap();
         assert_eq!(
             renderer.allocated_image_bytes(),
-            0,
-            "texture exceeds the GPU cache budget"
+            bytes,
+            "a visible image may exceed the GPU cache budget"
         );
         store.remove(key);
         assert_eq!(
@@ -1238,6 +1238,64 @@ mod tests {
             assert_eq!(t.image_upload_bytes, bytes);
             assert_eq!(t.image_upload_pending, pending);
             assert_eq!(preview_pixel(&renderer), pixel);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
+    fn visible_images_can_exceed_the_texture_budget() {
+        const BUDGET: usize = 32 * 1024 * 1024;
+        const LARGE: (usize, usize) = (3000, 2900);
+        const HALF: (usize, usize) = (2048, 2100);
+        let blocks = Arc::new(RetainedBlocks::default());
+        let arena = Arena::new(blocks.clone(), 256);
+        let store = ImageStore::new();
+        let mut renderer = RetainedGl::new(blocks, arena, Atlas::default(), 64, 48)
+            .unwrap()
+            .with_images(store.clone());
+        // one image over the budget, then two that only exceed it together.
+        for (key, (w, h), color) in [(1, LARGE, GREEN), (2, HALF, RED), (3, HALF, WHITE)] {
+            let (width, height) = (u32::try_from(w).unwrap(), u32::try_from(h).unwrap());
+            store
+                .insert_rgba(ImageKey(key), width, height, color.repeat(w * h))
+                .unwrap();
+        }
+        let mut show = |images: &[ImageDraw]| {
+            let mut frame = preview_frame();
+            draw_images(&mut frame, images.iter().copied());
+            for _ in 0..200 {
+                let (stats, t) = renderer.draw(&frame, &Palette::default()).unwrap();
+                assert!(t.image_upload_bytes <= 512 * 1024);
+                if !t.image_upload_pending {
+                    let mut pixels = [0; 64 * 48 * 4];
+                    renderer.read_rgba(&mut pixels).unwrap();
+                    let pixels = pixels.as_chunks::<4>().0;
+                    return (
+                        stats.images_missing,
+                        [pixels[24 * 64 + 32], pixels[45 * 64 + 2]],
+                        renderer.allocated_image_bytes(),
+                    );
+                }
+            }
+            panic!("the upload did not finish");
+        };
+        let large = show(&[ImageDraw::new(PREVIEW, ImageKey(1))]);
+        assert_eq!(large, (0, [GREEN, CLEAR], LARGE.0 * LARGE.1 * 4));
+        let both = show(&[
+            ImageDraw::new(PREVIEW, ImageKey(2)),
+            ImageDraw::new(EXTRA, ImageKey(3)),
+        ]);
+        assert_eq!(both, (0, [RED, WHITE], 2 * HALF.0 * HALF.1 * 4));
+        // images out of view give their bytes back without a new upload.
+        for (rest, corner) in [
+            (&[ImageDraw::new(EXTRA, ImageKey(3))][..], WHITE),
+            (&[], CLEAR),
+        ] {
+            show(&[ImageDraw::new(PREVIEW, ImageKey(1))]);
+            show(rest);
+            let (missing, pixels, bytes) = show(rest);
+            assert_eq!((missing, pixels), (0, [CLEAR, corner]));
+            assert!(bytes <= BUDGET, "{bytes}");
         }
     }
 

@@ -8,6 +8,7 @@ use crate::frame::Frame;
 use crate::image::{FrameImages, Image, ImageState, ImageStore, ResolvedImage};
 
 const MAX_TEXTURES: usize = 64;
+// what the current frame draws stays even over this budget, as in the store.
 const MAX_TEXTURE_BYTES: usize = 32 * 1024 * 1024;
 const UPLOAD_PER_FRAME: usize = 512 * 1024;
 const TEXTURE_OPENS_PER_FRAME: usize = 4;
@@ -39,8 +40,10 @@ impl Images {
         })
     }
 
-    pub(super) fn empty_frame(&mut self, store: Option<&ImageStore>) {
+    pub(super) fn empty_frame(&mut self, gl: &glow::Context, store: Option<&ImageStore>) {
         self.resolved.begin_frame(store);
+        // no entry is protected for this frame, and no serial is this large.
+        self.textures.trim(gl, u64::MAX);
     }
 
     pub(super) fn resolve(&mut self, store: Option<&ImageStore>, frame: &Frame) -> ImageWork {
@@ -57,7 +60,7 @@ impl Images {
     /// A cold image must not evict a ready one that this same frame
     /// intends to use. This also prevents re-upload thrashing when the
     /// visible set exceeds the cache's budget.
-    pub(super) fn protect(&mut self, store: &ImageStore, serial: u64) {
+    pub(super) fn protect(&mut self, gl: &glow::Context, store: &ImageStore, serial: u64) {
         for item in self.resolved.all() {
             if let Some(entry) = self
                 .textures
@@ -85,6 +88,7 @@ impl Images {
                 entry.protected = serial;
             }
         }
+        self.textures.trim(gl, serial);
     }
 
     pub(super) fn complete(&mut self, serial: u64) {
@@ -149,8 +153,8 @@ impl Images {
 }
 
 struct Entry {
-    // Keep the identity and CPU backing alive. That backing costs at
-    // most another MAX_TEXTURE_BYTES, including entries mid-upload.
+    // Keep the identity and CPU backing alive. That backing costs as
+    // much again as the textures, including entries mid-upload.
     image: Image,
     name: glow::Texture,
     rows: usize,
@@ -166,6 +170,31 @@ struct Textures {
 }
 
 impl Textures {
+    /// Drops the texture drawn longest ago that no frame still needs.
+    fn evict(&mut self, gl: &glow::Context, serial: u64) -> bool {
+        let Some((oldest, _)) = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.last <= self.completed && e.protected != serial)
+            .min_by_key(|(_, e)| e.last)
+        else {
+            return false;
+        };
+        let entry = self.entries.swap_remove(oldest);
+        self.bytes -= entry.image.bytes();
+        // SAFETY: last use has a completed fence.
+        unsafe {
+            gl.delete_texture(entry.name);
+        }
+        true
+    }
+
+    /// Returns to the budget after a frame that needed more.
+    fn trim(&mut self, gl: &glow::Context, serial: u64) {
+        while self.bytes > MAX_TEXTURE_BYTES && self.evict(gl, serial) {}
+    }
+
     fn ready(&mut self, image: &Image, serial: u64) -> Option<glow::Texture> {
         let entry = self
             .entries
@@ -188,7 +217,7 @@ impl Textures {
         let (w, h) = (pixels.width() as usize, pixels.height() as usize);
         let step = w * 4;
         let bytes = image.bytes();
-        if step == 0 || h == 0 || bytes > MAX_TEXTURE_BYTES || step > UPLOAD_PER_FRAME {
+        if step == 0 || h == 0 || step > UPLOAD_PER_FRAME {
             return Ok(None);
         }
         if let Some(name) = self.ready(image, serial) {
@@ -202,30 +231,24 @@ impl Textures {
                 return Ok(None);
             }
             while self.bytes + bytes > MAX_TEXTURE_BYTES || self.entries.len() == MAX_TEXTURES {
-                let Some(oldest) = self
+                if self.evict(gl, serial) {
+                    continue;
+                }
+                let in_flight = self
                     .entries
                     .iter()
-                    .enumerate()
-                    .filter(|(_, e)| e.last <= self.completed && e.protected != serial)
-                    .min_by_key(|(_, e)| e.last)
-                    .map(|(at, _)| at)
-                else {
-                    work.pending |= self.entries.iter().any(|e| {
-                        e.last < serial && e.last > self.completed && e.protected != serial
-                    });
+                    .any(|e| e.last < serial && e.last > self.completed && e.protected != serial);
+                if in_flight || self.entries.len() == MAX_TEXTURES {
+                    work.pending |= in_flight;
                     return Ok(None);
-                };
-                let entry = self.entries.swap_remove(oldest);
-                self.bytes -= entry.image.bytes();
-                // SAFETY: last use has a completed fence.
-                unsafe {
-                    gl.delete_texture(entry.name);
                 }
+                // this frame draws everything that is left.
+                break;
             }
-            // SAFETY: current context. Allocate bounded immutable
+            // SAFETY: current context. Allocate immutable
             // storage; no image bytes until a later sliced upload.
             #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-            // the texture byte budget bounds both dimensions
+            // MAX_SIDE bounds both dimensions
             let name = unsafe {
                 let id = gl.create_texture()?;
                 gl.bind_texture(glow::TEXTURE_2D, Some(id));
@@ -235,6 +258,18 @@ impl Textures {
                 }
                 for p in [glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T] {
                     gl.tex_parameter_i32(glow::TEXTURE_2D, p, glow::CLAMP_TO_EDGE.cast_signed());
+                }
+                // the driver may refuse what the budget does not bound.
+                // leave that image out instead of failing the frame.
+                if self.bytes + bytes > MAX_TEXTURE_BYTES {
+                    match gl.get_error() {
+                        glow::NO_ERROR => {}
+                        glow::OUT_OF_MEMORY => {
+                            gl.delete_texture(id);
+                            return Ok(None);
+                        }
+                        error => return Err(format!("image texture: GL error {error:#x}")),
+                    }
                 }
                 id
             };
@@ -257,7 +292,7 @@ impl Textures {
             // SAFETY: tightly packed rows of the exact immutable image,
             // checked source and offset, and correct active texture unit.
             #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-            // the texture byte budget bounds the row range
+            // MAX_SIDE bounds the row range
             unsafe {
                 gl.bind_texture(glow::TEXTURE_2D, Some(entry.name));
                 gl.tex_sub_image_2d(
