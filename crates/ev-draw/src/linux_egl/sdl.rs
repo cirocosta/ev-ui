@@ -1208,16 +1208,78 @@ mod tests {
     }
 
     #[test]
-    fn closing_the_window_is_one_request() {
-        unsafe extern "C" {
-            fn SDL_GetHintBoolean(name: *const std::ffi::c_char, default: i32) -> i32;
+    #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
+    fn each_close_of_the_window_is_one_event() {
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::{ClientMessageEvent, ConnectionExt, EventMask};
+
+        // SAFETY: this serial test owns SDL and the window.
+        let (mut window, _checkout) =
+            unsafe { super::Sdl::new_x11_checkout(420, 360, c"close").unwrap() };
+        window.enable_events().unwrap();
+        // SAFETY: the window outlives the use of its X11 id.
+        let (_, xid) = unsafe { super::super::x11_wait::display(window.window) }.unwrap();
+        // the window manager is another client, so be one
+        let (conn, _) = x11rb::connect(None).unwrap();
+        let atom = |name| conn.intern_atom(false, name).unwrap().reply().unwrap().atom;
+        let protocols = atom(b"WM_PROTOCOLS");
+        let close = [atom(b"WM_DELETE_WINDOW"), 0, 0, 0, 0];
+        let closes = |window: &mut super::Sdl| {
+            let end = Instant::now() + Duration::from_millis(200);
+            let mut n = 0;
+            while Instant::now() < end {
+                let event = window.event(20).unwrap();
+                n += u32::from(event.is_some_and(|e| matches!(e.event, SdlEvent::Close)));
+            }
+            n
+        };
+        assert_eq!(closes(&mut window), 0);
+        for _ in 0..2 {
+            let event = ClientMessageEvent::new(32, xid, protocols, close);
+            conn.send_event(false, xid, EventMask::NO_EVENT, event)
+                .unwrap()
+                .check()
+                .unwrap();
+            conn.flush().unwrap();
+            assert_eq!(closes(&mut window), 1);
         }
-        super::close_without_quit();
-        // SDL reads this hint after it queues the close event, and queues
-        // a quit event too unless it is off.
-        // SAFETY: a static string. hints need no video.
-        let quits = unsafe { SDL_GetHintBoolean(c"SDL_QUIT_ON_LAST_WINDOW_CLOSE".as_ptr(), 1) };
-        assert_eq!(quits, 0);
+    }
+
+    #[test]
+    fn sdl_is_asked_not_to_quit_with_the_last_window() {
+        unsafe extern "C" {
+            fn SDL_GetHint(name: *const std::ffi::c_char) -> *const std::ffi::c_char;
+        }
+        const HINT: &str = "SDL_QUIT_ON_LAST_WINDOW_CLOSE";
+        const CHILD: &str = "EV_DRAW_TEST_CLOSE";
+        if let Ok(expected) = std::env::var(CHILD) {
+            super::close_without_quit();
+            // SAFETY: a static string. SDL keeps the value while the hint
+            // is set, and this process runs only this test.
+            let value = unsafe {
+                let hint = SDL_GetHint(c"SDL_QUIT_ON_LAST_WINDOW_CLOSE".as_ptr());
+                assert!(!hint.is_null());
+                std::ffi::CStr::from_ptr(hint)
+            };
+            assert_eq!(value.to_str(), Ok(expected.as_str()));
+            return;
+        }
+        // hints belong to the process and start from its environment, where
+        // a user can set another value
+        let name = "linux_egl::sdl::tests::sdl_is_asked_not_to_quit_with_the_last_window";
+        for (set, expected) in [(None, "0"), (Some("0"), "0"), (Some("1"), "1")] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", name]).env(CHILD, expected);
+            match set {
+                Some(value) => child.env(HINT, value),
+                None => child.env_remove(HINT),
+            };
+            let child = child.output().unwrap();
+            let output = [child.stdout, child.stderr].concat();
+            let output = String::from_utf8_lossy(&output);
+            assert!(child.status.success(), "{set:?}: {output}");
+            assert!(output.contains("1 passed"), "{set:?}: {output}");
+        }
     }
 
     #[test]
