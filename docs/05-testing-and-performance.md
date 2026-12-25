@@ -115,8 +115,9 @@ For screenshots on Linux, add `--screenshot target/gallery` after
 `--auto`. The GL thread reads the back buffer before swap only on
 request. The UI thread receives the pixels in `App::captured` when
 the worker returns. A frame over 64 MiB, such as an 8K window, still
-shows but is not captured. `ev-ui` reports that on stderr, and
-`App::captured` is not called. Run timing comparisons without PNG encoding.
+shows but is not captured. `App::capture_failed` then gets the request's
+tag instead, and prints on stderr unless the application overrides it.
+Run timing comparisons without PNG encoding.
 
 Run the gallery on a visible Mac to measure synthetic scroll latency.
 
