@@ -406,6 +406,19 @@ impl TextFieldState {
         fits
     }
 
+    /// Like `fits`, for `text` as `edit::clean` leaves it: one byte for
+    /// each `"\r\n"`. A refusal copies nothing, and reads no more than
+    /// twice the bytes the field has room for.
+    pub(super) fn fits_cleaned(&mut self, removed: usize, text: &str) -> bool {
+        let kept = self.buf.len().saturating_sub(removed);
+        let room = self.max_bytes.map_or(usize::MAX, |max| max - kept);
+        let over = text.len().saturating_sub(room);
+        let fits =
+            over == 0 || (over <= text.len() / 2 && text.matches("\r\n").nth(over - 1).is_some());
+        self.limit_hit |= !fits;
+        fits
+    }
+
     /// Whether the field has rejected input at its byte limit since this
     /// was last read. The owner can show an appropriate error in context.
     pub fn take_limit_hit(&mut self) -> bool {
@@ -473,6 +486,9 @@ impl TextFieldState {
     /// Replaces the selection with `text`, as typing does.
     pub fn insert(&mut self, text: &str) {
         let range = self.buf.range();
+        if !self.fits_cleaned(range.len(), text) {
+            return;
+        }
         let text = edit::clean(text, false);
         self.replace(range, &text, edit::Kind::Typing, self.clock);
     }
