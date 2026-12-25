@@ -1282,11 +1282,11 @@ mod tests {
             fn SDL_IsScreenSaverEnabled() -> i32;
         }
         const CHILD: &str = "EV_DRAW_TEST_DUMMY_VIDEO";
-        if std::env::var_os(CHILD).is_some() {
+        if let Ok(expected) = std::env::var(CHILD) {
             // SAFETY: this process runs only this test, on the dummy driver.
             unsafe {
                 super::start_video().unwrap();
-                assert_eq!(SDL_IsScreenSaverEnabled(), 1);
+                assert_eq!(SDL_IsScreenSaverEnabled().to_string(), expected);
                 super::SDL_QuitSubSystem(super::INIT_VIDEO);
             }
             return;
@@ -1294,16 +1294,23 @@ mod tests {
         // SDL video belongs to one owner per process, and must not reach
         // the display of whoever runs the tests.
         let name = "linux_egl::sdl::tests::an_open_window_lets_the_screen_lock";
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name])
-            .env(CHILD, "1")
-            .env("SDL_VIDEODRIVER", "dummy")
-            .env_remove("SDL_VIDEO_ALLOW_SCREENSAVER")
-            .output()
-            .unwrap();
-        let output = String::from_utf8_lossy(&child.stdout);
-        assert!(child.status.success(), "{output}");
-        assert!(output.contains("1 passed"), "{output}");
+        // the user can still ask SDL to keep the screen on
+        for (set, expected) in [(None, "1"), (Some("0"), "0"), (Some("1"), "1")] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", name])
+                .env(CHILD, expected)
+                .env("SDL_VIDEODRIVER", "dummy");
+            match set {
+                Some(value) => child.env("SDL_VIDEO_ALLOW_SCREENSAVER", value),
+                None => child.env_remove("SDL_VIDEO_ALLOW_SCREENSAVER"),
+            };
+            let child = child.output().unwrap();
+            let output = [child.stdout, child.stderr].concat();
+            let output = String::from_utf8_lossy(&output);
+            assert!(child.status.success(), "{set:?}: {output}");
+            assert!(output.contains("1 passed"), "{set:?}: {output}");
+        }
     }
 
     #[test]
