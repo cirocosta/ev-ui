@@ -407,6 +407,12 @@ impl Ui<'_> {
     /// The primitive under buttons, tabs and list items: a container that
     /// takes pointer and keyboard input and gets hover and press overlays.
     /// Its children live in a scope named by `id`.
+    ///
+    /// When a layout change moves the node under a still pointer, or away
+    /// from it, the overlay follows in that frame and no other is drawn.
+    /// The response that `children` gets is one frame older. Children that
+    /// exist only while the node is hovered belong in [`Ui::control`],
+    /// which is built again for the new hover.
     pub fn clickable(
         &mut self,
         id: Id,
