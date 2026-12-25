@@ -98,6 +98,35 @@ fn double_click_selects_a_word_and_dragging_extends_by_words() {
 }
 
 #[test]
+fn double_click_takes_the_word_under_either_half_of_its_last_letter() {
+    let mut f = field("hello big world");
+    let y = Field::y_of(0);
+    for x in [Field::x_of(8) + 1.0, Field::x_of(9) - 1.0] {
+        f.send(pointer_down_n(x, y, 2));
+        assert_eq!(f.selection(), (6, 9), "pressed at {x}");
+        // the last half letter of the word before it is that word too
+        f.send(pointer_move(Field::x_of(5) - 1.0, y));
+        assert_eq!(f.selection(), (9, 0), "dragged from {x}");
+        // left of the line is still its first word
+        f.send(pointer_move(-20.0, y));
+        assert_eq!(f.selection(), (9, 0));
+        f.send(pointer_up_n(-20.0, y, 2));
+    }
+}
+
+#[test]
+fn double_click_past_a_soft_wrap_stays_on_its_line() {
+    // the hyphen ends the first visual line without a hanging space
+    let text = format!("{}-{}", "a".repeat(40), "b".repeat(20));
+    let mut f = field(&text);
+    f.send(pointer_down_n(290.0, Field::y_of(0), 2));
+    assert_eq!(f.selection(), (40, 41));
+    f.send(pointer_up_n(290.0, Field::y_of(0), 2));
+    f.send(pointer_down_n(Field::x_of(0) + 1.0, Field::y_of(1), 2));
+    assert_eq!(f.selection(), (41, 61));
+}
+
+#[test]
 fn triple_click_selects_a_paragraph_and_dragging_extends_by_paragraphs() {
     let mut f = field("one two\nthree four\nfive");
     f.send(pointer_down_n(Field::x_of(2), Field::y_of(1), 3));
