@@ -253,6 +253,42 @@ fn a_layout_change_under_a_still_pointer_updates_hover() {
 }
 
 #[test]
+fn a_control_that_slides_under_a_still_pointer_learns_it_is_hovered() {
+    let above = Rc::new(Cell::new(true));
+    let seen: Rc<RefCell<Vec<bool>>> = Rc::default();
+    let (flag, sink) = (above.clone(), seen.clone());
+    let mut rig = Rig::new(400.0, 300.0, 1.0, move |ui: &mut Ui| {
+        if flag.get() {
+            ui.spacer(Sizing::Fixed(10.0), Sizing::Fixed(100.0));
+        }
+        let r = ui.control(BUTTON, Role::Button, "b", &button_style(), |_, _| {});
+        sink.borrow_mut().push(r.hovered);
+    });
+    rig.send(pointer_move(50.0, 20.0));
+    rig.settle();
+    for (up, hovered) in [(false, true), (true, false)] {
+        above.set(up);
+        rig.send(Event::Visibility(true));
+        // the frame that moves it still has the old answer, and a control
+        // draws its own hover
+        assert_eq!(rig.settle(), 2);
+        assert_eq!(seen.borrow().last(), Some(&hovered));
+    }
+}
+
+#[test]
+fn a_control_that_leaves_the_pointer_when_hovered_lets_the_window_go_idle() {
+    let mut rig = Rig::new(400.0, 300.0, 1.0, |ui: &mut Ui| {
+        if ui.hovered() == Some(BUTTON) {
+            ui.spacer(Sizing::Fixed(10.0), Sizing::Fixed(100.0));
+        }
+        ui.control(BUTTON, Role::Button, "b", &button_style(), |_, _| {});
+    });
+    rig.send(pointer_move(50.0, 20.0));
+    rig.settle();
+}
+
+#[test]
 fn a_press_on_nothing_draws_no_frame() {
     let mut rig = one_button();
     rig.send(pointer_down(300.0, 200.0));
