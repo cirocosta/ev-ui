@@ -6,6 +6,7 @@ use super::{
     RetainedBlocks,
     context::Gl,
     flight::{CAPACITY, Queue},
+    surface::MAX_SIDE,
 };
 use crate::arena::{Arena, Completed, FrameReclaims, RendererClaim};
 use crate::atlas::upload::{Budget, Checkout, Demand};
@@ -279,13 +280,14 @@ impl RetainedGl {
         if (self.width, self.height) == size {
             return Ok(());
         }
-        if self.in_flight() != 0 || !(1..=4096).contains(&size.0) || !(1..=4096).contains(&size.1) {
+        let sides = 1..=MAX_SIDE;
+        if self.in_flight() != 0 || !sides.contains(&size.0) || !sides.contains(&size.1) {
             return Err("cannot configure drawable with in-flight GL work or invalid size".into());
         }
         self.context.make_current()?;
         let gl = &self.context.gl;
         // SAFETY: the checked-out context remains on this worker.
-        #[allow(clippy::cast_precision_loss)] // drawable dimensions are bounded to 4096
+        #[allow(clippy::cast_precision_loss)] // f32 holds every side up to MAX_SIDE exactly
         unsafe {
             gl.use_program(Some(self.program));
             gl.viewport(0, 0, size.0, size.1);
@@ -759,7 +761,7 @@ impl RetainedGl {
 
     /// Read before swap on the GL thread. GL starts at the bottom left.
     pub(super) fn capture_bgra(&self) -> Result<Vec<u8>, String> {
-        #[allow(clippy::cast_sign_loss)] // configured drawable dimensions are 1..=4096
+        #[allow(clippy::cast_sign_loss)] // configured drawable dimensions are 1..=MAX_SIDE
         let (stride, rows) = (self.width as usize * 4, self.height as usize);
         let mut pixels = vec![0; stride * rows];
         self.read_pixels(glow::BGRA, &mut pixels)?;

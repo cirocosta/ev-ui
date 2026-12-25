@@ -4,8 +4,13 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const BITS: u32 = 13;
+const BITS: u32 = 14;
 const MASK: u64 = (1 << BITS) - 1;
+/// The most pixels per axis that a window manager can impose. This also
+/// stays below the 16384 pixel viewport limit common to GL drivers.
+pub(super) const MAX_SIDE: i32 = (1 << BITS) - 1;
+/// The most pixels per axis that a caller can request at startup.
+const MAX_REQUEST: i32 = 4096;
 const SHIFT: u32 = BITS * 2;
 const MAX_EPOCH: u64 = u64::MAX >> SHIFT;
 
@@ -22,7 +27,7 @@ impl Configure {
     fn pack(epoch: u64, size: Option<(i32, i32)>) -> Option<Self> {
         #[allow(clippy::cast_sign_loss)] // the size guard accepts only positive dimensions
         let dims = match size {
-            Some((w, h)) if (1..=4096).contains(&w) && (1..=4096).contains(&h) => {
+            Some((w, h)) if (1..=MAX_SIDE).contains(&w) && (1..=MAX_SIDE).contains(&h) => {
                 ((w as u64) << BITS) | h as u64
             }
             None => 0,
@@ -36,7 +41,9 @@ pub(super) struct Surface(AtomicU64);
 
 impl Surface {
     pub(super) fn new(size: (i32, i32)) -> Result<Self, String> {
-        let config = Configure::pack(1, Some(size)).ok_or("drawable exceeds 4096 pixels")?;
+        let config = Configure::pack(1, Some(size))
+            .filter(|_| size.0.max(size.1) <= MAX_REQUEST)
+            .ok_or("drawable exceeds 4096 pixels")?;
         Ok(Self(AtomicU64::new(config.0)))
     }
 
@@ -76,6 +83,18 @@ mod tests {
         assert!(state.publish(Some((1200, 800))).unwrap());
         assert_ne!(oldest, state.current());
         assert_eq!(state.current().pixels(), oldest.pixels());
-        assert!(state.publish(Some((4097, 200))).is_err());
+        assert!(state.publish(Some((16384, 200))).is_err());
+    }
+
+    #[test]
+    fn a_window_can_outgrow_the_largest_request() {
+        assert!(Surface::new((4097, 200)).is_err());
+        let state = Surface::new((4096, 4096)).unwrap();
+        for size in [(5120, 1440), (16383, 1), (1, 16383), (16383, 16383)] {
+            let epoch = state.current().0 >> SHIFT;
+            assert!(state.publish(Some(size)).unwrap());
+            assert_eq!(state.current().pixels(), Some(size));
+            assert_eq!(state.current().0 >> SHIFT, epoch + 1);
+        }
     }
 }

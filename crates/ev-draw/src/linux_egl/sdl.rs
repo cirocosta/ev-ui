@@ -393,6 +393,12 @@ impl Sdl {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn xid(&self) -> Result<u32, String> {
+        // SAFETY: the owner keeps the window alive through the query.
+        unsafe { Ok(super::x11_wait::display(self.window)?.1) }
+    }
+
     pub(super) fn set_title(&self, title: &str) {
         if let Ok(title) = std::ffi::CString::new(title) {
             // SAFETY: the UI thread owns the SDL window.
