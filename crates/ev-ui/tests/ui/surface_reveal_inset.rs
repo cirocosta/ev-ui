@@ -162,3 +162,27 @@ fn a_reveal_does_not_come_back_after_the_reader_moves_the_view() {
     settle(&mut rig, &mut surface, &pool, VIEW);
     assert_eq!(surface.anchor(), before);
 }
+
+#[test]
+fn a_reveal_does_not_come_back_after_a_scroll_to_the_same_place() {
+    // the estimates fit in the view, so all of these leave it where it is
+    let list = rows_of(20, 50);
+    for later in [
+        |surface: &mut TestSurface| surface.scroll_to(Anchor::Tail),
+        |surface: &mut TestSurface| surface.scroll_to(surface.anchor()),
+        |surface: &mut TestSurface| surface.reveal(999),
+    ] {
+        let mut prepare = TextPrepare::new();
+        prepare.estimate_extra = -40.0;
+        let mut rig = Rig::with(prepare);
+        let pool = rig.inline_pool();
+        let mut surface = rig.surface(&pool);
+        surface.set_rows(list.clone(), &everything(&list));
+        surface.layout(VIEW, Scale(1.0), Duration::ZERO);
+        surface.reveal(3);
+        later(&mut surface);
+        assert_eq!(surface.anchor(), Anchor::Tail);
+        settle(&mut rig, &mut surface, &pool, VIEW);
+        assert_eq!(surface.anchor(), Anchor::Tail);
+    }
+}
