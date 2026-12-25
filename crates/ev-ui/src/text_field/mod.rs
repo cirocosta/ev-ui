@@ -1762,7 +1762,7 @@ impl TextFieldState {
                     }
                     1 => (index, index, Snap::Char, index..index),
                     2 => {
-                        let w = self.word_at(index);
+                        let w = self.word_at(self.cluster_at(at, index, side));
                         (w.start, w.end, Snap::Word, w)
                     }
                     _ => {
@@ -1791,6 +1791,15 @@ impl TextFieldState {
         }
     }
 
+    /// The grapheme cluster under `at`, given the nearest boundary to it.
+    /// A caret goes to the nearer side of a cluster, but the word is the
+    /// one pointed at, also in the last half of its last letter and past
+    /// the end of a wrapped line.
+    fn cluster_at(&self, at: Point, index: usize, side: Affinity) -> usize {
+        let past = side == Affinity::Upstream || self.layout.caret(index, side).x > at.x.max(0.0);
+        if past { self.buf.prev(index) } else { index }
+    }
+
     /// Extends the drag to the point `at` of the text.
     fn drag_to(&mut self, at: Point) {
         let Some(drag) = self.drag.clone() else {
@@ -1799,7 +1808,7 @@ impl TextFieldState {
         let (index, side) = self.layout.index_at(at);
         let unit = match drag.snap {
             Snap::Char => index..index,
-            Snap::Word => self.word_at(index),
+            Snap::Word => self.word_at(self.cluster_at(at, index, side)),
             Snap::Line => self.buf.paragraph_at(index),
         };
         let o = drag.origin;
