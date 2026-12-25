@@ -30,6 +30,7 @@ mod chars;
 #[cfg(target_os = "macos")]
 pub mod coretext;
 mod fixed;
+pub mod glyph_table;
 mod lines;
 #[cfg(all(target_os = "linux", feature = "linux-preview"))]
 mod linux;
