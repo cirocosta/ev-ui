@@ -272,6 +272,44 @@ fn keys_scroll_a_focused_view_by_pages_lines_and_to_the_ends() {
 }
 
 #[test]
+fn modified_keys_pass_a_focused_view_to_the_application() {
+    use common::events::key_down_with;
+    use ev_host::Modifiers;
+
+    let mut env = inline_env(1000);
+    env.rig.send(key_down(Key::Tab));
+    env.rig.settle();
+    env.rig.send(key_down(Key::PageDown));
+    env.rig.settle();
+    assert_eq!(env.scroll(), 270.0);
+    env.rig.app().events.clear();
+    for (key, modifiers) in [
+        (Key::PageDown, Modifiers::CTRL),
+        (Key::Up, Modifiers::ALT),
+        (Key::Down, Modifiers::META),
+    ] {
+        env.rig.send(key_down_with(key, modifiers));
+        env.rig.settle();
+        assert_eq!(env.scroll(), 270.0, "{key:?} scrolled the view");
+        let seen = std::mem::take(&mut env.rig.app().events);
+        assert!(
+            matches!(&seen[..], [(_, Event::Key(k))] if (k.key, k.modifiers) == (key, modifiers)),
+            "the application gets the chord, not {seen:?}"
+        );
+    }
+    // the ends are where these lead in lists and documents alike
+    env.rig.send(key_down_with(Key::End, Modifiers::CTRL));
+    env.rig.settle();
+    assert_eq!(env.scroll(), 1000.0 * ROW - 300.0);
+    env.rig.send(key_down_with(Key::Home, Modifiers::CTRL));
+    env.rig.settle();
+    assert_eq!(env.scroll(), 0.0);
+    env.rig.send(key_down_with(Key::Down, Modifiers::SHIFT));
+    env.rig.settle();
+    assert_eq!(env.scroll(), 40.0, "shift alone changes nothing");
+}
+
+#[test]
 fn keys_do_nothing_without_focus() {
     let mut env = inline_env(1000);
     env.rig.send(key_down(Key::PageDown));
