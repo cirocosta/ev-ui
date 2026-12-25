@@ -84,6 +84,15 @@ impl Hot {
         let Self { end, flags, style } = self;
         u64::from(end) | (u64::from(flags) << 32) | (u64::from(style) << 48)
     }
+
+    /// Whether layout treats two nodes alike. Layout takes the focus stop
+    /// from a painted button that does not fit, so a laid out node can
+    /// differ from its declaration there.
+    fn same_layout(self, other: Self) -> bool {
+        let changed = self.bits() ^ other.bits();
+        changed == 0
+            || changed == u64::from(flag::FOCUS) << 32 && self.flags & flag::PAINTED_BUTTON != 0
+    }
 }
 
 /// A terminal grid and an editor share a text role but use different
@@ -455,7 +464,7 @@ impl Table {
     pub fn same_tree(&self, other: &Table) -> bool {
         let (left, right) = (self.flows.active(), other.flows.active());
         self.hot.len() == other.hot.len()
-            && self.hot.iter().zip(&other.hot).all(|(a, b)| a.bits() == b.bits())
+            && self.hot.iter().zip(&other.hot).all(|(a, b)| a.same_layout(*b))
             && left.len() == right.len()
             && left.iter().zip(right).all(|(a, b)| {
                 a.root == b.root
@@ -502,6 +511,10 @@ impl Table {
         std::mem::swap(&mut self.xsize, &mut other.xsize);
         std::mem::swap(&mut self.pos, &mut other.pos);
         std::mem::swap(&mut self.clip, &mut other.clip);
+        // the focus stops of painted buttons are a result as well
+        for f in &self.floats {
+            self.hot[f.node as usize] = other.hot[f.node as usize];
+        }
         for (a, b) in self.scrolls.iter_mut().zip(&other.scrolls) {
             *a = ScrollNode {
                 logical: b.clamp(a.logical),
@@ -987,22 +1000,27 @@ mod tests {
 
     #[test]
     fn tree_reuse_compares_every_bit_of_each_hot_node() {
-        let ids = [("first", 0), ("last", 0)];
-        let original = table(&ids);
-        let mut next = table(&ids);
-        assert!(original.same_tree(&next));
-        for bit in 0..64 {
-            let mut hot = original.hot[1];
-            match bit {
-                0..32 => hot.end ^= 1 << bit,
-                32..48 => hot.flags ^= 1 << (bit - 32),
-                _ => hot.style ^= 1 << (bit - 48),
+        for declared in [0, flag::PAINTED_BUTTON] {
+            let ids = [("first", 0), ("last", declared)];
+            let original = table(&ids);
+            let mut next = table(&ids);
+            assert!(original.same_tree(&next));
+            for bit in 0..64 {
+                let mut hot = original.hot[1];
+                match bit {
+                    0..32 => hot.end ^= 1 << bit,
+                    32..48 => hot.flags ^= 1 << (bit - 32),
+                    _ => hot.style ^= 1 << (bit - 48),
+                }
+                next.hot[1] = hot;
+                // layout decides the focus stop of a painted button
+                let same = declared != 0 && hot.flags == declared | flag::FOCUS;
+                assert_eq!(original.same_tree(&next), same, "bit {bit}");
+                assert_eq!(next.same_tree(&original), same, "bit {bit}");
             }
-            next.hot[1] = hot;
-            assert!(!original.same_tree(&next), "missed bit {bit}");
+            next.hot.pop();
+            assert!(!original.same_tree(&next));
         }
-        next.hot.pop();
-        assert!(!original.same_tree(&next));
     }
 
     #[test]
