@@ -197,6 +197,21 @@ pub(super) struct Sdl {
     events: Option<Events>,
 }
 
+// SAFETY: the caller owns SDL video startup.
+unsafe fn start_video() -> Result<(), String> {
+    // SAFETY: passed on from the caller. the strings are static.
+    unsafe {
+        // SDL expects a game, and keeps the screen from blanking or
+        // locking for as long as video runs. at the default priority the
+        // environment variable of the same name still wins.
+        SDL_SetHintWithPriority(c"SDL_VIDEO_ALLOW_SCREENSAVER".as_ptr(), c"1".as_ptr(), 0);
+        if SDL_InitSubSystem(INIT_VIDEO) != 0 {
+            return Err(error());
+        }
+    }
+    Ok(())
+}
+
 impl Sdl {
     fn open(w: i32, h: i32, title: &CStr) -> Result<Self, String> {
         if VIDEO.swap(true, Ordering::AcqRel) {
@@ -217,9 +232,7 @@ impl Sdl {
         // SAFETY: atomic claim owns the subsystem. Output pointers and
         // strings are valid for each call. Drop handles partial setup.
         unsafe {
-            if SDL_InitSubSystem(INIT_VIDEO) != 0 {
-                return Err(error());
-            }
+            start_video()?;
             out.initialized = true;
             let name = SDL_GetCurrentVideoDriver();
             if name.is_null() {
@@ -1091,6 +1104,36 @@ mod tests {
                 assert_eq!(window.composing.get(), !value.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn an_open_window_lets_the_screen_lock() {
+        unsafe extern "C" {
+            fn SDL_IsScreenSaverEnabled() -> i32;
+        }
+        const CHILD: &str = "EV_DRAW_TEST_DUMMY_VIDEO";
+        if std::env::var_os(CHILD).is_some() {
+            // SAFETY: this process runs only this test, on the dummy driver.
+            unsafe {
+                super::start_video().unwrap();
+                assert_eq!(SDL_IsScreenSaverEnabled(), 1);
+                super::SDL_QuitSubSystem(super::INIT_VIDEO);
+            }
+            return;
+        }
+        // SDL video belongs to one owner per process, and must not reach
+        // the display of whoever runs the tests.
+        let name = "linux_egl::sdl::tests::an_open_window_lets_the_screen_lock";
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env(CHILD, "1")
+            .env("SDL_VIDEODRIVER", "dummy")
+            .env_remove("SDL_VIDEO_ALLOW_SCREENSAVER")
+            .output()
+            .unwrap();
+        let output = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success(), "{output}");
+        assert!(output.contains("1 passed"), "{output}");
     }
 
     #[test]
