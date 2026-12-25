@@ -11,8 +11,9 @@ use common::Rig;
 use common::events::{
     at, key_down, pointer_down, pointer_left, pointer_move, pointer_up, resized, scroll,
 };
+use ev_draw::geom::Point;
 use ev_host::{Appearance, Command, Event, Host, Key, Time};
-use ev_ui::{Id, Response, Role, Sizing, Style, Ui};
+use ev_ui::{Anchor, Id, Response, Role, Sizing, Style, Ui};
 
 const BUTTON: Id = Id::new("button");
 
@@ -330,6 +331,30 @@ fn a_request_that_joins_a_hover_frame_gives_hover_its_frames_back() {
     stable.set(true);
     rig.send(Event::Visibility(true));
     assert_eq!(rig.settle(), 2);
+    assert_eq!(seen.get(), None);
+}
+
+#[test]
+fn focus_that_a_modal_refuses_gives_hover_no_frames() {
+    const OTHER: Id = Id::new("other");
+    let seen = Rc::new(Cell::new(None));
+    let focused = seen.clone();
+    let mut rig = Rig::new(400.0, 300.0, 1.0, move |ui: &mut Ui| {
+        focused.set(ui.focused());
+        ui.control(OTHER, Role::Button, "o", &button_style(), |_, _| {});
+        ui.focus(OTHER);
+        let modal = Id::new("modal");
+        let at = Anchor::Point(Point::new(0.0, 100.0));
+        let hovered = ui.hovered() == Some(Id::within(modal, BUTTON));
+        ui.modal(modal, at, &Style::column(), |ui| {
+            if hovered {
+                ui.spacer(Sizing::Fixed(10.0), Sizing::Fixed(100.0));
+            }
+            ui.control(BUTTON, Role::Button, "b", &button_style(), |_, _| {});
+        });
+    });
+    rig.send(pointer_move(50.0, 120.0));
+    assert_eq!(rig.settle(), 5);
     assert_eq!(seen.get(), None);
 }
 
