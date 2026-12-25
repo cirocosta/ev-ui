@@ -164,13 +164,17 @@ pub(super) struct RetainedGl {
     images: Option<Images>,
     transient: Vec<Instance>,
     palette: Option<Palette>,
+    /// the driver may have sized the back buffer since the last swap.
+    unswapped: bool,
     #[cfg(test)]
     test_window: Option<super::sdl::Sdl>,
 }
 
 impl RetainedGl {
-    pub(super) fn swap_window(&self) -> Result<(), String> {
-        self.context.swap_window()
+    pub(super) fn swap_window(&mut self) -> Result<(), String> {
+        self.context.swap_window()?;
+        self.unswapped = false;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -268,6 +272,7 @@ impl RetainedGl {
             images: None,
             transient: Vec::new(),
             palette: None,
+            unswapped: true,
             #[cfg(test)]
             test_window: None,
         })
@@ -612,6 +617,13 @@ impl RetainedGl {
             return Err("frame geometry does not match the drawable".into());
         }
         self.context.make_current()?;
+        if self.unswapped {
+            // Mesa's software GLX sizes the back buffer once per bind or
+            // swap. after a discarded frame, or before the first one, a
+            // resize would leave this frame clipped to the old window.
+            self.swap_window()?;
+        }
+        self.unswapped = true;
         self.references(frame)?;
         let mut images = if frame.image_draws().is_empty() {
             // Keep the GL image pipeline lazy, but do not keep CPU pixels
@@ -959,6 +971,40 @@ mod tests {
                 .iter()
                 .all(|pixel| *pixel == [0, 0, 0x33, 0xff])
         );
+    }
+
+    #[test]
+    #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
+    fn a_resize_without_a_swap_fills_the_new_drawable() {
+        // the worker discards a finished frame when a resize overtakes it.
+        // a window manager can also resize before the first frame.
+        for discarded in [true, false] {
+            let blocks = Arc::new(RetainedBlocks::default());
+            let arena = Arena::new(blocks.clone(), 256);
+            let mut renderer = RetainedGl::new(blocks, arena, Atlas::default(), 64, 48).unwrap();
+            let mut frame = Frame::new();
+            let palette = Palette::default();
+            if discarded {
+                frame.begin(Size::new(64.0, 48.0), Scale(1.0), Rgba::hex(0x1100_00ff));
+                renderer.draw(&frame, &palette).unwrap();
+            }
+
+            let window = renderer.test_window.as_ref().unwrap();
+            window.set_window_size((480, 400));
+            assert_eq!(window.dimensions().pixels, (480, 400));
+            renderer.configure((480, 400)).unwrap();
+            frame.begin(Size::new(480.0, 400.0), Scale(1.0), Rgba::hex(0x573d_25ff));
+            renderer.draw(&frame, &palette).unwrap();
+            let mut pixels = vec![0; 480 * 400 * 4];
+            renderer.read_rgba(&mut pixels).unwrap();
+            let stale = pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|&&pixel| pixel != [0x57, 0x3d, 0x25, 0xff])
+                .count();
+            assert_eq!(stale, 0, "pixels outside the drawn buffer, {discarded}");
+        }
     }
 
     #[test]
