@@ -10,9 +10,10 @@
 
 use crate::common;
 
-use common::events::{pointer_down_n, pointer_move, pointer_up_n, pointer_with};
+use common::events::{pointer_down_n, pointer_move, pointer_up_n, pointer_with, resized};
 use common::field::*;
-use ev_host::{Cursor, Modifiers, PointerKind};
+use ev_host::{Cursor, Event, Modifiers, PointerKind};
+use std::time::Duration;
 
 fn field(text: &str) -> Field {
     let mut f = Field::new();
@@ -242,9 +243,15 @@ fn dragging_past_the_top_edge_scrolls_up() {
     assert!(f.state.borrow().scroll_offset() < start);
 }
 
-/// Draws up to `limit` frames, and returns how many the driver wanted.
-fn frames(f: &mut Field, limit: usize) -> usize {
-    (0..limit).take_while(|_| f.rig.frame()).count()
+/// Draws the frames of a held drag until the driver is idle, and checks
+/// that nothing but the blink of the caret, every 500 ms, asks for more.
+fn hold(f: &mut Field) {
+    f.rig.settle();
+    let ticks = (0..30).filter(|_| {
+        f.rig.script.advance(Duration::from_millis(16));
+        f.rig.frame()
+    });
+    assert!(ticks.count() <= 1, "a still pointer draws no frames");
 }
 
 #[test]
@@ -260,7 +267,7 @@ fn a_press_held_in_the_padding_draws_no_frames_without_text_to_scroll_to() {
         // the padding above, below, before and after the text
         for (x, y) in [(20.0, 1.0), (20.0, 21.0), (1.0, 11.0), (299.0, 11.0)] {
             f.rig.send(pointer_down_n(x, y, 1));
-            assert!(frames(&mut f, 10) < 10, "single {single}: held at {x}, {y}");
+            hold(&mut f);
             f.send(pointer_up_n(x, y, 1));
         }
     }
@@ -272,14 +279,68 @@ fn a_drag_held_past_an_edge_stops_drawing_at_the_end_of_the_text() {
     let mut f = field(&text);
     f.send(pointer_down_n(Field::x_of(2), Field::y_of(0), 1));
     f.rig.send(pointer_move(Field::x_of(2), 200.0));
-    assert!(frames(&mut f, 200) < 200, "at the last line");
+    hold(&mut f);
     assert_eq!(f.state.borrow().scroll_offset(), 17.0 * LINE);
     assert_eq!(f.selection(), (2, text.len()));
     // the same press goes on in the other direction
     f.rig.send(pointer_move(Field::x_of(4), -200.0));
-    assert!(frames(&mut f, 200) < 200, "at the first line");
+    hold(&mut f);
     assert_eq!(f.state.borrow().scroll_offset(), 0.0);
     assert_eq!(f.selection(), (2, 4));
+}
+
+#[test]
+fn a_drag_held_past_an_edge_of_a_single_line_stops_at_its_ends() {
+    let mut f = Field::single();
+    f.focus();
+    f.set(&"abcde".repeat(20), 0, 0);
+    f.rig
+        .send(pointer_down_n(Field::x_of(2), Field::y_of(0), 1));
+    f.rig.send(pointer_move(340.0, Field::y_of(0)));
+    hold(&mut f);
+    // the text and the room for the caret, less the viewport
+    let end = 100.0 * CHAR + 2.0 - 292.0;
+    assert_eq!(f.state.borrow().scroll_offset(), end);
+    assert_eq!(f.selection(), (2, 100));
+    // the same press at another width, and then in the other direction
+    for (width, x) in [(200.0, 240.0), (400.0, 440.0)] {
+        f.send(resized(width, 400.0, 1.0));
+        f.rig.send(pointer_move(x, Field::y_of(0)));
+        hold(&mut f);
+        assert_eq!(f.state.borrow().scroll_offset(), end + 300.0 - width);
+        assert_eq!(f.selection(), (2, 100));
+    }
+    f.rig.send(pointer_move(-40.0, Field::y_of(0)));
+    hold(&mut f);
+    assert_eq!(f.state.borrow().scroll_offset(), 0.0);
+    assert_eq!(f.selection(), (2, 0));
+}
+
+#[test]
+fn a_drag_held_past_the_bottom_reaches_the_end_of_a_draft_still_measuring() {
+    // every estimate is one row short, so the end moves away meanwhile
+    let line = format!("{}\n", "abcdefghij".repeat(6));
+    let text = line.repeat(1500);
+    let mut f = Field::new();
+    f.focus();
+    f.state.borrow_mut().set_text(&text);
+    f.state.borrow_mut().select(0, 0);
+    f.rig.send(Event::Visibility(true));
+    assert!(f.rig.frame());
+    assert!(f.rig.wants_frame(), "the rest is not measured yet");
+    f.rig
+        .send(pointer_down_n(Field::x_of(2), Field::y_of(0), 1));
+    f.rig.send(pointer_move(Field::x_of(2), 9000.0));
+    let mut drawn = 0;
+    while f.rig.frame() {
+        f.rig.script.advance(Duration::from_millis(16));
+        drawn += 1;
+        assert!(drawn < 5000, "the drag never ends");
+    }
+    hold(&mut f);
+    assert_eq!(f.selection(), (2, text.len()));
+    let end = (2.0 * 1500.0 + 1.0 - 4.0) * LINE;
+    assert_eq!(f.state.borrow().scroll_offset(), end);
 }
 
 #[test]
