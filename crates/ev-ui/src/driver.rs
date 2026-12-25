@@ -38,7 +38,8 @@
 //!   timing.
 //! - a layout change moved a different node under a stationary pointer
 //!   (that frame already shows the new hover; a focus or press change
-//!   asks for one more).
+//!   asks for one more, as does a control or drag handle that gains or
+//!   loses hover, since the application draws it).
 //!
 //! A pointer move that changes no hover state requests nothing, and a
 //! frame with none of these reasons requests no next frame. The cursor
@@ -1726,7 +1727,8 @@ impl<A: App, P: Presenter> Driver<A, P> {
         // each other may never settle, so they get as many frames as a chain
         let anchors = layout::late_anchors(&core.table) && self.chases < core.table.floats.len();
         // hover follows the new layout before anything is painted
-        let moved = core.inter.refresh(&mut core.table, &core.input);
+        let chasing = self.stats.cause.kind == "hover";
+        let moved = core.inter.refresh(&mut core.table, &core.input, chasing);
         phases.layout = nanos(t);
         drop(span);
 

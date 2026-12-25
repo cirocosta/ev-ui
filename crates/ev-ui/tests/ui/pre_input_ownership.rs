@@ -553,7 +553,8 @@ fn a_scroll_claim_keeps_handle_capture_composition_and_the_release_point() {
         );
         rig.send(pointer_up(x + 4.0, y));
         rig.send(scroll(150.0, y + 30.0, -20.0, 0.0));
-        rig.settle();
+        // the end of a drag is reported for one frame
+        assert!(rig.frame());
         let r = seen.get().unwrap();
         assert!(!r.clicked());
         if order == 0 {
