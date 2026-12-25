@@ -70,7 +70,7 @@ pub(super) struct Rules {
 
 /// The letter a key stands for: its character when that is a Latin
 /// letter, else the letter at its physical place.
-fn letter(k: &KeyEvent) -> Option<char> {
+pub(super) fn letter(k: &KeyEvent) -> Option<char> {
     if let Key::Char { base, .. } = k.key
         && base.is_ascii_alphabetic()
     {

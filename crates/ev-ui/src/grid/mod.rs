@@ -56,7 +56,7 @@ pub(crate) fn clipboard_key(key: &ev_host::KeyEvent) -> Option<char> {
         && key.state == KeyState::Down
         && key.modifiers == Modifiers::CTRL | Modifiers::SHIFT
     {
-        key.key.base_char().filter(|ch| matches!(ch, 'c' | 'v'))
+        crate::text_field::shortcut_letter(key).filter(|ch| matches!(ch, 'c' | 'v'))
     } else {
         None
     }
