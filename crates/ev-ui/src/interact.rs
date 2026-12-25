@@ -621,15 +621,15 @@ impl Interaction {
         if let Some(at) = input.pointer {
             self.retarget(Self::target(table, at));
         }
-        // a text field that wrapped its lines for another width than the
-        // layout gave it needs one more frame to wrap them again
+        // a text field that wrapped or scrolled its text for another width
+        // than the layout gave it needs one more frame to do it again
         let mut rewrap = false;
         for o in &self.overlays {
-            if o.wraps
-                && !o.marks
+            if !o.marks
                 && let Some(i) = table.find(o.viewport)
-                && o.wrapped_to
-                    .is_none_or(|w| (w - table.size[i][0]).abs() > 0.01)
+                && let width = table.size[i][0]
+                && o.width
+                    .is_none_or(|w| (w - width).abs() > 0.01 && o.whole > w.min(width))
             {
                 rewrap = true;
                 if table.cached.records.is_empty() {

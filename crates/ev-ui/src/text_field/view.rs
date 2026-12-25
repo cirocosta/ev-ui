@@ -307,10 +307,12 @@ pub(crate) struct FieldOverlay {
     pub caret: Option<Caret>,
     pub selection: ev_draw::color::Paint,
     pub caret_paint: ev_draw::color::Paint,
-    /// The width the lines were wrapped to; `None` for a field that does
-    /// not wrap. A different width of the viewport asks for a frame.
-    pub wrapped_to: Option<f32>,
-    pub wraps: bool,
+    /// The width of the viewport that this frame went by, if it knew one.
+    /// A different one asks for a frame.
+    pub width: Option<f32>,
+    /// A width that shows a single line whole: between wider ones nothing
+    /// changes. Infinite for text that wraps.
+    pub whole: f32,
     /// The corner radius of the rectangles: 0 for a selection.
     pub radius: f32,
     /// extra width on either side of a mark.
