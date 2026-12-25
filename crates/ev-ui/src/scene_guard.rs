@@ -91,7 +91,7 @@ impl Scene {
         self.hits.clear();
         let floor = table.modal_root().map_or(0, |i| table.decl[i].unit);
         for (i, hot) in table.hot.iter().enumerate() {
-            if hot.flags & (flag::HIT | flag::FLOAT) == 0 {
+            if !flag::takes_pointer(hot.flags) {
                 continue;
             }
             let u = table.decl[i].unit;

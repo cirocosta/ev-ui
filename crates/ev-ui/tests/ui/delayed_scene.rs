@@ -5,10 +5,11 @@ use ev_draw::arena::{Arena, HeapBlocks};
 use ev_draw::atlas::Atlas;
 use ev_draw::color::Palette;
 use ev_draw::frame::Frame;
+use ev_draw::geom::Point;
 use ev_draw::render::RenderStats;
 use ev_draw::text::FixedShaper;
 use ev_host::{Event, FrameTime, PointerKind, Script, Time, Window, WindowOptions};
-use ev_ui::{App, Driver, EventCx, Id, Presenter, Role, Sizing, Style, Theme, Ui};
+use ev_ui::{Align, Anchor, App, Driver, EventCx, Id, Presenter, Role, Sizing, Style, Theme, Ui};
 
 const A: Id = Id::new("a");
 const B: Id = Id::new("b");
@@ -21,6 +22,7 @@ const B: Id = Id::new("b");
 struct View {
     show_b: bool,
     background_height: f32,
+    decorated: bool,
     intercept: bool,
     early: Vec<Id>,
     early_releases: Vec<Id>,
@@ -43,6 +45,15 @@ impl App for View {
         }
         // Change a different part of the scene without moving the button.
         ui.spacer(Sizing::Fixed(5.0), Sizing::Fixed(self.background_height));
+        if self.decorated {
+            let over = Anchor::Inside {
+                id,
+                x: Align::Start,
+                y: Align::Start,
+                offset: Point::default(),
+            };
+            ui.floating_decoration(Id::new("badge"), over, &style, |_| {});
+        }
     }
 
     fn pre_input(&mut self, cx: &mut EventCx, target: Option<Id>, e: &Event) {
@@ -266,6 +277,18 @@ fn both_routes_keep_a_stable_button_when_an_unrelated_frame_is_queued() {
             },
         );
     }
+}
+
+#[test]
+fn a_decoration_over_a_stable_button_does_not_block_an_earlier_scene() {
+    let mut rig = Rig::new(false);
+    rig.script.handler_mut().app_mut().decorated = true;
+    rig.rebuild(false);
+    rig.display(20);
+    rig.click(21); // the scene on screen is the latest one
+    assert_eq!(rig.finish(), (&[][..], &[A][..]));
+    rig.click(25); // the same click while a newer frame waits
+    assert_eq!(rig.finish(), (&[][..], &[A, A][..]));
 }
 
 #[test]
