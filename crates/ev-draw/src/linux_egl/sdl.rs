@@ -342,6 +342,7 @@ impl Sdl {
         unsafe { SDL_SetHintWithPriority(c"SDL_VIDEODRIVER".as_ptr(), c"x11".as_ptr(), 0) };
         close_without_quit();
         let owner = Self::open(w, h, title)?;
+        double_click_distance();
         // SAFETY: frontend owns the shown SDL window and its event pump.
         unsafe {
             SDL_SetWindowMinimumSize(owner.window, min_size.0, min_size.1);
@@ -788,6 +789,17 @@ impl Drop for Sdl {
             }
         }
         VIDEO.store(false, Ordering::Release);
+    }
+}
+
+/// SDL counts a press up to 32 pixels from the last one as the same spot,
+/// for fingers. with a mouse that joins clicks on two words or two rows.
+/// use the distance of GTK and Qt.
+fn double_click_distance() {
+    // SAFETY: the strings are static, and the default priority leaves a
+    // hint from the caller or the environment in place.
+    unsafe {
+        SDL_SetHintWithPriority(c"SDL_MOUSE_DOUBLE_CLICK_RADIUS".as_ptr(), c"5".as_ptr(), 0);
     }
 }
 
@@ -1338,6 +1350,21 @@ mod tests {
         assert_eq!(clock.stamp(26, later, || 25), later);
         let wrapped = later + Duration::from_millis(1 << 32);
         assert_eq!(clock.stamp(26, wrapped, || 26), wrapped);
+    }
+
+    #[test]
+    fn a_double_click_stays_on_one_spot() {
+        unsafe extern "C" {
+            fn SDL_GetHint(name: *const std::ffi::c_char) -> *const std::ffi::c_char;
+        }
+        super::double_click_distance();
+        // SAFETY: a static string. SDL keeps the value while the hint is
+        // set, and no other test changes it.
+        let distance = unsafe {
+            let hint = SDL_GetHint(c"SDL_MOUSE_DOUBLE_CLICK_RADIUS".as_ptr());
+            (!hint.is_null()).then(|| std::ffi::CStr::from_ptr(hint))
+        };
+        assert_eq!(distance, Some(c"5"));
     }
 
     #[test]
