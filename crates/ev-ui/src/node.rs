@@ -61,6 +61,11 @@ pub(crate) mod flag {
     pub const PASS_POINTER: u16 = 1 << 14;
     /// Keyboard half of a painted pointer target; never shifted into view.
     pub const PAINTED_BUTTON: u16 = 1 << 15;
+
+    /// Whether a node with these flags takes pointer input or blocks it.
+    pub fn takes_pointer(bits: u16) -> bool {
+        bits & HIT != 0 || (bits & FLOAT != 0 && bits & PASS_POINTER == 0)
+    }
 }
 
 /// What layout walks: a subtree's end, its flags and its style.
@@ -662,9 +667,7 @@ impl Table {
 
     /// The topmost node under `p` that takes pointer input or blocks it.
     pub fn hit(&self, p: Point) -> Option<usize> {
-        self.topmost(p, |bits| {
-            bits & flag::HIT != 0 || (bits & flag::FLOAT != 0 && bits & flag::PASS_POINTER == 0)
-        })
+        self.topmost(p, flag::takes_pointer)
     }
 
     /// The first node under `p` that consumes the wheel, searching from
