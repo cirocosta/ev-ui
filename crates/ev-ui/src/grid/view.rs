@@ -427,11 +427,13 @@ impl GridView {
             return None;
         }
         let (top, frac) = self.top(lines, usize::from(self.rows.max(1)));
+        // a fractional scroll shows part of one more row at the bottom
+        let last = usize::from(self.rows.max(1)) - usize::from(frac <= 0.0);
         let y = (at.y - rect.y) / m.line_h + frac;
         let x = (at.x - rect.x) / m.cell_w;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // clamped
         let (line, col) = (
-            (y.floor().max(0.0) as usize).min(usize::from(self.rows.saturating_sub(1))),
+            (y.floor().max(0.0) as usize).min(last),
             (x.floor().max(0.0) as usize).min(usize::from(self.cols.saturating_sub(1))),
         );
         Some(((top + line).min(total - 1), u16::try_from(col).unwrap_or(0)))
