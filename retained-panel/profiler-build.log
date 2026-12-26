@@ -1,0 +1,28 @@
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling serde_core v1.0.230
+   Compiling crc32fast v1.5.6
+   Compiling cfg-if v1.0.5
+   Compiling evp-model v0.1.0 (/private/tmp/dot-open-source-doccheck.SaQo4h/ev-profiler/crates/model)
+   Compiling serde v1.0.230
+   Compiling simd-adler32 v0.3.10
+   Compiling adler2 v2.0.1
+   Compiling libc v0.2.191
+   Compiling zmij v1.0.23
+   Compiling signal-hook v0.3.18
+   Compiling serde_json v1.0.157
+   Compiling miniz_oxide v0.9.1
+   Compiling memchr v2.8.4
+   Compiling evp-analysis v0.1.0 (/private/tmp/dot-open-source-doccheck.SaQo4h/ev-profiler/crates/analysis)
+   Compiling itoa v1.0.19
+   Compiling rustc-demangle v0.1.28
+   Compiling evp-record v0.1.0 (/private/tmp/dot-open-source-doccheck.SaQo4h/ev-profiler/crates/record)
+   Compiling errno v0.3.15
+   Compiling signal-hook-registry v1.4.9
+   Compiling syn v3.0.10
+   Compiling flate2 v1.1.11
+   Compiling evp-import v0.1.0 (/private/tmp/dot-open-source-doccheck.SaQo4h/ev-profiler/crates/import)
+   Compiling serde_derive v1.0.230
+   Compiling evp-query v0.1.0 (/private/tmp/dot-open-source-doccheck.SaQo4h/ev-profiler/crates/query)
+   Compiling evp-cli v0.1.0 (/private/tmp/dot-open-source-doccheck.SaQo4h/ev-profiler/crates/cli)
+    Finished `release` profile [optimized + debuginfo] target(s) in 5.37s

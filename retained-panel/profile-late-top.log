@@ -1,0 +1,32 @@
+/tmp/dot-panel-research.S2f8iZ/profile-late: instruments, 804.00 ms recorded, 2 tracks, 165 functions
+
+     #  kind    unit  samples     weight  name
+     1  points  time        4    4.00 ms  Main Thread (0xb8ff77) (bin, pid: 72729)
+  >  2  points  time      788  788.00 ms  dot_panel_build (0xb9014d) (bin, pid: 72729)
+
+Selection: track 2, all of it: 788 samples, 788.00 ms
+1 more track measures the same: --track all
+Time is the statistical weight of samples, not a measured duration.
+
+Functions by total cost (20 of 112)
+        own    own%      total   total%  function
+   18.00 ms   2.28%  788.00 ms  100.00%  <dot_panel_probe::dot_panel_build::{closure#0} as core::ops::function::FnOnce<()>>::call_once  bin
+       0 ns   0.00%  788.00 ms  100.00%  test::__rust_begin_short_backtrace::<core::result::Result<(), alloc::string::String>, fn() -> core::result::Result<(), alloc::string::String>>  bin
+       0 ns   0.00%  788.00 ms  100.00%  test::run_test::{closure#0}  bin
+       0 ns   0.00%  788.00 ms  100.00%  std::sys::backtrace::__rust_begin_short_backtrace::<test::run_test::{closure#1}, ()>  bin
+       0 ns   0.00%  788.00 ms  100.00%  <std::thread::lifecycle::spawn_unchecked<test::run_test::{closure#1}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}  bin
+       0 ns   0.00%  788.00 ms  100.00%  <std::sys::thread::unix::Thread>::new::thread_start  bin
+       0 ns   0.00%  788.00 ms  100.00%  _pthread_start  libsystem_pthread.dylib
+       0 ns   0.00%  788.00 ms  100.00%  thread_start  libsystem_pthread.dylib
+   21.00 ms   2.66%  660.00 ms   83.76%  dot_panel_probe::fill  bin
+  472.00 ms  59.90%  544.00 ms   69.04%  <ev_draw::frame::Frame>::draw_spans  bin
+   92.00 ms  11.68%   92.00 ms   11.68%  <ev_draw::frame::Frame>::slot  bin
+   92.00 ms  11.68%   92.00 ms   11.68%  <ev_draw::frame::Frame>::images  bin
+   48.00 ms   6.09%   48.00 ms    6.09%  <ev_draw::chunk::Chunk>::back_ranges  bin
+   22.00 ms   2.79%   22.00 ms    2.79%  <ev_draw::chunk::Chunk>::fore_ranges  bin
+    8.00 ms   1.02%    8.00 ms    1.02%  mach_absolute_time  libsystem_kernel.dylib
+       0 ns   0.00%    8.00 ms    1.02%  clock_gettime  libsystem_c.dylib
+       0 ns   0.00%    8.00 ms    1.02%  <std::sys::pal::unix::time::Timespec>::now  bin
+       0 ns   0.00%    6.00 ms    0.76%  dot_panel_probe::support::env  bin
+       0 ns   0.00%    5.00 ms    0.63%  MTLCreateSystemDefaultDevice  Metal
+    4.00 ms   0.51%    4.00 ms    0.51%  <ev_draw::frame::Frame>::layer  bin

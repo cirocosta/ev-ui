@@ -1,0 +1,96 @@
+pair=1 mode=rebuild
+
+running 1 test
+test dot_panel_build ... mode=rebuild frames=100000 rebuilt=100000 p50_ns=522 p95_ns=526 p99_ns=572 allocations=0 bytes=0 exact_last_frame=true
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.08s
+
+pair=1 mode=late
+
+running 1 test
+test dot_panel_build ... mode=late frames=100000 rebuilt=6249 p50_ns=30 p95_ns=35 p99_ns=35 allocations=0 bytes=0 exact_last_frame=true
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.02s
+
+pair=2 mode=late
+
+running 1 test
+test dot_panel_build ... mode=late frames=100000 rebuilt=6249 p50_ns=30 p95_ns=36 p99_ns=37 allocations=0 bytes=0 exact_last_frame=true
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.02s
+
+pair=2 mode=rebuild
+
+running 1 test
+test dot_panel_build ... mode=rebuild frames=100000 rebuilt=100000 p50_ns=515 p95_ns=526 p99_ns=572 allocations=0 bytes=0 exact_last_frame=true
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.07s
+
+pair=3 mode=rebuild
+
+running 1 test
+test dot_panel_build ... mode=rebuild frames=100000 rebuilt=100000 p50_ns=522 p95_ns=527 p99_ns=578 allocations=0 bytes=0 exact_last_frame=true
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.07s
+
+pair=3 mode=late
+
+running 1 test
+test dot_panel_build ... mode=late frames=100000 rebuilt=6249 p50_ns=30 p95_ns=36 p99_ns=37 allocations=0 bytes=0 exact_last_frame=true
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.02s
+
+pair=4 mode=late
+
+running 1 test
+test dot_panel_build ... mode=late frames=100000 rebuilt=6249 p50_ns=31 p95_ns=36 p99_ns=37 allocations=0 bytes=0 exact_last_frame=true
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.02s
+
+pair=4 mode=rebuild
+
+running 1 test
+test dot_panel_build ... mode=rebuild frames=100000 rebuilt=100000 p50_ns=522 p95_ns=528 p99_ns=583 allocations=0 bytes=0 exact_last_frame=true
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.07s
+
+pair=5 mode=rebuild
+
+running 1 test
+test dot_panel_build ... mode=rebuild frames=100000 rebuilt=100000 p50_ns=522 p95_ns=527 p99_ns=573 allocations=0 bytes=0 exact_last_frame=true
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.07s
+
+pair=5 mode=late
+
+running 1 test
+test dot_panel_build ... mode=late frames=100000 rebuilt=6249 p50_ns=30 p95_ns=36 p99_ns=37 allocations=0 bytes=0 exact_last_frame=true
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.03s
+
+pair=6 mode=late
+
+running 1 test
+test dot_panel_build ... mode=late frames=100000 rebuilt=6249 p50_ns=31 p95_ns=37 p99_ns=37 allocations=0 bytes=0 exact_last_frame=true
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.02s
+
+pair=6 mode=rebuild
+
+running 1 test
+test dot_panel_build ... mode=rebuild frames=100000 rebuilt=100000 p50_ns=521 p95_ns=527 p99_ns=570 allocations=0 bytes=0 exact_last_frame=true
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.07s
+

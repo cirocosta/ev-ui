@@ -1,0 +1,9 @@
+
+running 1 test
+
+test dot_panel_build ... mode=late frames=20000000 rebuilt=1249999 p50_ns=37 p95_ns=53 p99_ns=54 allocations=0 bytes=0 exact_last_frame=true
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.80s
+
+ev-profiler: 792 samples on all tracks in /tmp/dot-panel-research.S2f8iZ/profile-late (the capture is /tmp/dot-panel-research.S2f8iZ/profile-late/recording.trace)

@@ -1,0 +1,34 @@
+/tmp/dot-panel-research.S2f8iZ/profile-rebuild: instruments, 10.75 s recorded, 2 tracks, 167 functions
+
+     #  kind    unit  samples   weight  name
+     1  points  time        4  4.00 ms  Main Thread (0xb8eb8c) (bin, pid: 72625)
+  >  2  points  time    10709  10.71 s  dot_panel_build (0xb8ed9a) (bin, pid: 72625)
+
+Selection: track 2, all of it: 10709 samples, 10.71 s
+1 more track measures the same: --track all
+Time is the statistical weight of samples, not a measured duration.
+
+Functions by own cost (19 of 19)
+        own    own%      total   total%  function
+     6.48 s  60.50%     7.61 s   71.09%  <ev_draw::frame::Frame>::draw_spans  bin
+     1.39 s  13.02%     1.39 s   13.02%  <ev_draw::frame::Frame>::images  bin
+     1.29 s  12.01%     1.29 s   12.01%  <ev_draw::frame::Frame>::slot  bin
+  565.00 ms   5.28%  565.00 ms    5.28%  <ev_draw::chunk::Chunk>::fore_ranges  bin
+  564.00 ms   5.27%  564.00 ms    5.27%  <ev_draw::chunk::Chunk>::back_ranges  bin
+  308.00 ms   2.88%     9.24 s   86.27%  dot_panel_probe::fill  bin
+   34.00 ms   0.32%   34.00 ms    0.32%  <ev_draw::frame::Frame>::layer  bin
+   26.00 ms   0.24%    10.71 s  100.00%  <dot_panel_probe::dot_panel_build::{closure#0} as core::ops::function::FnOnce<()>>::call_once  bin
+   23.00 ms   0.21%   23.00 ms    0.21%  <ev_draw::frame::Frame>::begin  bin
+   17.00 ms   0.16%   17.00 ms    0.16%  mach_absolute_time  libsystem_kernel.dylib
+    5.00 ms   0.05%    5.00 ms    0.05%  <ev_draw::arena::Arena>::epoch  bin
+    1.00 ms   0.01%    1.00 ms    0.01%  mach_msg2_trap  libsystem_kernel.dylib
+    1.00 ms   0.01%    1.00 ms    0.01%  snprintf  libsystem_c.dylib
+    1.00 ms   0.01%    1.00 ms    0.01%  invocation function for block in DyldSharedCache::forEachRange(void (char const*, unsigned long long, unsigned long long, unsigned int, unsigned long long, unsigned int, unsigned int, bool&) block_pointer, void (DyldSharedCache const*, unsigned int) block_pointer) const  dyld
+    1.00 ms   0.01%    1.00 ms    0.01%  mdict_rehashd  CoreFoundation
+    1.00 ms   0.01%    1.00 ms    0.01%  _xzm_xzone_malloc_tiny  libsystem_malloc.dylib
+    1.00 ms   0.01%    1.00 ms    0.01%  _xzm_xzone_malloc_freelist_outlined  libsystem_malloc.dylib
+    1.00 ms   0.01%    1.00 ms    0.01%  clock_gettime_nsec_np  libsystem_c.dylib
+    1.00 ms   0.01%    1.00 ms    0.01%  core::slice::sort::unstable::quicksort::quicksort::<u128, <u128 as core::cmp::PartialOrd>::lt>  bin
+
+Note: Time Profiler assigns a statistical weight to each point sample.
+Note: Samples without a backtrace appear as [no stack] (1).

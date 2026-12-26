@@ -1,0 +1,9 @@
+
+running 1 test
+
+test dot_panel_build ... mode=rebuild frames=20000000 rebuilt=20000000 p50_ns=526 p95_ns=596 p99_ns=756 allocations=0 bytes=0 exact_last_frame=true
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 10.75s
+
+ev-profiler: 10713 samples on all tracks in /tmp/dot-panel-research.S2f8iZ/profile-rebuild (the capture is /tmp/dot-panel-research.S2f8iZ/profile-rebuild/recording.trace)
