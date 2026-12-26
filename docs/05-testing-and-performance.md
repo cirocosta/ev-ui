@@ -126,14 +126,15 @@ Run the probe’s deterministic report tests explicitly (the ordinary example-te
 cargo test --locked -p ev-ui --features perf --example resize_present
 ```
 
-Use the [window opening probe](../crates/ev-ui/examples/window_open.rs) to compare opening after the first window's next frame with opening directly from a timer:
+Use the [window opening probe](../crates/ev-ui/examples/window_open.rs) to compare opening after the first window's next frame, opening directly from a timer, and a primary-only control:
 
 ```sh
 cargo run --locked --release -p ev-ui --example window_open -- --serials
 cargo run --locked --release -p ev-ui --example window_open -- --direct --serials
+cargo run --locked --release -p ev-ui --example window_open -- --no-open --serials
 ```
 
-Record synchronous open work, gaps in the already-animating window and first presentation of the second. Keep both windows visible; measurement without sampling and attribution with sampling are separate runs.
+All three observe twelve measured refresh periods from the request. Four extra refreshes and a 300 ms drain collect boundary and delayed feedback; neither extends the comparison interval. The report separates wait before opening, synchronous open time, primary presentation gaps and the secondary's first confirmed receipt (in-window, late or missing). Late or missing is inconclusive, not a secondary latency guarantee. Require a stable pre-request cadence and both boundary receipts. Keep the windows visible; measurement without sampling and attribution with sampling are separate runs.
 
 ## Attribute CPU samples to frame phases
 
