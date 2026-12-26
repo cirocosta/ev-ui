@@ -1,0 +1,30 @@
+/tmp/dot-damage-research.drSLno/profile-v2-full: instruments, 4.87 s recorded, 4 tracks, 303 functions
+
+     #  kind    unit  samples     weight  name
+     1  points  time        3    3.00 ms  Main Thread (0xb83fd3) (dot_damage_probe-a378bb8d21cc6ac0, pid: 66984)
+     2  points  time      175  175.00 ms  dot_owned_damage_probe (0xb841d8) (dot_damage_probe-a378bb8d21cc6ac0, pid: 66984)
+     3  points  time      170  170.00 ms  dot_damage_probe-a378bb8d21cc6ac0 (0xb841d9) (dot_damage_probe-a378bb8d21cc6ac0, pid: 66984)
+  >  4  points  time      178  178.00 ms  dot_damage_probe-a378bb8d21cc6ac0 (0xb841da) (dot_damage_probe-a378bb8d21cc6ac0, pid: 66984)
+
+Selection: track 4, all of it: 178 samples, 178.00 ms
+3 more tracks measure the same: --track all
+Time is the statistical weight of samples, not a measured duration.
+
+Functions by own cost (13 of 13)
+        own    own%      total   total%  function
+  133.00 ms  74.72%  133.00 ms   74.72%  iokit_user_client_trap  IOKit
+   32.00 ms  17.98%  178.00 ms  100.00%  start_wqthread  libsystem_pthread.dylib
+    3.00 ms   1.69%    3.00 ms    1.69%  __62-[IOGPUMetalCommandBuffer fillCommandBufferArgs:commandQueue:]_block_invoke.52  IOGPU
+    1.00 ms   0.56%  146.00 ms   82.02%  _dispatch_workloop_worker_thread  libdispatch.dylib
+    1.00 ms   0.56%    1.00 ms    0.56%  objc_msgSend  libobjcMsgSend2.dylib
+    1.00 ms   0.56%    1.00 ms    0.56%  _platform_memset  libsystem_platform.dylib
+    1.00 ms   0.56%    1.00 ms    0.56%  mach_absolute_time  libsystem_kernel.dylib
+    1.00 ms   0.56%    1.00 ms    0.56%  os_unfair_lock_lock  libsystem_platform.dylib
+    1.00 ms   0.56%    1.00 ms    0.56%  -[__NSArrayM getObjects:range:]  CoreFoundation
+    1.00 ms   0.56%    1.00 ms    0.56%  objc_msgSend  libobjcMsgSend.dylib
+    1.00 ms   0.56%    1.00 ms    0.56%  objc_release  libobjc.A.dylib
+    1.00 ms   0.56%    1.00 ms    0.56%  bool objc::DenseMapBase<objc::DenseMap<DisguisedPtr<objc_object>, objc::SmallDenseMap<void const*, objc::ObjcAssociation, 1u, objc::DenseMapValueInfo<objc::ObjcAssociation>, objc::DenseMapInfo<void const*>, objc::detail::DenseMapPair<void const*, objc::ObjcAssociation>>, objc::DenseMapValueInfo<objc::SmallDenseMap<void const*, objc::ObjcAssociation, 1u, objc::DenseMapValueInfo<objc::ObjcAssociation>, objc::DenseMapInfo<void const*>, objc::detail::DenseMapPair<void const*, objc::ObjcAssociation>>>, objc::DenseMapInfo<DisguisedPtr<objc_object>>, objc::detail::DenseMapPair<DisguisedPtr<objc_object>, objc::SmallDenseMap<void const*, objc::ObjcAssociation, 1u, objc::DenseMapValueInfo<objc::ObjcAssociation>, objc::DenseMapInfo<void const*>, objc::detail::DenseMapPair<void const*, objc::ObjcAssociation>>>>, DisguisedPtr<objc_object>, objc::SmallDenseMap<void const*, objc::ObjcAssociation, 1u, objc::DenseMapValueInfo<objc::ObjcAssociation>, objc::DenseMapInfo<void const*>, objc::detail::DenseMapPair<void const*, objc::ObjcAssociation>>, objc::DenseMapValueInfo<objc::SmallDenseMap<void const*, objc::ObjcAssociation, 1u, objc::DenseMapValueInfo<objc::ObjcAssociation>, objc::DenseMapInfo<void const*>, objc::detail::DenseMapPair<void const*, objc::ObjcAssociation>>>, objc::DenseMapInfo<DisguisedPtr<objc_object>>, objc::detail::DenseMapPair<DisguisedPtr<objc_object>, objc::SmallDenseMap<void const*, objc::ObjcAssociation, 1u, objc::DenseMapValueInfo<objc::ObjcAssociation>, objc::DenseMapInfo<void const*>, objc::detail::DenseMapPair<void const*, objc::ObjcAssociation>>>>::LookupBucketFor<DisguisedPtr<objc_object>>(DisguisedPtr<objc_object> const&, objc::detail::DenseMapPair<DisguisedPtr<objc_object>, objc::SmallDenseMap<void const*, objc::ObjcAssociation, 1u, objc::DenseMapValueInfo<objc::ObjcAssociation>, objc::DenseMapInfo<void const*>, objc::detail::DenseMapPair<void const*, objc::ObjcAssociation>>> const*&) const  libobjc.A.dylib
+    1.00 ms   0.56%    1.00 ms    0.56%  pthread_mutex_unlock  libsystem_pthread.dylib
+
+Note: Time Profiler assigns a statistical weight to each point sample.
+Note: Samples without a backtrace appear as [no stack] (1).

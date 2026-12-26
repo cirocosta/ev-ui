@@ -1,0 +1,37 @@
+/tmp/dot-damage-research.drSLno/profile-v2-partial: instruments, 3.28 s recorded, 4 tracks, 326 functions
+
+     #  kind    unit  samples     weight  name
+     1  points  time        3    3.00 ms  Main Thread (0xb844a0) (dot_damage_probe-a378bb8d21cc6ac0, pid: 67008)
+  >  2  points  time      208  208.00 ms  dot_owned_damage_probe (0xb844ab) (dot_damage_probe-a378bb8d21cc6ac0, pid: 67008)
+     3  points  time      142  142.00 ms  dot_damage_probe-a378bb8d21cc6ac0 (0xb844ad) (dot_damage_probe-a378bb8d21cc6ac0, pid: 67008)
+     4  points  time      173  173.00 ms  dot_damage_probe-a378bb8d21cc6ac0 (0xb844ac) (dot_damage_probe-a378bb8d21cc6ac0, pid: 67008)
+
+Selection: track 2, all of it: 208 samples, 208.00 ms
+3 more tracks measure the same: --track all
+Time is the statistical weight of samples, not a measured duration.
+
+Functions by own cost (20 of 67)
+       own    own%     total  total%  function
+  28.00 ms  13.46%  29.00 ms  13.94%  <ev_draw::metal::damage::Area>::include_changes  dot_damage_probe-a378bb8d21cc6ac0
+  25.00 ms  12.02%  25.00 ms  12.02%  mach_msg2_trap  libsystem_kernel.dylib
+  23.00 ms  11.06%  28.00 ms  13.46%  <ev_draw::frame::Frame>::draw_spans  dot_damage_probe-a378bb8d21cc6ac0
+  12.00 ms   5.77%  20.00 ms   9.62%  <ev_draw::metal::frame_buffers::IndexLists>::update  dot_damage_probe-a378bb8d21cc6ac0
+   8.00 ms   3.85%   8.00 ms   3.85%  ev_draw::metal::frame_buffers::push_runs  dot_damage_probe-a378bb8d21cc6ac0
+   7.00 ms   3.37%  23.00 ms  11.06%  -[AGXG18GFamilyRenderContext initWithCommandBuffer:descriptor:subEncoderIndex:framebuffer:]  AGXMetalG18G
+   7.00 ms   3.37%   7.00 ms   3.37%  __getdirentries64  libsystem_kernel.dylib
+   5.00 ms   2.40%   5.00 ms   2.40%  IOGPUDeviceGetNextGlobalTraceID  IOGPU
+   5.00 ms   2.40%   5.00 ms   2.40%  <ev_draw::chunk::Chunk>::back_ranges  dot_damage_probe-a378bb8d21cc6ac0
+   5.00 ms   2.40%   5.00 ms   2.40%  <dot_damage_probe::support::Pixels>::assert_same  dot_damage_probe-a378bb8d21cc6ac0
+   4.00 ms   1.92%   8.00 ms   3.85%  void AGX::Texture<(AGXTextureMemoryLayout)4, AGX::HAL400::Encoders, AGX::HAL400::Classes>::processCompressedRegion2D<AGX::AppleCompressionGen2::Compressor<(AGX::AppleCompressionGen2::PixelFormat)15, 1u, (unsigned char)1, (AGX::AppleCompressionGen2::SubblockOrder)0, (AGXTextureFootprint)0>, true, (AGXHardwareTextureMemoryOrder)2>(void*, void const*, void*, MTLPixelFormat, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned long, unsigned int, unsigned int) const  AGXMetalG18G
+   4.00 ms   1.92%   4.00 ms   1.92%  mach_absolute_time  libsystem_kernel.dylib
+   4.00 ms   1.92%   4.00 ms   1.92%  <deduplicated_symbol>  AGXMetalG18G
+   3.00 ms   1.44%   3.00 ms   1.44%  _platform_memmove  libsystem_platform.dylib
+   3.00 ms   1.44%   3.00 ms   1.44%  kevent_id  libsystem_kernel.dylib
+   3.00 ms   1.44%   3.00 ms   1.44%  __semwait_signal  libsystem_kernel.dylib
+   3.00 ms   1.44%   3.00 ms   1.44%  objc_msgSend  libobjcMsgSend2.dylib
+   2.00 ms   0.96%   2.00 ms   0.96%  __CF_IS_OBJC  CoreFoundation
+   2.00 ms   0.96%   2.00 ms   0.96%  malloc_type_malloc  libsystem_malloc.dylib
+   2.00 ms   0.96%   2.00 ms   0.96%  _platform_memset  libsystem_platform.dylib
+
+Note: Time Profiler assigns a statistical weight to each point sample.
+Note: Samples without a backtrace appear as [no stack] (2).

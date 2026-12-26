@@ -1,0 +1,84 @@
+
+running 1 test
+test dot_owned_damage_probe ... mode=full samples=300 cpu_ns=(8667, 9625, 11542) gpu_ns=(381125, 892750, 1006500) final_calls=3 reference_full_calls=3 pixel_parity=true
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.29s
+
+
+running 1 test
+test dot_owned_damage_probe ... mode=partial samples=300 cpu_ns=(10833, 11250, 13834) gpu_ns=(44000, 91375, 171458) final_calls=4 reference_full_calls=3 pixel_parity=true
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+
+
+running 1 test
+test dot_owned_damage_probe ... mode=partial samples=300 cpu_ns=(10875, 11417, 12875) gpu_ns=(44000, 112750, 113333) final_calls=4 reference_full_calls=3 pixel_parity=true
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+
+
+running 1 test
+test dot_owned_damage_probe ... mode=full samples=300 cpu_ns=(8375, 9209, 9500) gpu_ns=(258583, 370167, 864375) final_calls=3 reference_full_calls=3 pixel_parity=true
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+
+
+running 1 test
+test dot_owned_damage_probe ... mode=full samples=300 cpu_ns=(8417, 9333, 9875) gpu_ns=(258375, 258875, 668125) final_calls=3 reference_full_calls=3 pixel_parity=true
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+
+
+running 1 test
+test dot_owned_damage_probe ... mode=partial samples=300 cpu_ns=(10834, 11500, 18084) gpu_ns=(43875, 116125, 154042) final_calls=4 reference_full_calls=3 pixel_parity=true
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
+
+
+running 1 test
+test dot_owned_damage_probe ... mode=partial samples=300 cpu_ns=(10833, 11375, 15208) gpu_ns=(43917, 67125, 154125) final_calls=4 reference_full_calls=3 pixel_parity=true
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
+
+
+running 1 test
+test dot_owned_damage_probe ... mode=full samples=300 cpu_ns=(8416, 9208, 9459) gpu_ns=(258625, 307000, 428958) final_calls=3 reference_full_calls=3 pixel_parity=true
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+
+
+running 1 test
+test dot_owned_damage_probe ... mode=full samples=300 cpu_ns=(8375, 9167, 10250) gpu_ns=(258625, 267083, 429000) final_calls=3 reference_full_calls=3 pixel_parity=true
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+
+
+running 1 test
+test dot_owned_damage_probe ... mode=partial samples=300 cpu_ns=(10792, 11292, 12458) gpu_ns=(43958, 69875, 113292) final_calls=4 reference_full_calls=3 pixel_parity=true
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+
+
+running 1 test
+test dot_owned_damage_probe ... mode=partial samples=300 cpu_ns=(10875, 11416, 12334) gpu_ns=(43875, 44583, 153750) final_calls=4 reference_full_calls=3 pixel_parity=true
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+
+
+running 1 test
+test dot_owned_damage_probe ... mode=full samples=300 cpu_ns=(8375, 9208, 13208) gpu_ns=(258625, 379708, 428667) final_calls=3 reference_full_calls=3 pixel_parity=true
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+

@@ -1,0 +1,6 @@
+mode=sample-quad w=3024 h=1964 n=300 cpu_ns=[5083, 18708, 20042] gpu_ns=[89250, 273250, 274000]
+mode=sample-quad w=3024 h=1964 n=300 cpu_ns=[4667, 5000, 5250] gpu_ns=[78791, 78958, 80833]
+mode=sample-quad w=3024 h=1964 n=300 cpu_ns=[4667, 5250, 11042] gpu_ns=[78750, 78958, 84250]
+mode=sample-quad w=3024 h=1964 n=300 cpu_ns=[4667, 5083, 6083] gpu_ns=[78791, 78958, 81250]
+mode=sample-quad w=3024 h=1964 n=300 cpu_ns=[4667, 5041, 5917] gpu_ns=[78750, 78875, 80958]
+mode=sample-quad w=3024 h=1964 n=300 cpu_ns=[4667, 5042, 7917] gpu_ns=[78791, 81374, 94791]

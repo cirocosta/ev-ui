@@ -1,0 +1,3 @@
+   Compiling ev-draw v0.1.0 (/private/tmp/dot-open-source-doccheck.SaQo4h/ev-ui/crates/ev-draw)
+    Finished `release` profile [optimized] target(s) in 0.25s
+  Executable tests/dot_damage_probe.rs (/tmp/dot-ev2332-review.czASft/target/release/deps/dot_damage_probe-a378bb8d21cc6ac0)

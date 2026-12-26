@@ -1,0 +1,9 @@
+
+running 1 test
+
+test dot_owned_damage_probe ... mode=full samples=10000 cpu_ns=(8250, 8791, 9292) gpu_ns=(258625, 259125, 668375) final_calls=3 reference_full_calls=3 pixel_parity=true
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.86s
+
+ev-profiler: 526 samples on all tracks in /tmp/dot-damage-research.drSLno/profile-v2-full (the capture is /tmp/dot-damage-research.drSLno/profile-v2-full/recording.trace)

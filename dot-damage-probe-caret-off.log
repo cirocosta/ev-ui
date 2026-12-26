@@ -1,0 +1,14 @@
+
+running 1 test
+test dot_owned_damage_probe ... mode=full samples=51 cpu_ns=(9125, 9750, 14125) gpu_ns=(891750, 896083, 1327125) final_calls=2 reference_full_calls=2 pixel_parity=true
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
+
+
+running 1 test
+test dot_owned_damage_probe ... mode=partial samples=51 cpu_ns=(10750, 12292, 15459) gpu_ns=(112625, 150167, 441208) final_calls=3 reference_full_calls=2 pixel_parity=true
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
