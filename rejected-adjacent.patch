@@ -1,0 +1,94 @@
+--- a/crates/ev-ui/src/text_cache.rs
++++ b/crates/ev-ui/src/text_cache.rs
+@@ -241,6 +241,9 @@
+     pub wrapped: u32,
+     /// The style runs of a marked label being shaped, reused.
+     runs: Vec<StyleRun>,
++    /// The previous eligible cold label of this frame; only a slot hint,
++    /// not an additional owner of its payload.
++    last_cold: Option<u32>,
+ }
+ 
+ impl TextCache {
+@@ -262,6 +265,7 @@
+             shaped: 0,
+             wrapped: 0,
+             runs: Vec::new(),
++            last_cold: None,
+         }
+     }
+ 
+@@ -271,6 +275,7 @@
+         self.unseen = self.map.len() - self.idle.len() + self.returned;
+         self.shaped = 0;
+         self.wrapped = 0;
++        self.last_cold = None;
+     }
+ 
+     fn stamp(&mut self) -> u64 {
+@@ -356,6 +361,22 @@
+             || e.truncate != truncate
+             || marks_moved
+         {
++            let previous = if !wrap && truncate == Truncate::None
++                && marked.ranges.is_empty() && text.len() <= 128 && !text.contains('\n')
++            {
++                self.last_cold.replace(slot)
++            } else {
++                self.last_cold = None;
++                None
++            };
++            let reuse = previous.filter(|&other| other != slot).and_then(|other| {
++                let previous = &self.entries[other as usize];
++                (!previous.wrap && previous.truncate == Truncate::None
++                    && previous.external.is_none() && previous.marks.is_empty()
++                    && previous.text == text && split(&previous.style) == (shape_now, paint_now))
++                    .then(|| Arc::clone(&previous.shaped))
++            });
++            let e = &mut self.entries[slot as usize];
+             e.external = None;
+             e.text.clear();
+             e.text.push_str(text);
+@@ -367,13 +388,15 @@
+             e.mark_styles.clear();
+             e.mark_styles.extend_from_slice(marked.styles);
+             let rev = self.stamp();
++            let shaped = reuse.is_none();
+             Self::reshape(
+                 shaper,
+                 &mut self.entries[slot as usize],
+                 (wrap, rev),
+                 &mut self.runs,
++                reuse,
+             );
+-            self.shaped += 1;
++            self.shaped += u32::from(shaped);
+         } else {
+             if held_paint != paint_now {
+                 e.style = *style;
+@@ -546,6 +569,7 @@
+         e: &mut Entry,
+         (wrap, rev): (bool, u64),
+         scratch: &mut Vec<StyleRun>,
++        reuse: Option<Arc<Shaped>>,
+     ) {
+         if e.truncate != Truncate::None {
+             Self::reshape_truncating(shaper, e, rev, scratch);
+@@ -564,10 +588,10 @@
+             Self::marked_runs(e, e.text.len(), e.text.len(), scratch);
+             scratch
+         };
+-        let glyphs = shape(shaper, &e.text, runs);
++        let glyphs = reuse.unwrap_or_else(|| Arc::new(shape(shaper, &e.text, runs)));
+         e.natural = glyphs.width();
+         e.min_content = glyphs.min_width();
+-        e.shaped = Arc::new(glyphs);
++        e.shaped = glyphs;
+         e.wrap = wrap;
+         // the natural lines; a narrower width wraps in the layout pass
+         e.key = e.natural;
+@@ -1606,3 +1630,4 @@
+         assert_eq!(other.slot, sa);
+     }
+ }
++

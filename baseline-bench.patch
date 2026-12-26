@@ -1,0 +1,118 @@
+--- a/crates/ev-ui/src/text_cache.rs
++++ b/crates/ev-ui/src/text_cache.rs
+@@ -1604,5 +1604,115 @@
+         // a hint for another label is ignored
+         let other = cache.label(&FixedShaper, a, Some(sb), "x", &style(), false);
+         assert_eq!(other.slot, sa);
++    }
++}
++
++#[cfg(test)]
++mod dot_cold_probe {
++    use super::*;
++    use ev_draw::atlas::{Bitmap, GlyphKey};
++    use ev_draw::text::{FontId, FontMetrics, FixedShaper};
++    use ev_draw::color::Paint;
++    use std::sync::atomic::{AtomicUsize, Ordering};
++    use std::time::Instant;
++
++    #[global_allocator]
++    static ALLOC: ev_gauge::alloc::Counting = ev_gauge::alloc::Counting;
++
++    struct Counted<'a> {
++        inner: &'a dyn Shaper,
++        calls: AtomicUsize,
++    }
++    impl Shaper for Counted<'_> {
++        fn font(&self, family: &str, weight: u16, italic: bool) -> FontId {
++            self.inner.font(family, weight, italic)
++        }
++        fn metrics(&self, font: FontId) -> FontMetrics {
++            self.inner.metrics(font)
++        }
++        fn line_metrics(&self, font: FontId) -> ev_draw::text::LineMetrics {
++            self.inner.line_metrics(font)
++        }
++        fn shape(&self, text: &str, runs: &[StyleRun], out: &mut Vec<ShapedGlyph>) {
++            self.calls.fetch_add(1, Ordering::Relaxed);
++            self.inner.shape(text, runs, out);
++        }
++        fn rasterize(&self, key: GlyphKey, out: &mut Bitmap) {
++            self.inner.rasterize(key, out);
++        }
++    }
++    fn style() -> TextStyle {
++        TextStyle { font: FontId(0), size: 12., line_height: 16., paint: Paint::indexed(3),
++                   underline: false, strike: false, background: None }
++    }
++    fn frame(cache: &mut TextCache, shaper: &Counted<'_>, texts: &[String], hints: &mut [Option<u32>]) {
++        cache.begin();
++        for (i, (text, hint)) in texts.iter().zip(hints).enumerate() {
++            let r = cache.label(shaper, Id::new("cold-label").with(i as u64), *hint, text, &style(), false);
++            *hint = Some(r.slot);
++            std::hint::black_box(r.natural);
++        }
++        cache.sweep();
++    }
++    #[test]
++    fn distinct_equal_labels_shape_independently_and_steady_ids_do_not() {
++        let shaper = Counted { inner: &FixedShaper, calls: AtomicUsize::new(0) };
++        for n in [100, 1000] {
++            let texts = vec!["tool result 0000".to_owned(); n];
++            let mut cache = TextCache::new();
++            let mut hints = vec![None; n];
++            shaper.calls.store(0, Ordering::Relaxed);
++            frame(&mut cache, &shaper, &texts, &mut hints);
++            assert_eq!(shaper.calls.load(Ordering::Relaxed), n);
++            assert_eq!(cache.shaped, n as u32);
++            frame(&mut cache, &shaper, &texts, &mut hints);
++            assert_eq!(shaper.calls.load(Ordering::Relaxed), n);
++            assert_eq!(cache.shaped, 0);
++        }
+     }
++
++    #[test]
++    #[ignore]
++    fn actual_cold_label_distributions() {
++        #[cfg(target_os = "macos")]
++        let inner = ev_draw::text::CoreTextShaper::new();
++        #[cfg(all(target_os = "linux", feature = "linux-preview"))]
++        let inner = ev_draw::text::LinuxShaper::new();
++        #[cfg(not(any(target_os="macos", all(target_os="linux",feature="linux-preview"))))]
++        let inner = FixedShaper;
++        let shaper = Counted { inner: &inner, calls: AtomicUsize::new(0) };
++        let rounds = std::env::var("DOT_LABEL_ROUNDS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(101);
++        let only_mode = std::env::var("DOT_LABEL_MODE").ok();
++        let only_n = std::env::var("DOT_LABEL_N").ok().and_then(|v| v.parse::<usize>().ok());
++        for n in [6, 100, 1000] {
++            if only_n.is_some_and(|v| n != v) { continue; }
++            for mode in ["repeat", "unique", "mixed", "alternating"] {
++                if only_mode.as_ref().is_some_and(|v| v != mode) { continue; }
++                let texts = (0..n).map(|i| format!("tool result {:04}", match mode { "unique" => i, "mixed" if i % 5 == 0 => i, "alternating" => i % 2, _ => 0 })).collect::<Vec<_>>();
++                let mut cold = Vec::with_capacity(rounds);
++                let mut warm = Vec::with_capacity(rounds);
++                for _ in 0..rounds {
++                    let mut cache = TextCache::new();
++                    let mut hints = vec![None; n];
++                    let mut measure = || {
++                        let calls = shaper.calls.load(Ordering::Relaxed);
++                        let (a,b) = ev_gauge::alloc::thread_counts();
++                        let t = Instant::now();
++                        frame(&mut cache, &shaper, &texts, &mut hints);
++                        let ns = t.elapsed().as_nanos();
++                        let (c,d) = ev_gauge::alloc::thread_counts();
++                        (ns,c-a,d-b,shaper.calls.load(Ordering::Relaxed)-calls)
++                    };
++                    cold.push(measure());
++                    warm.push(measure());
++                }
++                for (label, mut samples) in [("cold", cold), ("same-id warm", warm)] {
++                    samples.sort_unstable();
++                    let mid = samples[rounds/2];
++                    let p95 = samples[(rounds-1)*95/100];
++                    println!("n={n} mode={mode} {label}: ns p50={} p95={} alloc={} bytes={} shapes={}", mid.0,p95.0,mid.1,mid.2,mid.3);
++                }
++            }
++        }
++    }
+ }
