@@ -242,7 +242,8 @@ impl WindowConfig {
             graphics.native_close_source(reader)?;
         }
         let _ = signal.set(wake.clone());
-        let paste = Paste::new(wake.clone())?;
+        let paste_wake = wake.clone();
+        let paste = Paste::new(move || paste_wake.signal())?;
         let pending = Arc::new(AtomicBool::new(false));
         let waker = Waker::new(pending.clone(), Arc::new(move || wake.signal()));
         let image_wake = waker.clone();

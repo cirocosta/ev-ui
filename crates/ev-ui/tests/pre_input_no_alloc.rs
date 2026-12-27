@@ -15,6 +15,29 @@ static ALLOC: Counting = Counting;
 
 const BUTTON: Id = Id::new("button");
 
+#[cfg(all(target_os = "linux", feature = "linux-preview"))]
+#[test]
+fn idle_x11_reader_leaves_unrelated_wakes_idle() {
+    use ev_host::Host;
+
+    let mut rig = Rig::new(|_| {}, Box::new(|_, _, _| {}));
+    let wake = rig.script.host().waker();
+    rig.script
+        .handler_mut()
+        .enable_x11_paste(wake.clone())
+        .unwrap();
+    rig.settle();
+    assert!(!rig.script.wake_pending());
+    let before = thread_counts().0;
+    for _ in 0..64 {
+        wake.wake();
+        assert!(rig.script.wake_pending());
+        assert!(!rig.script.wake_pending());
+        assert!(!rig.wants_frame());
+    }
+    assert_eq!(thread_counts().0 - before, 0);
+}
+
 #[test]
 fn warm_handled_input_allocates_nothing_and_stays_idle() {
     for preserving in [false, true] {

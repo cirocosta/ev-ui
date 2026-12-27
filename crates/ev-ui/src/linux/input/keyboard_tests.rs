@@ -4,7 +4,7 @@ use ev_draw::arena::{Arena, HeapBlocks};
 use ev_draw::atlas::Atlas;
 use ev_draw::render::NullRenderer;
 use ev_draw::text::{FixedShaper, ShapeCache};
-use ev_host::{Script, WindowOptions};
+use ev_host::{Host, Script, WindowOptions};
 
 use super::*;
 use crate::grid::{GridCursor, GridEvent, GridLines, GridStyle, GridView, LineBuf};
@@ -485,8 +485,14 @@ fn a_forwarded_paste_can_arrive_after_the_search_field_takes_focus() {
     let reply = requests.try_recv().unwrap();
     assert!(script.frame(window));
     assert_eq!(script.handler().focused_node_id(), Some(FIND));
+    for _ in 0..4 {
+        script.frame(window);
+    }
+    assert!(!script.frame(window));
     reply.send(Some("selection".into())).unwrap();
-    assert!(script.frame_now(window));
+    script.host().waker().wake();
+    assert!(script.wake_pending());
+    assert!(script.frame(window));
     assert_eq!(script.handler().app().query.text(), "selection");
 }
 

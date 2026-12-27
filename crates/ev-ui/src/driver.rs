@@ -1171,6 +1171,20 @@ impl<A: App, P: Presenter> Driver<A, P> {
         clipboard.pastes.push_back((order, text));
     }
 
+    /// Enable asynchronous X11 text paste for a custom Linux host loop.
+    /// Pass the host waker delivered to this driver's `Handler::wake`.
+    /// Repeated setup leaves the existing reader and pending input intact.
+    ///
+    /// # Errors
+    /// Returns an error if the clipboard reader thread cannot start.
+    #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+    pub fn enable_x11_paste(&mut self, wake: ev_host::Waker) -> Result<(), String> {
+        if self.paste.is_none() {
+            self.paste = Some(Box::new(crate::linux::Paste::new(move || wake.wake())?));
+        }
+        Ok(())
+    }
+
     #[cfg(all(target_os = "linux", feature = "linux-preview"))]
     pub(crate) fn poll_paste(&mut self, host: &mut dyn Host) {
         let Some((press, release, text)) = self
@@ -2512,6 +2526,8 @@ impl<A: App, P: Presenter> Handler for Driver<A, P> {
 
     fn wake(&mut self, host: &mut dyn Host) {
         self.ensure_started(host);
+        #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+        self.poll_paste(host);
         if self.app.drain_input_before_wake() {
             self.flush_pending_input(host);
         }
