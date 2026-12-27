@@ -2,7 +2,6 @@
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::time::{Duration, Instant};
 
-use ev_draw::linux_egl::SdlWake;
 use ev_host::{Event, Key, KeyState, PointerKind};
 use rustix::event::{PollFd, PollFlags, poll};
 use x11rb::connection::Connection;
@@ -40,7 +39,7 @@ impl Paste {
         )
     }
 
-    pub fn new(wake: SdlWake) -> Result<Self, String> {
+    pub fn new(wake: impl Fn() + Send + 'static) -> Result<Self, String> {
         // one active transfer and at most one waiting. never join a
         // misbehaving X server on window close.
         let (paste, rx) = Self::channel();
@@ -52,7 +51,7 @@ impl Paste {
                         .send(selection().ok().filter(|s| !s.is_empty()))
                         .is_ok()
                     {
-                        wake.signal();
+                        wake();
                     }
                 }
             })
