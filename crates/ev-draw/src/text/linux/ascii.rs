@@ -33,6 +33,11 @@ impl Default for Pairs {
     }
 }
 
+/// Whether a run is only characters that the table has.
+pub(super) fn printable(text: &str) -> bool {
+    text.bytes().all(|b| matches!(b, b' '..=b'~'))
+}
+
 fn column(byte: Option<&u8>) -> Option<usize> {
     match byte {
         None => Some(END),
@@ -82,12 +87,9 @@ impl Pairs {
         true
     }
 
-    /// Keeps the pairs of a run that the shaper did.
+    /// Keeps the pairs of a [`printable`] run that the shaper did.
     pub(super) fn learn(&self, text: &str, shaped: &GlyphBuffer) {
         let bytes = text.as_bytes();
-        if !bytes.iter().all(|b| matches!(b, b' '..=b'~')) {
-            return;
-        }
         let glyphs = shaped.glyph_infos();
         for (i, (glyph, pos)) in glyphs.iter().zip(shaped.glyph_positions()).enumerate() {
             let at = glyph.cluster as usize;
@@ -134,8 +136,45 @@ mod tests {
             ])
     }
 
+    fn shaped(face: &rustybuzz::Face, text: &str) -> GlyphBuffer {
+        let mut buffer = UnicodeBuffer::new();
+        buffer.push_str(text);
+        rustybuzz::shape(face, &[], buffer)
+    }
+
+    // the table knows every pair of the run, and gives the shaper's glyphs.
+    fn check(pairs: &Pairs, face: &rustybuzz::Face, text: &str) {
+        let shaped = shaped(face, text);
+        let want: Vec<_> = shaped
+            .glyph_infos()
+            .iter()
+            .zip(shaped.glyph_positions())
+            .map(|(glyph, pos)| {
+                assert_eq!((pos.x_offset, pos.y_offset), (0, 0), "{text:?}");
+                Glyph {
+                    id: glyph.glyph_id.try_into().unwrap(),
+                    advance: pos.x_advance.try_into().unwrap(),
+                    cluster: glyph.cluster,
+                }
+            })
+            .collect();
+        let mut got = Vec::new();
+        assert!(pairs.shape(text, |glyph| got.push(glyph)), "{text:?}");
+        assert_eq!(got, want, "{text:?}");
+    }
+
+    // teach each pair once. nothing is learned from the runs under test, so
+    // they can't correct a pair that a longer context changes.
+    fn taught(face: &rustybuzz::Face) -> Pairs {
+        let pairs = Pairs::default();
+        for text in all_pairs() {
+            pairs.learn(&text, &shaped(face, &text));
+        }
+        pairs
+    }
+
     #[test]
-    fn known_pairs_shape_a_run_as_the_shaper_does() {
+    fn taught_pairs_shape_a_run_as_the_shaper_does() {
         let mut state = 7_u32;
         let mut random = |below: u32| {
             state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -158,42 +197,37 @@ mod tests {
             })
             .collect();
         for font in &LinuxShaper::new().faces {
-            let pairs = Pairs::default();
-            // returns whether the pairs were enough before this run added its own.
-            let check = |text: &str| {
-                let mut buffer = UnicodeBuffer::new();
-                buffer.push_str(text);
-                let shaped = rustybuzz::shape(&font.face, &[], buffer);
-                let want: Vec<_> = shaped
-                    .glyph_infos()
-                    .iter()
-                    .zip(shaped.glyph_positions())
-                    .map(|(glyph, pos)| {
-                        assert_eq!((pos.x_offset, pos.y_offset), (0, 0), "{text:?}");
-                        Glyph {
-                            id: glyph.glyph_id.try_into().unwrap(),
-                            advance: pos.x_advance.try_into().unwrap(),
-                            cluster: glyph.cluster,
-                        }
-                    })
-                    .collect();
-                let known = pairs.shape(text, |_| {});
-                pairs.learn(text, &shaped);
-                let mut got = Vec::new();
-                assert!(pairs.shape(text, |glyph| got.push(glyph)), "{text:?}");
-                assert_eq!(got, want, "{text:?}");
-                known
-            };
-            for text in all_pairs() {
-                check(&text);
-            }
-            // no run here was shaped as a whole before.
-            for text in &runs {
-                assert!(check(text), "{text:?}");
+            let pairs = taught(&font.face);
+            for text in all_pairs().chain(runs.iter().cloned()) {
+                check(&pairs, &font.face, &text);
             }
             for text in ["caf\u{e9}", "a\tb", "\u{4f60}", "a\n"] {
                 assert!(!pairs.shape(text, |_| {}), "{text:?}");
             }
         }
+    }
+
+    // run it in release after a change to the fonts or to Rustybuzz.
+    #[test]
+    #[ignore = "shapes all 857,375 runs of three characters in each face"]
+    fn taught_pairs_shape_every_run_of_three_characters() {
+        std::thread::scope(|scope| {
+            for font in &LinuxShaper::new().faces {
+                let face = font.face.clone();
+                scope.spawn(move || {
+                    let pairs = taught(&face);
+                    let mut text = String::new();
+                    for a in ' '..='~' {
+                        for b in ' '..='~' {
+                            for c in ' '..='~' {
+                                text.clear();
+                                text.extend([a, b, c]);
+                                check(&pairs, &face, &text);
+                            }
+                        }
+                    }
+                });
+            }
+        });
     }
 }
