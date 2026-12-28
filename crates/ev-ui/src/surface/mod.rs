@@ -163,10 +163,14 @@ pub trait RowList: Clone + Send + Sync + 'static {
         self.get(index)
     }
 
-    /// The rows of `range` in order, each as [`get_at`](Self::get_at) gives
-    /// it with the row before as the row above. The surface reads the rows
-    /// that a snapshot adds here. Override it if finding a row costs more
-    /// than going on from the one before.
+    /// The rows a snapshot adds, in index order.
+    ///
+    /// An override must yield exactly the rows returned by
+    /// `range.filter_map(|i| self.get_at(i, i.checked_sub(1)))`, preserving
+    /// row data, order, and skipped `None` results. The predecessor is the
+    /// row before in the snapshot, not the preceding item yielded.
+    /// Override this only if advancing from one row to the next is cheaper
+    /// than looking it up by index.
     fn walk(&self, range: Range<usize>) -> impl Iterator<Item = Self::Row> {
         range.filter_map(|i| self.get_at(i, i.checked_sub(1)))
     }
