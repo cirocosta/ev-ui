@@ -2,7 +2,7 @@
 
 EV UI is a Rust toolkit for building native desktop interfaces with custom GPU drawing. Applications own their state and describe the interface each time a frame is needed. The toolkit handles layout, input, text, retained drawing and presentation. A window at rest does not need to render continuously.
 
-The native host on macOS uses AppKit, Core Text and Metal. An experimental Linux host uses SDL2, X11 and OpenGL 4.3. See [platform support](docs/platforms.md) for prerequisites and differences.
+The native host on macOS 14 (Sonoma) or newer uses AppKit, Core Text and Metal. An experimental Linux host uses SDL2, X11 and OpenGL 4.3. See [platform support](docs/platforms.md) for prerequisites and differences.
 
 ## Try it
 
