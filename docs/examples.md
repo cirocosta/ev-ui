@@ -1,10 +1,11 @@
 # Examples
 
-Run from the workspace root. On Linux add `--features linux-preview` before the `--` separator for the four interactive demos. See [platform requirements](platforms.md).
+Run from the workspace root. On Linux add `--features linux-preview` before the `--` separator for the interactive demos. See [platform requirements](platforms.md).
 
 ```sh
 cargo run --locked --release -p ev-ui --example toggle
 cargo run --locked --release -p ev-ui --example todo_list
+cargo run --locked --release -p ev-ui --example spring_list
 cargo run --locked --release -p ev-ui --example field_demo
 cargo run --locked --release -p ev-ui --example gallery
 ```
@@ -13,6 +14,7 @@ cargo run --locked --release -p ev-ui --example gallery
 | --- | --- |
 | [toggle](../crates/ev-ui/examples/toggle.rs) | Click the button twice. The state returns to Off. |
 | [todo_list](../crates/ev-ui/examples/todo_list.rs) | Focus the input, add tasks with Enter, toggle a row and scroll. [Trace the draw](rendering.md). |
+| [spring_list](../crates/ev-ui/examples/spring_list/checklist.rs) | Toggle a task mid-flight. Stable IDs keep the hit targets on the moving rows. |
 | [field_demo](../crates/ev-ui/examples/field_demo.rs) | Compare Shift-Enter with Enter. Watch the selection range and submit counter. |
 | [gallery](../crates/ev-ui/examples/gallery/main.rs) | Scroll the virtualized feed, change tabs and resize. Watch the placeholder and frame counters. |
 
@@ -27,6 +29,16 @@ cargo run --locked --release -p ev-ui --example gallery -- --auto --screenshot t
 ```
 
 The gallery writes five PNGs and reports each phase. Omit `--screenshot` when measuring. On macOS use [`--latency`](05-testing-and-performance.md#follow-an-event-to-the-screen) separately to inject wheel events.
+
+### Record the checklist
+
+On macOS, [the recorder](../crates/ev-ui/examples/spring_list/record.rs) replays clicks against an offscreen Metal target. It advances the host clock by 1/120 s per frame and streams 1200 x 816 BGRA pixels to FFmpeg.
+
+```sh
+cargo run --locked --release -p ev-ui --example spring_list -- --record | \
+  ffmpeg -f rawvideo -pixel_format bgra -video_size 1200x816 -framerate 120 -i - \
+    -c:v libx264 -preset fast -crf 13 -pix_fmt yuv420p -movflags +faststart target/spring-list.mp4
+```
 
 ## Benchmarks and probes
 

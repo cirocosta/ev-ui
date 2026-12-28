@@ -2,6 +2,10 @@
 
 EV UI is a Rust toolkit for building native desktop interfaces with custom GPU drawing. Applications own their state and describe the interface each time a frame is needed. The toolkit handles layout, input, text, retained drawing and presentation. A window at rest does not need to render continuously.
 
+[![Release checklist with spring-loaded rows and a radial progress meter](docs/media/spring-list.webp)](docs/media/spring-list-120.mp4?raw=true)
+
+[Download the 120 fps MP4](docs/media/spring-list-120.mp4?raw=true) · [Example source](crates/ev-ui/examples/spring_list/checklist.rs)
+
 The native host on macOS 14 (Sonoma) or newer uses AppKit, Core Text and Metal. An experimental Linux host uses SDL2, X11 and OpenGL 4.3. See [platform support](docs/platforms.md) for prerequisites and differences.
 
 ## Add EV UI
@@ -16,21 +20,19 @@ On Linux append `--features linux-preview`. Import `ev_ui::draw` and `ev_ui::hos
 
 ## Try it
 
-With Rust installed, clone this repository and run its to-do example from the repository root. The checkout selects its Rust toolchain automatically.
+Run the checklist from the repository root. The checkout selects its Rust toolchain automatically.
 
 ```sh
 # macOS
-cargo run --locked --release -p ev-ui --example todo_list
+cargo run --locked --release -p ev-ui --example spring_list
 
 # Linux (X11 or XWayland; SDL2 and OpenGL 4.3 required)
-cargo run --locked --release -p ev-ui --features linux-preview --example todo_list
+cargo run --locked --release -p ev-ui --features linux-preview --example spring_list
 ```
 
-Focus the input, type a task, press Enter, then click a row to mark it complete. See [all examples](docs/examples.md) for scripted capture, the virtualized gallery and performance probes.
+Click a task, then click it again while it moves. The spring keeps its velocity as it reverses. Once the list settles, it stops requesting frames.
 
-![To-do example running on the Linux X11 host](docs/media/todo-x11.gif)
-
-The recording shows interaction on Xvfb with software OpenGL, not physical display performance.
+See the [starter to-do list](docs/01-first-window.md) or [all examples](docs/examples.md).
 
 ## Learn more
 
