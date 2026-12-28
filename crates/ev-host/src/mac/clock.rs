@@ -373,16 +373,21 @@ impl WindowShared {
             clock.reset_feedback();
             return;
         }
-        // Any delay until the timer fires can hide the entire wait, also
-        // with two drawables. At an ordinary tick, receipts can shift by a
-        // refresh even while the layer hands out drawables immediately.
-        // Require pressure. Two drawables routinely wait a little there and
-        // stall through the target when a refresh is queued, which
-        // `submitted` handles: only a third needs the wait as a sign.
-        let wait = acquisition.end - acquisition.start;
-        let pressure = clock.latched.take() == Some(frame.target)
-            || self.triple_buffered && wait >= Duration::from_nanos(frame.interval / 100);
         let mut feedback = clock.feedback.get();
+        // Any delay until the timer fires can hide the entire wait.
+        let latched = clock.latched.take() == Some(frame.target);
+        // At the tick, two drawables stall acquisition through the target
+        // when a refresh is queued. Receipts prove nothing there: neither
+        // read them nor judge a later latched frame by them.
+        if !self.triple_buffered && !latched {
+            feedback.forget();
+            clock.feedback.set(feedback);
+            return;
+        }
+        // At an ordinary tick, receipts can shift by a refresh even while
+        // the layer hands out drawables immediately. Require pressure.
+        let wait = acquisition.end - acquisition.start;
+        let pressure = latched || wait >= Duration::from_nanos(frame.interval / 100);
         if feedback.observe(frame, serial, pressure, presented_at)
             && self.layer.displaySyncEnabled()
         {
@@ -1177,11 +1182,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn two_drawables_judge_latched_frames_only_by_latched_ones() {
+        for interval in [8_333_333, 16_666_667] {
+            let lead = Some(Duration::from_millis(3));
+            // late receipts from tick-drawn frames, on time once latched
+            let skipped = replay_mixed(
+                interval,
+                2,
+                lead,
+                |i| i > 20,
+                |i| (if i <= 20 { 2 } else { 1 }, 2),
+            );
+            assert_eq!(skipped, []);
+            // a compositor that is always late costs one tick, even when
+            // tick-drawn frames come between
+            let skipped = replay_mixed(interval, 2, lead, |i| i % 20 != 0, |_| (2, 2));
+            assert_eq!(skipped.len(), 1, "{skipped:?}");
+        }
+    }
+
     // (presentation delay past target in ticks, acquire in 1/1000 ticks).
     fn replay(
         interval: u64,
         count: usize,
         lead: Option<Duration>,
+        sample: impl Fn(u64) -> (u64, u64),
+    ) -> Vec<u64> {
+        replay_mixed(interval, count, lead, |_| true, sample)
+    }
+
+    // `latches` tells which ticks hold their frame back for the lead.
+    fn replay_mixed(
+        interval: u64,
+        count: usize,
+        lead: Option<Duration>,
+        latches: impl Fn(u64) -> bool,
         sample: impl Fn(u64) -> (u64, u64),
     ) -> Vec<u64> {
         use objc2_quartz_core::CAMetalLayer;
@@ -1196,6 +1232,7 @@ mod tests {
         let mut skipped = Vec::new();
         for tick in 1..=64 {
             let target = Time::from_nanos((tick + 1) * interval);
+            let lead = lead.filter(|_| latches(tick));
             let budget = lead.unwrap_or(Duration::from_nanos(interval));
             let now =
                 Time::from_nanos(target.as_nanos() - u64::try_from(budget.as_nanos()).unwrap());
