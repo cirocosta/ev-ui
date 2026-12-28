@@ -24,6 +24,14 @@ pub(super) struct Feedback {
 }
 
 impl Feedback {
+    /// Starts the history over, but keeps in mind that a drain was tried.
+    pub(super) fn forget(&mut self) {
+        self.history.fill((Time::default(), 0));
+        if matches!(self.state, State::Late) {
+            self.state = State::Ready;
+        }
+    }
+
     /// Whether to give the display one tick to drain. Missing and dropped
     /// receipts provide no evidence of a full queue.
     pub(super) fn observe(
@@ -41,11 +49,8 @@ impl Feedback {
             || step.abs_diff(frame.interval) > tolerance
         {
             // after a discontinuity only use targets on the new cadence.
-            self.history.fill((Time::default(), 0));
+            self.forget();
             self.interval = frame.interval;
-            if matches!(self.state, State::Late) {
-                self.state = State::Ready;
-            }
         }
         let (target, probe) = self.history[0];
         self.history.rotate_left(1);
