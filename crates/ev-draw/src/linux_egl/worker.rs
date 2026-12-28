@@ -463,6 +463,8 @@ impl GraphicsWorker {
 thread_local! {
     // runs once a frame is complete, before the last check and the swap.
     static DRAWN: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    // runs once an overtaken frame is compared with the back buffer.
+    static MEASURED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }
 
 fn draw(
@@ -507,12 +509,15 @@ fn draw(
     }
     if surface.current() != packet.configure {
         // a drag can change the size faster than frames finish. show this
-        // one, or the window freezes until the drag stops. a frame from
-        // before the window was hidden is too old to show.
-        if !outcome.image_upload_pending
-            && surface.only_resized(packet.configure)
-            && renderer.fits_back_buffer()?
-        {
+        // one, or the window freezes until the drag stops.
+        let fits = !outcome.image_upload_pending && renderer.fits_back_buffer()?;
+        #[cfg(test)]
+        if let Some(measured) = MEASURED.take() {
+            measured();
+        }
+        // a frame from before the window was hidden is too old to show.
+        // check last, since the window can hide while GL answers.
+        if fits && surface.only_resized(packet.configure) {
             renderer.swap_window()?;
         } else {
             report.discarded = Some(DiscardCause::Surface);
@@ -1378,6 +1383,7 @@ mod tests {
             AfterDraw,
             AndBack,
             WhileHidden,
+            ThenHidden,
         }
         const SMALL: (i32, i32) = (420, 360);
         const LARGE: (i32, i32) = (480, 400);
@@ -1428,6 +1434,14 @@ mod tests {
                         Some((Resized::WhileHidden, size)) => {
                             surface.publish(None).unwrap();
                             surface.publish(Some(size)).unwrap();
+                        }
+                        Some((Resized::ThenHidden, size)) => {
+                            surface.publish(Some(size)).unwrap();
+                            let surface = surface.clone();
+                            MEASURED.set(Some(Box::new(move || {
+                                surface.publish(None).unwrap();
+                                surface.publish(configure.pixels()).unwrap();
+                            })));
                         }
                         Some((_, size)) => {
                             window.set_window_size(size);
@@ -1490,6 +1504,12 @@ mod tests {
         // blue fits, but it is from before the window was hidden.
         show(0x00ff_00ff, None);
         let (discarded, _, after, _) = show(0x0000_ffff, Some((Resized::WhileHidden, SMALL)));
+        assert_eq!(
+            (discarded, after),
+            (Some(DiscardCause::Surface), vec![green])
+        );
+        // the same, but it was hidden while GL measured the back buffer.
+        let (discarded, _, after, _) = show(0x0000_ffff, Some((Resized::ThenHidden, LARGE)));
         assert_eq!(
             (discarded, after),
             (Some(DiscardCause::Surface), vec![green])
