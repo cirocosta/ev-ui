@@ -3,6 +3,7 @@
 
 mod blocks;
 mod context;
+mod damage;
 mod flight;
 mod image;
 mod sdl;

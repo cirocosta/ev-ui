@@ -5,6 +5,7 @@ use super::image::{ImageWork, Images};
 use super::{
     RetainedBlocks,
     context::Gl,
+    damage::{CopySubBuffer, Damage, Redraw},
     flight::{CAPACITY, Queue},
     surface::MAX_SIDE,
 };
@@ -12,6 +13,7 @@ use crate::arena::{Arena, Completed, FrameReclaims, RendererClaim};
 use crate::atlas::upload::{Budget, Checkout, Demand};
 use crate::atlas::{Atlas, UploadBatch};
 use crate::color::{Palette, Rgba};
+use crate::damage::Area;
 use crate::frame::{Frame, Slot, SlotId, Span};
 use crate::image::ImageStore;
 use crate::instance::Instance;
@@ -179,6 +181,9 @@ pub(super) struct RetainedGl {
     palette: Option<Palette>,
     /// the driver may have sized the back buffer since the last swap.
     unswapped: bool,
+    damage: Option<Box<Damage>>,
+    /// how to show the frame in the back buffer
+    redraw: Redraw,
     #[cfg(test)]
     pub(super) swaps: usize,
     #[cfg(test)]
@@ -188,8 +193,20 @@ pub(super) struct RetainedGl {
 }
 
 impl RetainedGl {
+    /// Shows the frame in the back buffer.
     pub(super) fn swap_window(&mut self) -> Result<(), String> {
-        self.context.swap_window()?;
+        let part = match self.redraw {
+            Redraw::Swap => None,
+            Redraw::Keep => Some([0, 0, self.width, self.height]),
+            Redraw::Part(area) => Some(gl_rect(area, self.height)),
+        };
+        if let (Some(part), Some(damage)) = (part, &self.damage) {
+            self.context.make_current()?;
+            // SAFETY: the context that loaded the call is current.
+            unsafe { damage.show(part) };
+        } else {
+            self.context.swap_window()?;
+        }
         self.unswapped = false;
         #[cfg(test)]
         {
@@ -264,6 +281,8 @@ impl RetainedGl {
                 viewport,
             )
         };
+        // SAFETY: this thread keeps the context that it just used.
+        let damage = unsafe { CopySubBuffer::load() }.map(|copy| Box::new(Damage::new(copy)));
         let glyph_buffer = Buffer::new(gl)?;
         let dynamic = [FrameBuffers::new(gl)?, FrameBuffers::new(gl)?];
         Ok(Self {
@@ -302,6 +321,8 @@ impl RetainedGl {
             transient: Vec::new(),
             palette: None,
             unswapped: true,
+            damage,
+            redraw: Redraw::Swap,
             #[cfg(test)]
             swaps: 0,
             #[cfg(test)]
@@ -339,6 +360,8 @@ impl RetainedGl {
             gl.uniform_2_f32(Some(&self.viewport), size.0 as f32, size.1 as f32);
         }
         (self.width, self.height) = size;
+        // a copy to the window does not make the driver read its size.
+        self.unswapped |= !matches!(self.redraw, Redraw::Swap);
         Ok(())
     }
 
@@ -659,6 +682,7 @@ impl RetainedGl {
             return Err("frame geometry does not match the drawable".into());
         }
         self.context.make_current()?;
+        let kept = !self.unswapped;
         if self.unswapped {
             // Mesa's software GLX sizes the back buffer once per bind or
             // swap. after a discarded frame, or before the first one, a
@@ -716,6 +740,15 @@ impl RetainedGl {
         {
             pass.protect(gl, store, serial);
         }
+        #[allow(clippy::cast_sign_loss)] // a configured drawable is positive
+        let size = (self.width as usize, self.height as usize);
+        self.redraw = self.damage.as_mut().map_or(Redraw::Swap, |damage| {
+            damage.plan(frame, palette, self.base, size, kept)
+        });
+        let part = match self.redraw {
+            Redraw::Part(area) => Some(gl_rect(area, self.height)),
+            _ => None,
+        };
         let color = rgba(frame.clear());
         #[cfg(test)]
         let mut calls = 0u32;
@@ -723,6 +756,10 @@ impl RetainedGl {
         unsafe {
             gl.use_program(Some(self.program));
             gl.bind_vertex_array(Some(self.vao));
+            if let Some([x, y, width, height]) = part {
+                gl.enable(glow::SCISSOR_TEST);
+                gl.scissor(x, y, width, height);
+            }
             gl.clear_color(color[0], color[1], color[2], color[3]);
             gl.clear(glow::COLOR_BUFFER_BIT);
             gl.bind_buffer_base(SSBO, 1, Some(dynamic.scopes.name));
@@ -779,6 +816,9 @@ impl RetainedGl {
                     4,
                     group.count.try_into().unwrap(),
                 );
+            }
+            if part.is_some() {
+                gl.disable(glow::SCISSOR_TEST);
             }
         }
         // SAFETY: submit a fence after this frame's buffer references. Earlier
@@ -861,6 +901,14 @@ impl RetainedGl {
         }
         Ok(())
     }
+}
+
+// x, y, width and height from the bottom left, where GL starts.
+fn gl_rect(area: Area, drawable_height: i32) -> [i32; 4] {
+    let (width, height) = area.size();
+    let [x, top, width, height] = [area.left, area.top, width, height]
+        .map(|side| i32::try_from(side).expect("inside the drawable"));
+    [x, drawable_height - top - height, width, height]
 }
 
 fn over_viewport((w, h): (i32, i32), (max_w, max_h): (i32, i32)) -> String {
@@ -1902,5 +1950,155 @@ mod tests {
                 .iter()
                 .all(|px| *px == [0x57, 0x3d, 0x25, 0xff])
         );
+    }
+
+    /// Draws one scripted scene that changes a little or a lot at each step
+    /// and returns what the window showed after each frame, with the count
+    /// of frames that drew only a part.
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::too_many_lines,
+        reason = "small test values, and one script of changes"
+    )]
+    fn shown_after_each_change(seed: u32, partial: bool) -> (Vec<Vec<[u8; 3]>>, usize) {
+        use crate::atlas::GlyphKey;
+        use crate::chunk::ChunkBuilder;
+        use crate::text::FontId;
+
+        const ROWS: usize = 8;
+        let mut state = seed;
+        let mut random = |below: u32| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 16) % below
+        };
+        let blocks = Arc::new(RetainedBlocks::default());
+        let arena = Arena::new(blocks.clone(), 1024);
+        let atlas = Atlas::default();
+        let mut size = (440, 380);
+        let mut renderer =
+            RetainedGl::new(blocks, arena.clone(), atlas.clone(), size.0, size.1).unwrap();
+        assert!(
+            renderer.damage.is_some(),
+            "Mesa has GLX_MESA_copy_sub_buffer"
+        );
+        if !partial {
+            renderer.damage = None;
+        }
+        let build = |fill: u32| {
+            let mut row = ChunkBuilder::new();
+            row.back(Instance::quad(
+                Rect::new(-3.5, 1.25, 390.0, 31.0),
+                Rgba::hex(fill << 8 | 0xff).into(),
+            ));
+            for x in 0..12_u16 {
+                // a new color often needs a glyph that is not uploaded yet.
+                let key = GlyphKey {
+                    font: FontId(0),
+                    glyph: fill % 97 + u32::from(x),
+                    size_q: 32,
+                    subpixel: 0,
+                };
+                let slot = atlas.glyph(key, &mut |b| {
+                    (b.width, b.height) = (9, 14);
+                    b.data.resize(9 * 14, 90 + (fill % 160) as u8);
+                });
+                let rect = Rect::new(f32::from(x) * 11.5, 8.0, 9.0, 14.0);
+                row.fore(Instance::glyph(rect, slot, Rgba::hex(0xffff_ffc0).into()));
+            }
+            row.finish(Size::new(380.0, 34.0), &arena)
+        };
+        let mut rows: Vec<_> = (0..ROWS as u32).map(|i| build(0x0010_2030 * i)).collect();
+        let mut scroll = [0.0_f32; ROWS];
+        let (mut caret, mut line, mut above) = (0.0, false, false);
+        let mut palette = Palette::default();
+        let (mut frames, mut parts) = (Vec::new(), 0);
+        for _ in 0..80 {
+            for _ in 0..=random(2) {
+                let row = random(ROWS as u32) as usize;
+                match random(11) {
+                    0..=3 => caret = random(300) as f32 + 0.5,
+                    4 | 5 => rows[row] = build(random(0x00ff_ffff)),
+                    6 => scroll[row] = random(40) as f32 - 20.0,
+                    7 => line = !line,
+                    8 => above = !above,
+                    9 => scroll = scroll.map(|y| y + 7.25),
+                    _ => {
+                        let gray = random(255) as u8;
+                        let color = Rgba::new(gray, gray, 80, 255);
+                        palette.set(crate::color::PaletteIndex(3), color);
+                    }
+                }
+            }
+            if random(16) == 0 {
+                let grown = [430, 370].map(|side| side + random(60).cast_signed());
+                size = (grown[0], grown[1]);
+                let window = renderer.test_window.as_ref().unwrap();
+                window.set_window_size(size);
+                assert_eq!(window.dimensions().pixels, size);
+                renderer.configure(size).unwrap();
+            }
+            let mut frame = Frame::new();
+            let points = Size::new(size.0 as f32, size.1 as f32);
+            frame.begin(points, Scale(1.0), Rgba::hex(0x2010_40ff));
+            for (i, row) in rows.iter().enumerate() {
+                let top = i as f32 * 40.0 + 6.0;
+                let clip = Rect::new(8.25, top, 370.5, 36.0);
+                let at = Point::new(14.0, top + scroll[i]);
+                let slot = frame.slot(Slot::new(at, clip, 0.75));
+                frame.draw(row, slot);
+            }
+            if above {
+                frame.layer();
+            }
+            let free = frame.slot(Slot::new(Point::new(20.5, 10.0), Rect::default(), 1.0));
+            let indexed = crate::color::Paint::Indexed {
+                index: crate::color::PaletteIndex(3),
+                alpha: 200,
+            };
+            frame.mid(
+                Instance::quad(Rect::new(caret, 44.0, 2.0, 18.0), indexed),
+                free,
+            );
+            if line {
+                let clip = Rect::new(30.0, 200.0, 120.0, 60.0);
+                let slot = frame.slot(Slot::new(Point::default(), clip, 1.0));
+                let (from, to) = (Point::new(20.0, 190.0), Point::new(170.0, 270.0));
+                let red = Rgba::hex(0xff30_20ff).into();
+                frame.over(Instance::segment(from, to, 5.0, red), slot);
+            }
+            renderer.draw(&frame, &palette).unwrap();
+            parts += usize::from(matches!(renderer.redraw, Redraw::Part(_)));
+            // the worker does not show a frame that a resize overtook.
+            if random(8) != 0 {
+                renderer.swap_window().unwrap();
+                // the fourth byte is padding in a 24-bit window.
+                let window = renderer.test_window.as_ref().unwrap();
+                frames.push(
+                    window
+                        .shown()
+                        .iter()
+                        .map(|&[b, g, r, _]| [b, g, r])
+                        .collect(),
+                );
+            }
+        }
+        (frames, parts)
+    }
+
+    #[test]
+    #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
+    fn drawing_only_the_changes_shows_the_same_pixels() {
+        for seed in 1..=4 {
+            let (want, none) = shown_after_each_change(seed, false);
+            let (got, parts) = shown_after_each_change(seed, true);
+            assert_eq!(none, 0);
+            assert!(parts > 15, "only {parts} frames drew a part, seed {seed}");
+            assert_eq!(got.len(), want.len());
+            for (step, (got, want)) in got.iter().zip(&want).enumerate() {
+                let wrong = got.iter().zip(want).filter(|(a, b)| a != b).count();
+                assert_eq!(wrong, 0, "pixels after frame {step}, seed {seed}");
+            }
+        }
     }
 }

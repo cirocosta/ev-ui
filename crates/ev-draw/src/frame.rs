@@ -610,7 +610,10 @@ impl Frame {
 
     // split chunks can end one side early. filtering on its side bit
     // yields exactly one owner ticket per span, in paint order.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", feature = "linux-preview")
+    ))]
     pub(crate) fn span_owners(&self) -> [impl Iterator<Item = u64> + '_; 2] {
         [1, 2].map(|side| self.owners.iter().copied().filter(move |id| id & side != 0))
     }

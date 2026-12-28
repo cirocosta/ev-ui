@@ -24,6 +24,11 @@ mod arena_tests;
 pub mod atlas;
 pub mod chunk;
 pub mod color;
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "linux-preview")
+))]
+mod damage;
 pub mod frame;
 pub mod geom;
 pub mod image;
