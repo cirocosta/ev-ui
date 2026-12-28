@@ -191,7 +191,9 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
                 end
             };
         }
-        if end <= start {
+        // new rows start uncovered, which is right while nothing is folded
+        let plain = self.folded.is_empty() && self.index.visible_len() == len;
+        if end <= start || plain {
             return end.max(start);
         }
         // the open ancestors of the first row: its predecessor and that

@@ -95,6 +95,7 @@ fn check_all(index: &HeightIndex<u64>, model: &Model) {
             "row {i}"
         );
         assert_eq!(row.hidden, m.cover != 0, "hidden {i}");
+        assert_eq!(index.find(m.id), Some(i), "id {}", m.id);
         assert!(near(index.top_of(c), top), "top {i}");
         if m.cover == 0 {
             top += f64::from(m.h);
@@ -103,6 +104,7 @@ fn check_all(index: &HeightIndex<u64>, model: &Model) {
     }
     let visible = model.rows.iter().filter(|r| r.cover == 0).count();
     assert_eq!(index.visible_len(), visible);
+    assert_eq!(index.ids.len(), model.rows.len(), "forgotten ids");
 }
 
 fn fresh(rng: &mut Rng, next_id: &mut u64) -> NewRow<u64> {
@@ -204,6 +206,29 @@ fn random_operations_match_a_naive_model() {
         }
     }
     check_all(&index, &model);
+}
+
+#[test]
+fn a_whole_replacement_forgets_the_old_rows_and_keeps_no_spare_room() {
+    let mut rng = Rng(7);
+    let (mut index, mut next_id) = (HeightIndex::new(), 0);
+    for rows in [5000, 3, MAX, MAX + 1, 5000, 0, 700] {
+        let new: Vec<_> = (0..rows).map(|_| fresh(&mut rng, &mut next_id)).collect();
+        let model = Model {
+            rows: model_rows(&new),
+        };
+        let old = index.len();
+        let mut removed = Vec::new();
+        index.splice(0..old, new, &mut removed);
+        assert_eq!(removed.len(), old);
+        check_all(&index, &model);
+        if rows > MAX {
+            for chunk in &index.chunks {
+                assert!((MIN..=TARGET).contains(&chunk.core.len()));
+                assert!(chunk.core.capacity().max(chunk.data.capacity()) <= MAX);
+            }
+        }
+    }
 }
 
 #[test]
