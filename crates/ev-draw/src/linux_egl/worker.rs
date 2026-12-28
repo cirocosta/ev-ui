@@ -506,8 +506,13 @@ fn draw(
         drawn();
     }
     if surface.current() != packet.configure {
-        // the fence retired; never publish obsolete geometry.
-        report.discarded = Some(DiscardCause::Surface);
+        // a drag can change the size faster than frames finish. show this
+        // one, or the window freezes until the drag stops.
+        if !outcome.image_upload_pending && renderer.fits_back_buffer()? {
+            renderer.swap_window()?;
+        } else {
+            report.discarded = Some(DiscardCause::Surface);
+        }
         return Ok(report);
     }
     report.image_upload_pending = outcome.image_upload_pending;
@@ -1358,10 +1363,15 @@ mod tests {
 
     #[test]
     #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
-    fn a_discarded_frame_never_reaches_the_window() {
+    fn an_overtaken_frame_shows_only_in_a_back_buffer_that_fits_it() {
         use std::cell::RefCell;
         use std::rc::Rc;
 
+        #[derive(Clone, Copy)]
+        enum Resized {
+            BeforeDraw,
+            AfterDraw,
+        }
         const SMALL: (i32, i32) = (420, 360);
         const LARGE: (i32, i32) = (480, 400);
         let blocks = Arc::new(RetainedBlocks::default());
@@ -1377,7 +1387,9 @@ mod tests {
         };
         // draw one color. report the discard, the colors in the window when
         // the frame was complete but not yet swapped, and those afterwards.
-        let mut show = |color: u32, overtake: Option<(i32, i32)>| {
+        // a resize overtakes the frame after it is drawn, or before the
+        // driver sizes the back buffer for it.
+        let mut show = |color: u32, overtake: Option<(Resized, (i32, i32))>| {
             let configure = surface.current();
             let (w, h) = configure.pixels().unwrap();
             let mut packet = Packet::new();
@@ -1392,13 +1404,16 @@ mod tests {
                 seen.dedup();
                 seen.into_iter().map(|[b, g, r, _]| [r, g, b]).collect()
             };
+            if let Some((Resized::BeforeDraw, size)) = overtake {
+                window.set_window_size(size);
+            }
             let before = Rc::new(RefCell::new(Vec::<[u8; 3]>::new()));
             DRAWN.set(Some(Box::new({
                 let (window, surface) = (window.clone(), surface.clone());
                 let before = before.clone();
                 move || {
                     *before.borrow_mut() = colors(&window);
-                    if let Some(size) = overtake {
+                    if let Some((_, size)) = overtake {
                         window.set_window_size(size);
                         surface.publish(Some(size)).unwrap();
                     }
@@ -1421,27 +1436,32 @@ mod tests {
             let shown = show(0x00ff_00ff, None);
             assert_eq!((shown.0, shown.2, shown.3), (None, vec![green], (swaps, 1)));
         }
-        // a resize overtakes blue. white must follow green directly.
-        let (discarded, _, after, counts) = show(0x0000_ffff, Some(LARGE));
-        assert_eq!((discarded, counts), (Some(DiscardCause::Surface), (4, 1)));
-        assert!(!after.contains(&blue), "{after:?}");
-        let (discarded, before, after, counts) = show(0xffff_ffff, None);
-        assert!(
-            before.contains(&green) && !before.contains(&blue),
-            "{before:?}"
-        );
-        assert_eq!((discarded, after, counts), (None, vec![white], (5, 2)));
-        // back to the first size, again with a frame overtaken on the way.
-        let (discarded, _, after, counts) = show(0x0000_ffff, Some(SMALL));
-        assert_eq!((discarded, counts), (Some(DiscardCause::Surface), (5, 2)));
-        assert_eq!(after, [white]);
-        let (discarded, before, after, counts) = show(0xff00_00ff, None);
-        assert_eq!(before, [white]);
-        assert_eq!((discarded, after, counts), (None, vec![red], (6, 3)));
+        // a resize overtakes blue, which still fits its back buffer.
+        let (discarded, _, after, counts) = show(0x0000_ffff, Some((Resized::AfterDraw, LARGE)));
+        assert_eq!((discarded, counts), (None, (5, 1)));
+        assert!(after.contains(&blue), "{after:?}");
+        let (discarded, _, after, counts) = show(0xffff_ffff, None);
+        assert_eq!((discarded, after, counts), (None, vec![white], (6, 1)));
+        // the driver already sized the back buffer for the next window, so
+        // blue would show too high or too low. red must follow white.
+        for (swaps, size) in [(6, SMALL), (7, LARGE)] {
+            let (discarded, _, after, counts) =
+                show(0x0000_ffff, Some((Resized::BeforeDraw, size)));
+            let rebinds = swaps - 5;
+            assert_eq!(
+                (discarded, counts),
+                (Some(DiscardCause::Surface), (swaps, rebinds))
+            );
+            assert!(!after.contains(&blue), "{after:?}");
+            let (discarded, before, after, counts) = show(0xff00_00ff, None);
+            assert!(!before.contains(&blue), "{before:?}");
+            let shown = (swaps + 1, rebinds + 1);
+            assert_eq!((discarded, after, counts), (None, vec![red], shown));
+        }
         // a resize without a discarded frame needs nothing extra.
-        resize(LARGE);
+        resize(SMALL);
         let (discarded, _, after, counts) = show(0x00ff_00ff, None);
-        assert_eq!((discarded, after, counts), (None, vec![green], (7, 3)));
+        assert_eq!((discarded, after, counts), (None, vec![green], (9, 3)));
         drop(renderer);
     }
 

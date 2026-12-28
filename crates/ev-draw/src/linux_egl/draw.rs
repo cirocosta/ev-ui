@@ -27,6 +27,15 @@ const SSBO: u32 = glow::SHADER_STORAGE_BUFFER;
 const WORDS: usize = 4;
 const _: () = assert!(size_of::<Slot>() == 32);
 
+// one triangle over the whole viewport.
+const EDGE_VERTEX: &str = "#version 430 core
+void main() {
+    gl_Position = vec4(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0, 0.0, 1.0);
+}";
+const EDGE_FRAGMENT: &str = "#version 430 core
+out vec4 color;
+void main() { color = vec4(0.0); }";
+
 struct Buffer {
     name: glow::Buffer,
     size: usize,
@@ -179,6 +188,8 @@ pub(super) struct RetainedGl {
     images: Option<Images>,
     transient: Vec<Instance>,
     palette: Option<Palette>,
+    /// counts rows of the back buffer. made for the first overtaken frame.
+    edge: Option<(glow::Program, glow::Query)>,
     /// the driver may have sized the back buffer since the last swap.
     unswapped: bool,
     /// the last configuration that a frame was drawn for
@@ -327,6 +338,7 @@ impl RetainedGl {
             images: None,
             transient: Vec::new(),
             palette: None,
+            edge: None,
             unswapped: true,
             drawable: None,
             damage,
@@ -338,6 +350,36 @@ impl RetainedGl {
             #[cfg(test)]
             test_window: None,
         })
+    }
+
+    /// Whether the back buffer has the height of the frame in it. The driver
+    /// can size it for a window that the UI has not heard of yet. GL draws
+    /// from the bottom, so that frame would show too high or too low.
+    pub(super) fn fits_back_buffer(&mut self) -> Result<bool, String> {
+        self.context.make_current()?;
+        let gl = &self.context.gl;
+        if self.edge.is_none() {
+            // SAFETY: the context is current on this thread, which owns both.
+            let query = unsafe { gl.create_query()? };
+            self.edge = Some((program(gl, EDGE_VERTEX, EDGE_FRAGMENT)?, query));
+        }
+        let (program, query) = self.edge.expect("just made");
+        // cover the frame's top row and the one above it. only rows inside
+        // the buffer count.
+        // SAFETY: the context is current and owns these names. nothing is
+        // written, and the next frame sets its own program.
+        let rows = unsafe {
+            gl.use_program(Some(program));
+            gl.color_mask(false, false, false, false);
+            gl.viewport(0, self.height - 1, 1, 2);
+            gl.begin_query(glow::SAMPLES_PASSED, query);
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            gl.end_query(glow::SAMPLES_PASSED);
+            gl.viewport(0, 0, self.width, self.height);
+            gl.color_mask(true, true, true, true);
+            gl.get_query_parameter_u32(query, glow::QUERY_RESULT)
+        };
+        Ok(rows == 1)
     }
 
     /// The largest width and height that this driver and `Surface` support.
