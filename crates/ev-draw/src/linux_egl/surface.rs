@@ -2,7 +2,7 @@
 //! owner writes; the render worker can reject superseded packets without
 //! consulting the UI or taking a lock.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const BITS: u32 = 14;
 const MASK: u64 = (1 << BITS) - 1;
@@ -39,6 +39,8 @@ impl Configure {
 
 pub(super) struct Surface {
     current: AtomicU64,
+    /// the X server can have cleared a part of the window
+    exposed: AtomicBool,
     /// runs once in the worker between reading a capture and the check that
     /// its size is still current.
     #[cfg(test)]
@@ -52,6 +54,7 @@ impl Surface {
             .ok_or("drawable exceeds 4096 pixels")?;
         Ok(Self {
             current: AtomicU64::new(config.0),
+            exposed: AtomicBool::new(false),
             #[cfg(test)]
             before_capture: std::sync::Mutex::default(),
         })
@@ -59,6 +62,17 @@ impl Surface {
 
     pub(super) fn current(&self) -> Configure {
         Configure(self.current.load(Ordering::Acquire))
+    }
+
+    /// The next frame has to show every pixel, even at the same size.
+    pub(super) fn expose(&self) {
+        self.exposed.store(true, Ordering::Release);
+    }
+
+    /// Only for a frame that is certain to draw. If it is discarded later,
+    /// the renderer itself draws the next one whole.
+    pub(super) fn take_exposed(&self) -> bool {
+        self.exposed.swap(false, Ordering::AcqRel)
     }
 
     /// Only the native event owner may publish. Duplicate native events

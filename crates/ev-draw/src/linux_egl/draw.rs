@@ -7,7 +7,7 @@ use super::{
     context::Gl,
     damage::{CopySubBuffer, Damage, Redraw},
     flight::{CAPACITY, Queue},
-    surface::MAX_SIDE,
+    surface::{Configure, MAX_SIDE},
 };
 use crate::arena::{Arena, Completed, FrameReclaims, RendererClaim};
 use crate::atlas::upload::{Budget, Checkout, Demand};
@@ -181,6 +181,8 @@ pub(super) struct RetainedGl {
     palette: Option<Palette>,
     /// the driver may have sized the back buffer since the last swap.
     unswapped: bool,
+    /// the last configuration that a frame was drawn for
+    pub(super) drawable: Option<Configure>,
     damage: Option<Box<Damage>>,
     /// how to show the frame in the back buffer
     redraw: Redraw,
@@ -193,6 +195,11 @@ pub(super) struct RetainedGl {
 }
 
 impl RetainedGl {
+    #[cfg(test)]
+    pub(super) fn draws_part(&self) -> bool {
+        matches!(self.redraw, Redraw::Part(_))
+    }
+
     /// Shows the frame in the back buffer.
     pub(super) fn swap_window(&mut self) -> Result<(), String> {
         let part = match self.redraw {
@@ -321,6 +328,7 @@ impl RetainedGl {
             transient: Vec::new(),
             palette: None,
             unswapped: true,
+            drawable: None,
             damage,
             redraw: Redraw::Swap,
             #[cfg(test)]
@@ -361,8 +369,14 @@ impl RetainedGl {
         }
         (self.width, self.height) = size;
         // a copy to the window does not make the driver read its size.
-        self.unswapped |= !matches!(self.redraw, Redraw::Swap);
+        self.redraw_whole();
         Ok(())
+    }
+
+    /// Do not build on what the window and the back buffer hold now. After
+    /// a swap, the next frame is whole in any case.
+    pub(super) fn redraw_whole(&mut self) {
+        self.unswapped |= !matches!(self.redraw, Redraw::Swap);
     }
 
     /// The same decoded-image source used by Desk. Do not attach a GPU
