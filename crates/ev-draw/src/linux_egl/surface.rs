@@ -38,6 +38,8 @@ impl Configure {
 }
 
 pub(super) struct Surface {
+    /// the first configuration since the window last came back
+    visible_from: AtomicU64,
     current: AtomicU64,
     /// the X server can have cleared a part of the window
     exposed: AtomicBool,
@@ -53,6 +55,7 @@ impl Surface {
             .filter(|_| size.0.max(size.1) <= MAX_REQUEST)
             .ok_or("drawable exceeds 4096 pixels")?;
         Ok(Self {
+            visible_from: AtomicU64::new(config.0),
             current: AtomicU64::new(config.0),
             exposed: AtomicBool::new(false),
             #[cfg(test)]
@@ -85,8 +88,17 @@ impl Surface {
         }
         let next = Configure::pack((previous.0 >> SHIFT) + 1, size)
             .ok_or("unsupported drawable size or exhausted epoch")?;
+        if previous.pixels().is_none() {
+            self.visible_from.store(next.0, Ordering::Release);
+        }
         self.current.store(next.0, Ordering::Release);
         Ok(true)
+    }
+
+    /// Whether the window stayed visible since `old`, and at most its size
+    /// changed. An epoch is in the high bits, so newer ones compare higher.
+    pub(super) fn only_resized(&self, old: Configure) -> bool {
+        self.current().pixels().is_some() && old.0 >= self.visible_from.load(Ordering::Acquire)
     }
 }
 
@@ -108,6 +120,23 @@ mod tests {
         assert_ne!(oldest, state.current());
         assert_eq!(state.current().pixels(), oldest.pixels());
         assert!(state.publish(Some((16384, 200))).is_err());
+    }
+
+    #[test]
+    fn only_a_visible_window_counts_as_resized() {
+        let state = Surface::new((1200, 800)).unwrap();
+        let first = state.current();
+        state.publish(Some((900, 600))).unwrap();
+        state.publish(Some((1200, 800))).unwrap();
+        assert!(state.only_resized(first));
+        state.publish(None).unwrap();
+        assert!(!state.only_resized(first));
+        state.publish(Some((1200, 800))).unwrap();
+        assert!(!state.only_resized(first));
+        let back = state.current();
+        state.publish(Some((900, 600))).unwrap();
+        assert!(state.only_resized(back));
+        assert!(!state.only_resized(first));
     }
 
     #[test]
