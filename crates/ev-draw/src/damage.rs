@@ -17,6 +17,8 @@ pub(crate) fn same_palette(a: &Palette, b: &Palette) -> bool {
         .fold(true, |same, (a, b)| same & (a.pack() == b.pack()))
 }
 
+/// The part that can differ, which is empty if nothing does. `None` if it
+/// is too large to be worth finding.
 pub(crate) fn changed(
     old: &Frame,
     new: &Frame,
@@ -39,8 +41,7 @@ pub(crate) fn changed(
     };
     area.include_changes(old, new, same_retained)?;
     area.include_changes(new, old, same_retained)?;
-    let (w, h) = area.size();
-    (w > 0 && h > 0).then_some(area)
+    Some(area)
 }
 
 /// The device pixels that can differ between two frames.
@@ -61,6 +62,11 @@ impl Area {
             self.right.min(self.width).saturating_sub(self.left),
             self.bottom.min(self.height).saturating_sub(self.top),
         )
+    }
+
+    pub fn is_empty(&self) -> bool {
+        let (width, height) = self.size();
+        width == 0 || height == 0
     }
 
     // compare corresponding paint positions in each layer and segment.

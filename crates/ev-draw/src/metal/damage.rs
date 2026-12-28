@@ -77,15 +77,17 @@ impl MetalRenderer {
                 last.fence = Some(command.clone());
                 return None;
             }
-            changed(old, frame, target.width(), target.height(), same_retained).map(|area| {
-                let (width, height) = area.size();
-                MTLScissorRect {
-                    x: area.left,
-                    y: area.top,
-                    width,
-                    height,
-                }
-            })
+            changed(old, frame, target.width(), target.height(), same_retained)
+                .filter(|area| !area.is_empty())
+                .map(|area| {
+                    let (width, height) = area.size();
+                    MTLScissorRect {
+                        x: area.left,
+                        y: area.top,
+                        width,
+                        height,
+                    }
+                })
         } else {
             None
         };
