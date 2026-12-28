@@ -21,7 +21,7 @@ pub(super) struct Memory {
 }
 
 struct Data {
-    instances: Vec<Instance>,
+    instances: Box<[Instance]>,
     dirty: Vec<bool>,
     dirty_interval: Option<std::ops::Range<usize>>,
 }
@@ -34,10 +34,15 @@ struct Handle {
 impl Blocks for RetainedBlocks {
     fn new_block(&self, id: u16, capacity: u32) -> Box<dyn Block> {
         let n = capacity as usize;
+        // the kernel hands out zeroed pages as they are first touched. to
+        // write the default instead faults in the whole block, on whichever
+        // thread needs it, and most of a block can stay unused.
+        // SAFETY: an Instance holds only f32 and u32, for which zero is valid.
+        let instances = unsafe { Box::new_zeroed_slice(n).assume_init() };
         let block = Arc::new(Memory {
             capacity,
             data: Mutex::new(Data {
-                instances: vec![Instance::default(); n],
+                instances,
                 dirty: vec![false; n.div_ceil(PAGE)],
                 dirty_interval: None,
             }),
@@ -131,6 +136,15 @@ impl Memory {
 mod tests {
     use super::*;
     use crate::arena::Arena;
+
+    #[test]
+    fn a_new_block_holds_default_instances() {
+        let blocks = RetainedBlocks::default();
+        blocks.new_block(0, 100);
+        let block = blocks.block(0).unwrap();
+        let data = block.data.lock();
+        assert_eq!(*data.instances, [Instance::default(); 100]);
+    }
 
     #[test]
     fn only_written_pages_move_and_clean_frame_stays_empty() {
