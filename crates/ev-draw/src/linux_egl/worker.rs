@@ -507,8 +507,12 @@ fn draw(
     }
     if surface.current() != packet.configure {
         // a drag can change the size faster than frames finish. show this
-        // one, or the window freezes until the drag stops.
-        if !outcome.image_upload_pending && renderer.fits_back_buffer()? {
+        // one, or the window freezes until the drag stops. a frame from
+        // before the window was hidden is too old to show.
+        if !outcome.image_upload_pending
+            && surface.only_resized(packet.configure)
+            && renderer.fits_back_buffer()?
+        {
             renderer.swap_window()?;
         } else {
             report.discarded = Some(DiscardCause::Surface);
@@ -1363,6 +1367,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
+    #[allow(clippy::too_many_lines, reason = "one script of resizes")]
     fn an_overtaken_frame_shows_only_in_a_back_buffer_that_fits_it() {
         use std::cell::RefCell;
         use std::rc::Rc;
@@ -1371,6 +1376,8 @@ mod tests {
         enum Resized {
             BeforeDraw,
             AfterDraw,
+            AndBack,
+            WhileHidden,
         }
         const SMALL: (i32, i32) = (420, 360);
         const LARGE: (i32, i32) = (480, 400);
@@ -1413,13 +1420,28 @@ mod tests {
                 let before = before.clone();
                 move || {
                     *before.borrow_mut() = colors(&window);
-                    if let Some((_, size)) = overtake {
-                        window.set_window_size(size);
-                        surface.publish(Some(size)).unwrap();
+                    match overtake {
+                        Some((Resized::AndBack, size)) => {
+                            surface.publish(Some(size)).unwrap();
+                            surface.publish(configure.pixels()).unwrap();
+                        }
+                        Some((Resized::WhileHidden, size)) => {
+                            surface.publish(None).unwrap();
+                            surface.publish(Some(size)).unwrap();
+                        }
+                        Some((_, size)) => {
+                            window.set_window_size(size);
+                            surface.publish(Some(size)).unwrap();
+                        }
+                        None => {}
                     }
                 }
             })));
-            let report = draw(&mut renderer, &surface, &mut packet, &mut None).unwrap();
+            // a capture waits for a frame at the current size.
+            let mut capture = overtake.map(|_| 7);
+            let report = draw(&mut renderer, &surface, &mut packet, &mut capture).unwrap();
+            assert_eq!(capture, overtake.map(|_| 7));
+            assert!(report.capture.is_none());
             let after: Vec<[u8; 3]> = colors(&window);
             let counts = (renderer.swaps, renderer.rebinds);
             (report.discarded, before.take(), after, counts)
@@ -1462,6 +1484,16 @@ mod tests {
         resize(SMALL);
         let (discarded, _, after, counts) = show(0x00ff_00ff, None);
         assert_eq!((discarded, after, counts), (None, vec![green], (9, 3)));
+        // a drag that returns to the same size is still only a resize.
+        let (discarded, _, after, _) = show(0x0000_ffff, Some((Resized::AndBack, LARGE)));
+        assert_eq!((discarded, after), (None, vec![blue]));
+        // blue fits, but it is from before the window was hidden.
+        show(0x00ff_00ff, None);
+        let (discarded, _, after, _) = show(0x0000_ffff, Some((Resized::WhileHidden, SMALL)));
+        assert_eq!(
+            (discarded, after),
+            (Some(DiscardCause::Surface), vec![green])
+        );
         drop(renderer);
     }
 
