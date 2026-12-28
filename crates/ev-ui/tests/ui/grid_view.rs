@@ -1016,3 +1016,142 @@ fn canceled_grid_capture_keeps_earlier_moves_and_valid_outside_releases() {
         "an owned release outside the viewport still completes selection"
     );
 }
+
+fn nonprimary_release(secondary: bool, release_elsewhere: bool) {
+    use common::events::{middle_down, middle_up, pointer_down, pointer_up, right_down, right_up};
+    let mut widget = Grid::new(Lines::texts(&["abcdefghijklmnopqrst"]));
+    widget.focus();
+    let at = |n| Grid::at(n, 0);
+    let (x, y) = at(0);
+    widget.send(pointer_down(x, y));
+    let (x, y) = at(4);
+    widget.send(pointer_move(x, y));
+    assert_eq!(
+        widget
+            .view
+            .borrow_mut()
+            .selection_text(&*widget.lines.borrow())
+            .as_deref(),
+        Some("abcde")
+    );
+    let (down, up): (fn(f32, f32) -> Event, fn(f32, f32) -> Event) = if secondary {
+        (right_down, right_up)
+    } else {
+        (middle_down, middle_up)
+    };
+    widget.send(down(x, y));
+    let (x, y) = if release_elsewhere { at(8) } else { at(4) };
+    widget.send(up(x, y));
+    assert_eq!(
+        widget
+            .view
+            .borrow_mut()
+            .selection_text(&*widget.lines.borrow())
+            .as_deref(),
+        Some("abcde")
+    );
+    let (x, y) = at(10);
+    widget.send(pointer_move(x, y));
+    assert_eq!(
+        widget
+            .view
+            .borrow_mut()
+            .selection_text(&*widget.lines.borrow())
+            .as_deref(),
+        Some("abcdefghijk")
+    );
+    widget.send(pointer_up(x, y));
+    let (x, y) = at(14);
+    widget.send(pointer_move(x, y));
+    assert_eq!(
+        widget
+            .view
+            .borrow_mut()
+            .selection_text(&*widget.lines.borrow())
+            .as_deref(),
+        Some("abcdefghijk")
+    );
+}
+#[test]
+fn nonprimary_release_secondary_same() {
+    nonprimary_release(true, false);
+}
+
+#[test]
+fn nonprimary_release_secondary_elsewhere() {
+    nonprimary_release(true, true);
+}
+
+#[test]
+fn nonprimary_release_middle_same() {
+    nonprimary_release(false, false);
+}
+
+#[test]
+fn nonprimary_release_middle_elsewhere() {
+    nonprimary_release(false, true);
+}
+
+#[test]
+fn nonprimary_release_control_primary_and_cancel() {
+    use common::events::{pointer_down, pointer_up};
+    let mut widget = Grid::new(Lines::texts(&["abcdefghijklmnopqrst"]));
+    widget.focus();
+    let at = |n| Grid::at(n, 0);
+    let (x, y) = at(0);
+    widget.send(pointer_down(x, y));
+    let (x, y) = at(4);
+    widget.send(pointer_move(x, y));
+    assert_eq!(
+        widget
+            .view
+            .borrow_mut()
+            .selection_text(&*widget.lines.borrow())
+            .as_deref(),
+        Some("abcde")
+    );
+    widget.send(pointer_up(x, y));
+    let (x, y) = at(10);
+    widget.send(pointer_move(x, y));
+    assert_eq!(
+        widget
+            .view
+            .borrow_mut()
+            .selection_text(&*widget.lines.borrow())
+            .as_deref(),
+        Some("abcde")
+    );
+    let (x, y) = at(0);
+    widget.send(pointer_down(x, y));
+    let (x, y) = at(4);
+    widget.send(pointer_move(x, y));
+    assert_eq!(
+        widget
+            .view
+            .borrow_mut()
+            .selection_text(&*widget.lines.borrow())
+            .as_deref(),
+        Some("abcde")
+    );
+    widget.send(Event::Focus(false));
+    widget.send(Event::Focus(true));
+    let (x, y) = at(10);
+    widget.send(pointer_move(x, y));
+    assert_eq!(
+        widget
+            .view
+            .borrow_mut()
+            .selection_text(&*widget.lines.borrow())
+            .as_deref(),
+        Some("abcde")
+    );
+    widget.send(pointer_up(x, y));
+    assert_eq!(
+        widget
+            .view
+            .borrow_mut()
+            .selection_text(&*widget.lines.borrow())
+            .as_deref(),
+        Some("abcde")
+    );
+}
