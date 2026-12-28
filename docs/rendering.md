@@ -41,7 +41,7 @@ Both vertex shaders fetch an `(instance, slot)` pair. For the blended fill they 
 lo     = rect.xy * scale + floor(offset * scale + 0.5) = (48, 180)
 size   = rect.zw * scale                               = (744, 68)
 first  = max(lo - 1, clip.xy * scale)                  = (48, 200)
-last   = min(lo + size + 1, (clip.xy + clip.zw)*scale) = (792, 248)
+last   = min(lo + size + 1, (clip.xy + clip.zw)*scale) = (792, 249)
 center = lo + size / 2                                 = (420, 214)
 ```
 

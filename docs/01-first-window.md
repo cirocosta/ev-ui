@@ -51,6 +51,19 @@ fn main() -> Result<(), String> {
 }
 ```
 
+On Linux the launcher is unsafe:
+
+```rust
+#[allow(unsafe_code)]
+fn main() -> Result<(), String> {
+    // SAFETY: main runs on the initial thread, and nothing else in the
+    // process uses Xlib, SDL video or OpenGL until `run` returns.
+    unsafe {
+        ev_ui::WindowConfig::default().run(|_| Toggle(false), ev_ui::Context::system_theme)
+    }
+}
+```
+
 Use Rust 1.99.1 or newer. From a directory outside the workspace, create an application with one dependency.
 
 ```sh
@@ -59,7 +72,7 @@ cd my-ui
 cargo add ev-ui --git https://github.com/cirocosta/ev-ui
 ```
 
-On Linux, add `--features linux-preview` to the `cargo add` command and use the Linux launcher from the toggle example, not the macOS entry point. Put the application and the appropriate entry point in `src/main.rs`. For reproducible Git builds add `--rev <commit>`. To test local changes from a sibling application, use `cargo add ev-ui --path ../ev-ui/crates/ev-ui` instead. The repo's `rust-toolchain.toml` selects the toolchain for this checkout, not for downstream crates. Do not duplicate the toolkit's internal crates at incompatible revisions; see [integration](platforms.md#use-one-toolkit-revision-per-application).
+On Linux, add `--features linux-preview` to the `cargo add` command and use the Linux entry point above. Put the application and the entry point for your platform in `src/main.rs`. Do not copy the whole toggle example: its `linux-preview` checks refer to a feature that a new application does not have. For reproducible Git builds add `--rev <commit>`. To test local changes from a sibling application, use `cargo add ev-ui --path ../ev-ui/crates/ev-ui` instead. The repo's `rust-toolchain.toml` selects the toolchain for this checkout, not for downstream crates. Do not duplicate the toolkit's internal crates at incompatible revisions; see [integration](platforms.md#use-one-toolkit-revision-per-application).
 
 ## From one button to a form
 
