@@ -121,7 +121,61 @@ pub(crate) struct TextSelection<L: RowList> {
     // keep evidence for conditional text when its selected row scrolls away
     presented: FxHashMap<u64, u32>,
     presentation_invalid: bool,
-    rects: Vec<Rect>,
+}
+
+// The two GPU backends round the slot offset in device pixels and extend
+// plain quads by one pixel for antialiasing. Keep a further pixel of slack,
+// and never cull coordinates too large to retain subpixel precision.
+struct SelectionClipY {
+    scale: f32,
+    shift: f32,
+    top: f32,
+    bottom: f32,
+}
+
+impl SelectionClipY {
+    const DEVICE_LIMIT: f32 = 1_048_576.0;
+
+    fn new(clip: Rect, row_y: f32, scale: f32) -> Option<Self> {
+        let shift = (row_y * scale + 0.5).floor();
+        let top = clip.y * scale;
+        let height = clip.h * scale;
+        let width = clip.w * scale;
+        // The Metal shader scales the origin and size separately; GL also
+        // scales their sum. Keep the larger bound for both.
+        let bottom = (top + height).max((clip.y + clip.h) * scale);
+        let bounded = |n: f32| n.abs() <= Self::DEVICE_LIMIT;
+        if ![clip.w, clip.h, width, height, scale]
+            .into_iter()
+            .all(|n| n >= f32::MIN_POSITIVE && n.is_finite())
+            || ![scale, shift, top, height, width, bottom]
+                .into_iter()
+                .all(bounded)
+        {
+            return None;
+        }
+        Some(Self {
+            scale,
+            shift,
+            top,
+            bottom,
+        })
+    }
+
+    fn excludes(&self, origin_y: f32, line: &Line) -> bool {
+        let y = (origin_y + line.top) * self.scale;
+        let h = line.height * self.scale;
+        let low = y + self.shift;
+        let high = low + h;
+        // The selected rectangle uses this same top and height. If the
+        // optional horizontal bounds round its height, reserve slack for
+        // that too. Uncertain coordinates keep the stock path.
+        h >= 0.0
+            && [y, h, low, high]
+                .into_iter()
+                .all(|n| n.abs() <= Self::DEVICE_LIMIT)
+            && (high + 2.0 < self.top || low - 2.0 > self.bottom)
+    }
 }
 
 impl<L: RowList> TextSelection<L> {
@@ -140,7 +194,6 @@ impl<L: RowList> TextSelection<L> {
             baseline: None,
             presented: FxHashMap::default(),
             presentation_invalid: false,
-            rects: Vec::new(),
         }
     }
 
@@ -526,6 +579,7 @@ impl<L: RowList> TextSelection<L> {
             let from = if row.index == first { start } else { 0 };
             let to = if row.index == last { end } else { u32::MAX };
             let mut slot = None;
+            let clip_y = SelectionClipY::new(clip, row.rect.y, frame.scale().0);
             for text in chunk.texts() {
                 let Some(base) = text
                     .selection_start
@@ -533,12 +587,27 @@ impl<L: RowList> TextSelection<L> {
                 else {
                     continue;
                 };
-                text.lines.selection(
-                    &text.shaped,
-                    from.saturating_sub(base)..to.saturating_sub(base),
-                    &mut self.rects,
-                );
-                for rect in &self.rects {
+                let range =
+                    from.saturating_sub(base)..to.saturating_sub(base).min(text.shaped.len());
+                if range.start >= range.end {
+                    continue;
+                }
+                for line in &text.lines.lines {
+                    if line.bytes.end < range.start {
+                        continue;
+                    }
+                    if line.bytes.start >= range.end {
+                        break;
+                    }
+                    if clip_y
+                        .as_ref()
+                        .is_some_and(|clip| clip.excludes(text.origin.y, line))
+                    {
+                        continue;
+                    }
+                    let Some(rect) = line.selection(&text.shaped, range.clone()) else {
+                        continue;
+                    };
                     let rect = Rect::new(
                         text.origin.x + rect.x,
                         text.origin.y + rect.y,
@@ -673,5 +742,74 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             }
         }
         best
+    }
+}
+
+#[cfg(test)]
+mod selection_clip_tests {
+    use super::*;
+
+    #[test]
+    fn clip_culling_keeps_antialiased_and_rounded_boundary_lines() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let clip = Rect::new(10.3, 17.2, 200.7, 50.6);
+            for row_y in [-100_000.5, -230.75, -0.5, 0.5, 25.25] {
+                let bounds = SelectionClipY::new(clip, row_y, scale).unwrap();
+                for height in [0.25, 3.5, 16.0, 40.0] {
+                    for y in [-100.0, -1.0, 0.0, 1.0, 17.2, 18.0, 67.5, 68.0, 100.0, 200.0] {
+                        let line = Line {
+                            glyphs: 0..0,
+                            bytes: 0..0,
+                            width: 12.0,
+                            left: 0.0,
+                            top: y - row_y - 8.0,
+                            height,
+                            baseline: 0.0,
+                        };
+                        let top = (8.0 + line.top) * scale + (row_y * scale + 0.5).floor();
+                        let bottom = top + height * scale;
+                        let clip_top = clip.y * scale;
+                        let clip_bottom =
+                            (clip_top + clip.h * scale).max((clip.y + clip.h) * scale);
+                        let possibly_drawn = bottom + 1.0 > clip_top && top - 1.0 < clip_bottom;
+                        if possibly_drawn {
+                            assert!(!bounds.excludes(8.0, &line));
+                        }
+                        if y < -50.0 || y > 150.0 {
+                            assert!(bounds.excludes(8.0, &line));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clip_culling_falls_back_for_uncertain_device_coordinates() {
+        let clip = Rect::new(0.0, 0.0, 100.0, 100.0);
+        for (row_y, scale) in [
+            (0.0, 0.0),
+            (0.0, f32::NAN),
+            (-2_000_000.0, 1.0),
+            (0.0, f32::INFINITY),
+        ] {
+            assert!(SelectionClipY::new(clip, row_y, scale).is_none());
+        }
+        let bounds = SelectionClipY::new(clip, 0.0, 1.0).unwrap();
+        for top in [f32::NAN, f32::INFINITY, -2_000_000.0, 2_000_000.0] {
+            let line = Line {
+                glyphs: 0..0,
+                bytes: 0..0,
+                width: 12.0,
+                left: 0.0,
+                top,
+                height: 16.0,
+                baseline: 0.0,
+            };
+            assert!(!bounds.excludes(0.0, &line));
+        }
+        assert!(
+            SelectionClipY::new(Rect::new(0.0, 0.0, f32::from_bits(1), 100.0), 0.0, 1.0).is_none()
+        );
     }
 }
