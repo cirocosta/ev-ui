@@ -6,9 +6,9 @@
 //! cargo run --release -p ev-ui --example gallery -- --auto --screenshot /tmp/ev-gallery
 //! ```
 //!
-//! `--auto` runs scripted phases and prints a report, with no human; with
-//! `--screenshot DIR` it also writes PNG files of the window's content at
-//! a few moments of the run into `DIR` (and nowhere else).
+//! On Linux, add `--features linux-preview`. Both platforms need a display.
+//! `--auto` runs scripted phases and prints a report. Add `--screenshot DIR`
+//! to capture five frames. Leave it off for timing runs.
 
 // demo arithmetic on small counts and pixel values; rows are synthetic
 #![allow(
@@ -55,111 +55,64 @@ use ev_gauge::alloc::Counting;
 #[global_allocator]
 static ALLOC: Counting = Counting;
 
-/// The frame lead the gallery uses unless `--lead-ms` says otherwise: none.
-/// With real wheel events (`--latency`), no lead had the tightest spread.
 #[cfg(any(
     target_os = "macos",
     all(target_os = "linux", feature = "linux-preview")
 ))]
-const DEFAULT_LEAD: Option<std::time::Duration> = None;
+#[path = "../support/capture.rs"]
+mod capture;
 
 #[cfg(any(
     target_os = "macos",
     all(target_os = "linux", feature = "linux-preview")
 ))]
-fn write_png(dir: &std::path::Path, name: &str, capture: &ev_ui::Capture) -> std::io::Result<()> {
-    use std::io::BufWriter;
-    let file = std::fs::File::create(dir.join(format!("{name}.png")))?;
-    let mut encoder = png::Encoder::new(BufWriter::new(file), capture.width, capture.height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    // the pixels are BGRA with an opaque alpha
-    let (pixels, _) = capture.bgra.as_chunks::<4>();
-    let rgba: Vec<u8> = pixels
-        .iter()
-        .flat_map(|p| [p[2], p[1], p[0], 255])
-        .collect();
-    let mut writer = encoder.write_header().map_err(std::io::Error::other)?;
-    writer
-        .write_image_data(&rgba)
-        .map_err(std::io::Error::other)
-}
+mod options;
 
 #[cfg(any(
     target_os = "macos",
     all(target_os = "linux", feature = "linux-preview")
 ))]
 fn main() -> Result<(), String> {
-    use ev_host::WindowOptions;
+    use ev_ui::host::WindowOptions;
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let auto = args.iter().any(|a| a == "--auto");
-    let latency = args.iter().any(|a| a == "--latency");
-    #[cfg(target_os = "linux")]
-    if latency
-        || args
-            .iter()
-            .any(|a| a.starts_with("--lead-ms=") || a.starts_with("--drawables="))
-    {
-        return Err("latency injection and Metal pacing options require macOS".into());
-    }
-    let flag = |name: &str| {
-        args.iter()
-            .find_map(|a| a.strip_prefix(name).map(str::to_owned))
-    };
-    let lead = flag("--lead-ms=").map_or(DEFAULT_LEAD, |v| {
-        v.parse::<u64>().ok().map(std::time::Duration::from_millis)
-    });
-    let drawables = flag("--drawables=")
-        .and_then(|v| v.parse::<u8>().ok())
-        .unwrap_or(2);
-    let shots = args
-        .iter()
-        .position(|a| a == "--screenshot")
-        .and_then(|i| args.get(i + 1))
-        .map(std::path::PathBuf::from);
-    if let Some(dir) = &shots
-        && let Err(e) = std::fs::create_dir_all(dir)
-    {
-        eprintln!("gallery: cannot create {}: {e}", dir.display());
-        std::process::exit(2);
+    let args = options::parse(std::env::args().skip(1))?;
+    if let Some(dir) = &args.shots {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
     let options = WindowOptions {
         title: "ev-ui gallery".into(),
         size: (1400.0, 900.0),
-        frame_lead: lead,
-        drawable_count: drawables,
+        frame_lead: args.lead,
+        drawable_count: args.drawables,
         ..WindowOptions::default()
     };
     #[cfg(target_os = "macos")]
     let label = format!(
-        "lead {} ms, {drawables} drawables",
-        lead.map_or("none".into(), |l| l.as_millis().to_string())
+        "lead {} ms, {} drawables",
+        args.lead
+            .map_or("none".into(), |l| l.as_millis().to_string()),
+        args.drawables
     );
 
-    let screenshots = shots.is_some();
     let app = move |cx: &ev_ui::Context| {
         let mut gallery = app::Gallery::new(cx);
-        if auto {
-            gallery.set_script(Box::new(auto::Auto::new(screenshots)));
+        if args.auto {
+            gallery.set_script(Box::new(auto::Auto::new(args.shots)));
         }
         // made here, after the application exists
         #[cfg(target_os = "macos")]
-        if let Some(run) = latency.then(|| latency::LatencyRun::new(label)).flatten() {
+        if args.latency {
+            let Some(run) = latency::LatencyRun::new(label) else {
+                eprintln!("gallery: could not initialize scroll injection");
+                std::process::exit(1);
+            };
             gallery.set_script(Box::new(run));
-        }
-        if let Some(dir) = shots {
-            gallery.set_sink(Box::new(move |tag, capture| {
-                let name = auto::shot_name(tag);
-                if let Err(e) = write_png(&dir, name, capture) {
-                    eprintln!("gallery: cannot write {name}: {e}");
-                }
-            }));
         }
         gallery
     };
     let theme =
-        |cx: &ev_ui::Context| app::make_theme(cx, cx.appearance == ev_host::Appearance::Dark);
+        |cx: &ev_ui::Context| app::make_theme(cx, cx.appearance == ev_ui::host::Appearance::Dark);
     let config = ev_ui::WindowConfig {
         options,
         ..Default::default()
@@ -180,6 +133,6 @@ fn main() -> Result<(), String> {
     target_os = "macos",
     all(target_os = "linux", feature = "linux-preview")
 )))]
-fn main() {
-    eprintln!("run on macOS, or enable linux-preview on X11");
+fn main() -> Result<(), &'static str> {
+    Err("run on macOS, or enable linux-preview on X11")
 }

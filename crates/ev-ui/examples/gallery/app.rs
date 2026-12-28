@@ -8,9 +8,9 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ev_draw::color::Palette;
-use ev_draw::geom::{Point, Size};
-use ev_host::{Event, Time};
+use ev_ui::draw::color::Palette;
+use ev_ui::draw::geom::{Point, Size};
+use ev_ui::host::{Event, Time};
 use ev_ui::surface::{Anchor, Change, RowList, Surface};
 use ev_ui::{
     Align, App, Capture, Context, EventCx, FrameStats, Id, PaintCx, Role, Sizing, Style,
@@ -76,10 +76,8 @@ pub trait Script {
     /// Called at the start of every frame, before the tree is built.
     /// `sample` describes the frame before, once there is one.
     fn frame(&mut self, gallery: &mut Gallery, ui: &mut Ui, sample: Option<&FrameSample>);
+    fn captured(&mut self, _tag: u64, _capture: &Capture) {}
 }
-
-/// Where a capture goes.
-pub type Sink = Box<dyn FnMut(u64, &Capture)>;
 
 /// The application.
 pub struct Gallery {
@@ -102,7 +100,6 @@ pub struct Gallery {
     last_alloc_delta: u64,
     previous_start: Option<Time>,
     script: Option<Box<dyn Script>>,
-    sink: Option<Sink>,
 }
 
 /// The theme for a palette choice: the toolkit's, plus the gallery's slots.
@@ -133,7 +130,7 @@ impl Gallery {
     /// the system appearance.
     pub fn new(context: &Context) -> Gallery {
         let styles = Styles::new(&*context.shaper);
-        let dark = context.appearance == ev_host::Appearance::Dark;
+        let dark = context.appearance == ev_ui::host::Appearance::Dark;
         let tabs = (0..TABS as u64)
             .map(|n| {
                 let feed = Feed::new(0xFEED + n);
@@ -179,18 +176,12 @@ impl Gallery {
             last_alloc_delta: 0,
             previous_start: None,
             script: None,
-            sink: None,
         }
     }
 
     /// Installs a script that steers the application.
     pub fn set_script(&mut self, script: Box<dyn Script>) {
         self.script = Some(script);
-    }
-
-    /// Sets where captured frames go.
-    pub fn set_sink(&mut self, sink: Sink) {
-        self.sink = Some(sink);
     }
 
     /// The active tab's feed view.
@@ -571,7 +562,7 @@ impl App for Gallery {
 
     fn event(&mut self, cx: &mut EventCx, _target: Option<Id>, event: &Event) {
         if let Event::Appearance(appearance) = event {
-            let dark = *appearance == ev_host::Appearance::Dark;
+            let dark = *appearance == ev_ui::host::Appearance::Dark;
             if dark != self.dark {
                 self.dark = dark;
                 self.theme.palette = self.palettes[usize::from(dark)].clone();
@@ -581,8 +572,13 @@ impl App for Gallery {
     }
 
     fn captured(&mut self, tag: u64, capture: &Capture) {
-        if let Some(sink) = &mut self.sink {
-            sink(tag, capture);
+        if let Some(script) = &mut self.script {
+            script.captured(tag, capture);
         }
+    }
+
+    fn capture_failed(&mut self, tag: u64, (width, height): (u32, u32)) {
+        eprintln!("gallery: capture {tag} is too large ({width}x{height})");
+        std::process::exit(1);
     }
 }

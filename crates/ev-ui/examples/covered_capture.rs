@@ -4,9 +4,9 @@
 mod native {
     use std::time::Duration;
 
-    use ev_draw::color::Rgba;
-    use ev_host::mac::is_confirmed_occluded;
-    use ev_host::{Command, FrameTime, Time, WindowId, WindowOptions};
+    use ev_ui::draw::color::Rgba;
+    use ev_ui::host::mac::is_confirmed_occluded;
+    use ev_ui::host::{Command, FrameTime, Time, WindowId, WindowOptions};
     use ev_ui::selection_measure::{self, DRAIN_TIMER};
     use ev_ui::{App, Capture, EventCx, Id, Sizing, Style, Theme, Ui};
 

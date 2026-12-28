@@ -6,7 +6,8 @@
 //! cargo run --release -p ev-ui --example field_demo -- --auto --screenshot /tmp/ev-field.png
 //! ```
 //!
-//! `--auto` needs no window server and no human. It types a scripted
+//! On Linux, enable `linux-preview` for the interactive window.
+//! `--auto` requires macOS and Metal. It types a scripted
 //! sequence (typing, a newline, submit, a double click, a composition)
 //! by feeding events to the driver through the scripted host, draws with
 //! Metal into an offscreen texture with the real fonts, writes the final
@@ -17,9 +18,9 @@
     all(target_os = "linux", feature = "linux-preview")
 ))]
 mod demo {
-    use ev_draw::color::Paint;
-    use ev_draw::text::TextStyle;
-    use ev_host::WindowOptions;
+    use ev_ui::draw::color::Paint;
+    use ev_ui::draw::text::TextStyle;
+    use ev_ui::host::WindowOptions;
     use ev_ui::{
         App, Capture, Edges, Id, Sizing, Style, TextFieldResponse, TextFieldState, TextFieldStyle,
         Ui, slot,
@@ -166,23 +167,8 @@ mod demo {
 }
 
 #[cfg(target_os = "macos")]
-fn write_png(path: &std::path::Path, capture: &ev_ui::Capture) -> std::io::Result<()> {
-    use std::io::BufWriter;
-    let file = std::fs::File::create(path)?;
-    let mut encoder = png::Encoder::new(BufWriter::new(file), capture.width, capture.height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    // the pixels are BGRA with an opaque alpha
-    let (pixels, _) = capture.bgra.as_chunks::<4>();
-    let rgba: Vec<u8> = pixels
-        .iter()
-        .flat_map(|p| [p[2], p[1], p[0], 255])
-        .collect();
-    let mut writer = encoder.write_header().map_err(std::io::Error::other)?;
-    writer
-        .write_image_data(&rgba)
-        .map_err(std::io::Error::other)
-}
+#[path = "support/capture.rs"]
+mod capture;
 
 /// The scripted run: the real stack with an offscreen Metal target, driven
 /// by the scripted host.
@@ -192,11 +178,11 @@ fn write_png(path: &std::path::Path, capture: &ev_ui::Capture) -> std::io::Resul
 fn auto(shot: Option<std::path::PathBuf>) -> Result<(), String> {
     use std::sync::Arc;
 
-    use ev_draw::arena::Arena;
-    use ev_draw::atlas::Atlas;
-    use ev_draw::metal::{MetalBlocks, MetalRenderer};
-    use ev_draw::text::{CoreTextShaper, Shaper};
-    use ev_host::{
+    use ev_ui::draw::arena::Arena;
+    use ev_ui::draw::atlas::Atlas;
+    use ev_ui::draw::metal::{MetalBlocks, MetalRenderer};
+    use ev_ui::draw::text::{CoreTextShaper, Shaper};
+    use ev_ui::host::{
         Button, Event, Key, KeyEvent, KeyState, Modifiers, Pointer, PointerKind, Script, TextEvent,
         Time,
     };
@@ -258,7 +244,7 @@ fn auto(shot: Option<std::path::PathBuf>) -> Result<(), String> {
             state: KeyState::Down,
             key,
             modifiers,
-            code: ev_host::code::UNKNOWN,
+            code: ev_ui::host::code::UNKNOWN,
             repeat: false,
             text: None,
             time: Time::default(),
@@ -328,7 +314,7 @@ fn auto(shot: Option<std::path::PathBuf>) -> Result<(), String> {
         .ok_or("the presenter returned no pixels")?;
     match shot {
         Some(path) => {
-            write_png(&path, &capture).map_err(|e| format!("{}: {e}", path.display()))?;
+            capture::write_png(&path, &capture).map_err(|e| format!("{}: {e}", path.display()))?;
             println!(
                 "field_demo: wrote {} ({} x {})",
                 path.display(),
@@ -345,19 +331,17 @@ fn auto(shot: Option<std::path::PathBuf>) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let shot = args
-        .iter()
-        .position(|a| a == "--screenshot")
-        .and_then(|i| args.get(i + 1))
-        .map(std::path::PathBuf::from);
-    if args.iter().any(|a| a == "--auto") {
-        if let Err(e) = auto(shot) {
-            eprintln!("field_demo: {e}");
-            std::process::exit(1);
+fn main() -> Result<(), String> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    match args.as_slice() {
+        [] => {}
+        [mode] if mode == "--auto" => return auto(None),
+        [mode, flag, path]
+            if mode == "--auto" && flag == "--screenshot" && !path.starts_with("--") =>
+        {
+            return auto(Some(path.into()));
         }
-        return;
+        _ => return Err("usage: field_demo [--auto [--screenshot FILE]]".into()),
     }
     ev_ui::run(
         |_| demo::Demo::new(),
@@ -384,6 +368,6 @@ fn main() -> Result<(), String> {
     target_os = "macos",
     all(target_os = "linux", feature = "linux-preview")
 )))]
-fn main() {
-    eprintln!("run on macOS, or enable linux-preview on X11");
+fn main() -> Result<(), &'static str> {
+    Err("run on macOS, or enable linux-preview on X11")
 }

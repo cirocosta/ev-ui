@@ -31,9 +31,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use ev_host::mac::ScrollInjector;
-use ev_host::{FrameKind, Time};
 use ev_ui::Ui;
+use ev_ui::host::mac::ScrollInjector;
+use ev_ui::host::{FrameKind, Time};
 use ev_ui::surface::Anchor;
 
 use super::app::{FrameSample, Gallery, Script};

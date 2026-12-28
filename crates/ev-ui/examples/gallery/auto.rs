@@ -13,11 +13,12 @@
 //! through the application's methods, so there is no input-to-present
 //! latency to report; the status bar shows it for a human at the window.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
-use ev_host::Time;
-use ev_ui::Ui;
+use ev_ui::host::Time;
 use ev_ui::surface::Anchor;
+use ev_ui::{Capture, Ui};
 
 use super::app::{FrameSample, Gallery, Script};
 
@@ -113,7 +114,7 @@ const PHASES: [Def; 9] = [
 ];
 
 /// Capture tags, in the order they are taken.
-pub const SHOTS: [&str; 5] = [
+const SHOTS: [&str; 5] = [
     "01-light",
     "02-dark",
     "03-scroll",
@@ -176,9 +177,16 @@ enum Stage {
     Done,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shot {
+    Pending,
+    Requested,
+    Written,
+}
+
 /// The scripted run.
 pub struct Auto {
-    screenshots: bool,
+    screenshots: Option<PathBuf>,
     stage: Stage,
     index: usize,
     started: Option<Time>,
@@ -187,7 +195,7 @@ pub struct Auto {
     frames0: u64,
     idle_frames: u64,
     switches: u32,
-    shot_taken: [bool; 5],
+    shots: [Shot; SHOTS.len()],
     skip_sample: bool,
     report: Vec<String>,
     failures: Vec<String>,
@@ -196,7 +204,7 @@ pub struct Auto {
 
 impl Auto {
     /// A run; with `screenshots`, it asks for frame captures.
-    pub fn new(screenshots: bool) -> Auto {
+    pub fn new(screenshots: Option<PathBuf>) -> Auto {
         Auto {
             screenshots,
             stage: Stage::Boot { settled: 0 },
@@ -207,7 +215,7 @@ impl Auto {
             frames0: 0,
             idle_frames: 0,
             switches: 0,
-            shot_taken: [false; 5],
+            shots: [Shot::Pending; SHOTS.len()],
             skip_sample: false,
             report: Vec::new(),
             failures: Vec::new(),
@@ -332,6 +340,13 @@ impl Auto {
         for line in &self.report {
             println!("{line}");
         }
+        if self.screenshots.is_some() {
+            for (name, status) in SHOTS.into_iter().zip(self.shots) {
+                if status != Shot::Written {
+                    self.failures.push(format!("missing capture {name}.png"));
+                }
+            }
+        }
         for failure in &self.failures {
             println!("FAIL: {failure}");
         }
@@ -340,8 +355,8 @@ impl Auto {
 
     /// Takes the screenshots that belong to the phase and moment.
     fn shoot(&mut self, ui: &mut Ui, shot: usize) {
-        if self.screenshots && !self.shot_taken[shot] {
-            self.shot_taken[shot] = true;
+        if self.screenshots.is_some() && self.shots[shot] == Shot::Pending {
+            self.shots[shot] = Shot::Requested;
             ui.capture(shot as u64);
             self.skip_sample = true;
         }
@@ -467,9 +482,7 @@ impl Script for Auto {
                     ui.request_frame();
                 }
                 g.set_dark(ui, next == 1);
-                if self.screenshots {
-                    ui.capture(next as u64);
-                }
+                self.shoot(ui, next);
                 if next == 1 {
                     self.stage = Stage::Phase;
                     g.set_dark(ui, true);
@@ -499,12 +512,15 @@ impl Script for Auto {
             Stage::Done => {}
         }
     }
-}
 
-/// The name of capture `tag`.
-pub fn shot_name(tag: u64) -> &'static str {
-    SHOTS
-        .get(usize::try_from(tag).unwrap_or(usize::MAX))
-        .copied()
-        .unwrap_or("shot")
+    fn captured(&mut self, tag: u64, capture: &Capture) {
+        let Some(dir) = &self.screenshots else { return };
+        let index = tag as usize;
+        let path = dir.join(format!("{}.png", SHOTS[index]));
+        if let Err(e) = super::capture::write_png(&path, capture) {
+            eprintln!("gallery: cannot write {}: {e}", path.display());
+            std::process::exit(1);
+        }
+        self.shots[index] = Shot::Written;
+    }
 }
