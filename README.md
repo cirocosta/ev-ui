@@ -6,6 +6,8 @@ The native host on macOS 14 (Sonoma) or newer uses AppKit, Core Text and Metal. 
 
 ## Add EV UI
 
+EV UI requires Rust 1.99.1 or newer.
+
 ```sh
 cargo add ev-ui --git https://github.com/cirocosta/ev-ui
 ```
