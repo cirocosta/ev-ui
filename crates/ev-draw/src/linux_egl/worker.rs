@@ -493,7 +493,8 @@ fn draw(
         .ok_or("admitted only with a drawable")?;
     renderer.configure(size)?;
     let shown = renderer.drawable.replace(packet.configure);
-    if surface.take_exposed() || shown != Some(packet.configure) {
+    // a capture reads the back buffer, which has to hold the frame.
+    if surface.take_exposed() || shown != Some(packet.configure) || capture.is_some() {
         renderer.redraw_whole();
     }
     let outcome = renderer

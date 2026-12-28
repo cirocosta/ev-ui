@@ -18,6 +18,8 @@ pub(super) enum Redraw {
     Keep,
     /// draw and copy only this part of the kept back buffer
     Part(Area),
+    /// draw nothing: the window already shows this frame
+    Nothing,
 }
 
 pub(super) struct Damage {
@@ -26,7 +28,10 @@ pub(super) struct Damage {
     frame: Frame,
     palette: Palette,
     slot_base: u32,
+    /// the back buffer holds the last frame
     kept: bool,
+    /// the window shows the last frame, unless its owner lost it
+    shown: bool,
 }
 
 impl Damage {
@@ -37,7 +42,15 @@ impl Damage {
             palette: Palette::default(),
             slot_base: 0,
             kept: false,
+            shown: false,
         }
+    }
+
+    /// The next frame has to reach the window, even if it changes nothing.
+    /// Returns whether the back buffer holds the last frame.
+    pub(super) fn redraw_whole(&mut self) -> bool {
+        self.shown = false;
+        self.kept
     }
 
     /// Records the frame that the caller draws next. `kept` is false if the
@@ -70,10 +83,16 @@ impl Damage {
         self.frame.copy_submission_from(frame);
         self.palette.clone_from(palette);
         self.slot_base = slot_base;
-        let had = std::mem::replace(&mut self.kept, area.is_some());
+        let had = std::mem::replace(&mut self.kept, area.is_some()) && kept;
+        let shown = std::mem::replace(&mut self.shown, true) && kept;
         match area {
             None => Redraw::Swap,
-            Some(area) if had && kept => Redraw::Part(area),
+            Some(area) if shown && area.is_empty() => {
+                // a swap showed the last frame, but lost the back buffer.
+                self.kept = had;
+                Redraw::Nothing
+            }
+            Some(area) if had => Redraw::Part(area),
             Some(_) => Redraw::Keep,
         }
     }

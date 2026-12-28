@@ -211,19 +211,22 @@ impl RetainedGl {
         matches!(self.redraw, Redraw::Part(_))
     }
 
-    /// Shows the frame in the back buffer.
+    /// Shows the frame in the back buffer, unless the window already does.
     pub(super) fn swap_window(&mut self) -> Result<(), String> {
         let part = match self.redraw {
             Redraw::Swap => None,
             Redraw::Keep => Some([0, 0, self.width, self.height]),
             Redraw::Part(area) => Some(gl_rect(area, self.height)),
+            Redraw::Nothing => Some([0; 4]),
         };
-        if let (Some(part), Some(damage)) = (part, &self.damage) {
-            self.context.make_current()?;
-            // SAFETY: the context that loaded the call is current.
-            unsafe { damage.show(part) };
-        } else {
-            self.context.swap_window()?;
+        match (part, &self.damage) {
+            (Some([_, _, 0, 0]), _) => {}
+            (Some(part), Some(damage)) => {
+                self.context.make_current()?;
+                // SAFETY: the context that loaded the call is current.
+                unsafe { damage.show(part) };
+            }
+            _ => self.context.swap_window()?,
         }
         self.unswapped = false;
         #[cfg(test)]
@@ -418,7 +421,9 @@ impl RetainedGl {
     /// Do not build on what the window and the back buffer hold now. After
     /// a swap, the next frame is whole in any case.
     pub(super) fn redraw_whole(&mut self) {
-        self.unswapped |= !matches!(self.redraw, Redraw::Swap);
+        if let Some(damage) = &mut self.damage {
+            self.unswapped |= damage.redraw_whole();
+        }
     }
 
     /// The same decoded-image source used by Desk. Do not attach a GPU
@@ -805,6 +810,10 @@ impl RetainedGl {
             Redraw::Part(area) => Some(gl_rect(area, self.height)),
             _ => None,
         };
+        let nothing = matches!(self.redraw, Redraw::Nothing);
+        if nothing {
+            self.groups.clear();
+        }
         let color = rgba(frame.clear());
         #[cfg(test)]
         let mut calls = 0u32;
@@ -817,7 +826,11 @@ impl RetainedGl {
                 gl.scissor(x, y, width, height);
             }
             gl.clear_color(color[0], color[1], color[2], color[3]);
-            gl.clear(glow::COLOR_BUFFER_BIT);
+            // the first clear or draw after a swap sizes the back buffer, so a
+            // resize after this frame would clip the next one.
+            if !nothing {
+                gl.clear(glow::COLOR_BUFFER_BIT);
+            }
             gl.bind_buffer_base(SSBO, 1, Some(dynamic.scopes.name));
             gl.bind_buffer_base(SSBO, 2, Some(dynamic.refs.name));
             gl.bind_buffer_base(SSBO, 3, Some(self.glyph_buffer.name));
@@ -2010,14 +2023,14 @@ mod tests {
 
     /// Draws one scripted scene that changes a little or a lot at each step
     /// and returns what the window showed after each frame, with the count
-    /// of frames that drew only a part.
+    /// of frames that drew only a part and of those that drew nothing.
     #[allow(
         clippy::cast_precision_loss,
         clippy::cast_possible_truncation,
         clippy::too_many_lines,
         reason = "small test values, and one script of changes"
     )]
-    fn shown_after_each_change(seed: u32, partial: bool) -> (Vec<Vec<[u8; 3]>>, usize) {
+    fn shown_after_each_change(seed: u32, partial: bool) -> (Vec<Vec<[u8; 3]>>, [usize; 2]) {
         use crate::atlas::GlyphKey;
         use crate::chunk::ChunkBuilder;
         use crate::text::FontId;
@@ -2068,9 +2081,9 @@ mod tests {
         let mut scroll = [0.0_f32; ROWS];
         let (mut caret, mut line, mut above) = (0.0, false, false);
         let mut palette = Palette::default();
-        let (mut frames, mut parts) = (Vec::new(), 0);
-        for _ in 0..80 {
-            for _ in 0..=random(2) {
+        let (mut frames, mut parts, mut nothing) = (Vec::new(), 0, 0);
+        for _ in 0..120 {
+            for _ in 0..random(3) {
                 let row = random(ROWS as u32) as usize;
                 match random(11) {
                     0..=3 => caret = random(300) as f32 + 0.5,
@@ -2125,6 +2138,7 @@ mod tests {
             }
             renderer.draw(&frame, &palette).unwrap();
             parts += usize::from(matches!(renderer.redraw, Redraw::Part(_)));
+            nothing += usize::from(matches!(renderer.redraw, Redraw::Nothing));
             // the worker does not show a frame that a resize overtook.
             if random(8) != 0 {
                 renderer.swap_window().unwrap();
@@ -2139,7 +2153,7 @@ mod tests {
                 );
             }
         }
-        (frames, parts)
+        (frames, [parts, nothing])
     }
 
     #[test]
@@ -2147,9 +2161,10 @@ mod tests {
     fn drawing_only_the_changes_shows_the_same_pixels() {
         for seed in 1..=4 {
             let (want, none) = shown_after_each_change(seed, false);
-            let (got, parts) = shown_after_each_change(seed, true);
-            assert_eq!(none, 0);
+            let (got, [parts, nothing]) = shown_after_each_change(seed, true);
+            assert_eq!(none, [0, 0]);
             assert!(parts > 15, "only {parts} frames drew a part, seed {seed}");
+            assert!(nothing > 5, "only {nothing} drew nothing, seed {seed}");
             assert_eq!(got.len(), want.len());
             for (step, (got, want)) in got.iter().zip(&want).enumerate() {
                 let wrong = got.iter().zip(want).filter(|(a, b)| a != b).count();
