@@ -6,7 +6,7 @@ use std::thread::JoinHandle;
 use super::{
     RetainedBlocks,
     draw::{RetainedGl, capture_bytes},
-    sdl::{Sdl, SdlCursor, SdlSize, SdlStamped, SdlWake},
+    sdl::{Sdl, SdlCursor, SdlEvent, SdlSize, SdlStamped, SdlWake},
     surface::{Configure, Surface},
 };
 use crate::arena::{Arena, Completed, RendererClaim};
@@ -68,6 +68,9 @@ pub struct SubmissionReport {
     pixel_size: (i32, i32),
     #[cfg(test)]
     pixels: Option<Vec<u8>>,
+    /// drew and copied only what changed
+    #[cfg(test)]
+    part: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -88,6 +91,8 @@ impl SubmissionReport {
             pixel_size: packet.configure.pixels().expect("admitted with a drawable"),
             #[cfg(test)]
             pixels: None,
+            #[cfg(test)]
+            part: false,
         }
     }
 }
@@ -315,7 +320,11 @@ impl GraphicsWorker {
     }
 
     pub fn window_event(&self, wait_ms: i32) -> Result<Option<SdlStamped>, String> {
-        self.window.event(wait_ms)
+        let event = self.window.event(wait_ms)?;
+        if let Some(SdlEvent::Expose) = event.as_ref().map(|e| &e.event) {
+            self.surface.expose();
+        }
+        Ok(event)
     }
 
     /// Updates the title of the SDL window on its owner thread.
@@ -481,6 +490,10 @@ fn draw(
         .pixels()
         .ok_or("admitted only with a drawable")?;
     renderer.configure(size)?;
+    let shown = renderer.drawable.replace(packet.configure);
+    if surface.take_exposed() || shown != Some(packet.configure) {
+        renderer.redraw_whole();
+    }
     let outcome = renderer
         .try_draw_reserved(&packet.frame, &packet.palette, Some(packet.serial))?
         .ok_or("worker slot invariant")?;
@@ -534,6 +547,10 @@ fn draw(
         }
         *capture = None;
         report.capture = Some(result);
+    }
+    #[cfg(test)]
+    {
+        report.part = renderer.draws_part();
     }
     renderer.swap_window()?;
     Ok(report)
@@ -981,9 +998,180 @@ mod tests {
         assert_eq!(&pixels[at..at + 4], &[255, 0, 0, 255]);
     }
 
+    // cover the window for a moment. without a compositor, the X server
+    // then clears that part and asks for a repaint.
+    fn cover(worker: &GraphicsWorker, client: &impl x11rb::connection::Connection) {
+        use x11rb::protocol::xproto::{ConnectionExt, CreateWindowAux, WindowClass};
+        use x11rb::wrapper::ConnectionExt as _;
+
+        let screen = &client.setup().roots[0];
+        let at = client
+            .translate_coordinates(worker.window.xid().unwrap(), screen.root, 100, 120)
+            .unwrap()
+            .reply()
+            .unwrap();
+        let above = client.generate_id().unwrap();
+        client
+            .create_window(
+                screen.root_depth,
+                above,
+                screen.root,
+                at.dst_x,
+                at.dst_y,
+                90,
+                70,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                screen.root_visual,
+                &CreateWindowAux::new()
+                    .override_redirect(1)
+                    .background_pixel(0),
+            )
+            .unwrap();
+        client.map_window(above).unwrap();
+        client.sync().unwrap();
+        client.destroy_window(above).unwrap();
+        client.sync().unwrap();
+        wait_for_exposure(worker);
+    }
+
+    fn wait_for_exposure(worker: &GraphicsWorker) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(std::time::Instant::now() < deadline, "no expose event");
+            if let Some(event) = worker.window_event(20).unwrap()
+                && let SdlEvent::Expose = event.event
+            {
+                return;
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
+    #[allow(clippy::too_many_lines, reason = "one script of exposures")]
+    fn an_exposed_window_is_repainted_whole_by_the_next_small_change() {
+        use x11rb::protocol::xproto::ConnectionExt;
+        use x11rb::wrapper::ConnectionExt as _;
+
+        const SIZE: (i32, i32) = (420, 360);
+        assert_eq!(std::env::var("EV_UI_TEST_XVFB").as_deref(), Ok("1"));
+        let blocks = Arc::new(RetainedBlocks::default());
+        let arena = Arena::new(blocks.clone(), 256);
+        // hold a frame before it is drawn, or between that and its copy.
+        let hold = Arc::new(std::sync::Mutex::new(None::<bool>));
+        let (reached, entered) = mpsc::sync_channel(1);
+        let (release, gate) = mpsc::sync_channel(1);
+        let gate = Arc::new(std::sync::Mutex::new(gate));
+        let stage = hold.clone();
+        let before_draw = move || {
+            let Some(drawn) = stage.lock().unwrap().take() else {
+                return;
+            };
+            let (reached, gate) = (reached.clone(), gate.clone());
+            let wait = move || {
+                reached.send(()).unwrap();
+                let gate = gate.lock().unwrap();
+                gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            };
+            if drawn {
+                DRAWN.set(Some(Box::new(wait)));
+            } else {
+                wait();
+            }
+        };
+        let mut worker =
+            start_held(blocks, arena, Atlas::default(), SIZE, || {}, before_draw).unwrap();
+        worker.native_events().unwrap();
+        let (client, _) = x11rb::connect(None).unwrap();
+
+        // a caret that moves over a plain ground.
+        let submit = |worker: &mut GraphicsWorker, x: u16| {
+            let mut frame = Frame::new();
+            frame.begin(Size::new(420.0, 360.0), Scale(1.0), Rgba::hex(0x573d_25ff));
+            let slot = frame.slot(Slot::new(Point::default(), Rect::default(), 1.0));
+            let caret = Rect::new(f32::from(x), 20.0, 2.0, 18.0);
+            frame.mid(Instance::quad(caret, Rgba::hex(0xffff_ffff).into()), slot);
+            let sent = worker.try_submit(&frame, &Palette::default()).unwrap();
+            assert!(sent.is_some());
+        };
+        // whether the frame drew only a part. Mesa 25.2 copies the whole
+        // back buffer for any part, which hides a part that isn't enough.
+        let finish = |worker: &mut GraphicsWorker| {
+            let packet = worker.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let report = worker.reclaim(packet).unwrap();
+            assert_eq!(report.discarded, None);
+            report.part
+        };
+        let wrong = |worker: &GraphicsWorker, caret: u16| {
+            let caret = usize::from(caret);
+            let shown = worker.window.shown();
+            assert_eq!(shown.len(), 420 * 360);
+            let right = |(at, &[b, g, r, _]): (usize, &[u8; 4])| {
+                let on = (caret..caret + 2).contains(&(at % 420)) && (20..38).contains(&(at / 420));
+                [b, g, r] == if on { [255; 3] } else { [0x25, 0x3d, 0x57] }
+            };
+            shown.iter().enumerate().filter(|&at| !right(at)).count()
+        };
+        for x in [10, 20, 30] {
+            submit(&mut worker, x);
+            finish(&mut worker);
+            assert_eq!(wrong(&worker, x), 0);
+        }
+        // startup can still have an exposure of its own to report.
+        while worker.window_event(50).unwrap().is_some() {}
+        submit(&mut worker, 40);
+        finish(&mut worker);
+        submit(&mut worker, 45);
+        assert!(finish(&mut worker));
+
+        // nothing in flight
+        cover(&worker, &client);
+        assert_eq!(wrong(&worker, 45), 90 * 70, "nothing was cleared");
+        submit(&mut worker, 50);
+        assert!(!finish(&mut worker));
+        assert_eq!(wrong(&worker, 50), 0);
+
+        // a frame that is queued, then one that is drawn but not shown
+        for drawn in [false, true] {
+            submit(&mut worker, 60);
+            assert!(finish(&mut worker));
+            *hold.lock().unwrap() = Some(drawn);
+            submit(&mut worker, 70);
+            entered.recv_timeout(Duration::from_secs(5)).unwrap();
+            cover(&worker, &client);
+            release.send(()).unwrap();
+            // the first frame that is drawn after the exposure is whole.
+            assert_eq!(finish(&mut worker), drawn);
+            submit(&mut worker, 80);
+            assert_eq!(finish(&mut worker), !drawn);
+            assert_eq!(wrong(&worker, 80), 0);
+        }
+
+        // hidden and shown again at the same size
+        let window = worker.window.xid().unwrap();
+        client.unmap_window(window).unwrap();
+        client.sync().unwrap();
+        assert_eq!(worker.native_configure(None), Ok(true));
+        client.map_window(window).unwrap();
+        client.sync().unwrap();
+        wait_for_exposure(&worker);
+        assert_eq!(worker.native_configure(Some(SIZE)), Ok(true));
+        assert_ne!(wrong(&worker, 80), 0, "nothing was cleared");
+        submit(&mut worker, 90);
+        assert!(!finish(&mut worker));
+        assert_eq!(wrong(&worker, 90), 0);
+        submit(&mut worker, 100);
+        assert!(finish(&mut worker));
+        // the same without an event from the X server
+        assert_eq!(worker.native_configure(None), Ok(true));
+        assert_eq!(worker.native_configure(Some(SIZE)), Ok(true));
+        submit(&mut worker, 110);
+        assert!(!finish(&mut worker));
+    }
+
     // act as a window manager that ignores the size hints.
     fn force_size(worker: &GraphicsWorker, width: u32, height: u32) -> (i32, i32) {
-        use super::super::SdlEvent;
         use x11rb::connection::Connection;
         use x11rb::protocol::xproto::{ConfigureWindowAux, ConnectionExt};
 
