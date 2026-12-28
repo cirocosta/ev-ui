@@ -1,4 +1,4 @@
-//! `cargo run --release -p ev-draw --features perf --example perf_draw [args]`.
+//! `cargo run --release -p ev-draw --features perf --example perf_draw -- [args]`.
 //! The baseline path comes from `EV_DRAW_BASELINE`.
 use ev_gauge::alloc::Counting;
 

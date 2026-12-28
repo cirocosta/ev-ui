@@ -9,10 +9,10 @@ mod native {
     use std::path::PathBuf;
     use std::time::Duration;
 
-    use ev_draw::color::Rgba;
-    use ev_draw::geom::{Scale, Size};
-    use ev_host::mac::MacWindow;
-    use ev_host::{Command, FrameKind, Time, Window, WindowOptions};
+    use ev_ui::draw::color::Rgba;
+    use ev_ui::draw::geom::{Scale, Size};
+    use ev_ui::host::mac::MacWindow;
+    use ev_ui::host::{Command, FrameKind, Time, Window, WindowOptions};
     use ev_ui::selection_measure::{self, DRAIN_TIMER};
     use ev_ui::{App, Context, EventCx, Id, Sizing, Style, Ui};
 
@@ -166,7 +166,7 @@ mod native {
     }
 
     fn write_row(draw: &selection_measure::Draw, frame: &Geometry, region: &str) {
-        let wait = |span: Option<ev_draw::render::RenderInterval>| {
+        let wait = |span: Option<ev_ui::draw::render::RenderInterval>| {
             span.map_or(0, |span| span.end.saturating_sub(span.begin).as_nanos())
         };
         let drawable = wait(draw.render_timing.and_then(|t| t.drawable));
@@ -466,7 +466,7 @@ mod native {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use ev_host::FrameTime;
+        use ev_ui::host::FrameTime;
 
         fn at(ms: u64) -> Time {
             Time::from_nanos(ms * 1_000_000)
@@ -490,7 +490,7 @@ mod native {
                 build_begin: at(ms),
                 cause: ev_ui::Cause::default(),
                 next: None,
-                render_stats: ev_draw::render::RenderStats::default(),
+                render_stats: ev_ui::draw::render::RenderStats::default(),
                 annotations: [None; 2],
             }
         }

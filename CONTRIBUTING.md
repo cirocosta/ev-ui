@@ -41,3 +41,16 @@ Use diagnostic examples in the [performance guide](docs/05-testing-and-performan
 - Leave precise type and method contracts to Rustdoc; link the source and examples instead of duplicating signatures.
 - Keep platform differences, limitations and diagnostic recipes explicit. Do not make performance or compatibility promises that the measurements cannot establish.
 - Update examples, links and prose together when an API changes. Use a diagram when it explains a boundary or sequence more clearly than a paragraph.
+
+## Release the workspace
+
+Use the pinned Cargo toolchain. Set `workspace.package.version` and the four internal version requirements in the root `Cargo.toml` together. Refresh `Cargo.lock` with `cargo check --workspace` and commit the release changes.
+
+```sh
+make check
+cargo publish --workspace --locked --dry-run
+```
+
+Inspect the five archives in `target/package/tmp-crate` and the extracted trees in `target/package`. Check the licenses, font files, shaders and gallery sources. Cargo omits the local test-only self-dependency from the packaged `ev-ui` manifest. Enable `probe` when running its tests outside the workspace.
+
+For an approved release, authenticate with `cargo login` and run `cargo publish --workspace --locked` from the clean release commit. Cargo uploads dependencies first. If interrupted, check which versions reached crates.io before retrying. Published versions cannot be overwritten.

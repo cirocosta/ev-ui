@@ -11,7 +11,7 @@ check:
 test:
 	cargo test --locked --workspace --all-features --exclude ev-host
 	cargo test --locked --all-features -p ev-host --lib
-	cargo test --locked --all-features -p ev-ui --example window_open --example frame_pacing --example gallery
+	cargo test --locked --workspace --all-features --examples
 
 ifeq ($(shell uname -s),Linux)
 native:

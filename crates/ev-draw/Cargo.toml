@@ -1,9 +1,16 @@
 [package]
 name = "ev-draw"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 publish.workspace = true
-description = "drawing: text, display chunks, frames, renderers"
+license.workspace = true
+repository.workspace = true
+description = "Retained drawing, text shaping and GPU renderers for EV UI"
+
+[package.metadata.docs.rs]
+default-target = "aarch64-apple-darwin"
+targets = ["x86_64-unknown-linux-gnu"]
+features = ["linux-preview"]
 
 [lib]
 doctest = false
@@ -21,7 +28,7 @@ unicode-segmentation.workspace = true
 [dev-dependencies]
 ev-gauge.workspace = true
 # the bundled faces the registration tests load
-ev-fonts = { path = "../ev-fonts" }
+ev-fonts.workspace = true
 
 [[example]]
 name = "perf_draw"
@@ -75,7 +82,7 @@ objc2-quartz-core = { version = "0.3", default-features = false, features = [
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ev-fonts = { path = "../ev-fonts", optional = true }
+ev-fonts = { workspace = true, optional = true }
 rustybuzz = { version = "0.20", optional = true }
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"], optional = true }
 x11rb = { version = "0.13", features = ["randr"], optional = true }

@@ -584,6 +584,6 @@ fn main() {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn main() {
-    eprintln!("host_demo needs macOS");
+fn main() -> Result<(), &'static str> {
+    Err("host_demo needs macOS")
 }

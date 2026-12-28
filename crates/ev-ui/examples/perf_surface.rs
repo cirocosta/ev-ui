@@ -1,4 +1,4 @@
-//! `cargo run --release -p ev-ui --features perf --example perf_surface [args]`.
+//! `cargo run --release -p ev-ui --features perf --example perf_surface -- [args]`.
 //! The baseline path comes from `EV_SURFACE_BASELINE`.
 
 use ev_gauge::alloc::Counting;

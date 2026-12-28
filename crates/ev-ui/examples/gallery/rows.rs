@@ -6,11 +6,11 @@
 
 use std::sync::Arc;
 
-use ev_draw::color::{Paint, PaletteIndex, Rgba};
-use ev_draw::geom::{Point, Rect, Size};
-use ev_draw::instance::Instance;
-use ev_draw::text::{Lines, ShapeCache, Shaper, StyleRun, TextStyle};
 use ev_ui::LINK;
+use ev_ui::draw::color::{Paint, PaletteIndex, Rgba};
+use ev_ui::draw::geom::{Point, Rect, Size};
+use ev_ui::draw::instance::Instance;
+use ev_ui::draw::text::{Lines, ShapeCache, Shaper, StyleRun, TextStyle};
 use ev_ui::slot;
 use ev_ui::surface::{Prepare, PrepareCx, Prepared, Row};
 
@@ -57,7 +57,7 @@ pub fn extra_colors(dark: bool) -> [(u8, u32); 8] {
 }
 
 /// Sets the gallery's extra slots in `palette`.
-pub fn set_extras(palette: &mut ev_draw::color::Palette, dark: bool) {
+pub fn set_extras(palette: &mut ev_ui::draw::color::Palette, dark: bool) {
     for (slot, rgba) in extra_colors(dark) {
         palette.set(PaletteIndex(slot), Rgba::hex(rgba));
     }

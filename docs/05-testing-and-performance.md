@@ -120,7 +120,7 @@ Use fresh trace paths, the same visible fixed-refresh display and the same workl
 
 The summary separates active dispatch outcomes from unique presentations inside the half-open observed window; a receipt for an active dispatch can arrive after the gesture ends. The interior target-slot estimate is unknown for variable or irregular cadence. `COMPLETE` means the capture is structurally complete, not that the physical acceptance threshold passed. Compare motion span, first/tail delay and largest observed presentation gap with the original physical target. `ev-profiler spans drag.json` inspects the exported intervals, including drain; it is not a verdict on the active gesture.
 
-Run the probe’s deterministic report tests explicitly (the ordinary example-test list does not include them):
+To run just the resize report tests from `make test`, use
 
 ```sh
 cargo test --locked -p ev-ui --features perf --example resize_present
@@ -133,6 +133,8 @@ cargo run --locked --release -p ev-ui --example window_open -- --serials
 cargo run --locked --release -p ev-ui --example window_open -- --direct --serials
 cargo run --locked --release -p ev-ui --example window_open -- --no-open --serials
 ```
+
+The probe exits with `missed the budget on this display` if the open takes at least one refresh or a primary presentation gap exceeds 1.5 refreshes. At 120 Hz those limits are 8.33 ms and 12.5 ms. Run the primary-only control under the same conditions.
 
 All three observe twelve measured refresh periods from the request. Four extra refreshes and a 300 ms drain collect boundary and delayed feedback; neither extends the comparison interval. The report separates wait before opening, synchronous open time, primary presentation gaps and the secondary's first confirmed receipt (in-window, late or missing). Late or missing is inconclusive, not a secondary latency guarantee. Require a stable pre-request cadence and both boundary receipts. Keep the windows visible; measurement without sampling and attribution with sampling are separate runs.
 

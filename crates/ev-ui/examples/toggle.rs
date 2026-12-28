@@ -40,6 +40,6 @@ fn main() -> Result<(), String> {
     target_os = "macos",
     all(target_os = "linux", feature = "linux-preview")
 )))]
-fn main() {
-    eprintln!("run on macOS, or enable linux-preview on X11");
+fn main() -> Result<(), &'static str> {
+    Err("run on macOS, or enable linux-preview on X11")
 }

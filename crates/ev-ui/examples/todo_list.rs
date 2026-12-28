@@ -50,6 +50,18 @@ mod app {
         }
     }
 
+    #[test]
+    fn holding_enter_preserves_the_next_draft() {
+        use ev_ui::host::KeyEvent;
+
+        let mut todo = Todo::default();
+        todo.draft.set_text("Next");
+        let repeat = Event::Key(KeyEvent::new(KeyState::Down, Key::Enter).with_repeat());
+        assert!(AddTask(&mut todo.tasks).event(0, &repeat, &mut todo.draft));
+        assert!(todo.tasks.is_empty());
+        assert_eq!(todo.draft.text(), "Next");
+    }
+
     impl App for Todo {
         fn build(&mut self, ui: &mut Ui) {
             let theme = ui.theme();
@@ -152,6 +164,6 @@ fn main() -> Result<(), String> {
         all(target_os = "linux", feature = "linux-preview")
     ))
 ))]
-fn main() {
-    eprintln!("run on macOS, or enable linux-preview on X11");
+fn main() -> Result<(), &'static str> {
+    Err("run on macOS, or enable linux-preview on X11")
 }

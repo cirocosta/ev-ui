@@ -1,9 +1,11 @@
 [package]
 name = "ev-gauge"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 publish.workspace = true
-description = "measurement harness: perf cases, counters, baselines"
+license.workspace = true
+repository.workspace = true
+description = "Timing, allocation counters and regression checks for EV UI benchmarks"
 
 [lib]
 doctest = false

@@ -19,6 +19,6 @@ fn main() {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn main() {
-    eprintln!("the window cases need macOS and Metal");
+fn main() -> Result<(), &'static str> {
+    Err("the window cases need macOS and Metal")
 }

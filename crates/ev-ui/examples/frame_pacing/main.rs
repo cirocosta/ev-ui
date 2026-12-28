@@ -1,5 +1,5 @@
 //! Keep a visible Metal window animating and measure a single disruption.
-//! See the workspace README for the commands and measurement boundaries.
+//! See `frame_pacing/README.md` for the commands and measurement boundaries.
 
 #[cfg(any(target_os = "macos", test))]
 mod metrics;

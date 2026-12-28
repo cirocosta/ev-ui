@@ -7,4 +7,6 @@ fn main() -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn main() {}
+fn main() -> Result<(), &'static str> {
+    Err("x11_expose requires Linux and a private Xvfb display")
+}

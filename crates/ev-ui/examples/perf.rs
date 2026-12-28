@@ -1,4 +1,4 @@
-//! `cargo run --release -p ev-ui --features perf --example perf [args]`.
+//! `cargo run --release -p ev-ui --features perf --example perf -- [args]`.
 //! The baseline path comes from `EV_UI_BASELINE`.
 
 use ev_gauge::alloc::Counting;
