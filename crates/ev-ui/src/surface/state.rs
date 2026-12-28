@@ -604,33 +604,31 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             removed.iter().enumerate().map(|(k, r)| (r.id, k)).collect();
         let mut carried = false;
         let prepare = &self.prepare;
-        let fresh = (at..change.new.end)
-            .filter_map(|i| rows.get_at(i, i.checked_sub(1)))
-            .map(|row| {
-                min_depth = min_depth.min(row.depth());
-                let old = by_id.get(&row.id()).map(|&k| &mut removed[k]);
-                let (height, held) = match old {
-                    Some(old) => {
-                        let held = old.data.held.take();
-                        carried |= held.is_some();
-                        (old.height, held)
-                    }
-                    None => (prepare.estimate(&row, width), None),
-                };
-                NewRow {
-                    id: row.id(),
-                    height: if height.is_finite() {
-                        height.max(0.0)
-                    } else {
-                        0.0
-                    },
-                    depth: row.depth(),
-                    data: Entry {
-                        rev: row.rev(),
-                        held,
-                    },
+        let fresh = rows.walk(at..change.new.end).map(|row| {
+            min_depth = min_depth.min(row.depth());
+            let old = by_id.get(&row.id()).map(|&k| &mut removed[k]);
+            let (height, held) = match old {
+                Some(old) => {
+                    let held = old.data.held.take();
+                    carried |= held.is_some();
+                    (old.height, held)
                 }
-            });
+                None => (prepare.estimate(&row, width), None),
+            };
+            NewRow {
+                id: row.id(),
+                height: if height.is_finite() {
+                    height.max(0.0)
+                } else {
+                    0.0
+                },
+                depth: row.depth(),
+                data: Entry {
+                    rev: row.rev(),
+                    held,
+                },
+            }
+        });
         let mut none = Vec::new();
         self.index.splice(at..at, fresh, &mut none);
         let inserted = change.new.end.saturating_sub(at);

@@ -30,16 +30,17 @@ impl<T> HeightIndex<T> {
             self.scratch_data.push(row.data);
         }
         let added = self.scratch_core.len();
+        if range.len() == self.len {
+            // forget every row at once, not one by one below
+            self.ids.clear();
+        }
+        self.ids.reserve(added);
         if self.chunks.is_empty() {
             if added > 0 {
                 let core = std::mem::take(&mut self.scratch_core);
                 let data = std::mem::take(&mut self.scratch_data);
-                let chunk = self.make_chunk(core, data);
-                self.chunks.push(chunk);
+                self.chunks = self.pieces(core, data);
                 self.len = added;
-                if added > MAX {
-                    self.split(0);
-                }
                 self.rebuild();
             }
             return;
@@ -139,19 +140,18 @@ impl<T> HeightIndex<T> {
         for (core, data) in gone_core.into_iter().zip(gone_data) {
             self.take_out(core, data, removed);
         }
+        let len = self.chunks[c].core.len();
+        if len > MAX {
+            self.split(c);
+            self.rebuild();
+            return;
+        }
         for r in &self.chunks[c].core[at..at + added] {
             self.ids.insert(r.id, uid);
         }
-        let len = {
-            let chunk = &mut self.chunks[c];
-            chunk.refresh();
-            chunk.core.len()
-        };
+        self.chunks[c].refresh();
         if len == 0 {
             self.drop_chunk(c);
-            self.rebuild();
-        } else if len > MAX {
-            self.split(c);
             self.rebuild();
         } else if len < MIN && self.chunks.len() > 1 && self.merge_small(c) {
             self.rebuild();
@@ -192,24 +192,15 @@ impl<T> HeightIndex<T> {
                 self.take_out(core, data, removed);
             }
         }
-        let uid = self.chunks[c0].uid;
-        for r in &self.scratch_core {
-            self.ids.insert(r.id, uid);
-        }
         let chunk = &mut self.chunks[c0];
         chunk.core.append(&mut self.scratch_core);
         chunk.data.append(&mut self.scratch_data);
         debug_assert_eq!(added, chunk.core.len() - at0);
         // the surviving tail joins the first chunk when it fits
         if chunk.core.len() + tail_core.len() <= MAX {
-            for r in &tail_core {
-                self.ids.insert(r.id, uid);
-            }
             chunk.core.extend(tail_core);
             chunk.data.extend(tail_data);
-            chunk.refresh();
         } else {
-            chunk.refresh();
             let keep = &mut self.chunks[c1];
             keep.core = tail_core;
             keep.data = tail_data;
@@ -223,10 +214,17 @@ impl<T> HeightIndex<T> {
             self.free_uids.push(self.chunks[c].uid);
         }
         self.chunks.drain(from..to);
-        if self.chunks[c0].core.len() > MAX {
+        let chunk = &mut self.chunks[c0];
+        if chunk.core.len() > MAX {
             self.split(c0);
-        } else if self.chunks[c0].core.is_empty() {
+        } else if chunk.core.is_empty() {
             self.drop_chunk(c0);
+        } else {
+            // the rows before the range already point here
+            for r in &chunk.core[at0..] {
+                self.ids.insert(r.id, chunk.uid);
+            }
+            chunk.refresh();
         }
         self.rebuild();
     }
@@ -236,31 +234,33 @@ impl<T> HeightIndex<T> {
         self.free_uids.push(chunk.uid);
     }
 
-    /// Splits chunk `c` into pieces of about TARGET rows.
+    /// Splits chunk `c` into pieces of about TARGET rows. New rows get
+    /// their id here, so that a large insert looks each one up once.
     fn split(&mut self, c: usize) {
-        let len = self.chunks[c].core.len();
-        let per = len.div_ceil(len.div_ceil(TARGET));
-        let mut pieces = Vec::new();
-        // cut pieces off the end: every row moves once, so a huge first
-        // insert stays linear
-        let (mut core, mut data) = {
-            let chunk = &mut self.chunks[c];
-            (
-                std::mem::take(&mut chunk.core),
-                std::mem::take(&mut chunk.data),
-            )
-        };
-        while core.len() > per {
-            let cut = core.len() - per;
-            let (piece_core, piece_data) = (core.split_off(cut), data.split_off(cut));
-            pieces.push(self.make_chunk(piece_core, piece_data));
-        }
-        pieces.reverse();
         let chunk = &mut self.chunks[c];
-        (chunk.core, chunk.data) = (core, data);
-        chunk.refresh();
-        let after = c + 1;
-        self.chunks.splice(after..after, pieces);
+        let core = std::mem::take(&mut chunk.core);
+        let data = std::mem::take(&mut chunk.data);
+        self.free_uids.push(chunk.uid);
+        let pieces = self.pieces(core, data);
+        self.chunks.splice(c..=c, pieces);
+    }
+
+    /// Every row moves once, so a huge first insert stays linear, and no
+    /// piece keeps the room of the whole.
+    fn pieces(&mut self, core: Vec<Core>, data: Vec<T>) -> Vec<Chunk<T>> {
+        let len = core.len();
+        if len <= MAX {
+            return vec![self.make_chunk(core, data)];
+        }
+        let count = len.div_ceil(TARGET);
+        let (mut core, mut data) = (core.into_iter(), data.into_iter());
+        (0..count)
+            .map(|piece| {
+                let rows = len * (piece + 1) / count - len * piece / count;
+                let core = core.by_ref().take(rows).collect();
+                self.make_chunk(core, data.by_ref().take(rows).collect())
+            })
+            .collect()
     }
 
     /// Moves a small chunk into the smaller neighbor when both fit in one.

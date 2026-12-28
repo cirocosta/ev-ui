@@ -44,10 +44,14 @@ pub const CASES: &[Case] = &[
     Case::new("surface.resize_reversal_w4", 3000, resize_reversal_w4),
     Case::new("surface.fold", 60, fold),
     Case::new("surface.set_rows_big", 200, set_rows_big),
+    Case::new("surface.replace", 8000, replace),
+    Case::new("surface.fill", 4000, fill),
     Case::new("surface.index", 5, index),
 ];
 
 const ROWS: usize = 300_000;
+/// Rows of a view that is replaced whole.
+const LARGE: usize = 40_000;
 const PAGE: usize = 1024;
 const VIEW: Rect = Rect::new(0.0, 0.0, 600.0, 1680.0);
 const BUDGET: Duration = Duration::from_millis(2);
@@ -534,6 +538,61 @@ fn set_rows_big(run: &mut Run) {
         env.frame(Duration::from_secs(10));
     }
     run.note("changes", 1000.0);
+}
+
+/// Two lists of `LARGE` rows without a row in common.
+fn large_lists() -> [PerfList; 2] {
+    [1, 2].map(|part| {
+        let rows = (0..LARGE as u64).map(|id| PerfRow(Arc::new((id * 2 + part, 0, 0))));
+        let rows: Vec<PerfRow> = rows.collect();
+        let pages = rows.chunks(PAGE).map(|c| Arc::new(c.to_vec())).collect();
+        PerfList {
+            pages: Arc::new(pages),
+            len: LARGE,
+        }
+    })
+}
+
+/// A snapshot with none of the rows of the last one, as when a view shows
+/// another document.
+fn replace(run: &mut Run) {
+    let lists = large_lists();
+    let mut env = Env::new(&lists[0], 0);
+    env.settle();
+    let all = [Change {
+        old: 0..LARGE,
+        new: 0..LARGE,
+    }];
+    for round in 1..60usize {
+        let next = lists[round % 2].clone();
+        run.sample(|| env.surface.set_rows(next, &all));
+        env.frame(Duration::from_secs(10));
+    }
+    run.note("rows", LARGE as f64);
+}
+
+/// The same change through an empty surface, which `adopt` swaps in.
+fn fill(run: &mut Run) {
+    let lists = large_lists();
+    let mut env = Env::new(&lists[0], 0);
+    env.settle();
+    let prepare = Arc::new(PerfPrepare {
+        shapes: ShapeCache::new(DEFAULT_CACHE_BYTES),
+    });
+    let all = [Change {
+        old: 0..LARGE,
+        new: 0..LARGE,
+    }];
+    for round in 1..60usize {
+        let next = lists[round % 2].clone();
+        let mut built = Surface::new(prepare.clone(), &env.pool);
+        run.sample(|| {
+            built.fill(next, [], VIEW.w);
+            env.surface.adopt(&mut built, &all);
+        });
+        env.frame(Duration::from_secs(10));
+    }
+    run.note("rows", LARGE as f64);
 }
 
 fn index(run: &mut Run) {
