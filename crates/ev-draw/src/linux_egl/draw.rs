@@ -211,6 +211,11 @@ impl RetainedGl {
         matches!(self.redraw, Redraw::Part(_))
     }
 
+    #[cfg(test)]
+    pub(super) fn draws_nothing(&self) -> bool {
+        matches!(self.redraw, Redraw::Nothing)
+    }
+
     /// Shows the frame in the back buffer, unless the window already does.
     pub(super) fn swap_window(&mut self) -> Result<(), String> {
         let part = match self.redraw {
@@ -359,6 +364,11 @@ impl RetainedGl {
     /// can size it for a window that the UI has not heard of yet. GL draws
     /// from the bottom, so that frame would show too high or too low.
     pub(super) fn fits_back_buffer(&mut self) -> Result<bool, String> {
+        // A Nothing frame has no new pixels to show. Even a masked
+        // draw here can size the back buffer before the next resize.
+        if matches!(self.redraw, Redraw::Nothing) {
+            return Ok(false);
+        }
         self.context.make_current()?;
         let gl = &self.context.gl;
         if self.edge.is_none() {

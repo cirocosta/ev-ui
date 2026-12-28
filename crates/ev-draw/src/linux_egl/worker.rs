@@ -1581,4 +1581,120 @@ mod tests {
                 .all(|p| *p == [0x77, 0x11, 0, 0xff])
         );
     }
+
+    #[test]
+    #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
+    fn capture_after_nothing_reads_complete_pixels() {
+        const SIZE: (i32, i32) = (420, 360);
+        let blocks = Arc::new(RetainedBlocks::default());
+        let arena = Arena::new(blocks.clone(), 256);
+        let mut renderer =
+            RetainedGl::new(blocks, arena.clone(), Atlas::default(), SIZE.0, SIZE.1).unwrap();
+        let surface = Surface::new(SIZE).unwrap();
+        for (index, tag) in [None, None, Some(7)].into_iter().enumerate() {
+            let mut packet = Packet::new();
+            packet
+                .frame
+                .begin(Size::new(420., 360.), Scale(1.), Rgba::hex(0xff00_00ff));
+            packet.serial = arena.begin_submission(&packet.frame).unwrap();
+            packet.configure = surface.current();
+            let mut capture = tag;
+            let report = draw(&mut renderer, &surface, &mut packet, &mut capture).unwrap();
+            assert_eq!(report.discarded, None);
+            assert_eq!(renderer.draws_nothing(), index == 1);
+            assert_eq!(capture, None);
+            if let Some(tag) = tag {
+                let readback = report.capture.unwrap().unwrap();
+                assert_eq!(readback.tag, tag);
+                assert_eq!(readback.bgra.len(), 420 * 360 * 4);
+                assert!(
+                    readback
+                        .bgra
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .all(|p| *p == [0, 0, 255, 255])
+                );
+                println!(
+                    "capture after Nothing: {} exact red BGRA pixels",
+                    readback.bgra.len() / 4
+                );
+            } else {
+                assert!(report.capture.is_none());
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a private X11 display with SDL/OpenGL 4.3"]
+    fn nothing_overtaken_twice_preserves_next_resize() {
+        use std::rc::Rc;
+
+        const SMALL: (i32, i32) = (420, 360);
+        const MID: (i32, i32) = (480, 360);
+        const LARGE: (i32, i32) = (560, 440);
+        let blocks = Arc::new(RetainedBlocks::default());
+        let arena = Arena::new(blocks.clone(), 256);
+        let mut renderer =
+            RetainedGl::new(blocks, arena.clone(), Atlas::default(), SMALL.0, SMALL.1).unwrap();
+        let window = Rc::new(renderer.test_window.take().unwrap());
+        let surface = Rc::new(Surface::new(SMALL).unwrap());
+        let mut submit = |color: u32, over: bool| {
+            let configure = surface.current();
+            let (w, h) = configure.pixels().unwrap();
+            let mut packet = Packet::new();
+            packet.frame.begin(
+                Size::new(
+                    f32::from(u16::try_from(w).unwrap()),
+                    f32::from(u16::try_from(h).unwrap()),
+                ),
+                Scale(1.),
+                Rgba::hex(color),
+            );
+            packet.serial = arena.begin_submission(&packet.frame).unwrap();
+            packet.configure = configure;
+            if over {
+                DRAWN.set(Some(Box::new({
+                    let (window, surface) = (window.clone(), surface.clone());
+                    move || {
+                        window.set_window_size(MID);
+                        assert_eq!(window.dimensions().pixels, MID);
+                        assert!(surface.publish(Some(MID)).unwrap());
+                    }
+                })));
+                MEASURED.set(Some(Box::new({
+                    let (window, surface) = (window.clone(), surface.clone());
+                    move || {
+                        window.set_window_size(LARGE);
+                        assert_eq!(window.dimensions().pixels, LARGE);
+                        assert!(surface.publish(Some(LARGE)).unwrap());
+                    }
+                })));
+            }
+            let report = draw(&mut renderer, &surface, &mut packet, &mut None).unwrap();
+            (report.discarded, renderer.draws_nothing(), window.shown())
+        };
+        let (drop, noop, initial) = submit(0xff00_00ff, false);
+        assert_eq!(drop, None);
+        assert!(!noop);
+        assert!(initial.iter().all(|p| p[..3] == [0, 0, 255]));
+        let (drop, noop, _) = submit(0xff00_00ff, true);
+        println!("middle discard={drop:?} nothing={noop}");
+        assert!(noop);
+        let middle_discard = drop;
+        let (drop, noop, final_pixels) = submit(0x00ff_00ff, false);
+        assert_eq!(drop, None);
+        assert!(!noop);
+        let wrong = final_pixels
+            .iter()
+            .filter(|p| p[..3] != [0, 255, 0])
+            .count();
+        println!("final pixels={} wrong={wrong}", final_pixels.len());
+        assert_eq!(
+            final_pixels.len(),
+            usize::try_from(LARGE.0 * LARGE.1).unwrap()
+        );
+        assert_eq!(wrong, 0);
+        assert_eq!(middle_discard, Some(DiscardCause::Surface));
+    }
 }
