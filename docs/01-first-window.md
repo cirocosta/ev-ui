@@ -51,7 +51,7 @@ fn main() -> Result<(), String> {
 }
 ```
 
-From a directory outside the workspace, create an application with one dependency.
+Use Rust 1.99.1 or newer. From a directory outside the workspace, create an application with one dependency.
 
 ```sh
 cargo new --edition 2024 my-ui
