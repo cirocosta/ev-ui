@@ -721,7 +721,7 @@ impl GridView {
                 self.begin_selection(lines, at);
             }
             PointerKind::Moved if self.dragging => self.extend_selection(lines, at),
-            PointerKind::Up if self.dragging => {
+            PointerKind::Up if self.dragging && matches!(p.button, Some(Button::Left) | None) => {
                 self.extend_selection(lines, at);
                 self.end_selection();
             }

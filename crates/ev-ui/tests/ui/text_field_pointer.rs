@@ -495,3 +495,77 @@ fn a_field_that_widens_to_fit_its_text_leaves_the_wheel_to_its_owner() {
     let wheel = |(_, e): &(_, ev_host::Event)| matches!(e, ev_host::Event::Scroll(_));
     assert_eq!(f.rig.app().events.iter().filter(|e| wheel(e)).count(), 1);
 }
+
+fn nonprimary_release(secondary: bool, release_elsewhere: bool) {
+    use common::events::{middle_down, middle_up, pointer_down, pointer_up, right_down, right_up};
+    let mut widget = field("abcdefghijklmnopqrst");
+    let at = |n| (Field::x_of(n) + 1.0, Field::y_of(0));
+    let (x, y) = at(0);
+    widget.send(pointer_down(x, y));
+    let (x, y) = at(4);
+    widget.send(pointer_move(x, y));
+    assert_eq!(widget.selection(), (0, 4));
+    let (down, up): (fn(f32, f32) -> Event, fn(f32, f32) -> Event) = if secondary {
+        (right_down, right_up)
+    } else {
+        (middle_down, middle_up)
+    };
+    widget.send(down(x, y));
+    let (x, y) = if release_elsewhere { at(8) } else { at(4) };
+    widget.send(up(x, y));
+    assert_eq!(widget.selection(), (0, 4));
+    let (x, y) = at(10);
+    widget.send(pointer_move(x, y));
+    assert_eq!(widget.selection(), (0, 10));
+    widget.send(pointer_up(x, y));
+    let (x, y) = at(14);
+    widget.send(pointer_move(x, y));
+    assert_eq!(widget.selection(), (0, 10));
+}
+#[test]
+fn nonprimary_release_secondary_same() {
+    nonprimary_release(true, false);
+}
+
+#[test]
+fn nonprimary_release_secondary_elsewhere() {
+    nonprimary_release(true, true);
+}
+
+#[test]
+fn nonprimary_release_middle_same() {
+    nonprimary_release(false, false);
+}
+
+#[test]
+fn nonprimary_release_middle_elsewhere() {
+    nonprimary_release(false, true);
+}
+
+#[test]
+fn nonprimary_release_control_primary_and_cancel() {
+    use common::events::{pointer_down, pointer_up};
+    let mut widget = field("abcdefghijklmnopqrst");
+    let at = |n| (Field::x_of(n) + 1.0, Field::y_of(0));
+    let (x, y) = at(0);
+    widget.send(pointer_down(x, y));
+    let (x, y) = at(4);
+    widget.send(pointer_move(x, y));
+    assert_eq!(widget.selection(), (0, 4));
+    widget.send(pointer_up(x, y));
+    let (x, y) = at(10);
+    widget.send(pointer_move(x, y));
+    assert_eq!(widget.selection(), (0, 4));
+    let (x, y) = at(0);
+    widget.send(pointer_down(x, y));
+    let (x, y) = at(4);
+    widget.send(pointer_move(x, y));
+    assert_eq!(widget.selection(), (0, 4));
+    widget.send(Event::Focus(false));
+    widget.send(Event::Focus(true));
+    let (x, y) = at(10);
+    widget.send(pointer_move(x, y));
+    assert_eq!(widget.selection(), (0, 4));
+    widget.send(pointer_up(x, y));
+    assert_eq!(widget.selection(), (0, 4));
+}

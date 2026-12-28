@@ -1862,7 +1862,9 @@ impl TextFieldState {
                 self.drag = Some(Drag { snap, origin });
                 self.edge_at = None;
             }
-            PointerKind::Moved | PointerKind::Entered | PointerKind::Up if self.drag.is_some() => {
+            PointerKind::Moved | PointerKind::Entered | PointerKind::Up
+                if self.drag.is_some() && (p.kind != PointerKind::Up || left) =>
+            {
                 let at = self.text_point(p.position, viewport, cx);
                 self.drag_to(at);
                 if p.kind == PointerKind::Up {
