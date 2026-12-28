@@ -51,13 +51,14 @@ fn main() -> Result<(), String> {
 }
 ```
 
-On Linux the launcher is unsafe:
+On Linux the launcher is unsafe. The process must start it before using SDL video or Xlib, and no other code, including your callbacks and other threads, may use SDL video, its events, the window or the GL context while it runs. See [the full contract](platforms.md#linux-experimental).
 
 ```rust
 #[allow(unsafe_code)]
 fn main() -> Result<(), String> {
-    // SAFETY: main runs on the initial thread, and nothing else in the
-    // process uses Xlib, SDL video or OpenGL until `run` returns.
+    // SAFETY: main runs on the initial thread, before any SDL video or
+    // Xlib use. Until `run` returns, no callback or other thread uses SDL
+    // video, its event queue or filter, the window or its GL context.
     unsafe {
         ev_ui::WindowConfig::default().run(|_| Toggle(false), ev_ui::Context::system_theme)
     }
