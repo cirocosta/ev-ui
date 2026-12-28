@@ -1034,14 +1034,17 @@ fn nonprimary_release(secondary: bool, release_elsewhere: bool) {
             .as_deref(),
         Some("abcde")
     );
-    let (down, up): (fn(f32, f32) -> Event, fn(f32, f32) -> Event) = if secondary {
-        (right_down, right_up)
+    widget.send(if secondary {
+        right_down(x, y)
     } else {
-        (middle_down, middle_up)
-    };
-    widget.send(down(x, y));
+        middle_down(x, y)
+    });
     let (x, y) = if release_elsewhere { at(8) } else { at(4) };
-    widget.send(up(x, y));
+    widget.send(if secondary {
+        right_up(x, y)
+    } else {
+        middle_up(x, y)
+    });
     assert_eq!(
         widget
             .view
