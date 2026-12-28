@@ -366,12 +366,6 @@ impl WindowShared {
         clock.submitted(frame, &acquisition, || {
             self.layer.displaySyncEnabled().then_some(at)
         });
-        // With two drawables an extra queued refresh stalls acquisition
-        // through the target. Delayed compositor receipts alone cannot
-        // tell us to skip a frame, and need no polling on this path.
-        if !self.triple_buffered {
-            return;
-        }
         if frame.kind != FrameKind::Clock
             || clock.claimed.get().is_some()
             || !PLAUSIBLE.contains(&frame.interval)
@@ -379,12 +373,15 @@ impl WindowShared {
             clock.reset_feedback();
             return;
         }
-        // Any delay until the timer fires can hide the entire wait. At
-        // an ordinary tick, receipts can shift by a refresh even while
-        // the layer hands out drawables immediately. Require pressure.
+        // Any delay until the timer fires can hide the entire wait, also
+        // with two drawables. At an ordinary tick, receipts can shift by a
+        // refresh even while the layer hands out drawables immediately.
+        // Require pressure. Two drawables routinely wait a little there and
+        // stall through the target when a refresh is queued, which
+        // `submitted` handles: only a third needs the wait as a sign.
         let wait = acquisition.end - acquisition.start;
         let pressure = clock.latched.take() == Some(frame.target)
-            || wait >= Duration::from_nanos(frame.interval / 100);
+            || self.triple_buffered && wait >= Duration::from_nanos(frame.interval / 100);
         let mut feedback = clock.feedback.get();
         if feedback.observe(frame, serial, pressure, presented_at)
             && self.layer.displaySyncEnabled()
@@ -1148,13 +1145,35 @@ mod tests {
     #[test]
     fn a_late_latch_can_hide_the_entire_wait() {
         for (interval, ms) in [(8_333_333, 6), (16_666_667, 10)] {
-            for lead in [Duration::from_millis(3), Duration::from_millis(ms)] {
-                let skipped = replay(interval, 3, Some(lead), |_| (2, 2));
-                assert_eq!(skipped.len(), 1, "{interval} ns, {lead:?} lead");
+            for count in [2, 3] {
+                for lead in [Duration::from_millis(3), Duration::from_millis(ms)] {
+                    let skipped = replay(interval, count, Some(lead), |_| (2, 2));
+                    assert_eq!(skipped.len(), 1, "{count}, {interval} ns, {lead:?} lead");
+                }
+                // A configured lead that never arms cannot mask pressure.
+                let whole = Duration::from_nanos(interval);
+                assert_eq!(replay(interval, count, Some(whole), |_| (2, 2)), []);
             }
-            // A configured lead that never arms cannot mask pressure.
-            let whole = Duration::from_nanos(interval);
-            assert_eq!(replay(interval, 3, Some(whole), |_| (2, 2)), []);
+        }
+    }
+
+    #[test]
+    fn a_latched_window_recovers_from_each_slip_once() {
+        let lead = Some(Duration::from_millis(6));
+        for count in [2, 3] {
+            // one refresh behind for seven ticks, twice, healthy between.
+            let skipped = replay(16_666_667, count, lead, |i| {
+                let behind = (20..27).contains(&i) || (45..52).contains(&i);
+                (if behind { 2 } else { 1 }, 4)
+            });
+            assert_eq!(skipped.len(), 2, "{count}: {skipped:?}");
+            assert!((22..=28).contains(&skipped[0]), "{skipped:?}");
+            assert!((47..=53).contains(&skipped[1]), "{skipped:?}");
+            // one late frame is no queue.
+            let once = replay(16_666_667, count, lead, |i| {
+                (if i == 20 { 2 } else { 1 }, 4)
+            });
+            assert_eq!(once, []);
         }
     }
 
@@ -1193,7 +1212,10 @@ mod tests {
             assert!(shared.begin_frame(frame));
             let wait = Duration::from_nanos(interval * sample(tick).1 / 1000);
             shared.frame_submitted(frame, frame.now..frame.now + wait, tick, |serial| {
-                assert_eq!(count, 3, "two drawables need no receipt polling");
+                assert!(
+                    count == 3 || lead.is_some(),
+                    "two drawables need no receipt polling at a tick"
+                );
                 let shown = Time::from_nanos((serial + 1 + sample(serial).0) * interval);
                 (shown < now).then_some(shown)
             });
