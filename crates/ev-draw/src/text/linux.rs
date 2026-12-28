@@ -12,6 +12,8 @@ use super::{FontError, FontId, FontMetrics, ShapedGlyph, Shaper, StyleRun};
 use crate::atlas::{Bitmap, GlyphKey};
 use crate::geom::Rect;
 
+mod ascii;
+
 struct Mask {
     left: i16,
     top: i16,
@@ -34,6 +36,7 @@ struct BundledFace {
     neutral: OnceLock<ShapePlan>,
     greek: OnceLock<ShapePlan>,
     cyrillic: OnceLock<ShapePlan>,
+    pairs: OnceLock<ascii::Pairs>,
 }
 
 impl BundledFace {
@@ -78,6 +81,7 @@ impl LinuxShaper {
                     neutral: OnceLock::new(),
                     greek: OnceLock::new(),
                     cyrillic: OnceLock::new(),
+                    pairs: OnceLock::new(),
                 })
                 .collect(),
         }
@@ -221,6 +225,28 @@ impl Shaper for LinuxShaper {
             if !span.is_empty() {
                 let font = self.bundled(run.style.font);
                 let unit = run.style.size / font.face.units_per_em() as f32;
+                let from = out.len();
+                let pairs = font.pairs.get_or_init(ascii::Pairs::default);
+                let known = pairs.shape(span, |glyph| {
+                    out.push(ShapedGlyph {
+                        glyph: glyph.id.into(),
+                        font: run.style.font,
+                        cluster: base + glyph.cluster,
+                        advance: f32::from(glyph.advance) * unit,
+                        x_offset: 0.0,
+                        // the same zero that the shaper's offset gives below
+                        y_offset: -0.0,
+                        run: run_no,
+                    });
+                });
+                if known {
+                    if let Some(pen) = &mut pen {
+                        *pen = out[from..].iter().fold(*pen, |pen, g| pen + g.advance);
+                    }
+                    start = end;
+                    continue;
+                }
+                out.truncate(from);
                 let short = span.len() <= SCRATCH_LIMIT;
                 let mut buffer = if short {
                     SCRATCH
@@ -233,7 +259,7 @@ impl Shaper for LinuxShaper {
                 };
                 buffer.push_str(span);
                 let result = font.shape(buffer);
-                let from = out.len();
+                pairs.learn(span, &result);
                 out.extend(
                     result
                         .glyph_infos()
@@ -461,6 +487,21 @@ mod tests {
                 ],
                 start,
             );
+        }
+    }
+
+    #[test]
+    fn known_ascii_runs_match_fresh_plans_and_move_the_tab_pen() {
+        let shaper = LinuxShaper::new();
+        // the second pass finds every ASCII pair of the first.
+        for _ in 0..2 {
+            for start in 0..=ev_fonts::all().len() {
+                check_runs(
+                    &shaper,
+                    &["AV office", "\t", "fi", "To 12:30", "\ta", "x\u{e9}", "~"],
+                    start,
+                );
+            }
         }
     }
 
