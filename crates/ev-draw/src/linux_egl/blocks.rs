@@ -10,6 +10,19 @@ use crate::instance::Instance;
 
 const PAGE: usize = 64;
 
+// a new block is zeroed memory. a field that is added, or that stops being
+// a plain number, has to fail here before it can make that unsound.
+const _: fn(Instance) = |instance| {
+    let Instance {
+        rect,
+        fill,
+        border,
+        glyph,
+        shape,
+    } = instance;
+    let _: ([f32; 4], [u32; 4]) = (rect, [fill, border, glyph, shape]);
+};
+
 #[derive(Default)]
 pub struct RetainedBlocks {
     blocks: RwLock<Vec<Arc<Memory>>>,
@@ -37,7 +50,8 @@ impl Blocks for RetainedBlocks {
         // the kernel hands out zeroed pages as they are first touched. to
         // write the default instead faults in the whole block, on whichever
         // thread needs it, and most of a block can stay unused.
-        // SAFETY: an Instance holds only f32 and u32, for which zero is valid.
+        // SAFETY: an Instance holds only f32 and u32, as checked above, and
+        // zero is valid for both.
         let instances = unsafe { Box::new_zeroed_slice(n).assume_init() };
         let block = Arc::new(Memory {
             capacity,
