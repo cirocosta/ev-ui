@@ -124,7 +124,7 @@ pub(crate) struct TextSelection<L: RowList> {
 }
 
 // The two GPU backends round the slot offset in device pixels and extend
-// plain quads by one pixel for antialiasing. Keep a further pixel of slack,
+// plain quads by one pixel for antialiasing. Keep four pixels of slack,
 // and never cull coordinates too large to retain subpixel precision.
 struct SelectionClipY {
     scale: f32,
@@ -163,18 +163,22 @@ impl SelectionClipY {
     }
 
     fn excludes(&self, origin_y: f32, line: &Line) -> bool {
-        let y = (origin_y + line.top) * self.scale;
+        let local_y = origin_y + line.top;
+        let y = local_y * self.scale;
         let h = line.height * self.scale;
         let low = y + self.shift;
         let high = low + h;
         // The selected rectangle uses this same top and height. If the
         // optional horizontal bounds round its height, reserve slack for
         // that too. Uncertain coordinates keep the stock path.
-        h >= 0.0
+        // The later selection_bounds intersection recomputes the logical
+        // bottom before scaling. A tiny scale can hide logical overflow.
+        (local_y + line.height).is_finite()
+            && h >= 0.0
             && [y, h, low, high]
                 .into_iter()
                 .all(|n| n.abs() <= Self::DEVICE_LIMIT)
-            && (high + 2.0 < self.top || low - 2.0 > self.bottom)
+            && (high + 4.0 < self.top || low - 4.0 > self.bottom)
     }
 }
 
@@ -811,5 +815,17 @@ mod selection_clip_tests {
         assert!(
             SelectionClipY::new(Rect::new(0.0, 0.0, f32::from_bits(1), 100.0), 0.0, 1.0).is_none()
         );
+        let tiny = SelectionClipY::new(Rect::new(0.0, 0.0, 1.0e37, 1.0e37), 0.0, 1.0e-33).unwrap();
+        let line = Line {
+            glyphs: 0..0,
+            bytes: 0..0,
+            width: 12.0,
+            left: 0.0,
+            top: 2.0e38,
+            height: 2.0e38,
+            baseline: 0.0,
+        };
+        assert!(!(line.top + line.height).is_finite());
+        assert!(!tiny.excludes(0.0, &line));
     }
 }
