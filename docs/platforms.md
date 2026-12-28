@@ -17,7 +17,7 @@ flowchart TD
 
 ## macOS
 
-Install Rust and the macOS development toolchain. The normal native launcher is `WindowConfig::run`, called on the main thread. `WindowConfig::fonts` registers your font files before creating the application; rejected fonts fall back to the backend's default. Text layout is currently left-to-right.
+Use macOS 14 (Sonoma) or newer. Install Rust and the macOS development toolchain. The normal native launcher is `WindowConfig::run`, called on the main thread. `WindowConfig::fonts` registers your font files before creating the application; rejected fonts fall back to the backend's default. Text layout is currently left-to-right.
 
 For accessibility, supply semantics with `Ui::set_semantics` and handle `Event::Semantic`. The native host exposes the described semantics, not an automatically inferred tree for arbitrary custom painting.
 
