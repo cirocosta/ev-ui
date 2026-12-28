@@ -53,4 +53,10 @@ cargo publish --workspace --locked --dry-run
 
 Inspect the five archives in `target/package/tmp-crate` and the extracted trees in `target/package`. Check the licenses, font files, shaders and gallery sources. Cargo omits the local test-only self-dependency from the packaged `ev-ui` manifest. Enable `probe` when running its tests outside the workspace.
 
-For an approved release, authenticate with `cargo login` and run `cargo publish --workspace --locked` from the clean release commit. Cargo uploads dependencies first. If interrupted, check which versions reached crates.io before retrying. Published versions cannot be overwritten.
+For an approved release, authenticate with `cargo login` and run `cargo publish --workspace --locked` from the clean release commit. Cargo uploads dependencies first. Published versions cannot be overwritten.
+
+If the release is interrupted, check which versions reached crates.io. Running the workspace command again fails because those versions already exist. Name only the missing crates. For example, if `ev-host` and `ev-ui` are missing, run
+
+```sh
+cargo publish --locked -p ev-host -p ev-ui
+```
