@@ -36,6 +36,7 @@ struct BundledFace {
     neutral: OnceLock<ShapePlan>,
     greek: OnceLock<ShapePlan>,
     cyrillic: OnceLock<ShapePlan>,
+    // only once the face shapes a printable ASCII run
     pairs: OnceLock<ascii::Pairs>,
 }
 
@@ -226,18 +227,19 @@ impl Shaper for LinuxShaper {
                 let font = self.bundled(run.style.font);
                 let unit = run.style.size / font.face.units_per_em() as f32;
                 let from = out.len();
-                let pairs = font.pairs.get_or_init(ascii::Pairs::default);
-                let known = pairs.shape(span, |glyph| {
-                    out.push(ShapedGlyph {
-                        glyph: glyph.id.into(),
-                        font: run.style.font,
-                        cluster: base + glyph.cluster,
-                        advance: f32::from(glyph.advance) * unit,
-                        x_offset: 0.0,
-                        // the same zero that the shaper's offset gives below
-                        y_offset: -0.0,
-                        run: run_no,
-                    });
+                let known = font.pairs.get().is_some_and(|pairs| {
+                    pairs.shape(span, |glyph| {
+                        out.push(ShapedGlyph {
+                            glyph: glyph.id.into(),
+                            font: run.style.font,
+                            cluster: base + glyph.cluster,
+                            advance: f32::from(glyph.advance) * unit,
+                            x_offset: 0.0,
+                            // the same zero that the shaper's offset gives below
+                            y_offset: -0.0,
+                            run: run_no,
+                        });
+                    })
                 });
                 if known {
                     if let Some(pen) = &mut pen {
@@ -259,7 +261,10 @@ impl Shaper for LinuxShaper {
                 };
                 buffer.push_str(span);
                 let result = font.shape(buffer);
-                pairs.learn(span, &result);
+                if ascii::printable(span) {
+                    let pairs = font.pairs.get_or_init(ascii::Pairs::default);
+                    pairs.learn(span, &result);
+                }
                 out.extend(
                     result
                         .glyph_infos()
@@ -503,6 +508,16 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn only_a_face_that_shapes_ascii_keeps_pairs() {
+        let shaper = LinuxShaper::new();
+        let kept = || shaper.faces.iter().filter(|f| f.pairs.get().is_some());
+        check_runs(&shaper, &["caf\u{e9}", "\u{41f}", "\ta", "\n"], 0);
+        assert_eq!(kept().count(), 0);
+        check_runs(&shaper, &["cafe", "\u{41f}"], 0);
+        assert_eq!(kept().count(), 1);
     }
 
     #[test]
