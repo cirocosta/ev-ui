@@ -68,11 +68,10 @@ fn reshape_allocations(marks: &'static [std::ops::Range<usize>]) -> Vec<u64> {
     counts
 }
 
-/// What shaping a sixteen glyph truncating label again allocates once
-/// the cache is warm: the shaper's own vectors and the cut points. The
-/// style runs are not among them. A marked label shapes the same glyphs
-/// and costs no more once its scratch buffer has grown.
-const RESHAPE: u64 = 22;
+/// a warm edit reuses the style runs, cut table and line storage.
+/// allow four shaping vectors, the Arc and up to one grapheme
+/// boundary buffer for the text with its ellipsis.
+const RESHAPE: u64 = 6;
 
 #[test]
 fn an_unmarked_reshape_makes_its_runs_on_the_stack() {
