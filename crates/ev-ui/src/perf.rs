@@ -424,6 +424,13 @@ fn changing_the_front_keeps_the_copied_rows_in_order() {
 #[cfg(test)]
 fn check_reorder(step: fn(&mut Bench, WindowId, usize)) {
     let (mut script, window) = bench(600, Cache::Rows);
+    let ids: Vec<_> = script
+        .handler()
+        .geometry()
+        .iter()
+        .filter(|row| row.role() == Role::ListItem)
+        .map(|row| row.id())
+        .collect();
     for n in 0..8 {
         step(&mut script, window, n);
         let driver = script.handler();
@@ -431,9 +438,15 @@ fn check_reorder(step: fn(&mut Bench, WindowId, usize)) {
         let mut rows = geometry.iter().filter(|node| node.role() == Role::ListItem);
         for (position, &index) in driver.app().row_order.iter().enumerate() {
             let row = rows.next().unwrap();
+            assert_eq!(row.id(), ids[index]);
+            assert_eq!(geometry.rect(ids[index]), Some(row.rect()));
             assert_eq!(row.label(), driver.app().titles[index]);
             let expected = 32.0 + position as f32 * 44.0;
             assert!((row.rect().y - expected).abs() < f32::EPSILON);
+            if position == 4 {
+                let point = ev_draw::geom::Point::new(100.0, expected + 20.0);
+                assert_eq!(geometry.hit(point).unwrap().id(), ids[index]);
+            }
         }
         assert!(rows.next().is_none());
         assert_eq!(driver.stats().nodes_cached, 3039);
