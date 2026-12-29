@@ -515,7 +515,8 @@ impl Core {
         let (parent, inherited) = self.open.last().map_or((NONE, 0), |o| (o.index, o.unit));
         let id = self.scoped(spec.id);
         let mut flags = spec.flags;
-        let style = self.table.intern(spec.style);
+        let hint = self.prev.hot.get(self.table.len()).map(|h| h.style);
+        let style = self.table.intern(spec.style, &self.prev.styles, hint);
         let sty = &self.table.styles[usize::from(style)];
         let clip = sty.clip;
         let layer = sty.layer;
@@ -726,7 +727,8 @@ impl Core {
             let mut dd = decl;
             let style = &mut self.style_map[usize::from(h.style)];
             if *style == u16::MAX {
-                *style = self.table.intern(&prev.styles[usize::from(h.style)]);
+                let old = &prev.styles[usize::from(h.style)];
+                *style = self.table.intern(old, &prev.styles, Some(h.style));
             }
             dd.parent = if (dd.parent as usize) < ps || (dd.parent as usize) >= pe {
                 parent_index
@@ -785,7 +787,8 @@ impl Core {
         for &h in &prev.hot[nodes] {
             let style = &mut self.style_map[usize::from(h.style)];
             if *style == u16::MAX {
-                *style = self.table.intern(&prev.styles[usize::from(h.style)]);
+                let old = &prev.styles[usize::from(h.style)];
+                *style = self.table.intern(old, &prev.styles, Some(h.style));
             }
             self.table.hot.push(Hot { style: *style, ..h });
         }

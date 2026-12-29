@@ -410,6 +410,79 @@ impl Style {
         self.border = self.border.map(|(w, p)| (s(w), p));
         self
     }
+
+    /// A hash of every field. Equal styles have the same one, except that
+    /// 0.0 and -0.0 are told apart. A sum of products needs no step to wait
+    /// for the one before it, which matters when every style is new.
+    pub(crate) fn hash(&self) -> u64 {
+        let Style {
+            width,
+            height,
+            direction,
+            padding:
+                Edges {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                },
+            gap,
+            align_main,
+            align_cross,
+            fill,
+            radius,
+            border,
+            shadow,
+            clip,
+            layer,
+            cursor,
+        } = *self;
+        let pair = |a: f32, b: f32| u64::from(a.to_bits()) << 32 | u64::from(b.to_bits());
+        let side = |s: Sizing| match s {
+            Sizing::Fixed(v) => (0, v, pair(0.0, 0.0)),
+            Sizing::Percent(v) => (1, v, pair(0.0, 0.0)),
+            Sizing::Fit { min, max } => (2, 0.0, pair(min, max)),
+            Sizing::Grow { weight, min, max } => (3, weight, pair(min, max)),
+        };
+        let paint = |p: Option<Paint>| match p {
+            None => 0,
+            Some(Paint::Indexed { index, alpha }) => {
+                1 << 32 | u64::from(index.0) << 8 | u64::from(alpha)
+            }
+            Some(Paint::Literal(c)) => 2 << 32 | u64::from(c.pack()),
+        };
+        let ((wide, w, w_range), (high, h, h_range)) = (side(width), side(height));
+        let kinds = [
+            wide,
+            high,
+            direction as u64,
+            align_main as u64,
+            align_cross as u64,
+            u64::from(clip),
+            u64::from(layer),
+            cursor.map_or(0, |c| c as u64 + 1),
+        ];
+        let words = [
+            kinds.into_iter().fold(0, |all, kind| all << 8 | kind),
+            pair(w, h),
+            w_range,
+            h_range,
+            pair(left, top),
+            pair(right, bottom),
+            pair(gap, radius),
+            paint(fill),
+            border.map_or(0, |(w, _)| 1 << 32 | u64::from(w.to_bits())),
+            paint(border.map(|(_, p)| p)),
+            shadow.map_or(0, |s| pair(s.blur, s.y)),
+            paint(shadow.map(|s| s.paint)),
+        ];
+        let mut key = 0x9E37_79B9_7F4A_7C15u64;
+        let sum = words.into_iter().fold(0u64, |sum, word| {
+            key = key.wrapping_mul(0xD134_2543_DE82_EF95).wrapping_add(2);
+            sum.wrapping_add((word ^ word >> 32).wrapping_mul(key))
+        });
+        sum ^ sum >> 32
+    }
 }
 
 /// How a one-line label that has less room than its text ends: the whole

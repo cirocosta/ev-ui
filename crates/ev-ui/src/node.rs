@@ -329,6 +329,12 @@ pub(crate) struct Table {
     pub decl: Vec<Decl>,
     /// Each distinct style of the frame once.
     pub styles: Vec<Style>,
+    /// The first `styles_indexed` styles by hash. It is only brought up to
+    /// date when `intern` has to search.
+    style_index: IdMap,
+    styles_indexed: usize,
+    /// Whether every style so far came in the order of the frame before.
+    styles_follow: bool,
     pub labels: Vec<Label>,
     pub scrolls: Vec<ScrollNode>,
     pub strings: String,
@@ -373,6 +379,9 @@ impl Table {
             hot: Vec::new(),
             decl: Vec::new(),
             styles: Vec::new(),
+            style_index: IdMap::new(),
+            styles_indexed: 0,
+            styles_follow: true,
             labels: Vec::new(),
             scrolls: Vec::new(),
             strings: String::new(),
@@ -403,6 +412,9 @@ impl Table {
         self.hot.clear();
         self.decl.clear();
         self.styles.clear();
+        self.style_index.clear();
+        self.styles_indexed = 0;
+        self.styles_follow = true;
         self.labels.clear();
         self.scrolls.clear();
         self.strings.clear();
@@ -618,18 +630,63 @@ impl Table {
     }
 
     /// The index of `style` in this frame's styles, stored on first use.
+    /// `hint` is the index that the same node had in `prev`, the styles of
+    /// the frame before. In an unchanged tree it answers with one
+    /// comparison, whether the style is new to this frame or not.
+    #[inline]
+    pub fn intern(&mut self, style: &Style, prev: &[Style], hint: Option<u16>) -> u16 {
+        let n = self.styles.len();
+        if let Some(index) = hint {
+            let i = usize::from(index);
+            if i < n {
+                if self.styles[i] == *style {
+                    return index;
+                }
+            } else if i == n && self.styles_follow && prev.get(i) == Some(style) {
+                self.styles.push(*style);
+                return index;
+            }
+        }
+        self.intern_unhinted(style)
+    }
+
     /// Runs of siblings share styles, so the latest few are tried first.
-    pub fn intern(&mut self, style: &Style) -> u16 {
+    #[inline(never)]
+    fn intern_unhinted(&mut self, style: &Style) -> u16 {
         let n = self.styles.len();
         for i in (n.saturating_sub(4)..n).rev() {
             if self.styles[i] == *style {
                 return u16::try_from(i).unwrap_or(u16::MAX);
             }
         }
+        self.intern_older(style)
+    }
+
+    /// Looks through all styles of the frame by hash. If two styles have the
+    /// same hash, only the first is found, and the other is stored again.
+    #[inline(never)]
+    fn intern_older(&mut self, style: &Style) -> u16 {
+        let n = self.styles.len();
+        while self.styles_indexed < n {
+            let i = self.styles_indexed;
+            self.style_index
+                .insert(self.styles[i].hash(), u32::try_from(i).unwrap_or(u32::MAX));
+            self.styles_indexed += 1;
+        }
+        let style = style.sanitized();
+        let index = u32::try_from(n).unwrap_or(u32::MAX);
+        if let Some(i) = self.style_index.get(style.hash())
+            && self.styles[i as usize] == style
+        {
+            return u16::try_from(i).unwrap_or(u16::MAX);
+        }
         if n >= usize::from(u16::MAX) {
             return u16::MAX - 1;
         }
-        self.styles.push(style.sanitized());
+        self.style_index.insert(style.hash(), index);
+        self.styles_indexed += 1;
+        self.styles_follow = false;
+        self.styles.push(style);
         u16::try_from(n).unwrap_or(u16::MAX)
     }
 
@@ -961,7 +1018,7 @@ mod tests {
     /// float; `flags` says what they are.
     fn table(ids: &[(&str, u16)]) -> Table {
         let mut t = Table::new();
-        let style = t.intern(&Style::default());
+        let style = t.intern(&Style::default(), &[], None);
         for (i, &(key, flags)) in ids.iter().enumerate() {
             let hot = Hot {
                 end: u32::try_from(i + 1).unwrap_or(0),
@@ -1040,7 +1097,7 @@ mod tests {
     #[allow(clippy::cast_possible_truncation)] // small counts
     fn the_map_survives_growth_and_clearing() {
         let mut t = table(&[]);
-        let style = t.intern(&Style::default());
+        let style = t.intern(&Style::default(), &[], None);
         for round in 0..3u64 {
             t.clear();
             for i in 0..1000u64 {
@@ -1158,9 +1215,86 @@ mod tests {
         let mut t = Table::new();
         let a = Style::default();
         let b = Style::default().pad(3.0);
-        let ids = [t.intern(&a), t.intern(&a), t.intern(&b), t.intern(&a)];
+        let ids = [&a, &a, &b, &a].map(|s| t.intern(s, &[], None));
         assert_eq!(ids, [0, 0, 1, 0]);
         assert_eq!(t.styles.len(), 2);
+    }
+
+    /// Declares `styles` the way `Core::open` does, one node each, and
+    /// checks that every node gets its own style and none is stored twice.
+    fn declare(t: &mut Table, prev: &Table, styles: &[Style]) {
+        t.clear();
+        for (i, wanted) in styles.iter().enumerate() {
+            let hint = prev.hot.get(i).map(|h| h.style);
+            let got = t.intern(wanted, &prev.styles, hint);
+            assert_eq!(t.styles[usize::from(got)], *wanted, "node {i}");
+            t.hot.push(Hot {
+                end: 0,
+                flags: 0,
+                style: got,
+            });
+        }
+        let mut gaps: Vec<_> = t.styles.iter().map(|s| s.gap.to_bits()).collect();
+        gaps.sort_unstable();
+        gaps.dedup();
+        assert_eq!(gaps.len(), t.styles.len());
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss)] // small counts
+    fn nodes_keep_their_style_as_the_styles_of_a_frame_change() {
+        let styles = |f: &dyn Fn(usize) -> usize| -> Vec<Style> {
+            (0..600).map(|i| Style::row().gap(f(i) as f32)).collect()
+        };
+        let (mut now, mut prev) = (Table::new(), Table::new());
+        let frames = [
+            styles(&|i| i % 7),
+            styles(&|i| i % 7),
+            // every style is new to the frame, then in the order of the last
+            styles(&|i| i),
+            styles(&|i| i),
+            // one more in front, one changed in the middle, an old one again
+            styles(&|i| if i == 0 { 900 } else { i - 1 }),
+            styles(&|i| if i == 300 { 901 } else { i }),
+            styles(&|i| if i > 400 { i - 400 } else { i }),
+            styles(&|i| 599 - i),
+            styles(&|i| i % 3),
+        ];
+        for frame in &frames {
+            declare(&mut now, &prev, frame);
+            std::mem::swap(&mut now, &mut prev);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss)] // small counts
+    fn repeated_styles_do_not_use_up_the_style_limit() {
+        let styles: Vec<_> = (0..70_000)
+            .map(|i| Style::row().gap((i % 5) as f32))
+            .collect();
+        let (mut now, mut prev) = (Table::new(), Table::new());
+        for _ in 0..2 {
+            declare(&mut now, &prev, &styles);
+            assert_eq!(now.styles.len(), 5);
+            std::mem::swap(&mut now, &mut prev);
+        }
+    }
+
+    #[test]
+    fn a_style_that_never_equals_itself_is_stored_again() {
+        let odd = Style {
+            shadow: Some(crate::Shadow {
+                paint: ev_draw::color::Paint::indexed(1),
+                blur: f32::NAN,
+                y: 0.0,
+            }),
+            ..Style::default()
+        };
+        let mut t = Table::new();
+        assert_eq!([0; 3].map(|_| t.intern(&odd, &[], None)), [0, 1, 2]);
+        // a negative gap is stored as zero and found again as that
+        let negative = Style::row().gap(-1.0);
+        assert_eq!([0; 2].map(|_| t.intern(&negative, &[], None)), [3, 3]);
     }
 
     #[test]
