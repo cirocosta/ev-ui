@@ -431,6 +431,8 @@ pub struct FrameStats {
     pub frames: u64,
     /// Nodes declared, the implicit root included.
     pub nodes: u32,
+    /// Nodes whose styles exceed the packed style table.
+    pub spilled_styles: u32,
     /// texts shaped on the UI thread, excluding worker results.
     pub texts_shaped: u32,
     /// texts wrapped on the UI thread, excluding worker results.
@@ -1847,6 +1849,8 @@ impl<A: App, P: Presenter> Driver<A, P> {
         }
         self.painter.sweep();
         self.stats.nodes = u32::try_from(core.table.len()).unwrap_or(u32::MAX);
+        self.stats.spilled_styles =
+            u32::try_from(core.table.spilled_styles.len()).unwrap_or(u32::MAX);
         self.stats.texts_shaped = core.texts.shaped;
         self.stats.texts_wrapped = core.texts.wrapped;
         self.stats.duplicate_ids = core.duplicate_ids;

@@ -79,7 +79,7 @@ pub(crate) struct Hot {
     /// One past the last node of the subtree.
     pub end: u32,
     pub flags: u16,
-    /// Index into the table's styles.
+    /// Index into the table's styles, or `u16::MAX` for a spilled node.
     pub style: u16,
 }
 
@@ -376,8 +376,10 @@ pub(crate) struct Table {
     pub flow_overlay_rects: Vec<crate::text_field::FieldRects>,
     pub hot: Vec<Hot>,
     pub decl: Vec<Decl>,
-    /// Each distinct style of the frame once.
+    /// Packed styles in encounter order, with short-run deduplication.
     pub styles: Vec<Style>,
+    /// Styles that do not fit a packed slot, ordered by declaring node.
+    pub spilled_styles: Vec<(usize, Style)>,
     pub labels: Vec<Label>,
     pub scrolls: Vec<ScrollNode>,
     pub strings: String,
@@ -422,6 +424,7 @@ impl Table {
             hot: Vec::new(),
             decl: Vec::new(),
             styles: Vec::new(),
+            spilled_styles: Vec::new(),
             labels: Vec::new(),
             scrolls: Vec::new(),
             strings: String::new(),
@@ -452,6 +455,7 @@ impl Table {
         self.hot.clear();
         self.decl.clear();
         self.styles.clear();
+        self.spilled_styles.clear();
         self.labels.clear();
         self.scrolls.clear();
         self.strings.clear();
@@ -522,6 +526,7 @@ impl Table {
             // follows from the structure or does not reach layout or paint
             && self.order[..self.len()] == other.order[..other.len()]
             && self.styles == other.styles
+            && self.spilled_styles == other.spilled_styles
             && self.labels.len() == other.labels.len()
             && self.floats == other.floats
             && self.scrolls.len() == other.scrolls.len()
@@ -655,7 +660,18 @@ impl Table {
     }
 
     pub fn style(&self, i: usize) -> &Style {
-        &self.styles[usize::from(self.hot[i].style)]
+        self.styles
+            .get(usize::from(self.hot[i].style))
+            .unwrap_or_else(|| self.spilled_style(i))
+    }
+
+    #[cold]
+    fn spilled_style(&self, node: usize) -> &Style {
+        let at = self
+            .spilled_styles
+            .binary_search_by_key(&node, |(i, _)| *i)
+            .expect("missing spilled style");
+        &self.spilled_styles[at].1
     }
 
     pub fn end(&self, i: usize) -> usize {
@@ -664,7 +680,7 @@ impl Table {
 
     /// The index of `style` in this frame's styles, stored on first use.
     /// Runs of siblings share styles, so the latest few are tried first.
-    pub fn intern(&mut self, style: &Style) -> u16 {
+    pub fn intern(&mut self, node: usize, style: &Style) -> u16 {
         let n = self.styles.len();
         for i in (n.saturating_sub(4)..n).rev() {
             if self.styles[i] == *style {
@@ -672,10 +688,17 @@ impl Table {
             }
         }
         if n >= usize::from(u16::MAX) {
-            return u16::MAX - 1;
+            return self.spill(node, style);
         }
         self.styles.push(style.sanitized());
         u16::try_from(n).unwrap_or(u16::MAX)
+    }
+
+    #[cold]
+    fn spill(&mut self, node: usize, style: &Style) -> u16 {
+        debug_assert!(self.spilled_styles.last().is_none_or(|(i, _)| *i < node));
+        self.spilled_styles.push((node, style.sanitized()));
+        u16::MAX
     }
 
     pub fn label(&self, i: usize) -> &str {
@@ -1033,7 +1056,7 @@ mod tests {
     /// float; `flags` says what they are.
     fn table(ids: &[(&str, u16)]) -> Table {
         let mut t = Table::new();
-        let style = t.intern(&Style::default());
+        let style = t.intern(0, &Style::default());
         for (i, &(key, flags)) in ids.iter().enumerate() {
             let hot = Hot {
                 end: u32::try_from(i + 1).unwrap_or(0),
@@ -1123,7 +1146,7 @@ mod tests {
     #[allow(clippy::cast_possible_truncation)] // small counts
     fn the_map_survives_growth_and_clearing() {
         let mut t = table(&[]);
-        let style = t.intern(&Style::default());
+        let style = t.intern(0, &Style::default());
         for round in 0..3u64 {
             t.clear();
             for i in 0..1000u64 {
@@ -1364,7 +1387,12 @@ mod tests {
         let mut t = Table::new();
         let a = Style::default();
         let b = Style::default().pad(3.0);
-        let ids = [t.intern(&a), t.intern(&a), t.intern(&b), t.intern(&a)];
+        let ids = [
+            t.intern(0, &a),
+            t.intern(0, &a),
+            t.intern(0, &b),
+            t.intern(0, &a),
+        ];
         assert_eq!(ids, [0, 0, 1, 0]);
         assert_eq!(t.styles.len(), 2);
     }

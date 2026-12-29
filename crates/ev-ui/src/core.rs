@@ -515,10 +515,9 @@ impl Core {
         let (parent, inherited) = self.open.last().map_or((NONE, 0), |o| (o.index, o.unit));
         let id = self.scoped(spec.id);
         let mut flags = spec.flags;
-        let style = self.table.intern(spec.style);
-        let sty = &self.table.styles[usize::from(style)];
-        let clip = sty.clip;
-        let layer = sty.layer;
+        let style = self.table.intern(self.table.len(), spec.style);
+        let clip = spec.style.clip;
+        let layer = spec.style.layer;
         if spec.anchor.is_some() {
             flags |= flag::FLOAT | flag::IN_FLOAT;
         } else if parent != NONE && self.table.has(parent as usize, flag::IN_FLOAT) {
@@ -724,12 +723,17 @@ impl Core {
         let strings_from = prev.decl[ps].text.0;
         let mut dups = Vec::new();
         self.table.reserve(pe - ps);
-        for (&h, &decl) in prev.hot[ps..pe].iter().zip(&prev.decl[ps..pe]) {
+        for (offset, (&h, &decl)) in prev.hot[ps..pe].iter().zip(&prev.decl[ps..pe]).enumerate() {
             let mut dd = decl;
-            let style = &mut self.style_map[usize::from(h.style)];
-            if *style == u16::MAX {
-                *style = self.table.intern(&prev.styles[usize::from(h.style)]);
-            }
+            let at = self.table.len();
+            let style = Self::copy_style(
+                &mut self.table,
+                prev,
+                &mut self.style_map,
+                h.style,
+                ps + offset,
+                at,
+            );
             dd.parent = if (dd.parent as usize) < ps || (dd.parent as usize) >= pe {
                 parent_index
             } else {
@@ -757,7 +761,7 @@ impl Core {
             let hot = Hot {
                 end: shift(h.end),
                 flags: h.flags,
-                style: *style,
+                style,
             };
             let (at, first) = self.table.push_reserved(hot, dd);
             if let Some(first) = first {
@@ -794,14 +798,29 @@ impl Core {
             self.table.hot.extend_from_slice(hot);
         }
         for (i, &h) in nodes.zip(hot) {
-            let style = &mut self.style_map[usize::from(h.style)];
-            if *style == u16::MAX {
-                *style = self.table.intern(&prev.styles[usize::from(h.style)]);
-            }
-            if *style != h.style {
-                self.table.hot[i].style = *style;
+            let style = Self::copy_style(&mut self.table, prev, &mut self.style_map, h.style, i, i);
+            if style != h.style {
+                self.table.hot[i].style = style;
             }
         }
+    }
+
+    #[inline]
+    fn copy_style(
+        table: &mut Table,
+        prev: &Table,
+        map: &mut [u16],
+        old: u16,
+        from: usize,
+        to: usize,
+    ) -> u16 {
+        let Some(style) = map.get_mut(usize::from(old)) else {
+            return table.intern(to, prev.style(from));
+        };
+        if *style == u16::MAX {
+            *style = table.intern(to, &prev.styles[usize::from(old)]);
+        }
+        *style
     }
 
     /// Copies the range's side tables and records their new positions.
@@ -1199,6 +1218,86 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_style_capacity_preserves_exact_leaf_styles() {
+        use ev_draw::text::FixedShaper;
+        let mut core = Core::new(Theme::dark(&FixedShaper));
+        core.begin(
+            Size::new(320., 240.),
+            Scale(1.),
+            Time::default(),
+            WindowId(1),
+        );
+        for index in 0..70_000u64 {
+            let style = Style::row().pad([0., 1., 2., 3., 4.][usize::try_from(index % 5).unwrap()]);
+            let at = core.leaf(&crate::Ui::spec(
+                Id::new("overflow").with(index),
+                Role::None,
+                0,
+                &style,
+                "",
+            ));
+            assert_eq!(*core.table.style(at), style, "node {index}");
+        }
+        assert_eq!(std::mem::size_of::<Hot>(), 8);
+    }
+
+    #[test]
+    fn spilled_cached_styles_survive_alignment_and_relocation() {
+        use ev_draw::text::FixedShaper;
+        fn frame(core: &mut Core, prefix: u64, revision: u64) {
+            core.begin(
+                Size::new(320., 240.),
+                Scale(1.),
+                Time::default(),
+                WindowId(1),
+            );
+            let mut ui = crate::Ui {
+                core,
+                shaper: &FixedShaper,
+                draft_pool: None,
+            };
+            for index in 0..prefix {
+                let style =
+                    Style::row().pad([0., 1., 2., 3., 4.][usize::try_from(index % 5).unwrap()]);
+                ui.core.leaf(&crate::Ui::spec(
+                    Id::new("prefix").with(index),
+                    Role::None,
+                    0,
+                    &style,
+                    "",
+                ));
+            }
+            ui.cached(Id::new("range"), revision, |ui| {
+                ui.container(Id::new("a"), &Style::row().pad(21.).clip(), |_| {});
+                ui.container(Id::new("b"), &Style::row().pad(22.).layer(), |_| {});
+                ui.container(Id::new("c"), &Style::row().pad(21.).clip(), |_| {});
+            });
+            core.finish_build();
+            core.table.resize_geometry();
+            core.table.size.resize(core.table.len(), [0.; 2]);
+            core.commit();
+        }
+        let mut fast = Core::new(Theme::dark(&FixedShaper));
+        let mut reference = Core::new(Theme::dark(&FixedShaper));
+        for (pass, prefix) in [65_534, 65_534, 65_530, 65_534, 65_534, 0, 0]
+            .into_iter()
+            .enumerate()
+        {
+            frame(&mut fast, prefix, 0);
+            frame(&mut reference, prefix, pass as u64);
+            let (a, b) = (&fast.prev, &reference.prev);
+            assert_eq!(a.cached.records[0].copied, pass != 0);
+            assert_eq!(a.len(), b.len());
+            for i in 0..a.len() {
+                assert_eq!(a.style(i), b.style(i), "pass {pass}, node {i}");
+                assert_eq!(a.hot[i].flags, b.hot[i].flags);
+                assert_eq!(a.decl[i].unit, b.decl[i].unit);
+            }
+            assert_eq!(a.spilled_styles.len(), b.spilled_styles.len());
+        }
+    }
 
     #[test]
     fn leaf_and_cached_declarations_match_open_and_close() {
