@@ -7,6 +7,8 @@
 mod checklist;
 
 #[cfg(target_os = "macos")]
+mod playback;
+#[cfg(target_os = "macos")]
 mod record;
 
 #[cfg(any(

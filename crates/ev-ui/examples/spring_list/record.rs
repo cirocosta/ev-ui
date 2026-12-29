@@ -2,7 +2,6 @@
 use std::{
     io::{IsTerminal, Write},
     sync::Arc,
-    time::Duration,
 };
 
 use ev_ui::draw::{
@@ -11,10 +10,11 @@ use ev_ui::draw::{
     metal::{MetalBlocks, MetalRenderer},
     text::{CoreTextShaper, Shaper},
 };
-use ev_ui::host::{Button, Event, Modifiers, Pointer, PointerKind, Script, Time};
+use ev_ui::host::{Event, Script};
 use ev_ui::{App, Capture, Driver, Id, MetalPresenter, PaintCx, Ui};
 
 use super::checklist::{self, List};
+use super::playback::{self, TICK};
 
 #[derive(Default)]
 struct Recording {
@@ -70,50 +70,11 @@ pub fn run() -> Result<(), String> {
     );
     let mut script = Script::new(driver);
     let window = script.windows()[0];
-    let tick = Duration::from_secs_f64(1. / 60.);
-    script.set_refresh_interval(tick);
+    script.set_refresh_interval(TICK);
     script.send(window, Event::Resized { size, scale: 2. });
 
-    for frame in 0..270 {
-        for (start, task) in [
-            (8, 0),
-            (38, 1),
-            (62, 2),
-            (86, 3),
-            (138, 0),
-            (163, 1),
-            (187, 2),
-            (210, 3),
-        ] {
-            if frame == start || frame == start + 4 {
-                let rect = script
-                    .handler()
-                    .geometry()
-                    .rect(checklist::button(task))
-                    .ok_or("missing task")?;
-                let center = checklist::checkbox_center(rect);
-                let kind = if frame == start {
-                    PointerKind::Down
-                } else {
-                    PointerKind::Up
-                };
-                let mut pointer = Pointer {
-                    kind,
-                    position: (center.x, center.y),
-                    button: Some(Button::Left),
-                    clicks: 1,
-                    modifiers: Modifiers::NONE,
-                    time: Time::default() + tick * frame,
-                };
-                script.send(window, Event::Pointer(pointer));
-                if kind == PointerKind::Up {
-                    pointer.kind = PointerKind::Moved;
-                    pointer.position = (1., 1.);
-                    pointer.button = None;
-                    script.send(window, Event::Pointer(pointer));
-                }
-            }
-        }
+    for frame in 0..playback::FRAMES {
+        playback::input(&mut script, window, frame)?;
         if !script.frame_now(window) {
             return Err(format!("missing frame {frame}"));
         }
@@ -123,7 +84,7 @@ pub fn run() -> Result<(), String> {
         }
         out.write_all(pixels).map_err(|e| e.to_string())?;
         pixels.clear();
-        script.advance(tick);
+        script.advance(TICK);
     }
     Ok(())
 }

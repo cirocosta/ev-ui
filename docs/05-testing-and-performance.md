@@ -44,6 +44,14 @@ EV_UI_BASELINE=target/ui-baseline.json target/release/examples/perf \
 
 The scroll and reorder cases exercise 600 cached rows. Scrolling moves six logical pixels per frame and reverses every 20 frames; reorder swaps adjacent rows near the end of the list outside the viewport. `cached` counts copied nodes, `emitted` counts instances in rebuilt chunks, and `submitted` counts instances sent to the renderer, including retained instances. Submission is not equivalent to rebuilding; scrolling may submit many instances without emitting any new ones. These workloads use a null renderer. The gauge reports p50/p95 from its best round; p99, maximum and threshold counts pool all timed rounds. Keep that aggregation distinction when comparing runs.
 
+### Profile animated frames
+
+```sh
+cargo run --locked --release -p ev-ui --features perf --example perf_spring_list -- --rounds=5
+```
+
+`spring.replay` drives the checklist with the recorder's 60 Hz input sequence and times requested frames only. `spring.single` and `spring.overlap` sample the peak with 4,096 and 16,384 live sparks. `spring.settle` samples moving rows after the overlay disappears. Each sample runs the driver through the null renderer with fixed text metrics. The notes give mean CPU paint and render times in nanoseconds and the peak submitted instance count. Input injection, clock advancement and capture are outside the measurement.
+
 For a CPU sampling profile on Linux, build a separate symbol-bearing binary and record with the standalone [EV Profiler](https://github.com/cirocosta/ev-profiler) when `perf` is permitted. For environments using gperftools, this alternative records the user-space CPU stack profile (requires libprofiler, Go and binutils):
 
 ```sh
