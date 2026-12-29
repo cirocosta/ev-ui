@@ -1166,6 +1166,110 @@ impl Core {
 mod tests {
     use super::*;
 
+    #[test]
+    fn leaf_and_cached_declarations_match_open_and_close() {
+        use crate::{LogicalFlow, Ui};
+        use ev_draw::text::FixedShaper;
+
+        fn frame(core: &mut Core, pass: u64, rebuild: bool) {
+            let size = Size::new(320., 240.);
+            core.begin(size, Scale(1.), Time::default(), WindowId(1));
+            let mut ui = Ui {
+                core,
+                shaper: &FixedShaper,
+                draft_pool: None,
+            };
+            let state = |c: &Core| {
+                let open = c.open.last().unwrap();
+                let parent = (open.index, open.unit);
+                (c.scope, c.chain.clone(), c.chain_start, parent)
+            };
+            let emit = |ui: &mut Ui, spec: Spec| {
+                let saved = state(ui.core);
+                if rebuild {
+                    ui.core.open(&spec);
+                    ui.core.close();
+                } else {
+                    ui.core.leaf(&spec);
+                }
+                assert_eq!(state(ui.core), saved);
+            };
+            let plain = Style::row();
+            let leaf = |ui: &mut Ui, name, style: &Style| {
+                emit(ui, Ui::spec(Id::new(name), Role::None, 0, style, ""));
+            };
+
+            let target = Id::new("target");
+            let row = |ui: &mut Ui| {
+                leaf(ui, "item", &plain);
+                leaf(ui, "target", &plain.clip());
+                let mut button = Ui::spec(Id::new("button"), Role::Button, flag::HIT, &plain, "");
+                button.anchor = Some(Anchor::below(target));
+                button.clip_to = Some(target);
+                emit(ui, button);
+            };
+            let menu = |ui: &mut Ui| {
+                ui.absolute_scope(Id::new("resource"), |ui| {
+                    if pass == 3 {
+                        leaf(ui, "prefix", &plain.layer());
+                    }
+                    ui.cached(Id::new("row"), if rebuild { pass } else { 0 }, row);
+                    leaf(ui, "after", &plain);
+                });
+            };
+            ui.container(Id::new("panel"), &plain.layer(), |ui| {
+                ui.container(Id::new("clip"), &plain.clip(), |ui| {
+                    ui.scope(Id::new("local"), |ui| {
+                        leaf(ui, "target", &plain);
+                        let anchor = Anchor::below(target);
+                        ui.floating_clipped(Id::new("menu"), anchor, target, &plain, menu);
+                    });
+                });
+            });
+
+            let ids = [Id::new("gap"), Id::new("block")];
+            let mut flow = LogicalFlow::new(&ids);
+            ui.logical_flow(Id::new("page"), &mut flow, &Style::column().grow(), |ui| {
+                let saved = state(ui.core);
+                ui.virtual_span(ids[0], 1024., Role::None);
+                assert_eq!(state(ui.core), saved);
+                ui.flow_block(ids[1], &plain, |ui| leaf(ui, "content", &plain));
+            });
+            core.finish_build();
+            // the next declaration reads the previous response rectangles.
+            core.table.resize_geometry();
+            core.table.size.resize(core.table.len(), [0.; 2]);
+            core.commit();
+        }
+
+        let mut fast = Core::new(Theme::dark(&FixedShaper));
+        let mut reference = Core::new(Theme::dark(&FixedShaper));
+        // warm both index buffers, copy in place, then shift nodes and units.
+        for pass in 0..4 {
+            frame(&mut fast, pass, false);
+            frame(&mut reference, pass, true);
+            let (a, b) = (&fast.prev, &reference.prev);
+            let range = &a.cached.records[0];
+            assert_eq!(range.copied, pass != 0);
+            if range.copied {
+                assert_eq!(range.start.node != range.from, pass == 3);
+            }
+            let after = &a.decl[range.end.node as usize];
+            assert_eq!(after.unit, a.decl[after.parent as usize].unit);
+            assert_eq!(a.units[after.unit as usize].kind, UnitKind::Float);
+            assert!(a.same_tree(b));
+            assert!(a.hot == b.hot);
+            assert!(a.decl == b.decl);
+            assert_eq!(a.units.len(), b.units.len());
+            for (left, right) in a.units.iter().zip(&b.units) {
+                assert_eq!(
+                    (left.root, left.kind, left.id),
+                    (right.root, right.kind, right.id)
+                );
+            }
+        }
+    }
+
     struct Encoded(usize);
 
     impl ev_host::ImageSource for Encoded {
