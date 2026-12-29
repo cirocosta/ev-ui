@@ -12,7 +12,7 @@ use super::{FontError, FontId, FontMetrics, ShapedGlyph, Shaper, StyleRun};
 use crate::atlas::{Bitmap, GlyphKey};
 use crate::geom::Rect;
 
-mod ascii;
+mod pairs;
 
 struct Mask {
     left: i16,
@@ -36,8 +36,8 @@ struct BundledFace {
     neutral: OnceLock<ShapePlan>,
     greek: OnceLock<ShapePlan>,
     cyrillic: OnceLock<ShapePlan>,
-    // only once the face shapes a printable ASCII run
-    pairs: OnceLock<ascii::Pairs>,
+    // only once the face shapes a run of plain characters
+    pairs: OnceLock<pairs::Pairs>,
 }
 
 impl BundledFace {
@@ -261,8 +261,8 @@ impl Shaper for LinuxShaper {
                 };
                 buffer.push_str(span);
                 let result = font.shape(buffer);
-                if ascii::printable(span) {
-                    let pairs = font.pairs.get_or_init(ascii::Pairs::default);
+                if pairs::plain(span) {
+                    let pairs = font.pairs.get_or_init(pairs::Pairs::default);
                     pairs.learn(span, &result);
                 }
                 out.extend(
@@ -514,7 +514,7 @@ mod tests {
     fn only_a_face_that_shapes_ascii_keeps_pairs() {
         let shaper = LinuxShaper::new();
         let kept = || shaper.faces.iter().filter(|f| f.pairs.get().is_some());
-        check_runs(&shaper, &["caf\u{e9}", "\u{41f}", "\ta", "\n"], 0);
+        check_runs(&shaper, &["cafe\u{301}", "\u{41f}", "\ta", "\n"], 0);
         assert_eq!(kept().count(), 0);
         check_runs(&shaper, &["cafe", "\u{41f}"], 0);
         assert_eq!(kept().count(), 1);

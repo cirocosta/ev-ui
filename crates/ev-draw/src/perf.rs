@@ -163,6 +163,8 @@ pub const CASES: &[Case] = &[
     #[cfg(all(target_os = "linux", feature = "linux-preview"))]
     Case::new("draw.linux.shape", 0, native_text::shape).report_only(),
     #[cfg(all(target_os = "linux", feature = "linux-preview"))]
+    Case::new("draw.linux.shape_accents", 0, native_text::shape_accents).report_only(),
+    #[cfg(all(target_os = "linux", feature = "linux-preview"))]
     Case::new("draw.linux.shape_short", 0, native_text::shape_short).report_only(),
     #[cfg(all(target_os = "linux", feature = "linux-preview"))]
     Case::new("draw.linux.raster", 0, native_text::raster).report_only(),
@@ -811,21 +813,35 @@ mod native_text {
 
     /// `shape` of a 4 KiB paragraph in 8 style runs.
     pub fn shape(run: &mut Run) {
+        paragraph(run, &sample_text(4096));
+    }
+
+    /// The same with accents and typographic marks in each run.
+    #[cfg(target_os = "linux")]
+    pub fn shape_accents(run: &mut Run) {
+        let mut part = "L’élève a terminé « l’exercice » — déjà vérifié… ".repeat(7);
+        while part.len() < 512 {
+            part.push('x');
+        }
+        assert_eq!(part.len(), 512);
+        paragraph(run, &part.repeat(8));
+    }
+
+    fn paragraph(run: &mut Run, text: &str) {
         let shaper = NativeShaper::new();
-        let text = sample_text(4096);
         let runs = runs_of(&shaper, 4096, 8);
         let mut out = Vec::with_capacity(4096);
-        shaper.shape(&text, &runs, &mut out); // fonts and caches
+        shaper.shape(text, &runs, &mut out); // fonts and caches
         let glyphs = out.len();
         for _ in 0..200 {
             out.clear();
-            run.sample(|| shaper.shape(&text, &runs, &mut out));
+            run.sample(|| shaper.shape(text, &runs, &mut out));
         }
         // the per-glyph cost, over a batch so the clock does not matter
         let start = Instant::now();
         for _ in 0..50 {
             out.clear();
-            shaper.shape(&text, &runs, &mut out);
+            shaper.shape(text, &runs, &mut out);
         }
         let nanos = start.elapsed().as_nanos() as f64 / 50.0;
         run.note("glyphs", glyphs as f64);
