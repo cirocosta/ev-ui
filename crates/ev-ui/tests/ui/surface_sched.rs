@@ -188,6 +188,39 @@ fn rows_are_prepared_nearest_first_alternating_outward() {
 }
 
 #[test]
+fn ready_rows_spend_the_shared_overscan_budget() {
+    // one 28 px row per view, including the unprepared estimates.
+    let view = Rect::new(0.0, 0.0, 2000.0, LINE + 2.0 * PAD);
+    for down in [true, false] {
+        let mut rig = Rig::new();
+        let pool = rig.inline_pool();
+        let mut surface = rig.surface(&pool);
+        surface.fill(rows(2048), [], view.w);
+        surface.scroll_to(Anchor::Row {
+            id: 1024,
+            offset: 0.0,
+        });
+        surface.set_reach(254.0, 254.0, 254.0);
+        settle(&mut rig, &mut surface, &pool, view);
+        rig.prepare.log.lock().unwrap().clear();
+
+        // move one row into the warm interval. the favored side now has
+        // 253 ready neighbors and the other has 255. both spend 256 slots.
+        surface.scroll_by(if down { view.h } else { -view.h });
+        surface.set_reach(512.0, 512.0, 512.0);
+        rig.frame(&mut surface, view, Duration::ZERO);
+        assert_eq!(pool.queued(), 4);
+        pool.run_pending(usize::MAX);
+        let expected = if down {
+            [1279, 1280, 1281, 769]
+        } else {
+            [769, 768, 767, 1279]
+        };
+        assert_eq!(rig.prepare.prepared(), expected);
+    }
+}
+
+#[test]
 fn the_reach_is_larger_in_the_direction_of_travel() {
     let mut rig = Rig::new();
     let list = rows(2000);
