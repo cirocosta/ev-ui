@@ -16,7 +16,7 @@ use std::sync::{Arc, OnceLock};
 use ev_gauge::{Case, Run};
 
 use crate::arena::{Arena, Completed, HeapBlocks};
-use crate::atlas::{Atlas, GlyphKey};
+use crate::atlas::{Atlas, GlyphKey, GlyphMiss};
 use crate::chunk::{Chunk, ChunkBuilder};
 use crate::color::{Paint, Palette, Rgba};
 use crate::frame::{Frame, Slot};
@@ -33,6 +33,8 @@ pub const CASES: &[Case] = &[
     Case::new("draw.frame.scroll", 100, frame_scroll).zero_alloc(),
     Case::new("draw.chunk.build", 200, chunk_build),
     Case::new("draw.chunk.rebuild", 100, chunk_rebuild).zero_alloc(),
+    Case::new("draw.chunk.clipped", 50, chunk_clipped::<false>).zero_alloc(),
+    Case::new("draw.chunk.late_miss", 50, chunk_clipped::<true>).zero_alloc(),
     Case::new("draw.text.shape", 500, text_shape),
     Case::new("draw.text.styled_lines", 0, styled_lines).report_only(),
     #[cfg(all(target_os = "linux", feature = "linux-preview"))]
@@ -375,6 +377,56 @@ fn chunk_rebuild(run: &mut Run) {
         arena.collect(Completed::new(serial));
     }
     run.note("labels", chunk.texts().len() as f64);
+}
+
+// isolate foreground placement. with no raster budget the last glyph
+// either completes the block or rolls back all its preceding ink.
+fn chunk_clipped<const LATE_MISS: bool>(run: &mut Run) {
+    let mut text = "0123456789abcdef".repeat(32);
+    let layout = |text: &str| {
+        let shaped = shape(&FixedShaper, text, &single_run(text));
+        let mut lines = Lines::default();
+        shaped.wrap(Some(384.0), &mut lines);
+        (shaped, lines)
+    };
+    let (warm, rows) = layout(&text);
+    let arena = Arena::new(Arc::new(HeapBlocks::new()), 1 << 12);
+    let atlas = Atlas::default();
+    let mut builder = ChunkBuilder::new();
+    let origin = Point::new(0.0, 0.0);
+    let scale = Scale(2.0);
+    builder.text_lines(origin, &warm, &rows.lines, &FixedShaper, &atlas, scale);
+    let mut chunk = builder.finish(rows.size, &arena);
+    if LATE_MISS {
+        text.replace_range(text.len() - 1.., "!");
+    }
+    let (shaped, rows) = layout(&text);
+    let clip = Rect::new(0.0, 0.0, rows.size.w, rows.size.h);
+    for _ in 0..300 {
+        let result = run.sample(|| {
+            builder.try_text_lines_with_clip(
+                origin,
+                &shaped,
+                &rows.lines,
+                &FixedShaper,
+                &atlas,
+                scale,
+                &mut 0,
+                Some(clip),
+            )
+        });
+        if LATE_MISS {
+            assert!(matches!(result, Err(GlyphMiss::Absent)));
+        } else {
+            assert!(matches!(result, Ok(true)));
+        }
+        chunk = builder.finish_reusing(rows.size, &arena, Some(chunk));
+        let count = chunk.fore_ranges().map(|r| r.len as usize).sum::<usize>();
+        assert_eq!(count, if LATE_MISS { 0 } else { text.len() });
+        let serial = arena.begin_frame();
+        arena.collect(Completed::new(serial));
+    }
+    run.note("glyphs", shaped.glyphs().len() as f64);
 }
 
 fn text_shape(run: &mut Run) {
