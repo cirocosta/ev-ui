@@ -515,10 +515,11 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         let scroll_before = self.resolve_scroll();
         let sweep_row = self.sweep.row();
         let mut removed = std::mem::take(&mut self.removed);
+        let mut spliced = false;
         for change in changes {
-            self.apply_change(&rows, change, &mut removed);
+            spliced |= self.apply_change(&rows, change, &mut removed);
         }
-        if changes.len() > 1 {
+        if spliced && changes.len() > 1 {
             // a row that moved up was inserted by one change and its old
             // place removed by a later one, which forgot its id: found by
             // id no longer, its prepared revisions were dropped as stale
@@ -583,7 +584,15 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         }
     }
 
-    fn apply_change(&mut self, rows: &L, change: &Change, removed: &mut Vec<Removed<Entry>>) {
+    /// True when the edit spliced the index. An in-place revision does
+    /// not change ID ownership, so a batch of only those edits needs no
+    /// second claim pass.
+    fn apply_change(
+        &mut self,
+        rows: &L,
+        change: &Change,
+        removed: &mut Vec<Removed<Entry>>,
+    ) -> bool {
         // after the earlier changes the index matches the new list up to here
         let len = self.index.len();
         debug_assert!(change.new.start <= len && change.old.end >= change.old.start);
@@ -592,7 +601,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         if cut == change.new.len() && cut > 0 && change.new.end <= len {
             let same = self.update_in_place(rows, change.new.clone());
             if same == cut {
-                return;
+                return false;
             }
             at += same;
             cut -= same;
@@ -658,6 +667,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         {
             self.bounds.push(row.id);
         }
+        true
     }
 
     /// Updates the revision of rows that keep their id and depth. Returns
