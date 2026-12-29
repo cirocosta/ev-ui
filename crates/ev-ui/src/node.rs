@@ -187,6 +187,7 @@ pub(crate) struct IdMap {
     // a slot from an older generation is empty.
     slots: Vec<IdSlot>,
     generation: u32,
+    swaps: u32,
     len: usize,
 }
 
@@ -195,6 +196,7 @@ impl IdMap {
         Self {
             slots: vec![IdSlot::default(); 64],
             generation: 1,
+            swaps: 0,
             len: 0,
         }
     }
@@ -206,6 +208,16 @@ impl IdMap {
             self.generation = 1;
         }
         self.len = 0;
+    }
+
+    fn begin_frame(&mut self, order: &mut Vec<u64>) {
+        self.swaps = 0;
+        // only unique orders can seed the next frame. cache variants
+        // and unfinished duplicate repairs leave more keys than entries.
+        if self.len != order.len() {
+            self.clear();
+            order.clear();
+        }
     }
 
     #[allow(clippy::cast_possible_truncation)] // a hash folded to a slot number
@@ -280,8 +292,6 @@ impl IdMap {
         self.insert_changed::<RESERVED>(order, key, index)
     }
 
-    // At the first change, remove every stale suffix key before checking
-    // for duplicates.
     fn insert_changed<const RESERVED: bool>(
         &mut self,
         order: &mut Vec<u64>,
@@ -290,6 +300,24 @@ impl IdMap {
     ) -> Option<u32> {
         let at = index as usize;
         if at < order.len() {
+            // a pair of lookups per change costs more than rebuilding on
+            // a full shuffle. cap that work independently of list length.
+            const MAX_SWAPS: u32 = 32;
+            if self.swaps < MAX_SWAPS
+                && let Some(incoming) = self.slot(key)
+                && self.slots[incoming].index > index
+            {
+                // both keys are in the undeclared suffix. exchanging their
+                // positions leaves every other cached range indexed.
+                self.swaps += 1;
+                let displaced = self.slot(order[at]).expect("indexed id");
+                let old = self.slots[incoming].index;
+                self.slots[incoming].index = index;
+                self.slots[displaced].index = old;
+                order.swap(at, old as usize);
+                return None;
+            }
+            // new keys and duplicates need a map of the live prefix only.
             self.rebuild_prefix(order, at);
         }
         order.push(key);
@@ -428,11 +456,7 @@ impl Table {
         self.cached.clear();
         self.state_claims.clear();
         self.spans.clear();
-        // An unfinished duplicate repair cannot seed the next frame.
-        if self.map.len != self.order.len() {
-            self.map.clear();
-            self.order.clear();
-        }
+        self.map.begin_frame(&mut self.order);
     }
 
     pub fn len(&self) -> usize {
@@ -846,13 +870,8 @@ impl CachedRanges {
         self.records.clear();
         self.duplicate_nodes = false;
         self.pending_fields.clear();
-        // Only a unique id sequence can reuse its first-record index.
-        // Variants depend on the full key, which can change every frame.
-        if !self.variants.is_empty() {
-            self.first.clear();
-            self.order.clear();
-            self.variants.clear();
-        }
+        self.first.begin_frame(&mut self.order);
+        self.variants.clear();
     }
 
     pub fn push(&mut self, rec: CachedRec) {
@@ -1210,6 +1229,27 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_swap_keeps_the_unchanged_suffix_indexed_but_hidden() {
+        let ids = [("a", 0), ("b", 0), ("c", 0), ("d", 0)];
+        let prev = table(&ids);
+        let mut next = table(&ids);
+        next.clear();
+        next.reserve(4);
+        for i in [1, 0] {
+            assert_eq!(next.push_reserved(prev.hot[i], prev.decl[i]).1, None);
+            assert_eq!(next.find(prev.decl[0].id), (i == 0).then_some(1));
+            assert_eq!(next.find(prev.decl[1].id), Some(0));
+            assert_eq!(next.find(prev.decl[2].id), None);
+        }
+        assert!(next.indexed(&prev, 2..4));
+        assert!(!next.indexed(&prev, 0..4));
+        for i in [2, 3] {
+            assert_eq!(next.push(prev.hot[i], prev.decl[i]).1, None);
+            assert_eq!(next.find(prev.decl[i].id), Some(i));
         }
     }
 

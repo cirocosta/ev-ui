@@ -370,6 +370,31 @@ fn a_copied_range_goes_on_retaining_its_hidden_scopes() {
 }
 
 #[test]
+#[cfg_attr(debug_assertions, should_panic(expected = "duplicate id"))]
+fn a_moved_duplicate_cannot_take_a_later_copied_id() {
+    let moved = Rc::new(Cell::new(false));
+    let changed = moved.clone();
+    let mut rig = Rig::new(400.0, 300.0, 1.0, move |ui: &mut Ui| {
+        let first = if changed.get() { BTN } else { PANEL };
+        ui.container(first, &size(40.0, 10.0), |_| {});
+        ui.cached(Id::new("pair"), 0, |ui| {
+            ui.container(BTN, &size(40.0, 20.0), |_| {});
+            ui.container(BTN.with(1), &size(40.0, 30.0), |_| {});
+        });
+    });
+    again(&mut rig);
+    moved.set(true);
+    again(&mut rig);
+
+    // release builds repair the copied duplicate after inserting the pair.
+    assert_eq!(rig.stats().nodes_cached, 2);
+    assert_eq!(rig.stats().duplicate_ids, 1);
+    for (id, height) in [(BTN, 10.0), (BTN.with(2), 20.0), (BTN.with(1), 30.0)] {
+        assert!((rig.rect(id).unwrap().h - height).abs() < f32::EPSILON);
+    }
+}
+
+#[test]
 fn duplicate_range_ids_keep_the_first_matching_record_and_first_interaction_target() {
     const SCOPE: Id = Id::new("scope");
     const CACHE: Id = Id::new("cache");
