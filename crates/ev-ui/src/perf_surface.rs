@@ -37,6 +37,7 @@ pub const CASES: &[Case] = &[
     Case::new("surface.steady", 15, steady),
     Case::new("surface.scroll", 30, scroll),
     Case::new("surface.warm_budget", 30, warm_budget),
+    Case::new("surface.overscan_reversal", 30, overscan_reversal),
     Case::new("surface.scroll_cold", 2500, scroll_cold),
     Case::new("surface.cold_submit_only", 2500, cold_submit_only),
     Case::new("surface.append", 40, append),
@@ -324,6 +325,43 @@ fn warm_scroll(run: &mut Run, budget: Duration) {
     // 300 steps of 40 px over single-line rows of 28 px.
     let first = env.surface.shown_rows().next().expect("scrolled view");
     assert_eq!(first.id, 150_000 + 300 * 40 / 28);
+}
+
+// warm the view and four screens on either side. give the leading
+// edge a fifth screen of work, then leave the pool parked so reversing
+// direction must cancel queued jobs while the view stays warm.
+fn overscan_reversal(run: &mut Run) {
+    let mut env = Env::new(base_list(), 0);
+    env.view.h = 40.0 * 28.0;
+    env.anchor_at(150_000, 0.0);
+    env.surface.set_reach(4.0, 4.0, 4.0);
+    env.settle();
+    env.surface.set_reach(3.0, 3.0, 10.0);
+
+    // grow the queue and cancellation buffers at both extremes first.
+    for delta in [16.0 * 28.0, -16.0 * 28.0] {
+        env.surface.scroll_by(delta);
+        assert_eq!(env.frame(Duration::ZERO), 0);
+    }
+    let before = env.surface.stats().jobs_dropped;
+    let mut queued = 0;
+    for _ in 0..10 {
+        for delta in [28.0, -28.0] {
+            for _ in 0..16 {
+                env.surface.scroll_by(delta);
+                assert_eq!(run.sample(|| env.frame(Duration::ZERO)), 0);
+                queued += env.pool.queued();
+            }
+            let first = if delta > 0.0 { 150_016 } else { 150_000 };
+            let mut shown = env.surface.shown_rows();
+            assert_eq!(shown.next().unwrap().id, first);
+            assert_eq!(shown.last().unwrap().id, first + 39);
+        }
+    }
+    let dropped = env.surface.stats().jobs_dropped - before;
+    assert!(queued > 0 && dropped > 0);
+    run.note("queued_sum", queued as f64);
+    run.note("jobs_dropped", dropped as f64);
 }
 
 fn scroll_cold(run: &mut Run) {
