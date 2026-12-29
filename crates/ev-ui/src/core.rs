@@ -687,9 +687,11 @@ impl Core {
         let strings_from = prev.decl[ps].text.0;
         let strings_to = prev.decl[pe - 1].text.1;
         let strings_base = u32::try_from(self.table.strings.len()).unwrap_or(0);
-        self.table
-            .strings
-            .push_str(&prev.strings[strings_from as usize..strings_to as usize]);
+        if strings_from != strings_to {
+            self.table
+                .strings
+                .push_str(&prev.strings[strings_from as usize..strings_to as usize]);
+        }
         if base.node == rec.start.node
             && base.unit == rec.start.unit
             && base.label == rec.start.label
@@ -774,20 +776,31 @@ impl Core {
         let nodes = rec.start.node as usize..rec.end.node as usize;
         let labels = rec.start.label as usize..rec.end.label as usize;
         let prev = &self.prev;
-        self.table.decl.extend_from_slice(&prev.decl[nodes.clone()]);
-        self.table
-            .labels
-            .extend_from_slice(&prev.labels[labels.clone()]);
-        for label in &prev.labels[labels] {
-            self.texts.touch(label.slot);
+        if !labels.is_empty() {
+            let labels = &prev.labels[labels];
+            self.table.labels.extend_from_slice(labels);
+            for label in labels {
+                self.texts.touch(label.slot);
+            }
         }
-        self.table.hot.reserve(nodes.len());
-        for &h in &prev.hot[nodes] {
+        let hot = &prev.hot[nodes.clone()];
+        let decl = &prev.decl[nodes.clone()];
+        // one node per range is common in lists. skip two variable-length copies.
+        if let ([h], [d]) = (hot, decl) {
+            self.table.decl.push(*d);
+            self.table.hot.push(*h);
+        } else {
+            self.table.decl.extend_from_slice(decl);
+            self.table.hot.extend_from_slice(hot);
+        }
+        for (i, &h) in nodes.zip(hot) {
             let style = &mut self.style_map[usize::from(h.style)];
             if *style == u16::MAX {
                 *style = self.table.intern(&prev.styles[usize::from(h.style)]);
             }
-            self.table.hot.push(Hot { style: *style, ..h });
+            if *style != h.style {
+                self.table.hot[i].style = *style;
+            }
         }
     }
 

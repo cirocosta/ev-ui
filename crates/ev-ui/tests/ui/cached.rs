@@ -89,6 +89,30 @@ fn a_copied_subtree_moves_with_its_parents_layout() {
 }
 
 #[test]
+fn aligned_copies_remap_styles_when_earlier_styles_change() {
+    let width = Rc::new(Cell::new(60.0));
+    let prefix = width.clone();
+    let mut rig = Rig::new(400.0, 300.0, 1.0, move |ui: &mut Ui| {
+        ui.container(Id::new("first"), &size(60.0, 5.0), |_| {});
+        ui.container(Id::new("second"), &size(prefix.get(), 5.0), |_| {});
+        ui.cached(Id::new("rows"), 0, |ui| {
+            ui.container(PANEL, &size(80.0, 20.0), |_| {});
+            ui.container(BTN, &size(90.0, 25.0), |_| {});
+        });
+    });
+
+    // warm both id tables. only the number of distinct styles before the
+    // range changes, so a bulk copy still needs to translate style indices.
+    for w in [60.0, 75.0, 60.0, 75.0] {
+        width.set(w);
+        again(&mut rig);
+        assert_eq!(rig.stats().nodes_cached, 2);
+        assert_rect(&rig, PANEL, [0.0, 10.0, 80.0, 20.0]);
+        assert_rect(&rig, BTN, [0.0, 30.0, 90.0, 25.0]);
+    }
+}
+
+#[test]
 fn a_spacer_can_take_the_place_of_one_in_a_copied_subtree() {
     let above = Rc::new(Cell::new(0_u8));
     let count = above.clone();
