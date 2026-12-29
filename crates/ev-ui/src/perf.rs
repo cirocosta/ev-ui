@@ -38,6 +38,11 @@ pub const CASES: &[Case] = &[
     Case::new("ui.frame.text", 80, frame_text),
     Case::new("ui.frame.resize", 150, frame_resize),
     Case::new("ui.frame.big", 300, frame_big).zero_alloc(),
+    Case::new("ui.frame.styles_1", 100, frame_styles::<1>).zero_alloc(),
+    Case::new("ui.frame.styles_4", 100, frame_styles::<4>).zero_alloc(),
+    Case::new("ui.frame.styles_5", 100, frame_styles::<5>).zero_alloc(),
+    Case::new("ui.frame.styles_all", 300, frame_styles::<1200>).zero_alloc(),
+    Case::new("ui.frame.styles_changing", 300, frame_styles_changing).zero_alloc(),
     Case::new("ui.frame.big_cached", 30, frame_big_cached).zero_alloc(),
     Case::new("ui.frame.rows_cached", 60, frame_rows_cached).zero_alloc(),
     Case::new("ui.frame.rows_scroll", 2_000, frame_rows_scroll).zero_alloc(),
@@ -267,6 +272,13 @@ impl App for Chrome {
 type Bench = Script<Driver<Chrome, NullPresenter>>;
 
 fn bench(items: usize, cache: Cache) -> (Bench, WindowId) {
+    let (mut script, window) = open(Chrome::new(items, cache));
+    script.send(window, resize(WIDTH));
+    settle(&mut script, window);
+    (script, window)
+}
+
+fn open<A: App>(app: A) -> (Script<Driver<A, NullPresenter>>, WindowId) {
     let heap = Arc::new(HeapBlocks::new());
     let arena = Arena::new(heap.clone(), 1 << 16);
     let atlas = Atlas::default();
@@ -278,7 +290,7 @@ fn bench(items: usize, cache: Cache) -> (Bench, WindowId) {
         ..WindowOptions::default()
     };
     let driver = Driver::new(
-        Chrome::new(items, cache),
+        app,
         NullPresenter(renderer),
         shaper,
         atlas,
@@ -286,10 +298,8 @@ fn bench(items: usize, cache: Cache) -> (Bench, WindowId) {
         options,
         theme,
     );
-    let mut script = Script::new(driver);
+    let script = Script::new(driver);
     let window = script.windows()[0];
-    script.send(window, resize(WIDTH));
-    settle(&mut script, window);
     (script, window)
 }
 
@@ -683,6 +693,55 @@ fn frame_big(run: &mut Run) {
         phases.add(&script);
     }
     phases.note(run);
+    run.note("nodes", f64::from(script.handler().stats().nodes));
+}
+
+/// 1,200 empty boxes that take turns through `styles` styles.
+struct Boxes {
+    styles: usize,
+    /// Whether every style is also new in every frame.
+    changing: bool,
+    frame: usize,
+}
+
+impl App for Boxes {
+    fn build(&mut self, ui: &mut Ui) {
+        self.frame += usize::from(self.changing);
+        for i in 0..1200 {
+            let side = Sizing::Fixed(4.0);
+            // the gap differs, which a box without children doesn't show
+            let gap = i % self.styles + self.frame % 2 * 1200;
+            let style = Style::row().size(side, side).gap(gap as f32);
+            ui.container(Id::new("box").with(i as u64), &style, |_| {});
+        }
+    }
+}
+
+fn frame_styles<const STYLES: usize>(run: &mut Run) {
+    boxes(run, STYLES, false);
+}
+
+fn frame_styles_changing(run: &mut Run) {
+    boxes(run, 1200, true);
+}
+
+fn boxes(run: &mut Run, styles: usize, changing: bool) {
+    let app = Boxes {
+        styles,
+        changing,
+        frame: 0,
+    };
+    let (mut script, window) = open(app);
+    let mut frame = || {
+        script.send(window, Event::Visibility(true));
+        script.frame(window);
+    };
+    for _ in 0..40 {
+        frame();
+    }
+    for _ in 0..SAMPLES {
+        run.sample(&mut frame);
+    }
     run.note("nodes", f64::from(script.handler().stats().nodes));
 }
 
