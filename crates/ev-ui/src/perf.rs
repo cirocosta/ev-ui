@@ -41,6 +41,8 @@ pub const CASES: &[Case] = &[
     Case::new("ui.frame.big_cached", 30, frame_big_cached).zero_alloc(),
     Case::new("ui.frame.rows_cached", 60, frame_rows_cached).zero_alloc(),
     Case::new("ui.frame.rows_scroll", 2_000, frame_rows_scroll).zero_alloc(),
+    Case::new("ui.frame.rows_pointer", 2_000, frame_rows_pointer).zero_alloc(),
+    Case::new("ui.frame.rows_wheel", 2_000, frame_rows_wheel).zero_alloc(),
     Case::new("ui.frame.rows_reorder", 2_000, frame_rows_reorder).zero_alloc(),
     Case::new("ui.frame.rows_swap_front", 2_000, frame_rows_swap_front).zero_alloc(),
     Case::new("ui.layout", 30, layout_only).zero_alloc(),
@@ -103,6 +105,8 @@ struct Chrome {
     activated: Option<Id>,
     #[cfg(test)]
     nested: bool,
+    #[cfg(test)]
+    targets: Vec<Option<Id>>,
 }
 
 impl Chrome {
@@ -115,6 +119,8 @@ impl Chrome {
             activated: None,
             #[cfg(test)]
             nested: false,
+            #[cfg(test)]
+            targets: Vec::new(),
             tabs: (0..12).map(|i| format!("Session {i}")).collect(),
             titles: (0..items).map(|i| format!("Refactor module {i}")).collect(),
             subtitles: (0..items).map(|i| format!("claude  {i}m ago")).collect(),
@@ -216,6 +222,13 @@ impl Chrome {
 }
 
 impl App for Chrome {
+    #[cfg(test)]
+    fn pre_input(&mut self, _: &mut crate::EventCx, target: Option<Id>, event: &Event) {
+        if matches!(event, Event::Pointer(_) | Event::Scroll(_)) {
+            self.targets.push(target);
+        }
+    }
+
     fn build(&mut self, ui: &mut Ui) {
         #[cfg(test)]
         if let Some(id) = ui.focused()
@@ -633,11 +646,64 @@ fn sample_frames(
     );
 }
 
+fn row_y(n: usize) -> f32 {
+    32.0 + 44.0 * (n % 16) as f32 + 20.0
+}
+
 fn hover_step(script: &mut Bench, window: WindowId, n: usize) {
-    // sixteen list items in the sidebar, one per frame
-    let y = 32.0 + 44.0 * (n % 16) as f32 + 20.0;
-    script.send(window, pointer_move(120.0, y));
+    script.send(window, pointer_move(120.0, row_y(n)));
     script.frame(window);
+}
+
+// deliver a burst against one committed frame. rotate the first point
+// so the last pointer position changes from frame to frame too.
+fn pointer_burst(script: &mut Bench, window: WindowId, n: usize) {
+    for i in n..n + 16 {
+        script.send(window, pointer_move(120.0, row_y(i)));
+    }
+    assert!(script.frame(window));
+}
+
+fn wheel_burst(script: &mut Bench, window: WindowId, n: usize) {
+    let dy = if n % 40 < 20 { -1.0 } else { 1.0 };
+    for i in n..n + 16 {
+        let wheel = Scroll::new((0.0, dy), ScrollUnit::Pixels).with_position((120.0, row_y(i)));
+        script.send(window, Event::Scroll(wheel));
+    }
+    assert!(script.frame(window));
+}
+
+fn frame_rows_pointer(run: &mut Run) {
+    sample_frames(run, 600, Cache::Rows, pointer_burst);
+}
+
+fn frame_rows_wheel(run: &mut Run) {
+    sample_frames(run, 600, Cache::Rows, wheel_burst);
+}
+
+#[test]
+fn row_bursts_route_every_event_before_the_frame() {
+    let (mut script, window) = bench(600, Cache::Rows);
+    let rows: Vec<_> = script
+        .handler()
+        .geometry()
+        .iter()
+        .filter(|node| node.role() == Role::ListItem)
+        .take(16)
+        .map(|node| Some(node.id()))
+        .collect();
+    assert_eq!(rows.len(), 16);
+    let check = |script: &mut Bench, step: fn(&mut Bench, WindowId, usize), top: f32| {
+        script.handler_mut().app_mut().targets.clear();
+        step(script, window, 0);
+        let driver = script.handler();
+        assert_eq!(driver.app().targets, rows);
+        assert_eq!(driver.stats().nodes_cached, 3039);
+        let first = driver.geometry().rect(rows[0].unwrap()).unwrap();
+        assert!((first.y - top).abs() < f32::EPSILON);
+    };
+    check(&mut script, pointer_burst, 32.0);
+    check(&mut script, wheel_burst, 16.0);
 }
 
 fn frame_hover(run: &mut Run) {
