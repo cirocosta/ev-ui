@@ -24,6 +24,7 @@ pub(super) const SPLIT: u8 = 8;
 
 /// A style run with the metrics of its font at its size, and where it
 /// starts, so line breaking needs no shaper.
+#[derive(Clone)]
 pub(super) struct RunInfo {
     pub start: u32,
     pub len: u32,
@@ -33,6 +34,7 @@ pub(super) struct RunInfo {
 }
 
 /// One `'\n'`-separated paragraph.
+#[derive(Clone)]
 pub(super) struct Paragraph {
     pub glyphs: Range<u32>,
     /// Without the newline.
@@ -41,14 +43,17 @@ pub(super) struct Paragraph {
 
 /// The byte offsets inside a unit, after its start, where a caret may sit
 /// because a grapheme cluster starts there: a ligature of "ffi" has two.
+#[derive(Clone)]
 pub(super) struct Split {
     /// Index of the unit's first glyph.
     pub glyph: u32,
     pub bounds: Box<[u32]>,
 }
 
-/// The width-independent result of shaping a whole text. Immutable; share
-/// it with `Arc` and break lines for any width with [`Shaped::wrap`].
+/// The width-independent result of shaping a whole text. Share it with
+/// `Arc` and break lines for any width with [`Shaped::wrap`]. Cloning a
+/// `Shaped` copies its glyphs, runs and any cached positions.
+#[derive(Clone)]
 pub struct Shaped {
     pub(super) glyphs: Vec<ShapedGlyph>,
     /// Parallel to `glyphs`: `BREAK_AFTER`, `SPACE`, `JOINED` and `SPLIT`.
@@ -96,6 +101,20 @@ impl Shaped {
     /// The style of run `run` (a glyph's `run` field).
     pub fn style(&self, run: u16) -> &TextStyle {
         &self.runs[usize::from(run)].style
+    }
+
+    /// Copy the paint, background, underline and strike from `style`.
+    /// The run keeps its font, size and line height, so existing line
+    /// breaks and glyph positions remain valid.
+    ///
+    /// # Panics
+    /// Panics if `run` is outside the original style runs.
+    pub fn set_run_paint(&mut self, run: u16, style: &TextStyle) {
+        let target = &mut self.runs[usize::from(run)].style;
+        target.paint = style.paint;
+        target.background = style.background;
+        target.underline = style.underline;
+        target.strike = style.strike;
     }
 
     /// The text's length in bytes.
@@ -449,6 +468,31 @@ mod tests {
                 },
             ],
         )
+    }
+
+    #[test]
+    fn changing_run_paint_preserves_metrics_and_other_runs() {
+        let mut text = shaped("ab");
+        let original = *text.style(0);
+        let second = *text.style(1);
+        let ink = TextStyle {
+            paint: Paint::indexed(2),
+            underline: true,
+            strike: true,
+            background: Some(Paint::indexed(3)),
+            ..original
+        };
+        text.set_run_paint(
+            0,
+            &TextStyle {
+                font: FontId(9),
+                size: 54.,
+                line_height: 68.,
+                ..ink
+            },
+        );
+        assert_eq!(text.style(0), &ink);
+        assert_eq!(text.style(1), &second);
     }
 
     #[test]

@@ -5,12 +5,11 @@
 //! the lines for the width it was last wrapped to. Shaping reruns only
 //! when the string, the font, the size or the line height differs; the
 //! paint fields (color, underline, strike, background) are not part of
-//! that key, so a change in any of them only rebuilds the shaped text
-//! from the glyphs on hand (the backend is not asked again) and stamps a
-//! new revision, which changes the paint hash. Wrapping reruns only when
-//! the width, clamped to the natural width, differs: a
-//! label that has room for its whole text breaks no line however wide its
-//! box gets.
+//! that key, so an unmarked label updates the paint of its single run
+//! and stamps a new revision, which changes the paint hash. Wrapping
+//! reruns only when the width clamped to the natural width differs. A
+//! label that has room for its whole text breaks no line however wide
+//! its box gets.
 //!
 //! A node's entry is found through a hint (the slot the node at the same
 //! index had last frame) before the id map, so a steady frame does no
@@ -37,7 +36,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use ev_draw::geom::Size;
-use ev_draw::text::{Line, Lines, Shaped, ShapedGlyph, Shaper, StyleRun, TextStyle, shape};
+use ev_draw::text::{Line, Lines, Shaped, Shaper, StyleRun, TextStyle, shape};
 use rustc_hash::FxHashMap;
 #[cfg(test)]
 use unicode_segmentation::UnicodeSegmentation;
@@ -350,7 +349,8 @@ impl TextCache {
                 && (e.mark != *marked.style
                     || e.mark_styles != marked.styles
                     || held_paint != paint_now));
-        if e.external.is_some()
+        if e.rev == 0
+            || e.external.is_some()
             || e.text != text
             || held_shape != shape_now
             || e.truncate != truncate
@@ -379,10 +379,9 @@ impl TextCache {
                 e.style = *style;
                 let rev = self.stamp();
                 let e = &mut self.entries[slot as usize];
-                // the glyphs do not change: the lines on hand stay valid
-                // a truncating entry shaped its first line and the ellipsis
-                let shown = if e.cuts.is_some() { &e.shown } else { &e.text };
-                e.shaped = Arc::new(recolored(shaper, shown, &e.shaped, style));
+                // unmarked labels have one run, including any ellipsis.
+                // preserve snapshots held by readers of an earlier frame.
+                Arc::make_mut(&mut e.shaped).set_run_paint(0, style);
                 e.rev = rev;
             }
             // a color change and a line rule change can come together
@@ -488,7 +487,7 @@ impl TextCache {
         let fresh = Entry {
             id,
             text: String::new(),
-            // never equal to a real style: the first label call shapes
+            // revision zero forces the first label call to shape.
             style: TextStyle {
                 font: ev_draw::text::FontId(u16::MAX),
                 size: f32::NAN,
@@ -541,6 +540,8 @@ impl TextCache {
         slot
     }
 
+    // keep shaping and truncation setup out of the warm label path.
+    #[inline(never)]
     fn reshape(
         shaper: &dyn Shaper,
         e: &mut Entry,
@@ -913,62 +914,6 @@ impl TextCache {
     }
 }
 
-/// A shaper that hands back glyphs it was given instead of shaping, to
-/// rebuild a `Shaped` under another paint. It serves the calls that
-/// `ev_draw::text::shape` makes for each paragraph of one text.
-struct Replay<'a> {
-    inner: &'a dyn Shaper,
-    glyphs: &'a [ShapedGlyph],
-    /// Where the whole text starts in memory: a paragraph is a slice of
-    /// it, so the difference of addresses is its byte offset.
-    base: usize,
-}
-
-impl Shaper for Replay<'_> {
-    fn font(&self, family: &str, weight: u16, italic: bool) -> ev_draw::text::FontId {
-        self.inner.font(family, weight, italic)
-    }
-
-    fn metrics(&self, font: ev_draw::text::FontId) -> ev_draw::text::FontMetrics {
-        self.inner.metrics(font)
-    }
-
-    #[allow(clippy::cast_possible_truncation)] // texts are below 4 GiB
-    fn shape(&self, text: &str, _runs: &[StyleRun], out: &mut Vec<ShapedGlyph>) {
-        let start = text.as_ptr() as usize - self.base;
-        let range = start as u32..(start + text.len()) as u32;
-        out.extend(
-            self.glyphs
-                .iter()
-                .filter(|g| range.contains(&g.cluster))
-                .map(|g| ShapedGlyph {
-                    cluster: g.cluster - range.start,
-                    // one style run covers a label: the run is the first
-                    run: 0,
-                    ..*g
-                }),
-        );
-    }
-
-    fn rasterize(&self, key: ev_draw::atlas::GlyphKey, out: &mut ev_draw::atlas::Bitmap) {
-        self.inner.rasterize(key, out);
-    }
-}
-
-/// `old` with `style`'s paint: the same glyphs, no shaping.
-fn recolored(shaper: &dyn Shaper, text: &str, old: &Shaped, style: &TextStyle) -> Shaped {
-    let replay = Replay {
-        inner: shaper,
-        glyphs: old.glyphs(),
-        base: text.as_ptr() as usize,
-    };
-    let runs = [StyleRun {
-        len: u32::try_from(text.len()).unwrap_or(u32::MAX),
-        style: *style,
-    }];
-    shape(&replay, text, &runs)
-}
-
 /// A shaper for the empty placeholder text only.
 struct NoShaper;
 
@@ -1012,7 +957,7 @@ impl Pieces {
 #[cfg(test)]
 mod tests {
     use ev_draw::color::Paint;
-    use ev_draw::text::{FixedShaper, FontId};
+    use ev_draw::text::{FixedShaper, FontId, ShapedGlyph};
 
     use super::*;
 
@@ -1568,6 +1513,36 @@ mod tests {
         cache.label(&shaper, id, None, text, &bigger, true);
         assert!(calls() > shaped_calls);
         assert_eq!(cache.shaped, 1);
+    }
+
+    #[test]
+    fn recoloring_preserves_a_shared_snapshot_and_reuses_the_lines() {
+        let mut cache = TextCache::new();
+        let id = Id::new("title");
+        let text = "one two three";
+        cache.begin();
+        let slot = cache
+            .label_truncating(&FixedShaper, id, None, text, &style(), false, Truncate::End)
+            .slot;
+        cache.wrap_to(slot, 23.);
+        let (old, lines) = cache.parts(slot);
+        let (old, lines) = (Arc::clone(old), Arc::clone(lines));
+        let glyph_rev = cache.glyph_rev(slot);
+        let red = style().with_paint(Paint::indexed(7));
+        cache.begin();
+        cache.label_truncating(&FixedShaper, id, None, text, &red, false, Truncate::End);
+        cache.wrap_to(slot, 23.);
+        let (new, current) = cache.parts(slot);
+        assert_eq!(old.style(0), &style());
+        assert_eq!(new.style(0), &red);
+        assert_eq!(old.glyphs(), new.glyphs());
+        assert!(Arc::ptr_eq(&lines, current));
+        assert_eq!(cache.glyph_rev(slot), glyph_rev);
+
+        let weak = Arc::downgrade(new);
+        cache.begin();
+        cache.label_truncating(&FixedShaper, id, None, text, &style(), false, Truncate::End);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]
