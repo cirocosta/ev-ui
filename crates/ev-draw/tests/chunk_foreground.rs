@@ -1,6 +1,6 @@
 //! Foreground placement must match worker ink or roll back the whole block.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ev_draw::arena::{Arena, HeapBlocks};
 use ev_draw::atlas::{Atlas, Bitmap, GlyphKey, GlyphMiss, GlyphSlot};
@@ -234,7 +234,22 @@ fn a_full_atlas_retains_the_starting_epoch_through_a_reset() {
 }
 
 #[derive(Default)]
-struct BoundsProbe(std::sync::Mutex<Vec<u16>>);
+struct BoundsProbe {
+    sizes: Mutex<Vec<u16>>,
+    left: Mutex<i16>,
+}
+
+// two fallback faces with ink extending farther left than the primary.
+const CJK: FontId = FontId(100);
+const GREEK: FontId = FontId(101);
+
+fn bearing(font: FontId) -> i16 {
+    match font {
+        CJK => -8,
+        GREEK => -16,
+        _ => 0,
+    }
+}
 
 impl Shaper for BoundsProbe {
     fn font(&self, family: &str, weight: u16, italic: bool) -> FontId {
@@ -246,30 +261,47 @@ impl Shaper for BoundsProbe {
     }
 
     fn shape(&self, text: &str, runs: &[StyleRun], out: &mut Vec<ShapedGlyph>) {
+        let start = out.len();
         FixedShaper.shape(text, runs, out);
+        let mut left = self.left.lock().unwrap();
+        for g in &mut out[start..] {
+            g.font = match char::from_u32(g.glyph) {
+                Some('界') => CJK,
+                Some('Ω') => GREEK,
+                _ => continue,
+            };
+            *left = (*left).min(bearing(g.font));
+        }
     }
 
     fn glyph_bounds(&self, size: u16) -> Rect {
-        self.0.lock().unwrap().push(size);
-        FixedShaper.glyph_bounds(size)
+        self.sizes.lock().unwrap().push(size);
+        let left = f32::from(*self.left.lock().unwrap());
+        let bounds = FixedShaper.glyph_bounds(size);
+        Rect::new(left, bounds.y, bounds.w - left, bounds.h)
     }
 
     fn glyph_ink_bounds(&self, key: GlyphKey) -> Rect {
-        FixedShaper.glyph_ink_bounds(key)
+        FixedShaper
+            .glyph_ink_bounds(key)
+            .translate(f32::from(bearing(key.font)), 0.0)
     }
 
     fn rasterize(&self, key: GlyphKey, out: &mut Bitmap) {
         FixedShaper.rasterize(key, out);
+        out.left = bearing(key.font);
     }
 }
 
 #[test]
 fn hidden_glyphs_share_bounds_by_size_but_keep_their_own_pens() {
-    let mut runs = [run(2, 400), run(2, 400), run(1, 400), run(1, 400)];
+    let mut runs = [run(4, 400), run(2, 400), run(1, 400), run(1, 400)];
     runs[1].style.size = 0.0;
     runs[2].style.size = 15.0;
-    let (shaped, lines) = layout("abcdef", &runs);
     let probe = BoundsProbe::default();
+    let shaped = shape(&probe, "a界cdef", &runs);
+    let mut lines = Lines::default();
+    shaped.wrap(None, &mut lines);
     let mut skipped = Vec::new();
     let mut builder = ChunkBuilder::new();
     let result = builder.try_text_block_with_omissions(
@@ -288,14 +320,18 @@ fn hidden_glyphs_share_bounds_by_size_but_keep_their_own_pens() {
     let expected = [
         (40, 0.0),
         (40, 6.0),
-        (0, 12.0),
-        (0, 12.0),
-        (60, 12.0),
-        (40, 21.0),
+        (0, 18.0),
+        (0, 18.0),
+        (60, 18.0),
+        (40, 27.0),
     ]
-    .map(|(size, x)| FixedShaper.glyph_bounds(size).translate(x, y));
+    .map(|(size, x)| {
+        let bounds = FixedShaper.glyph_bounds(size);
+        Rect::new(x - 8.0, y + bounds.y, bounds.w + 8.0, bounds.h)
+    });
     assert_eq!(skipped, expected.repeat(2));
-    assert_eq!(probe.0.into_inner().unwrap(), [40, 0, 60, 40].repeat(2));
+    assert_eq!(ink(&mut builder), (vec![], vec![], Some(0)));
+    assert_eq!(probe.sizes.into_inner().unwrap(), [40, 0, 60, 40].repeat(2));
 }
 
 #[test]
@@ -324,5 +360,139 @@ fn a_visible_copy_warms_an_omitted_key_without_rechecking_bounds() {
     let foreground = ink(&mut builder);
     builder.text_lines(origin, &shaped, &lines.lines, &FixedShaper, &atlas, scale);
     assert_eq!(foreground, ink(&mut builder));
-    assert_eq!(probe.0.into_inner().unwrap(), [60]);
+    assert_eq!(probe.sizes.into_inner().unwrap(), [60]);
+}
+
+#[test]
+fn a_same_size_fallback_can_reach_left_of_both_pens() {
+    let probe = BoundsProbe::default();
+    let shaped = shape(&probe, "a界", &[run(4, 400)]);
+    let mut lines = Lines::default();
+    shaped.wrap(None, &mut lines);
+    assert_eq!(shaped.glyphs()[1].font, CJK);
+    let atlas = Atlas::default();
+    let mut builder = ChunkBuilder::new();
+    let at = Point::default();
+    let scale = Scale(1.0);
+    let (prefix, row) = layout("p", &[run(1, 400)]);
+    // only the fallback at x=6 reaches [-2, -1). the first attempt
+    // must roll back to the prefix, including its retained epoch.
+    for available in [0, 1] {
+        builder.text_lines(at, &prefix, &row.lines, &probe, &atlas, scale);
+        let mut budget = available;
+        let result = builder.try_text_lines_with_clip(
+            at,
+            &shaped,
+            &lines.lines,
+            &probe,
+            &atlas,
+            scale,
+            &mut budget,
+            Some(Rect::new(-2.0, 0.0, 1.0, 14.0)),
+        );
+        let mut expected = vec![glyph(0.0, 0)];
+        if available == 0 {
+            assert!(matches!(result, Err(GlyphMiss::Absent)), "{result:?}");
+        } else {
+            assert!(matches!(result, Ok(false)), "{result:?}");
+            expected.push(Instance::glyph(
+                Rect::new(-2.0, 2.0, 12.0, 10.0),
+                GlyphSlot(1),
+                Paint::indexed(1),
+            ));
+        }
+        assert_eq!(budget, 0);
+        assert_eq!(ink(&mut builder), (vec![], expected, Some(0)));
+    }
+    // warm both keys. even an empty clip must retain the full label.
+    builder.text_lines(at, &shaped, &lines.lines, &probe, &atlas, scale);
+    let full = ink(&mut builder);
+    let result = builder.try_text_lines_with_clip(
+        at,
+        &shaped,
+        &lines.lines,
+        &probe,
+        &atlas,
+        scale,
+        &mut 0,
+        Some(Rect::default()),
+    );
+    assert!(matches!(result, Ok(true)), "{result:?}");
+    assert_eq!(ink(&mut builder), full);
+    assert_eq!(probe.sizes.into_inner().unwrap(), [40, 40]);
+}
+
+#[test]
+fn each_group_and_retry_observes_faces_discovered_since_the_last() {
+    let probe = BoundsProbe::default();
+    let (shaped, lines) = layout("aab", &[run(3, 400)]);
+    let atlas = Atlas::default();
+    let mut builder = ChunkBuilder::new();
+    let mut skipped = Vec::new();
+    let mut budget = 1;
+    // the second a warms the first. b stays hidden on both passes.
+    // shape unrelated text at the end of each group in the first pass.
+    let result = builder.try_text_block_with_omissions(
+        Point::default(),
+        &shaped,
+        [PaintLines::Whole(&lines.lines); 2],
+        &probe,
+        &atlas,
+        Scale(1.0),
+        &mut budget,
+        Some(Rect::new(10.0, 0.0, 1.0, 14.0)),
+        |rect| {
+            skipped.push(rect);
+            match skipped.len() {
+                2 => probe.shape("界", &[run(3, 400)], &mut Vec::new()),
+                3 => probe.shape("Ω", &[run(2, 400)], &mut Vec::new()),
+                _ => {}
+            }
+        },
+    );
+    assert!(matches!(result, Ok(false)), "{result:?}");
+    assert_eq!(budget, 0);
+    assert_eq!(
+        skipped,
+        [
+            Rect::new(0.0, 2.0, 12.0, 10.0),
+            Rect::new(12.0, 2.0, 12.0, 10.0),
+            Rect::new(4.0, 2.0, 20.0, 10.0),
+            Rect::new(-4.0, 2.0, 28.0, 10.0),
+            Rect::new(-4.0, 2.0, 28.0, 10.0),
+        ]
+    );
+    let pair = [glyph(0.0, 0), glyph(6.0, 0)];
+    assert_eq!(ink(&mut builder), (vec![], pair.repeat(2), Some(0)));
+}
+
+#[test]
+fn touching_edges_and_empty_clips_skip_cold_ink() {
+    let (shaped, lines) = layout("界", &[run(3, 400)]);
+    let atlas = Atlas::default();
+    let mut builder = ChunkBuilder::new();
+    for clip in [
+        Rect::new(-1.0, 2.0, 1.0, 10.0),
+        Rect::new(12.0, 2.0, 1.0, 10.0),
+        Rect::new(0.0, 1.0, 12.0, 1.0),
+        Rect::new(0.0, 12.0, 12.0, 1.0),
+        Rect::new(3.0, 4.0, 0.0, 1.0),
+        Rect::new(3.0, 4.0, 1.0, 0.0),
+    ] {
+        let mut skipped = Vec::new();
+        let result = builder.try_text_block_with_omissions(
+            Point::default(),
+            &shaped,
+            [PaintLines::Whole(&lines.lines)],
+            &FixedShaper,
+            &atlas,
+            Scale(1.0),
+            &mut 0,
+            Some(clip),
+            |rect| skipped.push(rect),
+        );
+        assert!(matches!(result, Ok(false)), "{clip:?}: {result:?}");
+        assert_eq!(skipped, [Rect::new(0.0, 2.0, 12.0, 10.0)]);
+        assert_eq!(ink(&mut builder), (vec![], vec![], Some(0)));
+    }
 }
