@@ -9,6 +9,7 @@ use super::{Line, Shaped, ShapedGlyph};
 const STEP: usize = 128;
 const LONG_LINE: usize = 4 * STEP;
 
+#[derive(Clone)]
 struct Pen {
     // caret units may straddle a checkpoint. store the exact sum of
     // unit advances up to the start of the unit that owns this glyph.
@@ -65,6 +66,7 @@ impl Builder {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Positions {
     pens: Box<[Pen]>,
     ordered: bool,

@@ -440,6 +440,29 @@ fn a_press_and_release_allocate_nothing() {
     assert_eq!(count, 0);
 }
 
+#[test]
+fn recoloring_warm_labels_keeps_their_storage() {
+    let mut alternate = false;
+    let mut rig = Rig::new(120.0, 100.0, 1.0, move |ui: &mut Ui| {
+        alternate = !alternate;
+        let ink = Paint::indexed(if alternate { 4 } else { 5 });
+        let text = style(12.0).with_paint(ink);
+        ui.label(Id::new("body"), "one\n\ntwo", &text, true);
+        ui.label_truncated(Id::new("title"), "a long title with an ellipsis", &text);
+    });
+    for _ in 0..5 {
+        steady_frame(&mut rig);
+    }
+    for _ in 0..20 {
+        assert_eq!(steady_frame(&mut rig), 0);
+        let s = rig.stats();
+        assert_eq!(
+            (s.texts_shaped, s.texts_wrapped, s.layers_rebuilt),
+            (0, 0, 1)
+        );
+    }
+}
+
 /// a reshape allocates the shaper's four vectors (runs, glyphs, paragraphs,
 /// break flags), the `Arc<Shaped>`, the lines vector and its `Arc<Lines>`.
 /// the label's layout lives in the text cache, so painting the line slice
