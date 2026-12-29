@@ -221,6 +221,28 @@ fn ready_rows_spend_the_shared_overscan_budget() {
 }
 
 #[test]
+fn a_short_upper_reach_leaves_the_rest_of_the_budget_for_lower_rows() {
+    let mut rig = Rig::new();
+    let pool = rig.inline_pool();
+    let mut surface = rig.surface(&pool);
+    let view = Rect::new(0.0, 0.0, 2000.0, LINE + 2.0 * PAD);
+    surface.fill(rows(2048), [], view.w);
+    surface.scroll_to(Anchor::Row {
+        id: 1024,
+        offset: 0.0,
+    });
+    // three rows above and 505 + two bonus rows below.
+    surface.set_reach(3.0, 505.0, 512.0);
+    settle(&mut rig, &mut surface, &pool, view);
+    rig.prepare.log.lock().unwrap().clear();
+
+    surface.set_reach(3.0, 512.0, 512.0);
+    rig.frame(&mut surface, view, Duration::ZERO);
+    pool.run_pending(usize::MAX);
+    assert_eq!(rig.prepare.prepared(), [1024 + 508, 1024 + 509]);
+}
+
+#[test]
 fn the_reach_is_larger_in_the_direction_of_travel() {
     let mut rig = Rig::new();
     let list = rows(2000);
@@ -238,6 +260,24 @@ fn the_reach_is_larger_in_the_direction_of_travel() {
     );
     // moving down from the first position: more rows below than above
     assert!(below > above, "above {above}, below {below}");
+}
+
+#[test]
+fn a_changed_row_in_warm_overscan_is_scheduled_again() {
+    let mut rig = Rig::new();
+    let list = rows(500);
+    let (pool, mut surface) = at_middle(&mut rig, &list);
+    settle(&mut rig, &mut surface, &pool, VIEW);
+    rig.prepare.log.lock().unwrap().clear();
+
+    // invalidate a chunk above the view without moving a single row.
+    let id = MID - 4;
+    let (updated, changes) = grow(&list, usize::try_from(id - 1).unwrap(), 1);
+    surface.set_rows(updated, &changes);
+    let layout = rig.frame(&mut surface, VIEW, Duration::ZERO);
+    assert_eq!(layout.placeholders, 0);
+    pool.run_pending(usize::MAX);
+    assert_eq!(rig.prepare.prepared(), [id]);
 }
 
 #[test]
@@ -789,6 +829,26 @@ fn real_threads_prepare_a_cold_scroll_without_blocking_the_ui_thread() {
     assert!(surface.stats().prepares_pool > 0);
     assert_eq!(surface.stats().prepares_inline, 0);
     assert!(woken.load(Ordering::SeqCst) > 0);
+}
+
+#[test]
+fn an_atlas_reset_requeues_the_view_and_its_ready_neighbors() {
+    let atlas = ev_draw::atlas::Atlas::with_page_limit(512, 1);
+    let mut rig = Rig::with_atlas(TextPrepare::new(), atlas.clone());
+    let (pool, mut surface) = at_middle(&mut rig, &rows(500));
+    let view = Rect::new(0.0, 0.0, 2000.0, LINE + 2.0 * PAD);
+    surface.set_reach(2., 2., 2.);
+    settle(&mut rig, &mut surface, &pool, view);
+    rig.prepare.log.lock().unwrap().clear();
+
+    // zero budget keeps inline installs from invalidating the ready span.
+    bump_epoch(&atlas);
+    rig.frame(&mut surface, view, Duration::ZERO);
+    pool.run_pending(usize::MAX);
+    assert_eq!(
+        rig.prepare.prepared(),
+        [MID, MID + 1, MID - 1, MID + 2, MID - 2]
+    );
 }
 
 #[test]

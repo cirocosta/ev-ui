@@ -5,7 +5,7 @@ use crate::surface_support as common;
 use std::time::Duration;
 
 use common::*;
-use ev_draw::geom::Point;
+use ev_draw::geom::{Point, Rect};
 use ev_ui::surface::Anchor;
 
 fn jump(rig: &mut Rig, surface: &mut TestSurface, pool: &ev_ui::surface::Pool, id: u64) {
@@ -66,6 +66,38 @@ fn chunks_beyond_the_retention_window_are_dropped_and_rebuilt() {
     jump(&mut rig, &mut surface, &pool, 100);
     assert!(rig.prepare.prepared().len() > before + 20);
     assert_eq!(surface.row_top(100), Some(0.0));
+}
+
+#[test]
+fn quiet_eviction_reopens_overscan_without_an_index_edit() {
+    let mut rig = Rig::new();
+    let pool = rig.inline_pool();
+    let mut surface = rig.surface(&pool);
+    let view = Rect::new(0.0, 0.0, 2000.0, LINE + 2.0 * PAD);
+    surface.fill(rows(8192), [], view.w);
+    surface.scroll_to(Anchor::Row {
+        id: 5000,
+        offset: 0.0,
+    });
+    surface.set_reach(120.0, 120.0, 120.0);
+    settle(&mut rig, &mut surface, &pool, view);
+    let warm = surface.stats().chunks_retained;
+
+    // keep the same visible row. the sweep reaches its neighbors only
+    // after the layout that shrinks retention has gone quiet.
+    surface.set_reach(0.0, 0.0, 0.0);
+    rig.frame(&mut surface, view, Duration::ZERO);
+    let before = surface.stats().chunks_retained;
+    for _ in 0..16 {
+        rig.frame(&mut surface, view, Duration::ZERO);
+    }
+    let remaining = surface.stats().chunks_retained;
+    assert!(remaining < before);
+    assert_eq!(pool.queued(), 0);
+
+    surface.set_reach(120.0, 120.0, 120.0);
+    rig.frame(&mut surface, view, Duration::ZERO);
+    assert_eq!(pool.queued() as u64, warm - remaining);
 }
 
 /// The sweep's released chunks are handed to the pool on the frame that
