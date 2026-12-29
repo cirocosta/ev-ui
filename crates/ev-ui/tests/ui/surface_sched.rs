@@ -269,7 +269,7 @@ fn unfolding_and_splicing_inside_warm_overscan_admit_the_new_neighbors() {
     let (pool, mut surface) = at_middle(&mut rig, &list);
     let view = Rect::new(0.0, 0.0, 2000.0, LINE + 2.0 * PAD);
     surface.set_folded(MID + 1, true);
-    surface.set_reach(2., 2., 2.);
+    surface.set_reach(3., 3., 3.);
     settle(&mut rig, &mut surface, &pool, view);
     assert!(!rig.prepare.prepared().contains(&501));
     rig.prepare.log.lock().unwrap().clear();
@@ -281,7 +281,19 @@ fn unfolding_and_splicing_inside_warm_overscan_admit_the_new_neighbors() {
 
     let (updated, changes) = insert(&list, 201, vec![row(502, 1)]);
     surface.set_rows(updated, &changes);
-    settle(&mut rig, &mut surface, &pool, view);
+    rig.frame(&mut surface, view, Duration::ZERO);
+    assert_eq!(pool.queued(), 1);
+
+    // the ready row after 502 must not extend the span across that miss.
+    surface.scroll_to(Anchor::Row {
+        id: 502,
+        offset: 0.0,
+    });
+    surface.set_reach(0., 0., 0.);
+    let parked = rig.frame(&mut surface, view, Duration::ZERO);
+    assert_eq!(parked.placeholders, 1);
+    assert!(parked.awaiting_worker);
+    pool.run_pending(usize::MAX);
     assert_eq!(rig.prepare.prepared(), [502]);
 }
 
