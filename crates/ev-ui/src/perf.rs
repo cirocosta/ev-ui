@@ -42,6 +42,7 @@ pub const CASES: &[Case] = &[
     Case::new("ui.frame.rows_cached", 60, frame_rows_cached).zero_alloc(),
     Case::new("ui.frame.rows_scroll", 2_000, frame_rows_scroll).zero_alloc(),
     Case::new("ui.frame.rows_reorder", 2_000, frame_rows_reorder).zero_alloc(),
+    Case::new("ui.frame.rows_swap_front", 2_000, frame_rows_swap_front).zero_alloc(),
     Case::new("ui.layout", 30, layout_only).zero_alloc(),
     Case::new("ui.field.steady", 20, field::steady).zero_alloc(),
     Case::new("ui.field.caret", 20, field::caret),
@@ -398,11 +399,33 @@ fn frame_rows_reorder(run: &mut Run) {
     sample_frames(run, 600, Cache::Rows, reorder);
 }
 
+// leave a long, unchanged suffix after a visible edit. alternate pairs
+// here too so that both frame buffers see a change.
+fn swap_front(script: &mut Bench, window: WindowId, n: usize) {
+    let at = 4 + (n % 2) * 2;
+    script.handler_mut().app_mut().row_order.swap(at, at + 1);
+    nudge(script, window);
+}
+
+fn frame_rows_swap_front(run: &mut Run) {
+    sample_frames(run, 600, Cache::Rows, swap_front);
+}
+
 #[test]
 fn changing_the_tail_keeps_the_copied_rows_in_order() {
+    check_reorder(reorder);
+}
+
+#[test]
+fn changing_the_front_keeps_the_copied_rows_in_order() {
+    check_reorder(swap_front);
+}
+
+#[cfg(test)]
+fn check_reorder(step: fn(&mut Bench, WindowId, usize)) {
     let (mut script, window) = bench(600, Cache::Rows);
     for n in 0..8 {
-        reorder(&mut script, window, n);
+        step(&mut script, window, n);
         let driver = script.handler();
         let geometry = driver.geometry();
         let mut rows = geometry.iter().filter(|node| node.role() == Role::ListItem);
@@ -415,7 +438,7 @@ fn changing_the_tail_keeps_the_copied_rows_in_order() {
         assert!(rows.next().is_none());
         assert_eq!(driver.stats().nodes_cached, 3039);
         let emitted = driver.stats().instances_emitted;
-        assert!(emitted < 4096, "tail swap emitted {emitted} instances");
+        assert!(emitted < 4096, "swap emitted {emitted} instances");
     }
 }
 
