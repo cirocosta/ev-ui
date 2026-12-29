@@ -328,6 +328,21 @@ impl Chunk {
     }
 }
 
+// in overscan, a single axis can rule out a glyph. only nonempty
+// intersections need their position and size for the edge test.
+#[inline]
+fn broad_intersection(bounds: Rect, clip: Rect) -> Rect {
+    if bounds.x >= clip.max().x
+        || bounds.y >= clip.max().y
+        || bounds.max().x <= clip.x
+        || bounds.max().y <= clip.y
+    {
+        Rect::default()
+    } else {
+        bounds.intersect(clip)
+    }
+}
+
 /// Where one line of text sits in the chunk, in chunk-local logical pixels.
 struct LinePlace {
     top: f32,
@@ -808,6 +823,9 @@ impl ChunkBuilder {
         let mut pass = |builder: &mut Self| {
             let mut omitted = None;
             for group in lines.clone() {
+                // the size-wide bound covers every face in this shaped group.
+                // ask again in the next group, after any new font discovery.
+                let mut bounds_at_size = None;
                 builder.place_ink(origin, shaped, group, backend, scale, |key, pen| {
                     if let Some((clip, broad, resnap)) = clip {
                         // share only the conversion. wrapping the atlas probe too
@@ -822,8 +840,17 @@ impl ChunkBuilder {
                         {
                             return Ok(ready_slot(ready));
                         }
-                        let bounds = backend.glyph_bounds(key.size_q).translate(pen.x, pen.y);
-                        let visible = bounds.intersect(broad);
+                        std::hint::cold_path();
+                        let bounds = match bounds_at_size {
+                            Some((size, bounds)) if size == key.size_q => bounds,
+                            _ => {
+                                let bounds = backend.glyph_bounds(key.size_q);
+                                bounds_at_size = Some((key.size_q, bounds));
+                                bounds
+                            }
+                        };
+                        let bounds = bounds.translate(pen.x, pen.y);
+                        let visible = broad_intersection(bounds, broad);
                         if visible.is_empty() {
                             skipped(bounds);
                             omitted.get_or_insert(key);

@@ -3,12 +3,15 @@
 use std::sync::Arc;
 
 use ev_draw::arena::{Arena, HeapBlocks};
-use ev_draw::atlas::{Atlas, GlyphMiss, GlyphSlot};
+use ev_draw::atlas::{Atlas, Bitmap, GlyphKey, GlyphMiss, GlyphSlot};
 use ev_draw::chunk::{ChunkBuilder, PaintLines};
 use ev_draw::color::Paint;
 use ev_draw::geom::{Point, Rect, Scale, Size};
 use ev_draw::instance::Instance;
-use ev_draw::text::{FixedShaper, Lines, Shaped, Shaper, StyleRun, TextStyle, shape};
+use ev_draw::text::{
+    FixedShaper, FontId, FontMetrics, Lines, Shaped, ShapedGlyph, Shaper, StyleRun, TextStyle,
+    shape,
+};
 
 fn run(len: u32, weight: u16) -> StyleRun {
     let bold = weight == 700;
@@ -228,4 +231,98 @@ fn a_full_atlas_retains_the_starting_epoch_through_a_reset() {
     assert!(atlas.epoch() > 0);
     assert_eq!(expected.2, Some(0));
     assert_eq!(ink(&mut builder), expected);
+}
+
+#[derive(Default)]
+struct BoundsProbe(std::sync::Mutex<Vec<u16>>);
+
+impl Shaper for BoundsProbe {
+    fn font(&self, family: &str, weight: u16, italic: bool) -> FontId {
+        FixedShaper.font(family, weight, italic)
+    }
+
+    fn metrics(&self, font: FontId) -> FontMetrics {
+        FixedShaper.metrics(font)
+    }
+
+    fn shape(&self, text: &str, runs: &[StyleRun], out: &mut Vec<ShapedGlyph>) {
+        FixedShaper.shape(text, runs, out);
+    }
+
+    fn glyph_bounds(&self, size: u16) -> Rect {
+        self.0.lock().unwrap().push(size);
+        FixedShaper.glyph_bounds(size)
+    }
+
+    fn glyph_ink_bounds(&self, key: GlyphKey) -> Rect {
+        FixedShaper.glyph_ink_bounds(key)
+    }
+
+    fn rasterize(&self, key: GlyphKey, out: &mut Bitmap) {
+        FixedShaper.rasterize(key, out);
+    }
+}
+
+#[test]
+fn hidden_glyphs_share_bounds_by_size_but_keep_their_own_pens() {
+    let mut runs = [run(2, 400), run(2, 400), run(1, 400), run(1, 400)];
+    runs[1].style.size = 0.0;
+    runs[2].style.size = 15.0;
+    let (shaped, lines) = layout("abcdef", &runs);
+    let probe = BoundsProbe::default();
+    let mut skipped = Vec::new();
+    let mut builder = ChunkBuilder::new();
+    let result = builder.try_text_block_with_omissions(
+        Point::default(),
+        &shaped,
+        [PaintLines::Whole(&lines.lines); 2],
+        &probe,
+        &Atlas::default(),
+        Scale(1.0),
+        &mut 0,
+        Some(Rect::new(-32.0, 0.0, 8.0, 16.0)),
+        |rect| skipped.push(rect),
+    );
+    assert!(matches!(result, Ok(false)), "{result:?}");
+    let y = lines.lines[0].baseline.round();
+    let expected = [
+        (40, 0.0),
+        (40, 6.0),
+        (0, 12.0),
+        (0, 12.0),
+        (60, 12.0),
+        (40, 21.0),
+    ]
+    .map(|(size, x)| FixedShaper.glyph_bounds(size).translate(x, y));
+    assert_eq!(skipped, expected.repeat(2));
+    assert_eq!(probe.0.into_inner().unwrap(), [40, 0, 60, 40].repeat(2));
+}
+
+#[test]
+fn a_visible_copy_warms_an_omitted_key_without_rechecking_bounds() {
+    let (shaped, lines) = layout("aa", &[run(2, 400)]);
+    // both pens have the same subpixel phase. only the second reaches x=10.
+    let origin = Point::new(0.125, 0.375);
+    let scale = Scale(1.5);
+    let probe = BoundsProbe::default();
+    let atlas = Atlas::default();
+    let mut builder = ChunkBuilder::new();
+    let mut budget = 1;
+    let result = builder.try_text_block_device_clip(
+        origin,
+        &shaped,
+        [PaintLines::Whole(&lines.lines)],
+        &probe,
+        &atlas,
+        scale,
+        &mut budget,
+        Some(Rect::new(10.0, 0.0, 1.0, 32.0)),
+    );
+    assert!(matches!(result, Ok(true)), "{result:?}");
+    assert_eq!(budget, 0);
+    assert_eq!(atlas.stats().misses, 1);
+    let foreground = ink(&mut builder);
+    builder.text_lines(origin, &shaped, &lines.lines, &FixedShaper, &atlas, scale);
+    assert_eq!(foreground, ink(&mut builder));
+    assert_eq!(probe.0.into_inner().unwrap(), [60]);
 }
