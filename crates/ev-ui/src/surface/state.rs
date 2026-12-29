@@ -49,6 +49,14 @@ impl Held {
         })
     }
 
+    #[inline]
+    fn drawable_at(&self, width: u32, scale: u32, epoch: u64) -> bool {
+        // compare the two u32 keys together so a warm walk can use
+        // one word comparison before consulting the chunk.
+        [self.width, self.scale] == [width, scale]
+            && self.chunk.atlas_epoch().is_none_or(|e| e == epoch)
+    }
+
     pub fn measurement(&self, rev: u32) -> (u32, u32) {
         if self.rev == rev {
             (self.width, self.scale)
@@ -98,27 +106,21 @@ impl Entry {
     /// width and scale, and its glyphs are from the atlas's current epoch
     /// (a stale chunk draws no glyphs, so it is rebuilt like a chunk of an
     /// old revision).
+    #[inline]
     pub fn ready(&self, width: u32, scale: u32, epoch: u64) -> bool {
-        self.held.as_ref().is_some_and(|h| {
-            h.rev == self.rev
-                && h.width == width
-                && h.scale == scale
-                && h.chunk.atlas_epoch().is_none_or(|e| e == epoch)
-        })
+        self.held
+            .as_ref()
+            .is_some_and(|h| h.rev == self.rev && h.drawable_at(width, scale, epoch))
     }
-}
 
-impl Entry {
     /// True when the row cannot be drawn right without a prepare now: it
     /// has no chunk, or its chunk is for another width or scale or from an
     /// old atlas epoch. A chunk of an older revision is not: it draws
     /// until the pool delivers the new one.
     pub fn needs_inline(&self, width: u32, scale: u32, epoch: u64) -> bool {
-        self.held.as_ref().is_none_or(|h| {
-            h.width != width
-                || h.scale != scale
-                || h.chunk.atlas_epoch().is_some_and(|e| e != epoch)
-        })
+        self.held
+            .as_ref()
+            .is_none_or(|h| !h.drawable_at(width, scale, epoch))
     }
 }
 
