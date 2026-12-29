@@ -36,7 +36,7 @@ pub const CASES: &[Case] = &[
     Case::new("ui.frame.scroll", 50, frame_scroll).zero_alloc(),
     Case::new("ui.frame.cached", 10, frame_cached).zero_alloc(),
     Case::new("ui.frame.text", 80, frame_text),
-    Case::new("ui.frame.resize", 150, frame_resize),
+    Case::new("ui.frame.resize", 150, frame_resize).zero_alloc(),
     Case::new("ui.frame.big", 300, frame_big).zero_alloc(),
     Case::new("ui.frame.big_cached", 30, frame_big_cached).zero_alloc(),
     Case::new("ui.frame.rows_cached", 60, frame_rows_cached).zero_alloc(),

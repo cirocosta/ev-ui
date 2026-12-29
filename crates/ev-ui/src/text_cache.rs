@@ -688,17 +688,17 @@ impl TextCache {
             proto,
         });
         e.key = e.natural;
-        e.lines = Arc::new(Self::cut_lines(e, None));
+        Self::cut_lines(e, None);
         e.rev = rev;
         e.glyph_rev = rev;
     }
 
-    /// The lines of a truncating entry for `width`: the whole text when it
-    /// fits (`None`), else pieces of the shaping around the ellipsis.
+    /// Writes the whole text if it fits (`None`), or pieces around the ellipsis.
     #[allow(clippy::cast_possible_truncation)] // glyph counts are below 4 GiB
-    fn cut_lines(e: &mut Entry, width: Option<f32>) -> Lines {
+    fn cut_lines(e: &mut Entry, width: Option<f32>) {
         let Some(c) = &mut e.cuts else {
-            return Lines::default();
+            e.lines = Arc::default();
+            return;
         };
         let glyphs = e.shaped.glyphs();
         let total = c.points.last().map_or(0.0, |cut| cut.x);
@@ -757,32 +757,46 @@ impl TextCache {
                 .sum()
         };
         let at = |glyph: u32| glyphs.get(glyph as usize).map_or(u32::MAX, |g| g.cluster);
-        let mut lines = Vec::with_capacity(pieces.len);
-        let mut left = 0.0f32;
-        for &(from, to) in pieces.as_slice() {
-            let w = advance((from, to));
-            let bytes_end = at(to).min(e.shown.len() as u32);
-            lines.push(Line {
-                glyphs: from..to,
-                bytes: at(from).min(bytes_end)..bytes_end,
-                width: w,
-                left,
-                ..c.proto.clone()
-            });
-            left += w;
-        }
-        Lines {
-            lines,
-            size: Size::new(left, c.proto.height),
+        Self::write_lines(&mut e.lines, |lines| {
+            lines.lines.clear();
+            lines.lines.reserve_exact(pieces.len);
+            let mut left = 0.0f32;
+            for &(from, to) in pieces.as_slice() {
+                let w = advance((from, to));
+                let bytes_end = at(to).min(e.shown.len() as u32);
+                lines.lines.push(Line {
+                    glyphs: from..to,
+                    bytes: at(from).min(bytes_end)..bytes_end,
+                    width: w,
+                    left,
+                    ..c.proto.clone()
+                });
+                left += w;
+            }
+            lines.size = Size::new(left, c.proto.height);
+        });
+    }
+
+    /// A retained chunk may still read these lines. Replace shared storage
+    /// from scratch so we never clone a layout we are about to overwrite.
+    fn write_lines(slot: &mut Arc<Lines>, write: impl FnOnce(&mut Lines)) {
+        if let Some(lines) = Arc::get_mut(slot) {
+            write(lines);
+            // keep ordinary width changes allocation-free. trim larger buffers
+            // only below a quarter full, so nearby widths can share storage.
+            let capacity = lines.lines.capacity();
+            if capacity > IDLE_BYTES / size_of::<Line>() && capacity / 4 > lines.lines.len() {
+                lines.lines.shrink_to_fit();
+            }
+        } else {
+            let mut lines = Lines::default();
+            write(&mut lines);
+            *slot = Arc::new(lines);
         }
     }
 
-    /// Breaks into a fresh `Lines` (the old one may sit in a retained
-    /// chunk) and stamps the entry.
     fn break_lines(e: &mut Entry, width: Option<f32>, rev: u64) {
-        let mut lines = Lines::default();
-        e.shaped.wrap(width, &mut lines);
-        e.lines = Arc::new(lines);
+        Self::write_lines(&mut e.lines, |lines| e.shaped.wrap(width, lines));
         e.rev = rev;
         e.glyph_rev = rev;
     }
@@ -799,7 +813,7 @@ impl TextCache {
                 let rev = self.stamp();
                 let e = &mut self.entries[slot as usize];
                 e.key = key;
-                e.lines = Arc::new(Self::cut_lines(e, if fits { None } else { Some(key) }));
+                Self::cut_lines(e, if fits { None } else { Some(key) });
                 e.rev = rev;
                 e.glyph_rev = rev;
                 self.wrapped += 1;
@@ -1114,9 +1128,11 @@ mod tests {
             .map(|n| f32::from(n) * 20.0)
             .chain([entry.natural - 1.0, entry.natural - 30.0])
         {
-            let indexed = TextCache::cut_lines(entry, Some(width));
+            TextCache::cut_lines(entry, Some(width));
+            let indexed = Arc::clone(&entry.lines);
             entry.cuts.as_mut().unwrap().end_indexed = Some(false);
-            let linear = TextCache::cut_lines(entry, Some(width));
+            TextCache::cut_lines(entry, Some(width));
+            let linear = &entry.lines;
             entry.cuts.as_mut().unwrap().end_indexed = Some(true);
             assert_eq!(indexed.lines, linear.lines);
             assert_eq!(indexed.size, linear.size);
@@ -1251,6 +1267,25 @@ mod tests {
         let before = cache.rev(slot);
         cache.wrap_to(slot, 1000.0);
         assert_eq!(cache.rev(slot), before);
+    }
+
+    #[test]
+    fn widening_a_large_label_releases_the_excess_lines() {
+        let mut cache = TextCache::new();
+        cache.begin();
+        let text = "x".repeat(32_400);
+        let sizes = cache.label(&FixedShaper, Id::new("body"), None, &text, &style(), true);
+        cache.wrap_to(sizes.slot, 6.0);
+        assert_eq!(cache.parts(sizes.slot).1.lines.len(), text.len());
+
+        cache.wrap_to(sizes.slot, sizes.natural);
+        let lines = &cache.parts(sizes.slot).1.lines;
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines.capacity() * size_of::<Line>() <= IDLE_BYTES,
+            "one line still holds {} slots",
+            lines.capacity()
+        );
     }
 
     #[test]

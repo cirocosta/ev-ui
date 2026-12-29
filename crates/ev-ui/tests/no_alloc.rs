@@ -464,10 +464,10 @@ fn recoloring_warm_labels_keeps_their_storage() {
 }
 
 /// a reshape allocates the shaper's four vectors (runs, glyphs, paragraphs,
-/// break flags), the `Arc<Shaped>`, the lines vector and its `Arc<Lines>`.
+/// break flags) and the `Arc<Shaped>`. the cache reuses the warmed lines.
 /// the label's layout lives in the text cache, so painting the line slice
 /// needs no additional box of placed texts in the retained chunk.
-const RESHAPE: u64 = 7;
+const RESHAPE: u64 = 5;
 
 #[test]
 fn a_changed_label_allocates_only_what_the_reshape_needs() {

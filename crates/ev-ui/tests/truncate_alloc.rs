@@ -1,5 +1,4 @@
-//! What a truncated label allocates when its width changes: the new
-//! lines it keeps, and no scratch beside them.
+//! A warmed label can reflow or move its ellipsis without allocating.
 //!
 //! This is its own test target, not a module of the combined binary: it
 //! installs a global allocator that counts allocations, which no other
@@ -22,10 +21,6 @@ use ev_ui::{Id, Sizing, Style, Truncate, Ui};
 #[global_allocator]
 static ALLOC: Counting = Counting;
 
-/// What cutting a label again for a new width allocates, measured: the
-/// frame's other work is the same before and after the scratch went.
-const CUT: u64 = 3;
-
 fn style() -> TextStyle {
     TextStyle {
         font: FontId(0),
@@ -39,8 +34,8 @@ fn style() -> TextStyle {
 }
 
 #[test]
-fn a_truncated_label_cut_for_a_new_width_allocates_only_its_lines() {
-    for mode in [Truncate::End, Truncate::Middle] {
+fn reflowing_a_warm_label_allocates_nothing() {
+    for mode in [Truncate::None, Truncate::End, Truncate::Middle] {
         let width = Rc::new(Cell::new(40.0f32));
         let w = Rc::clone(&width);
         let mut rig = Rig::with_shaper(
@@ -49,27 +44,35 @@ fn a_truncated_label_cut_for_a_new_width_allocates_only_its_lines() {
             1.0,
             Arc::new(FixedShaper),
             move |ui: &mut Ui| {
-                let boxed = Style::row().size(Sizing::Fixed(w.get()), Sizing::Fixed(20.0));
+                let boxed = Style::column().size(Sizing::Fixed(w.get()), Sizing::FIT);
                 ui.container(Id::new("box"), &boxed, |ui| {
-                    ui.label_truncating(Id::new("title"), "abcdefghijklmnop", &style(), mode);
+                    let id = Id::new("title");
+                    let text = "abc def ghi jkl mno";
+                    if mode == Truncate::None {
+                        ui.label(id, text, &style(), true);
+                    } else {
+                        ui.label_truncating(id, text, &style(), mode);
+                    }
                 });
             },
         );
-        // the first cuts at each width warm the frame's own buffers
+        // warm both widths before counting
         for px in [40.0, 30.0, 40.0, 30.0] {
             width.set(px);
             rig.send(Event::Visibility(true));
             rig.settle();
         }
-        width.set(40.0);
-        rig.send(Event::Visibility(true));
-        let before = thread_counts().0;
-        rig.settle();
-        let allocs = thread_counts().0 - before;
-        assert!(
-            allocs <= CUT,
-            "{mode:?}: {allocs} allocations, at most {CUT}"
-        );
+        for px in [40.0, 30.0] {
+            width.set(px);
+            rig.send(Event::Visibility(true));
+            let before = thread_counts().0;
+            let frames = rig.settle();
+            let allocs = thread_counts().0 - before;
+            let stats = rig.stats();
+            assert_eq!(frames, 1);
+            assert_eq!((stats.texts_shaped, stats.texts_wrapped), (0, 1));
+            assert_eq!(allocs, 0, "{mode:?} at {px}");
+        }
     }
 }
 
