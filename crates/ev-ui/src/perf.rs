@@ -39,6 +39,7 @@ pub const CASES: &[Case] = &[
     Case::new("ui.frame.resize", 150, frame_resize),
     Case::new("ui.frame.big", 300, frame_big).zero_alloc(),
     Case::new("ui.frame.big_cached", 30, frame_big_cached).zero_alloc(),
+    Case::new("ui.frame.stateful_list", 60, frame_stateful_list).zero_alloc(),
     Case::new("ui.frame.rows_cached", 60, frame_rows_cached).zero_alloc(),
     Case::new("ui.frame.rows_scroll", 2_000, frame_rows_scroll).zero_alloc(),
     Case::new("ui.frame.rows_reorder", 2_000, frame_rows_reorder).zero_alloc(),
@@ -82,6 +83,7 @@ fn text(size: f32) -> TextStyle {
 enum Cache {
     Off,
     Panels,
+    StatefulList,
     Rows,
 }
 
@@ -166,6 +168,18 @@ impl Chrome {
             .size(Sizing::Fixed(240.0), Sizing::GROW)
             .fill(Paint::indexed(1));
         ui.scroll(Id::new("sidebar"), &sidebar, |ui| {
+            if self.cache == Cache::StatefulList {
+                // one cached list with a state read before each row opens.
+                // these values sit outside the rows and need explicit claims.
+                ui.cached(Id::new("list"), 0, |ui| {
+                    for &i in &self.row_order {
+                        if !*ui.state::<bool>(Id::new("hidden").with(i as u64)) {
+                            self.item(ui, i);
+                        }
+                    }
+                });
+                return;
+            }
             for &i in &self.row_order {
                 if self.cache == Cache::Rows {
                     ui.cached(Id::new("row").with(i as u64), 0, |ui| self.item(ui, i));
@@ -380,6 +394,10 @@ fn frame_cached(run: &mut Run) {
 
 fn frame_big_cached(run: &mut Run) {
     cached_frame(run, 600, Cache::Panels);
+}
+
+fn frame_stateful_list(run: &mut Run) {
+    cached_frame(run, 600, Cache::StatefulList);
 }
 
 fn frame_rows_cached(run: &mut Run) {
