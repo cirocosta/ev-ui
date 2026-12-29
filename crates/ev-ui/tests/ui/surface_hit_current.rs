@@ -85,6 +85,21 @@ fn unchanged_moved_and_removed_rows_use_the_presented_index_and_current_id() {
 }
 
 #[test]
+fn a_new_row_at_the_same_index_uses_its_own_chunk() {
+    let (mut rig, _pool, mut surface, list, first) = prepared();
+    // both rows have revision zero. removing the first shifts a prepared
+    // row into the slot its predecessor occupied in the previous frame.
+    let (next, changes) = remove(&list, 0..1);
+    surface.set_rows(next, &changes);
+    surface.scroll_to_top();
+    rig.frame(&mut surface, VIEW, Duration::ZERO);
+    let hit = surface.hit(Point::new(5.0, 5.0)).expect("new first row");
+    assert_eq!(hit.index, first.index);
+    assert_eq!((hit.id, hit.hit), (2, Some(2)));
+    assert!(surface.hit_is_current(&hit));
+}
+
+#[test]
 fn a_placeholder_has_no_current_prepared_hit() {
     let mut rig = Rig::new();
     let pool = rig.inline_pool();
