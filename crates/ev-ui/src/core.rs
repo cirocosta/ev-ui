@@ -818,6 +818,8 @@ impl Core {
             return table.intern(to, prev.style(from));
         };
         if *style == u16::MAX {
+            // A spilled destination stays unmapped: each copied node needs
+            // its own spill entry, even when they shared one packed style.
             *style = table.intern(to, &prev.styles[usize::from(old)]);
         }
         *style
@@ -1244,9 +1246,108 @@ mod tests {
     }
 
     #[test]
+    fn distinct_styles_at_packed_capacity_keep_sanitized_bits() {
+        use ev_draw::{color::Paint, text::FixedShaper};
+
+        let mut core = Core::new(Theme::dark(&FixedShaper));
+        core.begin(
+            Size::new(320., 240.),
+            Scale(1.),
+            Time::default(),
+            WindowId(1),
+        );
+        let emit = |core: &mut Core, index: u16, style: &Style| {
+            core.leaf(&crate::Ui::spec(
+                Id::new("distinct").with(u64::from(index)),
+                Role::None,
+                0,
+                style,
+                "",
+            ))
+        };
+        // The implicit root owns slot 0. All other packed styles are
+        // genuinely distinct and exactly representable before sanitization.
+        for index in 0..u16::MAX - 1 {
+            let style = Style::row().pad(f32::from(index));
+            let at = emit(&mut core, index, &style);
+            assert_eq!(core.table.hot[at].style, index + 1);
+            assert_eq!(*core.table.style(at), style);
+        }
+        assert_eq!(core.table.styles.len(), usize::from(u16::MAX));
+        assert_eq!(core.table.spilled_styles.len(), 0);
+
+        let style = Style::row().pad(f32::from(u16::MAX - 1)).radius(-0.);
+        let at = emit(&mut core, u16::MAX - 1, &style);
+        assert_eq!(core.table.hot[at].style, u16::MAX);
+        assert_eq!(*core.table.style(at), style.sanitized());
+        assert_eq!(
+            core.table.style(at).radius.to_bits(),
+            style.sanitized().radius.to_bits()
+        );
+        assert_eq!(core.table.spilled_styles.len(), 1);
+
+        let nan = f32::from_bits(0x7fc0_0042);
+        let style = Style::row().pad(f32::from(u16::MAX)).shadow(crate::Shadow {
+            paint: Paint::indexed(3),
+            blur: nan,
+            y: -0.,
+        });
+        let at = emit(&mut core, u16::MAX, &style);
+        assert_eq!(core.table.hot[at].style, u16::MAX);
+        let mut actual = *core.table.style(at);
+        let shadow = actual.shadow.take().expect("the spilled shadow");
+        assert_eq!(shadow.blur.to_bits(), nan.to_bits());
+        assert_eq!(shadow.y.to_bits(), (-0.0f32).to_bits());
+        assert_eq!(shadow.paint, Paint::indexed(3));
+        let mut expected = style.sanitized();
+        expected.shadow = None;
+        assert_eq!(actual, expected);
+        assert_eq!(core.table.spilled_styles.len(), 2);
+    }
+
+    #[test]
+    fn same_tree_requires_exact_spilled_styles() {
+        use ev_draw::text::FixedShaper;
+        fn frame(core: &mut Core, last: f32) {
+            core.begin(
+                Size::new(320., 240.),
+                Scale(1.),
+                Time::default(),
+                WindowId(1),
+            );
+            for index in 0..u16::MAX - 1 {
+                let style = Style::row().pad(f32::from(index));
+                core.leaf(&crate::Ui::spec(
+                    Id::new("prefix").with(u64::from(index)),
+                    Role::None,
+                    0,
+                    &style,
+                    "",
+                ));
+            }
+            core.leaf(&crate::Ui::spec(
+                Id::new("last"),
+                Role::None,
+                0,
+                &Style::row().pad(last),
+                "",
+            ));
+            core.finish_build();
+        }
+        let mut a = Core::new(Theme::dark(&FixedShaper));
+        let mut b = Core::new(Theme::dark(&FixedShaper));
+        frame(&mut a, 70_000.);
+        frame(&mut b, 70_000.);
+        assert!(a.table.same_tree(&b.table));
+        frame(&mut b, 70_001.);
+        assert!(a.table.hot == b.table.hot);
+        assert!(!a.table.same_tree(&b.table));
+    }
+
+    #[test]
     fn spilled_cached_styles_survive_alignment_and_relocation() {
         use ev_draw::text::FixedShaper;
-        fn frame(core: &mut Core, prefix: u64, revision: u64) {
+        fn frame(core: &mut Core, prefix: u64, dense: bool, revision: u64) {
             core.begin(
                 Size::new(320., 240.),
                 Scale(1.),
@@ -1259,8 +1360,12 @@ mod tests {
                 draft_pool: None,
             };
             for index in 0..prefix {
-                let style =
-                    Style::row().pad([0., 1., 2., 3., 4.][usize::try_from(index % 5).unwrap()]);
+                let pad = if dense {
+                    [0., 1., 2., 3., 4.][usize::try_from(index % 5).unwrap()]
+                } else {
+                    0.
+                };
+                let style = Style::row().pad(pad);
                 ui.core.leaf(&crate::Ui::spec(
                     Id::new("prefix").with(index),
                     Role::None,
@@ -1281,12 +1386,24 @@ mod tests {
         }
         let mut fast = Core::new(Theme::dark(&FixedShaper));
         let mut reference = Core::new(Theme::dark(&FixedShaper));
-        for (pass, prefix) in [65_534, 65_534, 65_530, 65_534, 65_534, 0, 0]
-            .into_iter()
-            .enumerate()
+        // Keep node offsets aligned while changing packed capacity, relocate
+        // a range with only spilled styles, and cross the cap within it.
+        for (pass, (prefix, dense)) in [
+            (65_534, true),
+            (65_534, true),
+            (65_534, false),
+            (65_534, true),
+            (65_535, true),
+            (65_533, true),
+            (65_530, true),
+            (0, false),
+            (0, false),
+        ]
+        .into_iter()
+        .enumerate()
         {
-            frame(&mut fast, prefix, 0);
-            frame(&mut reference, prefix, pass as u64);
+            frame(&mut fast, prefix, dense, 0);
+            frame(&mut reference, prefix, dense, pass as u64);
             let (a, b) = (&fast.prev, &reference.prev);
             assert_eq!(a.cached.records[0].copied, pass != 0);
             assert_eq!(a.len(), b.len());
