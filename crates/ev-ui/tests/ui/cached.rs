@@ -332,6 +332,47 @@ fn each_of_two_ranges_keeps_the_value_both_read() {
 }
 
 #[test]
+fn an_inner_copy_keeps_its_claims_for_later_outer_copies() {
+    const TAB: Id = Id::new("hidden");
+    const VALUE: Id = Id::new("value");
+    let mode = Rc::new(Cell::new((0, 0, true)));
+    let now = mode.clone();
+    let mut rig = Rig::new(400.0, 300.0, 1.0, move |ui: &mut Ui| {
+        let (outer, inner, refresh) = now.get();
+        if refresh {
+            *ui.state::<u32>(VALUE) = 7;
+            ui.scope(TAB, |ui| *ui.state::<u32>(VALUE) = 8);
+        }
+        ui.cached(Id::new("outer"), outer, |ui| {
+            ui.cached(Id::new("inner"), inner, |ui| {
+                assert_eq!(*ui.state::<u32>(VALUE), 7, "explicit value");
+                ui.retain_scope(TAB);
+                if !refresh {
+                    ui.scope(TAB, |ui| {
+                        assert_eq!(*ui.state::<u32>(VALUE), 8, "hidden value");
+                    });
+                }
+                ui.container(PANEL, &size(30.0, 20.0), |_| {});
+            });
+        });
+    });
+
+    // rebuild the outer range while every entry is already current.
+    mode.set((1, 0, true));
+    again(&mut rig);
+    assert_eq!(rig.stats().nodes_cached, 1);
+    // only the outer copy now keeps the claims past the grace period.
+    mode.set((1, 0, false));
+    for _ in 0..5 {
+        again(&mut rig);
+        assert_eq!(rig.stats().nodes_cached, 1);
+    }
+    mode.set((2, 1, false));
+    again(&mut rig);
+    assert_eq!(rig.stats().nodes_cached, 0);
+}
+
+#[test]
 fn a_copied_range_goes_on_retaining_its_hidden_scopes() {
     const TAB: Id = Id::new("tab");
     const RESOURCE: Id = Id::new("resource");
@@ -392,6 +433,35 @@ fn a_moved_duplicate_cannot_take_a_later_copied_id() {
     for (id, height) in [(BTN, 10.0), (BTN.with(2), 20.0), (BTN.with(1), 30.0)] {
         assert!((rig.rect(id).unwrap().h - height).abs() < f32::EPSILON);
     }
+}
+
+#[test]
+#[cfg_attr(debug_assertions, should_panic(expected = "duplicate id"))]
+fn a_repaired_copy_retains_state_under_its_original_root() {
+    let mode = Rc::new(Cell::new((false, 0)));
+    let now = mode.clone();
+    let mut rig = Rig::new(400.0, 300.0, 1.0, move |ui: &mut Ui| {
+        ui.set_state_grace(1);
+        let (collide, revision) = now.get();
+        if collide {
+            ui.container(PANEL, &size(40.0, 10.0), |_| {});
+        }
+        ui.cached(Id::new("range"), revision, |ui| {
+            ui.container(PANEL, &size(40.0, 20.0), |ui| {
+                let count = ui.state::<u64>(BTN);
+                assert_eq!(*count, revision);
+                *count += 1;
+            });
+        });
+    });
+    mode.set((true, 0));
+    again(&mut rig);
+    assert_eq!(rig.stats().nodes_cached, 1);
+    assert_eq!(rig.stats().duplicate_ids, 1);
+
+    mode.set((false, 1));
+    again(&mut rig);
+    assert_eq!(rig.stats().nodes_cached, 0);
 }
 
 #[test]
