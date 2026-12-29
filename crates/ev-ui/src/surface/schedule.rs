@@ -266,6 +266,15 @@ pub(super) struct ReadySpan {
 }
 
 impl ReadySpan {
+    pub(super) fn covers(&self, view: &View, revision: u64, key: (u32, u32, u64)) -> bool {
+        let span = view.range();
+        !view.sampled
+            && self.revision == revision
+            && self.key == key
+            && self.rows.start <= span.start
+            && self.rows.end >= span.end
+    }
+
     pub(super) fn overlaps(&self, change: Range<usize>) -> bool {
         self.rows.start < change.end && change.start < self.rows.end
     }
@@ -362,14 +371,8 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
     }
 
     fn visible(&mut self, view: &View, base: u32, revision: u64, ready: &mut ReadySpan) {
-        let span = view.range();
         let key = (self.width, self.scale, self.epoch);
-        if !view.sampled
-            && ready.revision == revision
-            && ready.key == key
-            && ready.rows.start <= span.start
-            && ready.rows.end >= span.end
-        {
+        if ready.covers(view, revision, key) {
             return;
         }
 
@@ -386,6 +389,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
                 self.plan_missing(&pick.cursor, base);
             }
         }
+        let span = view.range();
         ready.revision = revision;
         ready.key = key;
         ready.gaps = span.len() != view.rows.len();
