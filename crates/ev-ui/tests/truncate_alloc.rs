@@ -35,7 +35,16 @@ fn style() -> TextStyle {
 
 #[test]
 fn reflowing_a_warm_label_allocates_nothing() {
-    for mode in [Truncate::None, Truncate::End, Truncate::Middle] {
+    let words = "abc def ghi jkl mno";
+    // hanging spaces inflate the line count estimate, but occupy one line.
+    let spaces = format!("x{}", " ".repeat(1024));
+    for (mode, text) in [
+        (Truncate::None, words.to_owned()),
+        (Truncate::None, spaces),
+        (Truncate::End, words.to_owned()),
+        (Truncate::Middle, words.to_owned()),
+    ] {
+        let bytes = text.len();
         let width = Rc::new(Cell::new(40.0f32));
         let w = Rc::clone(&width);
         let mut rig = Rig::with_shaper(
@@ -47,11 +56,10 @@ fn reflowing_a_warm_label_allocates_nothing() {
                 let boxed = Style::column().size(Sizing::Fixed(w.get()), Sizing::FIT);
                 ui.container(Id::new("box"), &boxed, |ui| {
                     let id = Id::new("title");
-                    let text = "abc def ghi jkl mno";
                     if mode == Truncate::None {
-                        ui.label(id, text, &style(), true);
+                        ui.label(id, &text, &style(), true);
                     } else {
-                        ui.label_truncating(id, text, &style(), mode);
+                        ui.label_truncating(id, &text, &style(), mode);
                     }
                 });
             },
@@ -71,7 +79,7 @@ fn reflowing_a_warm_label_allocates_nothing() {
             let stats = rig.stats();
             assert_eq!(frames, 1);
             assert_eq!((stats.texts_shaped, stats.texts_wrapped), (0, 1));
-            assert_eq!(allocs, 0, "{mode:?} at {px}");
+            assert_eq!(allocs, 0, "{mode:?}, {bytes} bytes at {px}");
         }
     }
 }
