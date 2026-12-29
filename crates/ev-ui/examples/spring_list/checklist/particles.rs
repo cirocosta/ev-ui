@@ -175,6 +175,25 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn the_peak_has_one_mark_per_spark_in_both_directions() {
+        use ev_ui::draw::frame::Slot;
+
+        let seeds = Seeds::default();
+        let start = Time::default();
+        for checked in [true, false] {
+            let mut burst = Burst::new(start, checked);
+            for tick in 3..=13 {
+                let mut frame = Frame::new();
+                let slot = frame.slot(Slot::new(Point::default(), Rect::default(), 1.));
+                let now = start + Duration::from_nanos(16_666_667) * tick;
+                burst.draw(&mut frame, slot, &seeds, now, Point::default());
+                // lights go in mid, only the spark marks go in over.
+                assert_eq!(frame.over_instances().len(), 4096);
+            }
+        }
+    }
+
+    #[test]
     fn all_sparks_launch_and_expire_within_the_burst() {
         let seeds = Seeds::default();
         let start = Time::default();

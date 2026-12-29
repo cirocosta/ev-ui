@@ -77,10 +77,17 @@ impl Frames {
 
     #[allow(clippy::cast_precision_loss)] // mean frame times are far below 2^53 ns
     fn report(&self, run: &mut Run) {
+        run.note("frames", f64::from(self.count));
         run.note("peak_submitted", f64::from(self.peak));
         run.note("ns_paint", (self.paint / u64::from(self.count)) as f64);
         run.note("ns_render", (self.render / u64::from(self.count)) as f64);
     }
+}
+
+fn assert_scene(script: &Demo, completed: usize, sparks: bool) {
+    let driver = script.handler();
+    assert_eq!(driver.app().rows.completed(), completed);
+    assert_eq!(driver.geometry().rect(checklist::OVERLAY).is_some(), sparks);
 }
 
 fn replay(run: &mut Run) {
@@ -95,8 +102,14 @@ fn replay(run: &mut Run) {
             } else if script.window(window).unwrap().frame_requested() {
                 frames.sample(run, &mut script, window);
             }
+            if tick == 137 {
+                // all four tasks checked, just before the first undo.
+                assert_scene(&script, 4, false);
+            }
             script.advance(TICK);
         }
+        assert_scene(&script, 0, false);
+        assert!(!script.window(window).unwrap().frame_requested());
     }
     assert!(frames.peak >= 4096);
     frames.report(run);
@@ -114,24 +127,29 @@ fn burst(run: &mut Run, tasks: usize, ticks: RangeInclusive<u32>) {
             }
         }
         assert!(script.frame_now(window));
+        let completed = if cycle % 2 == 0 { tasks } else { 0 };
+        assert_scene(&script, completed, true);
         script.advance(TICK * (ticks.start() - 1));
         assert!(script.frame_now(window));
-        for _ in ticks.clone() {
+        for tick in ticks.clone() {
             script.advance(TICK);
             if cycle < 2 {
                 assert!(script.frame_now(window));
             } else {
                 frames.sample(run, &mut script, window);
                 let submitted = script.handler().stats().render.instances as usize;
-                if *ticks.start() < 37 {
+                if tick < 37 {
                     assert!(submitted >= 4096 * tasks);
                 } else {
                     assert!((1..4096).contains(&submitted));
                 }
             }
+            assert_scene(&script, completed, tick < 37);
         }
         script.advance(Duration::from_secs(2));
-        script.frame_now(window);
+        assert!(script.frame_now(window));
+        assert_scene(&script, completed, false);
+        assert!(!script.window(window).unwrap().frame_requested());
     }
     frames.report(run);
 }
