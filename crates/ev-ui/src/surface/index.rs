@@ -372,11 +372,15 @@ impl<T> HeightIndex<T> {
 
     /// an f64 has 29 more significant bits than an f32. if even the
     /// smallest positive height fits exactly at the total height, all
-    /// partial sums are exact and the walk can reuse the chunk prefix.
-    pub(super) fn row_tops(&self) -> impl FnMut(&Cursor, f64, f64) -> f64 {
+    /// partial sums are exact in either direction.
+    fn exact_heights(&self) -> bool {
         let root = self.tree.root();
         let unit = f32::from_bits(u32::from(root.min_exponent) << 23);
-        let exact = root.sum <= f64::from(unit) * f64::from(1_u32 << 29);
+        root.sum <= f64::from(unit) * f64::from(1_u32 << 29)
+    }
+
+    pub(super) fn row_tops(&self) -> impl FnMut(&Cursor, f64, f64) -> f64 {
+        let exact = self.exact_heights();
         // at a wider range of heights reuse the left siblings instead.
         let (mut chunk, mut len) = (usize::MAX, 0);
         let mut path = [0.0; usize::BITS as usize];
@@ -567,6 +571,57 @@ impl<T> HeightIndex<T> {
         }
         cursor.index -= 1;
         true
+    }
+
+    /// walk a run of positive, unfolded rows up to `to` or until the
+    /// leading edge reaches the cutoff. start at the top of `at` going
+    /// up or the bottom going down. only substitute a whole chunk when
+    /// its sum gives the same f64 as stepping through every row.
+    pub(super) fn walk_dense(&self, at: &mut Cursor, to: usize, edge: &mut f64, cutoff: f64) {
+        debug_assert!(to < self.len);
+        let exact = self.exact_heights();
+        if to < at.index {
+            while at.index > to && *edge > cutoff {
+                self.step_back(at);
+                let chunk = &self.chunks[at.chunk];
+                let start = at.start.max(to) - at.start;
+                let rows = &chunk.core[start..=at.at];
+                if exact && rows.len() == chunk.core.len() && *edge - chunk.sum0 >= cutoff {
+                    *edge -= chunk.sum0;
+                    at.at = 0;
+                } else {
+                    for (i, row) in rows.iter().enumerate().rev() {
+                        at.at = start + i;
+                        *edge -= f64::from(row.h);
+                        if *edge <= cutoff {
+                            break;
+                        }
+                    }
+                }
+                at.index = at.start + at.at;
+            }
+        } else {
+            while at.index < to && *edge < cutoff {
+                self.step(at);
+                let chunk = &self.chunks[at.chunk];
+                let end = (to - at.start).min(chunk.core.len() - 1);
+                let rows = &chunk.core[at.at..=end];
+                if exact && rows.len() == chunk.core.len() && *edge + chunk.sum0 <= cutoff {
+                    *edge += chunk.sum0;
+                    at.at = end;
+                } else {
+                    let start = at.at;
+                    for (i, row) in rows.iter().enumerate() {
+                        at.at = start + i;
+                        *edge += f64::from(row.h);
+                        if *edge >= cutoff {
+                            break;
+                        }
+                    }
+                }
+                at.index = at.start + at.at;
+            }
+        }
     }
 
     /// The next visible row. Hidden rows between are skipped whole chunks
