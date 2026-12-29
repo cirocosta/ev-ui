@@ -706,6 +706,9 @@ fn a_resize_shows_old_chunks_and_prepares_the_view_first() {
     let layout = rig.frame(&mut surface, view, Duration::from_secs(10));
     assert!(!layout.needs_frame);
     assert!(surface.stats().prepares_inline >= layout.rows_in_view.len() as u64);
+    for row in surface.shown_rows() {
+        assert_eq!(row.prepared_width, Some(view.w));
+    }
     // rows far from the view were not touched
     pool.run_pending(usize::MAX);
     let log = rig.prepare.log.lock().unwrap().clone();
