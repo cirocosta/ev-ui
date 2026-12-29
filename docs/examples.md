@@ -18,6 +18,17 @@ cargo run --locked --release -p ev-ui --example gallery
 | [field_demo](../crates/ev-ui/examples/field_demo.rs) | Compare Shift-Enter with Enter. Watch the selection range and submit counter. |
 | [gallery](../crates/ev-ui/examples/gallery/main.rs) | Scroll the virtualized feed, change tabs and resize. Watch the placeholder and frame counters. |
 
+### Compare particle effects
+
+```sh
+cargo run --locked --release -p ev-ui --example spring_list -- --gallery
+```
+
+The checklist defaults to [Sparks](03-custom-drawing.md#animate-geometry)
+with 4,096 particles per toggle. In the gallery, pick Magnet, Sparks, Dust
+or Orbit and a particle count to replay the same sequence. Click any task
+to interrupt playback. Reset clears the list and stops the replay.
+
 ## Scripted runs
 
 ```sh

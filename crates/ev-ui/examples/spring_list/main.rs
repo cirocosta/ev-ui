@@ -13,35 +13,30 @@ mod record;
     all(target_os = "linux", feature = "linux-preview")
 ))]
 fn main() -> Result<(), String> {
-    use ev_ui::WindowConfig;
-
-    if let Some(arg) = std::env::args().nth(1) {
+    let mut args = std::env::args().skip(1);
+    let (options, list) = match (args.next().as_deref(), args.next()) {
+        (None, None) => (checklist::options(), checklist::List::default()),
+        (Some("--gallery"), None) => (
+            checklist::gallery::options(),
+            checklist::List::with_gallery(),
+        ),
         #[cfg(target_os = "macos")]
-        if arg == "--record" {
-            return record::run();
-        }
-        return Err(format!("unexpected argument: {arg}"));
-    }
-
-    let window = WindowConfig {
-        options: checklist::options(),
-        ..WindowConfig::default()
+        (Some("--record"), None) => return record::run(),
+        _ => return Err("usage: spring_list [--gallery | --record (macOS)]".into()),
+    };
+    let window = ev_ui::WindowConfig {
+        options,
+        ..Default::default()
     };
     #[cfg(target_os = "macos")]
     {
-        window.run(
-            |_| checklist::List::default(),
-            |cx| checklist::theme(&*cx.shaper),
-        )
+        window.run(move |_| list, |cx| checklist::theme(&*cx.shaper))
     }
     #[cfg(target_os = "linux")]
     #[allow(unsafe_code)]
     // SAFETY: main leaves Xlib, SDL video and GL to the launcher from startup.
     unsafe {
-        window.run(
-            |_| checklist::List::default(),
-            |cx| checklist::theme(&*cx.shaper),
-        )
+        window.run(move |_| list, |cx| checklist::theme(&*cx.shaper))
     }
 }
 

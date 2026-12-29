@@ -60,10 +60,17 @@ Custom drawing inside a floating layer belongs in `App::paint_float`: it runs af
 
 ## Animate geometry
 
-The [checklist](../crates/ev-ui/examples/spring_list/checklist.rs) samples a ribbon
-on the CPU. Each click sends a pulse along it. In `List::ribbon`, `STRANDS`
-controls density and `STEPS` controls curve resolution. The defaults submit
-11 × 56 round-capped segments. A few soft shadows add the glow.
+The [checklist](../crates/ev-ui/examples/spring_list/checklist.rs) precomputes
+the direction, speed, delay and size of 4,096 sparks once per window. On the CPU,
+[`Burst::sparks`](../crates/ev-ui/examples/spring_list/checklist/particles.rs)
+solves for position under gravity and linear drag at the particle's age and
+10 ms earlier. Sampling by elapsed time keeps the trail length independent
+of the display refresh rate.
+
+`App::paint_float` submits each trail as an `Instance::segment` in a
+`floating_decoration` above the rows. Soft shadows give the brightest
+sparks a glow. The layer accepts no input, so a second click can reverse
+the row mid-flight.
 
 The GPU computes stroke coverage and shadow falloff in the built-in
 [Metal](../crates/ev-draw/src/metal/shader.metal) or
