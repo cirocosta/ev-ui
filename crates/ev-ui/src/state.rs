@@ -108,6 +108,11 @@ impl StateStore {
         }
     }
 
+    /// Only entries that predate this frame can still need retention.
+    pub fn has_unseen(&self) -> bool {
+        self.unseen != 0
+    }
+
     /// Keeps the entries created under `scope` alive this frame.
     pub fn retain(&mut self, scope: Id) {
         if self.unseen != 0 {
@@ -124,6 +129,9 @@ impl StateStore {
         let (epoch, grace) = (self.epoch, self.grace);
         let retained = &self.retained;
         self.map.retain(|_, e| {
+            if e.seen == epoch {
+                return true;
+            }
             if !retained.is_empty() && e.ancestors.iter().any(|a| retained.contains(a)) {
                 e.seen = epoch;
             }
