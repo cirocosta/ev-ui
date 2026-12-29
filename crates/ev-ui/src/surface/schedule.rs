@@ -479,41 +479,41 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
         let (mut above, mut below) = (first.cursor, last.cursor);
         let mut top = first.top;
         let mut bottom = last.top + f64::from(self.index.row(&below).height);
-        let (mut up, mut dn) = (true, true);
-        let mut remaining = OVERSCAN_ROWS;
-        for k in 1..=OVERSCAN_ROWS {
-            for favored in [true, false] {
-                if remaining == 0 || (self.wanted >= JOBS && !track_failures) || !(up || dn) {
-                    return;
+        let (mut above_count, mut below_count) = (0, 0);
+        let mut above_open = top > reach.start;
+        let mut below_open = bottom < reach.end;
+        while above_count + below_count < OVERSCAN_ROWS
+            && (above_open || below_open)
+            && (self.wanted < JOBS || track_failures)
+        {
+            // the nearer row wins. travel direction breaks ties.
+            let take_below = below_open
+                && (!above_open
+                    || below_count < above_count
+                    || (below_count == above_count && down));
+            let (at, entry, distance) = if take_below {
+                if !self.index.next_positive(&mut below) || below.index() >= retained.end {
+                    below_open = false;
+                    continue;
                 }
-                let (at, entry) = if favored == down {
-                    dn = dn
-                        && bottom < reach.end
-                        && self.index.next_positive(&mut below)
-                        && below.index() < retained.end;
-                    if !dn {
-                        continue;
-                    }
-                    let row = self.index.row(&below);
-                    bottom += f64::from(row.height);
-                    (&below, row.data)
-                } else {
-                    up = up
-                        && top > reach.start
-                        && self.index.previous_positive(&mut above)
-                        && above.index() >= retained.start;
-                    if !up {
-                        continue;
-                    }
-                    let row = self.index.row(&above);
-                    top -= f64::from(row.height);
-                    (&above, row.data)
-                };
-                remaining -= 1;
-                // a warm scroll finds hundreds of ready rows each frame.
-                if !entry.ready(self.width, self.scale, self.epoch) {
-                    self.consider(at, base + 1 + ring(k, favored));
+                let row = self.index.row(&below);
+                bottom += f64::from(row.height);
+                below_count += 1;
+                below_open = bottom < reach.end;
+                (&below, row.data, below_count)
+            } else {
+                if !self.index.previous_positive(&mut above) || above.index() < retained.start {
+                    above_open = false;
+                    continue;
                 }
+                let row = self.index.row(&above);
+                top -= f64::from(row.height);
+                above_count += 1;
+                above_open = top > reach.start;
+                (&above, row.data, above_count)
+            };
+            if !entry.ready(self.width, self.scale, self.epoch) {
+                self.consider(at, base + 1 + ring(distance, take_below == down));
             }
         }
     }
