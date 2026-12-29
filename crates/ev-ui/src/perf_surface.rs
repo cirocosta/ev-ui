@@ -321,6 +321,9 @@ fn warm_scroll(run: &mut Run, budget: Duration) {
         assert_eq!(run.sample(|| env.frame(budget)), 0);
     }
     assert_eq!(env.surface.stats().prepares_inline, before);
+    // 300 steps of 40 px over single-line rows of 28 px.
+    let first = env.surface.shown_rows().next().expect("scrolled view");
+    assert_eq!(first.id, 150_000 + 300 * 40 / 28);
 }
 
 fn scroll_cold(run: &mut Run) {
