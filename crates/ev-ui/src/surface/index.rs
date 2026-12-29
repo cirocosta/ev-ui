@@ -373,7 +373,7 @@ impl<T> HeightIndex<T> {
     /// an f64 has 29 more significant bits than an f32. if even the
     /// smallest positive height fits exactly at the total height, all
     /// partial sums are exact in either direction.
-    fn exact_heights(&self) -> bool {
+    pub(super) fn exact_heights(&self) -> bool {
         let root = self.tree.root();
         let unit = f32::from_bits(u32::from(root.min_exponent) << 23);
         root.sum <= f64::from(unit) * f64::from(1_u32 << 29)
