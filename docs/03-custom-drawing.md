@@ -58,6 +58,20 @@ The swatch submits a transient quad. More detailed geometry can use the other [d
 
 Custom drawing inside a floating layer belongs in `App::paint_float`: it runs after that layer's own nodes, unlike `App::paint` which runs underneath floating layers.
 
+## Animate geometry
+
+The [checklist](../crates/ev-ui/examples/spring_list/checklist.rs) samples a ribbon
+on the CPU. Each click sends a pulse along it. In `List::ribbon`, `STRANDS`
+controls density and `STEPS` controls curve resolution. The defaults submit
+11 × 56 round-capped segments. A few soft shadows add the glow.
+
+The GPU computes stroke coverage and shadow falloff in the built-in
+[Metal](../crates/ev-draw/src/metal/shader.metal) or
+[GLSL](../crates/ev-draw/src/linux_egl/quad.frag) fragment shader.
+`App::paint` lets you change the geometry and paints. The standard renderers
+have no per-widget shader hook. For a custom rendering pipeline, the
+integration point is the driver's [`Presenter`](../crates/ev-ui/src/present.rs).
+
 ## Repeated fixed-pitch text
 
 For general Unicode or contextual shaping, use the ordinary text path. For terminal cells or rapidly changing ASCII measurements, [`GlyphTable`](../crates/ev-draw/src/text/glyph_table.rs) provides two explicitly different policies:

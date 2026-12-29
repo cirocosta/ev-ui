@@ -5,9 +5,9 @@ Your app owns its state and describes the interface whenever a window needs
 a frame. EV UI handles input, layout and text, and reuses drawing work
 across frames. An idle window can stop drawing entirely.
 
-[![Release checklist with animated rows and a radial progress meter](docs/media/spring-list.webp)](docs/media/spring-list-120.mp4?raw=true)
+[![Release checklist with animated rows and a radial progress meter](docs/media/spring-list.webp)](docs/media/spring-list.mp4?raw=true)
 
-[Download the 120 fps MP4](docs/media/spring-list-120.mp4?raw=true) ·
+[Download the 60 fps MP4](docs/media/spring-list.mp4?raw=true) ·
 [Read the checklist source](crates/ev-ui/examples/spring_list/checklist.rs)
 
 ## Quick start
@@ -43,7 +43,7 @@ The checklist owns each task's completion state, position and velocity.
 | Route input | EV UI looks up the button under the pointer using the row positions from the last frame. |
 | Build | In `App::build`, the checklist reads the click by ID and toggles the task. The spring changes its destination while keeping its position and velocity. |
 | Request another frame | While the rows or dial are moving, the checklist calls `ui.request_frame()`. Once the animation settles, it stops requesting frames. |
-| Draw | EV UI lays out the rows. The checklist uses `App::paint` to draw the progress dial in the space reserved for it. |
+| Draw | EV UI lays out the rows. The checklist uses `App::paint` to draw the [animated ribbon](docs/03-custom-drawing.md#animate-geometry) and progress dial. |
 
 See [frames, state and input](docs/02-frame-and-input.md) for input routing
 and [a list row from CPU to GPU](docs/rendering.md) for how the renderer

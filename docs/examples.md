@@ -32,11 +32,11 @@ The gallery writes five PNGs and reports each phase. Omit `--screenshot` when me
 
 ### Record the checklist
 
-On macOS, [the recorder](../crates/ev-ui/examples/spring_list/record.rs) replays clicks against an offscreen Metal target. It advances the host clock by 1/120 s per frame and streams 1200 x 816 BGRA pixels to FFmpeg.
+On macOS, [the recorder](../crates/ev-ui/examples/spring_list/record.rs) replays clicks against an offscreen Metal target at 60 fps and streams 1200 x 816 BGRA pixels to FFmpeg.
 
 ```sh
 cargo run --locked --release -p ev-ui --example spring_list -- --record | \
-  ffmpeg -f rawvideo -pixel_format bgra -video_size 1200x816 -framerate 120 -i - \
+  ffmpeg -f rawvideo -pixel_format bgra -video_size 1200x816 -framerate 60 -i - \
     -c:v libx264 -preset fast -crf 13 -pix_fmt yuv420p -movflags +faststart target/spring-list.mp4
 ```
 

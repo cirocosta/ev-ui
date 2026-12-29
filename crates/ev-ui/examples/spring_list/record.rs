@@ -1,4 +1,4 @@
-//! Replay pointer input through the same app at 120 Hz, streaming BGRA to stdout.
+//! Replay pointer input through the same app at 60 Hz, streaming BGRA to stdout.
 use std::{
     io::{IsTerminal, Write},
     sync::Arc,
@@ -70,22 +70,22 @@ pub fn run() -> Result<(), String> {
     );
     let mut script = Script::new(driver);
     let window = script.windows()[0];
-    let tick = Duration::from_secs_f64(1. / 120.);
+    let tick = Duration::from_secs_f64(1. / 60.);
     script.set_refresh_interval(tick);
     script.send(window, Event::Resized { size, scale: 2. });
 
-    for frame in 0..720 {
+    for frame in 0..270 {
         for (start, task) in [
-            (24, 0),
-            (114, 1),
-            (182, 2),
-            (254, 3),
-            (390, 0),
-            (461, 1),
-            (531, 2),
-            (593, 3),
+            (8, 0),
+            (38, 1),
+            (62, 2),
+            (86, 3),
+            (138, 0),
+            (163, 1),
+            (187, 2),
+            (210, 3),
         ] {
-            if frame == start || frame == start + 10 {
+            if frame == start || frame == start + 4 {
                 let rect = script
                     .handler()
                     .geometry()
