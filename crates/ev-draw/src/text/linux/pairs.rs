@@ -171,8 +171,15 @@ impl Pairs {
             .others
             .get_or_init(|| (0..self.slots).map(|_| AtomicU64::new(0)).collect());
         for slot in self.probe(key) {
-            let old = slots[slot].compare_exchange(0, full, Ordering::Relaxed, Ordering::Relaxed);
-            if old.map_or_else(|old| old == full, |_| true) {
+            // look first: a run that finds the table full does this for each
+            // of its pairs, every time.
+            let mut old = slots[slot].load(Ordering::Relaxed);
+            if old == 0 {
+                old = slots[slot]
+                    .compare_exchange(0, full, Ordering::Relaxed, Ordering::Relaxed)
+                    .map_or_else(|old| old, |_| full);
+            }
+            if old == full {
                 return;
             }
         }
@@ -180,25 +187,38 @@ impl Pairs {
 
     /// Passes on the glyphs of the run in order. Returns false at the first
     /// character or pair that needs the shaper.
+    #[allow(clippy::cast_possible_truncation)] // the caller checks the run's length
     pub(super) fn shape(&self, text: &str, mut push: impl FnMut(Glyph)) -> bool {
         let bytes = text.as_bytes();
         let mut at = 0;
         while at < bytes.len() {
-            let next = bytes.get(at + 1).map_or(Some(SIDE - 1), |&b| column(b));
-            let known = match (column(bytes[at]), next) {
-                (Some(row), Some(next)) => {
-                    unpack(self.ascii[row * SIDE + next].load(Ordering::Relaxed))
+            // ASCII first. the column of a character is the row of the next.
+            let mut row = column(bytes[at]);
+            while let Some(from) = row {
+                row = match bytes.get(at + 1) {
+                    Some(&next) => column(next),
+                    None => Some(SIDE - 1),
+                };
+                let Some(next) = row else {
+                    break;
+                };
+                let packed = self.ascii[from * SIDE + next].load(Ordering::Relaxed);
+                let Some((id, advance)) = unpack(packed) else {
+                    break;
+                };
+                push(Glyph {
+                    id,
+                    advance,
+                    cluster: at as u32,
+                });
+                at += 1;
+                if at == bytes.len() {
+                    return true;
                 }
-                _ => None,
-            };
-            let (found, len) = match known {
-                Some(found) => (Some(found), 1),
-                None => self.step(text, at),
-            };
-            let Some((id, advance)) = found else {
+            }
+            let (Some((id, advance)), len) = self.step(text, at) else {
                 return false;
             };
-            #[allow(clippy::cast_possible_truncation)] // the caller checks the run's length
             push(Glyph {
                 id,
                 advance,
