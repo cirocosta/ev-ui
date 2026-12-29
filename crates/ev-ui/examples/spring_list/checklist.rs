@@ -41,7 +41,7 @@ const PAPER: Rgba = Rgba::hex(0xF4F6_FAFF);
 const MUTED: Rgba = Rgba::hex(0x9396_A3FF);
 const INK: Rgba = Rgba::hex(0x1011_15FF);
 
-const OVERLAY: Id = Id::new("particles");
+pub(super) const OVERLAY: Id = Id::new("particles");
 const PAGE: Id = Id::new("page");
 const HEADER: Id = Id::new("header");
 const DIAL: Id = Id::new("dial");
@@ -50,7 +50,7 @@ const TITLE: Id = Id::new("title");
 
 #[derive(Default)]
 pub struct List {
-    rows: Rows,
+    pub(super) rows: Rows,
     seeds: Seeds,
     bursts: [Option<Burst>; TASKS.len()],
 }
@@ -177,7 +177,7 @@ struct Task {
 }
 
 #[derive(Default)]
-struct Rows {
+pub(super) struct Rows {
     tasks: [Task; TASKS.len()],
     dial: Spring,
     last_toggle: Option<Time>,
@@ -193,7 +193,7 @@ impl Rows {
         self.last_toggle = self.last_frame;
     }
 
-    fn completed(&self) -> usize {
+    pub(super) fn completed(&self) -> usize {
         self.tasks.iter().filter(|task| task.done).count()
     }
 

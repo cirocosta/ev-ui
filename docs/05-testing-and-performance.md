@@ -50,7 +50,9 @@ The scroll and reorder cases exercise 600 cached rows. Scrolling moves six logic
 cargo run --locked --release -p ev-ui --features perf --example perf_spring_list -- --rounds=5
 ```
 
-`spring.replay` drives the checklist with the recorder's 60 Hz input sequence and times requested frames only. `spring.single` and `spring.overlap` sample the peak with 4,096 and 16,384 live sparks. `spring.settle` samples moving rows after the overlay disappears. Each sample runs the driver through the null renderer with fixed text metrics. The notes give mean CPU paint and render times in nanoseconds and the peak submitted instance count. Input injection, clock advancement and capture are outside the measurement.
+`spring.replay` drives the checklist with the recorder's 60 Hz input sequence. It times only requested frames (240 of 270 ticks in the current sequence). `spring.single` and `spring.overlap` sample the peak with 4,096 and 16,384 live sparks. `spring.settle` samples moving rows after the overlay disappears.
+
+Each sample runs the driver through the null renderer with fixed text metrics. It includes queued input processing. The harness injects events, advances the clock and checks the scene outside the timer. The best round supplies the frame count, mean CPU paint and render times in nanoseconds, and peak submitted instance count. The p99 pools all timed rounds.
 
 For a CPU sampling profile on Linux, build a separate symbol-bearing binary and record with the standalone [EV Profiler](https://github.com/cirocosta/ev-profiler) when `perf` is permitted. For environments using gperftools, this alternative records the user-space CPU stack profile (requires libprofiler, Go and binutils):
 
