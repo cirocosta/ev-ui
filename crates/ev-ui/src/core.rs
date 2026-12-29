@@ -512,7 +512,7 @@ impl Core {
         if self.in_flow() {
             crate::logical_flow::check_style(spec.style);
         }
-        let parent = self.open.last().map_or(NONE, |o| o.index);
+        let (parent, inherited) = self.open.last().map_or((NONE, 0), |o| (o.index, o.unit));
         let id = self.scoped(spec.id);
         let mut flags = spec.flags;
         let style = self.table.intern(spec.style);
@@ -542,7 +542,7 @@ impl Core {
                 pointer_focus: None,
                 clipboard_keys: crate::node::ClipboardKeys::App,
                 parent,
-                unit: NONE,
+                unit: inherited,
                 label: NONE,
                 text: (start, end),
             },
@@ -574,11 +574,12 @@ impl Core {
                 clip: Rect::default(),
                 reuse: NONE,
             });
-            u32::try_from(self.table.units.len() - 1).unwrap_or(0)
+            let unit = u32::try_from(self.table.units.len() - 1).unwrap_or(0);
+            self.table.decl[at].unit = unit;
+            unit
         } else {
-            self.open.last().map_or(0, |o| o.unit)
+            inherited
         };
-        self.table.decl[at].unit = unit;
         if let Some(anchor) = spec.anchor {
             self.add_float(index, anchor, spec.modal, spec.clip_to);
         }
