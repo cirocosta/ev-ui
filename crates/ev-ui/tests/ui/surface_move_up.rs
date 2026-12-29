@@ -154,3 +154,49 @@ fn a_mixed_batch_reclaims_moved_ids_then_revision_only_edits_keep_anchor_and_hit
     assert!(surface.hit_is_current(&fresh));
     assert_eq!(surface.row_index(60), Some(30));
 }
+
+#[test]
+fn equal_length_changes_with_matching_prefixes_reclaim_swapped_ids() {
+    let mut rig = Rig::new();
+    let pool = rig.inline_pool();
+    let mut surface = rig.surface(&pool);
+    let list = rows(256);
+    surface.set_rows(list.clone(), &everything(&list));
+    surface.scroll_to(ev_ui::surface::Anchor::Row { id: 1, offset: 0.0 });
+    settle(&mut rig, &mut surface, &pool, VIEW);
+
+    // Each equal-length change has an in-place revision followed by a
+    // different ID. Both suffixes splice: the move up temporarily
+    // duplicates an ID which the later splice removes from the map.
+    let (revised, _) = grow(&list, 0, 4);
+    let (revised, _) = grow(&revised, 200, 5);
+    let mut swapped = (*revised.0).clone();
+    swapped.swap(1, 201);
+    let swapped = TestList(Arc::new(swapped));
+    let changes = [
+        Change {
+            old: 0..2,
+            new: 0..2,
+        },
+        Change {
+            old: 200..202,
+            new: 200..202,
+        },
+    ];
+    surface.set_rows(swapped.clone(), &changes);
+    assert_eq!(surface.row_index(202), Some(1));
+    assert_eq!(surface.row_index(2), Some(201));
+    for (at, row) in swapped.0.iter().enumerate() {
+        assert_eq!(surface.row_index(row.id), Some(at));
+    }
+    settle(&mut rig, &mut surface, &pool, VIEW);
+    assert!(
+        rig.prepare
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|&(id, rev, _)| id == 1 && rev == 1),
+        "the in-place prefix revision must still be installed"
+    );
+}
