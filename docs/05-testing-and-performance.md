@@ -40,9 +40,13 @@ EV_UI_BASELINE=target/ui-baseline.json target/release/examples/perf \
   ui.frame.rows_cached ui.frame.big_cached ui.frame.cached ui.frame.steady --rounds=5
 EV_UI_BASELINE=target/ui-baseline.json target/release/examples/perf \
   ui.frame.rows_scroll ui.frame.rows_reorder ui.frame.rows_swap_front --rounds=5
+EV_UI_BASELINE=target/ui-baseline.json target/release/examples/perf \
+  ui.frame.rows_pointer ui.frame.rows_wheel --rounds=5
 ```
 
-The four `rows_*` cases each use 600 cached rows. `rows_cached` leaves their order and position unchanged. `rows_scroll` moves six logical pixels per frame and reverses every 20 frames. `rows_reorder` swaps adjacent rows near the end, outside the viewport. `rows_swap_front` swaps visible rows near the top, leaving a long unchanged suffix. Both swaps alternate between two pairs so each frame buffer sees a change.
+Each `rows_*` case uses 600 cached rows. `rows_cached` leaves their order and position unchanged. `rows_scroll` moves six logical pixels per frame and reverses every 20 frames. `rows_reorder` swaps adjacent rows near the end, outside the viewport. `rows_swap_front` swaps visible rows near the top, leaving a long unchanged suffix. Both swaps alternate between two pairs so each frame buffer sees a change.
+
+`rows_pointer` and `rows_wheel` time a burst of 16 events and the frame that follows. Both rotate through 16 positions in the sidebar. Each wheel event moves one logical pixel and the direction reverses every 20 frames. Use `rows_cached` to see how much time the same frame takes without input.
 
 `cached` counts copied nodes, `emitted` counts instances in rebuilt chunks, and `submitted` counts instances sent to the renderer, including retained instances. Scrolling may submit many instances without emitting any new ones. These workloads use a null renderer. The gauge reports p50/p95 from its best round. The p99, maximum and threshold counts pool all timed rounds.
 
