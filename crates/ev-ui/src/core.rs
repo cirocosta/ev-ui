@@ -803,7 +803,9 @@ impl Core {
         {
             self.copy_placement(&rec, base);
         }
-        self.retain_copied_state(rec);
+        if rec.start.claim != rec.end.claim {
+            self.copy_state_claims(&rec);
+        }
         self.nodes_cached += rec.end.node - rec.start.node;
         self.table.cached.push(CachedRec {
             start: base,
@@ -920,19 +922,34 @@ impl Core {
         }
     }
 
-    fn retain_copied_state(&mut self, rec: CachedRec) {
+    fn copy_state_claims(&mut self, rec: &CachedRec) {
         let prev = &self.prev;
-        let mut at = rec.start.node as usize;
-        while at < rec.end.node as usize {
-            self.states.retain(prev.decl[at].id);
-            at = prev.end(at);
+        let claims = &prev.state_claims[rec.start.claim as usize..rec.end.claim as usize];
+        // even when all state is current, the next copy still needs the claims.
+        if !self.states.has_unseen() {
+            self.table.state_claims.extend_from_slice(claims);
+            return;
         }
-        for &claim in &prev.state_claims[rec.start.claim as usize..rec.end.claim as usize] {
+        for &claim in claims {
             match claim {
                 StateClaim::Value(id, kind) => self.states.touch(id, kind),
                 StateClaim::Scope(id) => self.states.retain(id),
             }
             self.table.state_claims.push(claim);
+        }
+    }
+
+    // by commit, explicit claims and scroll offsets may have accounted for
+    // all old values. only unseen values can still need a root scope.
+    fn retain_copied_roots(&mut self) {
+        for rec in self.table.cached.records.iter().filter(|r| r.copied) {
+            // duplicate repair can change the new ids. keep the original roots.
+            let mut at = rec.from as usize;
+            let end = at + (rec.end.node - rec.start.node) as usize;
+            while at < end {
+                self.states.retain(self.prev.decl[at].id);
+                at = self.prev.end(at);
+            }
         }
     }
 
@@ -1158,6 +1175,9 @@ impl Core {
             self.states.get::<ScrollState>(&[], id).offset = s.logical;
         }
         self.texts.sweep();
+        if self.nodes_cached != 0 && self.states.has_unseen() {
+            self.retain_copied_roots();
+        }
         self.states.sweep();
         std::mem::swap(&mut self.table, &mut self.prev);
     }
