@@ -72,6 +72,11 @@ of the display refresh rate.
 sparks a glow. The layer accepts no input, so a second click can reverse
 the row mid-flight.
 
+The dial draws two soft shadows under each lit tick. The narrow one
+adds a tight halo and the wider one approximates scattered light.
+The highlight follows the end of the arc. Its intensity scales with
+the spring's squared velocity, so it fades as the dial settles.
+
 The GPU computes stroke coverage and shadow falloff in the built-in
 [Metal](../crates/ev-draw/src/metal/shader.metal) or
 [GLSL](../crates/ev-draw/src/linux_egl/quad.frag) fragment shader.

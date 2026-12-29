@@ -50,8 +50,6 @@ const PAGE: Id = Id::new("page");
 const DIAL: Id = Id::new("dial");
 const BUTTON: Id = Id::new("button");
 const TITLE: Id = Id::new("title");
-// match the dial's first peak at pi / (15 * 0.75) seconds.
-const DIAL_PEAK: f32 = 0.28;
 
 fn row(i: usize) -> Id {
     Id::new("row").with(i as u64)
@@ -159,7 +157,6 @@ struct Rows {
     dial: Spring,
     last: Option<Time>,
     front: usize,
-    since_toggle: Option<f32>,
 }
 
 impl Rows {
@@ -167,7 +164,6 @@ impl Rows {
         self.tasks[i].done = !self.tasks[i].done;
         self.tasks[i].lifted = true;
         self.front = i;
-        self.since_toggle = Some(0.);
     }
 
     fn completed(&self) -> usize {
@@ -196,11 +192,7 @@ impl Rows {
             moving |= sliding;
             moving |= task.check.step(f32::from(task.done), dt * 1.5);
         }
-        self.since_toggle = self
-            .since_toggle
-            .map(|age| age + dt)
-            .filter(|&age| age < DIAL_PEAK + 0.1);
-        moving || self.since_toggle.is_some()
+        moving
     }
 
     fn content(&self, ui: &mut Ui) {
@@ -362,7 +354,24 @@ fn glow(frame: &mut Frame, slot: SlotId, p: Point, r: f32, color: Rgba, strength
     frame.mid(Instance::shadow(rect, tint.into(), r, r), slot);
 }
 
+// approximate light scatter with two soft kernels. a radius of half the
+// blur makes the shader's smoothstep fall off from the center of each tick.
+fn bloom(frame: &mut Frame, slot: SlotId, center: Point, power: f32) {
+    for (blur, weight) in [(11., 0.075), (4., 0.38)] {
+        let r = blur * 0.5;
+        let rect = Rect::new(center.x - r, center.y - r, blur, blur);
+        let tint = mix(LIME.with_alpha(0), LIME, power * weight);
+        frame.mid(Instance::shadow(rect, tint.into(), r, blur), slot);
+    }
+}
+
 impl Rows {
+    // spring kinetic energy drives the highlight near the moving end.
+    fn dial_pulse(&self, delta: f32) -> f32 {
+        let energy = (self.dial.v / 2.4).powi(2).min(1.);
+        energy * (-0.5 * (delta / 0.05).powi(2)).exp()
+    }
+
     fn paint_header(&self, cx: &mut PaintCx) {
         let header = Id::within(PAGE, Id::new("header"));
         let Some(rect) = cx.rect(Id::within(header, DIAL)) else {
@@ -373,35 +382,22 @@ impl Rows {
         };
         let frame = cx.frame();
         let slot = frame.slot(Slot::new(Point::default(), clip, 1.));
-        if let Some(age) = self.since_toggle {
-            let arrival = if self.tasks[self.front].done {
-                DIAL_PEAK
-            } else {
-                0.
-            };
-            let flash = (1. - (age - arrival).abs() * 10.).max(0.);
-            glow(
-                frame,
-                slot,
-                Point::new(rect.x + 38., rect.y + 38.),
-                32.,
-                LIME,
-                0.16 * flash,
-            );
-        }
         for tick in 0..48_u16 {
             let phase = (f32::from(tick) + 0.5) / 48.;
             let (x, y) = (TAU * phase).sin_cos();
             let point = |r: f32| Point::new(rect.x + 38. + x * r, rect.y + 38. - y * r);
             let delta = self.dial.x - phase;
-            let pulse = (1. - delta.abs() * 10.).max(0.) * self.dial.v.abs().min(1.);
-            let color = mix(
-                Rgba::hex(0x393C_45FF),
-                LIME,
-                (delta * 48. + 0.5).clamp(0., 1.),
-            );
-            frame.mid(
-                Instance::segment(point(25.), point(32. + 4. * pulse), 2.2, color.into()),
+            let lit = (delta * 48. + 0.5).clamp(0., 1.);
+            let pulse = lit * self.dial_pulse(delta);
+            let outer = 32. + 4. * pulse;
+            if lit > 0. {
+                let power = 0.32 * lit + 0.68 * pulse;
+                bloom(frame, slot, point(f32::midpoint(25., outer)), power);
+            }
+            let core = mix(LIME, PAPER, 0.65 * pulse);
+            let color = mix(Rgba::hex(0x393C_45FF), core, lit);
+            frame.over(
+                Instance::segment(point(25.), point(outer), 2.2, color.into()),
                 slot,
             );
         }
@@ -538,21 +534,18 @@ mod tests {
     }
 
     #[test]
-    fn dial_flash_ends_and_undo_restarts_it() {
+    fn dial_highlight_tracks_the_spring_in_both_directions() {
         let mut list = Rows::default();
         let start = Time::default();
         list.advance(start);
-        for i in 0..TASKS.len() {
-            list.toggle(i);
-        }
-        let arrival = start + std::time::Duration::from_secs_f32(DIAL_PEAK);
-        assert!(list.advance(arrival));
-        assert!(list.since_toggle.is_some_and(|age| age >= DIAL_PEAK));
-        assert!(!list.advance(Time::from_nanos(2_000_000_000)));
-        assert!(list.since_toggle.is_none());
         list.toggle(0);
-        assert_eq!(list.since_toggle, Some(0.));
-        assert!(!list.tasks[0].done);
+        assert!(list.advance(start + Duration::from_millis(80)));
+        assert!(list.dial_pulse(0.) > list.dial_pulse(0.1));
+        assert!(!list.advance(start + Duration::from_secs(2)));
+        assert_eq!(list.dial_pulse(0.), 0.);
+        list.toggle(0);
+        assert!(list.advance(start + Duration::from_millis(2080)));
+        assert!(list.dial.v < 0. && list.dial_pulse(0.) > 0.);
     }
 
     #[test]

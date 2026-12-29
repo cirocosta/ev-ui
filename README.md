@@ -5,9 +5,9 @@ Your app owns its state and describes the interface whenever a window needs
 a frame. EV UI handles input, layout and text, and reuses drawing work
 across frames. An idle window can stop drawing entirely.
 
-[![Sparks burst from each checkbox as completed tasks slide down the list](docs/media/spring-list-sparks.webp)](docs/media/spring-list.mp4?raw=true)
+[![Sparks burst from each checkbox as completed tasks slide down the list](docs/media/spring-list-sparks.webp)](docs/media/spring-list-sparks.mp4?raw=true)
 
-[Download the Sparks demo (60 fps MP4)](docs/media/spring-list.mp4?raw=true) ·
+[Download the Sparks demo (60 fps MP4)](docs/media/spring-list-sparks.mp4?raw=true) ·
 [Read the checklist source](crates/ev-ui/examples/spring_list/checklist.rs)
 
 ## Quick start
