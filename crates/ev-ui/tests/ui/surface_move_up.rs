@@ -64,3 +64,93 @@ fn a_row_moved_up_is_found_and_its_next_revision_is_installed() {
         "{prepared:?}"
     );
 }
+
+#[test]
+fn a_mixed_batch_reclaims_moved_ids_then_revision_only_edits_keep_anchor_and_hits() {
+    use ev_draw::geom::Point;
+    use ev_ui::surface::Anchor;
+
+    let mut rig = Rig::new();
+    let pool = rig.inline_pool();
+    let mut surface = rig.surface(&pool);
+    let list = rows(256);
+    surface.set_rows(list.clone(), &everything(&list));
+    surface.scroll_to(Anchor::Row {
+        id: 40,
+        offset: 0.0,
+    });
+    settle(&mut rig, &mut surface, &pool, VIEW);
+    let before = surface.hit(Point::new(5.0, 5.0)).expect("anchored hit");
+    assert_eq!(before.id, 40);
+
+    let (revised, _) = grow(&list, 0, 4);
+    let mut moved = (*revised.0).clone();
+    let row = moved.remove(59);
+    moved.insert(30, row);
+    let (mixed, _) = grow(&TestList(Arc::new(moved)), 100, 5);
+    let changes = [
+        Change {
+            old: 0..1,
+            new: 0..1,
+        },
+        Change {
+            old: 30..30,
+            new: 30..31,
+        },
+        Change {
+            old: 59..60,
+            new: 60..60,
+        },
+        Change {
+            old: 100..101,
+            new: 100..101,
+        },
+    ];
+    surface.set_rows(mixed.clone(), &changes);
+    assert_eq!(
+        surface.anchor(),
+        Anchor::Row {
+            id: 40,
+            offset: 0.0
+        }
+    );
+    assert!(surface.hit_is_current(&before));
+    for (at, row) in mixed.0.iter().enumerate() {
+        assert_eq!(surface.row_index(row.id), Some(at));
+    }
+    settle(&mut rig, &mut surface, &pool, VIEW);
+    let old = surface.hit(Point::new(5.0, 5.0)).expect("anchored hit");
+    assert_eq!(old.id, 40);
+
+    // The moved row and the anchor now receive only revisions in one batch.
+    // Every ID remains indexed, while the previously shown revision is stale.
+    let (revised, _) = grow(&mixed, 30, 7);
+    let (next, _) = grow(&revised, 40, 9);
+    let changes = [
+        Change {
+            old: 30..31,
+            new: 30..31,
+        },
+        Change {
+            old: 40..41,
+            new: 40..41,
+        },
+    ];
+    surface.set_rows(next.clone(), &changes);
+    assert!(!surface.hit_is_current(&old));
+    for (at, row) in next.0.iter().enumerate() {
+        assert_eq!(surface.row_index(row.id), Some(at));
+    }
+    settle(&mut rig, &mut surface, &pool, VIEW);
+    assert_eq!(
+        surface.anchor(),
+        Anchor::Row {
+            id: 40,
+            offset: 0.0
+        }
+    );
+    let fresh = surface.hit(Point::new(5.0, 5.0)).expect("new hit");
+    assert_eq!((fresh.id, fresh.hit), (40, Some(40)));
+    assert!(surface.hit_is_current(&fresh));
+    assert_eq!(surface.row_index(60), Some(30));
+}
