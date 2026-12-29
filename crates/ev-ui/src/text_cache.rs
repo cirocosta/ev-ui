@@ -807,9 +807,9 @@ impl TextCache {
         Self::write_lines(&mut e.lines, |lines| {
             let previous = lines.lines.len();
             e.shaped.wrap(width, lines);
-            // hanging spaces count toward the reservation, but need no lines.
-            // don't repeatedly trim the same estimate at nearby widths.
-            if width.is_none() || lines.lines.len() < previous {
+            // hanging spaces inflate the reservation. trim it only when the
+            // text fits again or the actual line count also drops sharply.
+            if width.is_none() || lines.lines.len() < previous / 4 {
                 trim_excess(&mut lines.lines);
             }
         });
@@ -1341,6 +1341,11 @@ mod tests {
         let sizes = cache.label(&FixedShaper, Id::new("body"), None, &text, &style(), true);
         cache.wrap_to(sizes.slot, 6.0);
         assert_eq!(cache.parts(sizes.slot).1.lines.len(), text.len());
+
+        cache.wrap_to(sizes.slot, 1200.0);
+        let lines = &cache.parts(sizes.slot).1.lines;
+        assert!(lines.len() > 1);
+        assert!(lines.capacity() <= lines.len() * 4);
 
         cache.wrap_to(sizes.slot, sizes.natural);
         let lines = &cache.parts(sizes.slot).1.lines;
