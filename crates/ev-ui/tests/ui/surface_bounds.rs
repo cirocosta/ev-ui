@@ -202,6 +202,31 @@ fn a_zero_height_run_costs_a_bounded_pass_and_neither_bookend_waits_for_it() {
 }
 
 #[test]
+fn ready_rows_still_wait_for_a_zero_estimate_between_them() {
+    let (pool, mut surface, list) = fixture(1, 0.0, true);
+    let (grown, changes) = grow(&list.0, 1, 0);
+    surface.set_rows(Counted(grown, list.1), &changes);
+    surface.scroll_to_top();
+    let scale = Scale(1.0);
+    surface.layout(VIEW, scale, BUDGET);
+    assert_eq!(pool.run_pending(2), 2);
+
+    // both positive rows are ready. force another pass while the
+    // estimate between them is still waiting for its first measurement.
+    for _ in 0..2 {
+        surface.set_reach(1.0, 1.0, 1.0);
+        let layout = surface.layout(VIEW, scale, BUDGET);
+        assert_eq!((layout.visible_rows, layout.placeholders), (2, 0));
+        assert!(layout.awaiting_worker);
+        assert_eq!(pool.queued(), 1);
+    }
+    assert_eq!(pool.run_pending(1), 1);
+    let layout = surface.layout(VIEW, scale, BUDGET);
+    assert_eq!((layout.visible_rows, layout.placeholders), (3, 0));
+    assert_hit(&surface, 36.0, 2);
+}
+
+#[test]
 fn tiny_positive_heights_do_not_hide_the_far_bookend_or_move_its_hits() {
     let (pool, mut surface, list) = fixture(50_000, TINY, true);
     list.1.store(0, Ordering::Relaxed);

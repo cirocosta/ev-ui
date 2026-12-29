@@ -254,12 +254,13 @@ impl<R: Row, P: Prepare<Row = R>> Target for Exchange<R, P> {
     }
 }
 
-/// A contiguous run of positive, unfolded rows whose entries all
-/// passed `Entry::ready`. Only row indices survive between passes.
-/// Heights, reach, priorities and the remaining budget are always live.
+/// Every positive, unfolded row in the interval passed `Entry::ready`.
+/// Gaps carry no such guarantee. Zero-height estimates still go through
+/// measurement. Heights, reach and the remaining budget are always live.
 #[derive(Default)]
 pub(super) struct ReadySpan {
     rows: Range<usize>,
+    gaps: bool,
     pub(super) revision: u64,
     key: (u32, u32, u64),
 }
@@ -269,15 +270,18 @@ impl ReadySpan {
         self.rows.start < change.end && change.start < self.rows.end
     }
 
-    fn extend(&mut self, index: usize) {
-        // a gap may hide folded, zero-height or unprepared rows.
+    fn extend(&mut self, from: usize, index: usize) {
         if self.rows.is_empty() {
             return;
         }
-        if index + 1 == self.rows.start {
+        // next_positive and previous_positive cross only hidden or
+        // zero-height rows. stop extending at the first missing entry.
+        if from == self.rows.start && index < from {
             self.rows.start = index;
-        } else if index == self.rows.end {
-            self.rows.end += 1;
+            self.gaps |= index + 1 != from;
+        } else if from + 1 == self.rows.end && index > from {
+            self.rows.end = index + 1;
+            self.gaps |= index != from + 1;
         }
     }
 }
@@ -360,7 +364,8 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
     fn visible(&mut self, view: &View, base: u32, revision: u64, ready: &mut ReadySpan) {
         let span = view.range();
         let key = (self.width, self.scale, self.epoch);
-        if ready.revision == revision
+        if !view.sampled
+            && ready.revision == revision
             && ready.key == key
             && ready.rows.start <= span.start
             && ready.rows.end >= span.end
@@ -368,7 +373,8 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
             return;
         }
 
-        let mut complete = !view.sampled && span.len() == view.rows.len();
+        // only an unsampled view visits *every* positive row.
+        let mut complete = !view.sampled;
         for pick in &view.rows {
             // a full queue limits admission, not the lifetime of a
             // current failure beyond the last admitted row.
@@ -382,6 +388,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
         }
         ready.revision = revision;
         ready.key = key;
+        ready.gaps = span.len() != view.rows.len();
         ready.rows = if complete { span } else { 0..0 };
     }
 
@@ -544,7 +551,17 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
         let mut below_count = 0;
         let mut above_open = top > reach.start;
         let mut below_open = bottom < reach.end;
-        if !ready.rows.is_empty() {
+        if ready.gaps && !ready.rows.is_empty() {
+            // the two indexed edges suffice only if they cover both
+            // reaches. gaps make row distance differ from visit count.
+            if self.index.exact_heights()
+                && (ready.rows.start <= retained.start
+                    || self.index.top(ready.rows.start) <= reach.start)
+                && (ready.rows.end >= retained.end || self.index.top(ready.rows.end) >= reach.end)
+            {
+                return;
+            }
+        } else if !ready.rows.is_empty() {
             // either side can spend half the budget. start with the
             // shorter reach so the second can usually use the remainder.
             let low = ready.rows.start.max(retained.start);
@@ -581,7 +598,8 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
                 && (!above_open
                     || below_count < above_count
                     || (below_count == above_count && down));
-            let (at, entry, distance) = if take_below {
+            let (from, at, entry, distance) = if take_below {
+                let from = below.index();
                 if !self.index.next_positive(&mut below) || below.index() >= retained.end {
                     below_open = false;
                     continue;
@@ -590,8 +608,9 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
                 bottom += f64::from(row.height);
                 below_count += 1;
                 below_open = bottom < reach.end;
-                (&below, row.data, below_count)
+                (from, &below, row.data, below_count)
             } else {
+                let from = above.index();
                 if !self.index.previous_positive(&mut above) || above.index() < retained.start {
                     above_open = false;
                     continue;
@@ -600,10 +619,10 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
                 top -= f64::from(row.height);
                 above_count += 1;
                 above_open = top > reach.start;
-                (&above, row.data, above_count)
+                (from, &above, row.data, above_count)
             };
             if entry.ready(self.width, self.scale, self.epoch) {
-                ready.extend(at.index());
+                ready.extend(from, at.index());
             } else {
                 self.plan_missing(at, base + 1 + ring(distance, take_below == down));
             }
