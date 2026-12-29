@@ -469,7 +469,8 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         };
         let same_height =
             self.sampled.is_some() && self.index.row(cursor).height.to_bits() == height.to_bits();
-        self.advance_index_revision(same_height);
+        let i = cursor.index();
+        self.advance_index_revision(same_height, i..i + 1);
         let entry = self.index.edit_measured(
             cursor,
             Some(height),

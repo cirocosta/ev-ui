@@ -19,7 +19,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::index::{Cursor, HeightIndex, NewRow, Removed};
 use super::pool::{BATCH_OPS, Batch, Handle, Lifeline, Pool, Shared};
-use super::schedule::{Done, Exchange};
+use super::schedule::{Done, Exchange, ReadySpan};
 use super::{Anchor, Change, Prepare, RowList, SurfaceLayout, SurfaceStats};
 use super::{Row, schedule::Sweep};
 
@@ -278,6 +278,7 @@ pub struct Surface<L: RowList, P: Prepare<Row = L::Row>> {
     pub(super) warm_dirty: bool,
     pub(super) stats: SurfaceStats,
     pub(super) reach: Reach,
+    pub(super) ready_span: ReadySpan,
     pub(super) sweep: Sweep,
     pub(super) pass: u32,
     /// The atlas epoch the last layout saw: a new one makes chunks stale.
@@ -359,6 +360,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
                 bonus: 2.0,
                 retain: 10.0,
             },
+            ready_span: ReadySpan::default(),
             sweep: Sweep::default(),
             pass: 0,
             epoch: 0,
@@ -482,11 +484,15 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         stats.bytes_retained += u64::from(held.chunk.instance_count()) * 32;
     }
 
-    /// keep the external work and reflow guards strict. only geometry
-    /// queries can follow an update that leaves the current sample valid.
-    pub(super) fn advance_index_revision(&mut self, same_geometry: bool) {
+    /// external work and staged cursors always expire. geometry can
+    /// survive a same-height install. a ready span only stores indices,
+    /// so even a height change outside it leaves the proof intact.
+    pub(super) fn advance_index_revision(&mut self, same_geometry: bool, changed: Range<usize>) {
         let previous = self.external.index_revision();
         self.external.index_changed();
+        if self.ready_span.revision == previous && !self.ready_span.overlaps(changed) {
+            self.ready_span.revision = self.external.index_revision();
+        }
         if same_geometry
             && let Some(sample) = &mut self.sampled
             && sample.revision == previous
@@ -505,9 +511,10 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     /// is prepared.
     pub fn set_rows(&mut self, rows: L, changes: &[Change]) {
         self.reconcile_selection(changes);
-        self.advance_index_revision(
-            changes.is_empty() && self.rows.is_some() && rows.len() == self.index.len(),
-        );
+        let unchanged = changes.is_empty() && self.rows.is_some() && rows.len() == self.index.len();
+        // a splice or a new revision can also change neighboring rows.
+        let affected = if unchanged { 0..0 } else { 0..self.index.len() };
+        self.advance_index_revision(unchanged, affected);
         let before = match self.anchor {
             Anchor::Row { id, .. } => self.index.find(id).map(|i| (id, i)),
             Anchor::Tail => None,

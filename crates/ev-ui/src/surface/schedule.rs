@@ -254,6 +254,34 @@ impl<R: Row, P: Prepare<Row = R>> Target for Exchange<R, P> {
     }
 }
 
+/// A contiguous run of positive, unfolded rows whose entries all
+/// passed `Entry::ready`. Only row indices survive between passes.
+/// Heights, reach, priorities and the remaining budget are always live.
+#[derive(Default)]
+pub(super) struct ReadySpan {
+    rows: Range<usize>,
+    pub(super) revision: u64,
+    key: (u32, u32, u64),
+}
+
+impl ReadySpan {
+    pub(super) fn overlaps(&self, change: Range<usize>) -> bool {
+        self.rows.start < change.end && change.start < self.rows.end
+    }
+
+    fn extend(&mut self, index: usize) {
+        // a gap may hide folded, zero-height or unprepared rows.
+        if self.rows.is_empty() {
+            return;
+        }
+        if index + 1 == self.rows.start {
+            self.rows.start = index;
+        } else if index == self.rows.end {
+            self.rows.end += 1;
+        }
+    }
+}
+
 /// Where the retention sweep stands.
 #[derive(Default)]
 pub(super) struct Sweep {
@@ -329,14 +357,46 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
         count >= JOBS
     }
 
+    fn visible(&mut self, view: &View, base: u32, revision: u64, ready: &mut ReadySpan) {
+        let span = view.range();
+        let key = (self.width, self.scale, self.epoch);
+        if ready.revision == revision
+            && ready.key == key
+            && ready.rows.start <= span.start
+            && ready.rows.end >= span.end
+        {
+            return;
+        }
+
+        let mut complete = !view.sampled && span.len() == view.rows.len();
+        for pick in &view.rows {
+            // a full queue limits admission, not the lifetime of a
+            // current failure beyond the last admitted row.
+            if self.wanted >= JOBS && self.failed.is_empty() {
+                break;
+            }
+            if !self.ready(&pick.cursor) {
+                complete = false;
+                self.plan_missing(&pick.cursor, base);
+            }
+        }
+        ready.revision = revision;
+        ready.key = key;
+        ready.rows = if complete { span } else { 0..0 };
+    }
+
+    fn ready(&self, at: &Cursor) -> bool {
+        self.index
+            .row(at)
+            .data
+            .ready(self.width, self.scale, self.epoch)
+    }
+
     /// return each admitted key once, even if a worker already owns it.
-    fn consider(&mut self, at: &Cursor, prio: u32) -> Option<JobKey> {
+    fn plan_missing(&mut self, at: &Cursor, prio: u32) -> Option<JobKey> {
         let index = at.index();
         let row = self.index.row(at);
         let (id, entry) = (row.id, row.data);
-        if entry.ready(self.width, self.scale, self.epoch) {
-            return None;
-        }
         let key = JobKey {
             id,
             rev: entry.rev,
@@ -429,12 +489,15 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
         for _ in 0..MEASURE_ROWS {
             // a skipped estimate can grow even when no row has a rectangle.
             // the visible survey already watches any duplicate keys.
-            if let Some(key) = self.consider(&at, base + 1) {
+            if self.ready(&at) {
+                // a failed resize can leave a ready chunk at the restored width.
+                self.index.edit_measured(&at, None, None, key);
+                repaired = true;
+            } else if let Some(key) = self.plan_missing(&at, base + 1) {
                 waiting.push(key);
             } else {
-                // a failed resize can leave a retained chunk ready at
-                // the restored width. a revision flip can likewise restore
-                // a failed key. repair the summary in the same bounded walk.
+                // a revision flip can restore a failed key. repair the
+                // summary in the same bounded walk.
                 let row = self.index.row(&at);
                 let current = JobKey {
                     id: row.id,
@@ -442,10 +505,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
                     width: self.width,
                     scale: self.scale,
                 };
-                if row.data.ready(self.width, self.scale, self.epoch) {
-                    self.index.edit_measured(&at, None, None, key);
-                    repaired = true;
-                } else if self.failed.contains_key(&current) {
+                if self.failed.contains_key(&current) {
                     repaired = true;
                 }
             }
@@ -467,6 +527,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
         down: bool,
         reach: Range<f64>,
         retained: Range<usize>,
+        ready: &mut ReadySpan,
     ) {
         let (Some(first), Some(last)) = (view.rows.first(), view.rows.last()) else {
             return;
@@ -479,9 +540,34 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
         let (mut above, mut below) = (first.cursor, last.cursor);
         let mut top = first.top;
         let mut bottom = last.top + f64::from(self.index.row(&below).height);
-        let (mut above_count, mut below_count) = (0, 0);
+        let mut above_count = 0;
+        let mut below_count = 0;
         let mut above_open = top > reach.start;
         let mut below_open = bottom < reach.end;
+        if !ready.rows.is_empty() {
+            // up to half the budget on either side is always safe. once
+            // the top is exhausted, the bottom can use all remaining rows.
+            let ready = &ready.rows;
+            let high = ready.end.min(retained.end);
+            let low = ready.start.max(retained.start);
+            while above_open && above_count < OVERSCAN_ROWS / 2 && above.index() > low {
+                self.index.step_back(&mut above);
+                top -= f64::from(self.index.row(&above).height);
+                above_count += 1;
+                above_open = top > reach.start;
+            }
+            let limit = if above_open {
+                OVERSCAN_ROWS / 2
+            } else {
+                OVERSCAN_ROWS - above_count
+            };
+            while below_open && below_count < limit && below.index() + 1 < high {
+                self.index.step(&mut below);
+                bottom += f64::from(self.index.row(&below).height);
+                below_count += 1;
+                below_open = bottom < reach.end;
+            }
+        }
         while above_count + below_count < OVERSCAN_ROWS
             && (above_open || below_open)
             && (self.wanted < JOBS || track_failures)
@@ -512,8 +598,10 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
                 above_open = top > reach.start;
                 (&above, row.data, above_count)
             };
-            if !entry.ready(self.width, self.scale, self.epoch) {
-                self.consider(at, base + 1 + ring(distance, take_below == down));
+            if entry.ready(self.width, self.scale, self.epoch) {
+                ready.extend(at.index());
+            } else {
+                self.plan_missing(at, base + 1 + ring(distance, take_below == down));
             }
         }
     }
@@ -588,14 +676,12 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             let pixels = |views: f32| f64::from(views.clamp(0.0, reach.retain)) * view_h;
             let up_px = pixels(reach.above + if down { 0.0 } else { reach.bonus });
             let down_px = pixels(reach.below + if down { reach.bonus } else { 0.0 });
-            for pick in &self.view.rows {
-                // a full queue limits admission, not the lifetime of a
-                // current failure beyond the last admitted row.
-                if planner.wanted >= JOBS && planner.failed.is_empty() {
-                    break;
-                }
-                planner.consider(&pick.cursor, base);
-            }
+            planner.visible(
+                &self.view,
+                base,
+                self.external.index_revision(),
+                &mut self.ready_span,
+            );
             if !self.view.measure.is_empty() {
                 self.replan |= planner.measure(&self.measurement_window, base, &mut self.waiting);
             }
@@ -605,6 +691,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
                 down,
                 self.view.scroll - up_px..self.view.scroll + view_h + down_px,
                 retained,
+                &mut self.ready_span,
             );
             self.replan |= planner.blocked;
         }
@@ -701,6 +788,10 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             let len = self.index.chunk_len(sweep.chunk);
             let outside = sweep.start + len <= sweep.lo || sweep.start >= sweep.hi;
             if outside && self.index.chunk_held(sweep.chunk) > 0 {
+                // a quiet eviction leaves the index revision unchanged.
+                if self.ready_span.overlaps(sweep.start..sweep.start + len) {
+                    self.ready_span.rows = 0..0;
+                }
                 // eviction preserves indexed heights and all visible
                 // chunks. a quiet sweep must keep the presentation valid.
                 let (stats, spent) = (&mut self.stats, &mut self.batch.spent);
