@@ -152,6 +152,15 @@ const IDLE_LABELS: usize = 192;
 const IDLE_FRAMES: u64 = 180;
 const IDLE_BYTES: usize = 2048;
 
+// keep ordinary width changes and edits allocation-free in these buffers.
+// trim larger ones below a quarter full, leaving room for nearby sizes.
+fn trim_excess<T>(buffer: &mut Vec<T>) {
+    let capacity = buffer.capacity();
+    if capacity * size_of::<T>() > IDLE_BYTES && capacity / 4 > buffer.len() {
+        buffer.shrink_to_fit();
+    }
+}
+
 impl Entry {
     fn small_label(&self) -> bool {
         if self.external.is_some()
@@ -662,13 +671,17 @@ impl TextCache {
             .iter()
             .position(|g| g.cluster as usize >= line_len)
             .unwrap_or(glyphs.len());
-        // a glyph that starts a new cluster on a grapheme boundary is a
-        // legal place to cut: marks with a cluster of their own, and the
-        // inside of a ligature, are not
-        let mut cuts = vec![Cut { glyph: 0, x: 0.0 }];
-        // Shaping already recorded which glyphs join the prior text unit.
-        // Keep the furthest seen cluster so backward glyphs cannot reopen
-        // boundaries that the previous forward walk would have consumed.
+        // one possible cut per glyph, plus the end. even empty text has both
+        // endpoints. edits reuse the buffer and recheck monotonicity.
+        let mut cuts = e
+            .cuts
+            .take()
+            .map_or_else(|| Vec::with_capacity(text_glyphs.max(1) + 1), |c| c.points);
+        cuts.clear();
+        cuts.push(Cut { glyph: 0, x: 0.0 });
+        // cut only at cluster starts on grapheme boundaries. shaping
+        // already recorded which glyphs join the prior text unit. keep
+        // the furthest cluster so backward glyphs cannot reopen a cut.
         let mut furthest = 0;
         let mut x = 0.0f32;
         for (k, g) in glyphs[..text_glyphs].iter().enumerate() {
@@ -684,9 +697,12 @@ impl TextCache {
             glyph: text_glyphs as u32,
             x,
         });
+        trim_excess(&mut cuts);
         let ellipsis: f32 = glyphs[text_glyphs..].iter().map(|g| g.advance).sum();
-        let mut unwrapped = Lines::default();
-        whole.wrap(None, &mut unwrapped);
+        // take vertical metrics from the uncut line before filling in the pieces.
+        let mut temporary = Lines::default();
+        let unwrapped = Arc::get_mut(&mut e.lines).unwrap_or(&mut temporary);
+        whole.wrap(None, unwrapped);
         let proto = unwrapped.lines.first().cloned().unwrap_or(Line {
             glyphs: 0..0,
             bytes: 0..0,
@@ -779,12 +795,7 @@ impl TextCache {
     fn write_lines(slot: &mut Arc<Lines>, write: impl FnOnce(&mut Lines)) {
         if let Some(lines) = Arc::get_mut(slot) {
             write(lines);
-            // keep ordinary width changes allocation-free. trim larger buffers
-            // only below a quarter full, so nearby widths can share storage.
-            let capacity = lines.lines.capacity();
-            if capacity > IDLE_BYTES / size_of::<Line>() && capacity / 4 > lines.lines.len() {
-                lines.lines.shrink_to_fit();
-            }
+            trim_excess(&mut lines.lines);
         } else {
             let mut lines = Lines::default();
             write(&mut lines);
@@ -1077,6 +1088,29 @@ mod tests {
                     "{line:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_shorter_title_releases_excess_cut_points() {
+        let mut cache = TextCache::new();
+        let long = "x".repeat(4096);
+        for text in [long.as_str(), "abc", ""] {
+            cache.begin();
+            let slot = cache
+                .label_truncating(
+                    &FixedShaper,
+                    Id::new("title"),
+                    None,
+                    text,
+                    &style(),
+                    false,
+                    Truncate::End,
+                )
+                .slot;
+            let cuts = &cache.entries[slot as usize].cuts.as_ref().unwrap().points;
+            assert_eq!(cuts.len(), text.len().max(1) + 1);
+            assert!(cuts.capacity() <= cuts.len() * 2);
         }
     }
 
