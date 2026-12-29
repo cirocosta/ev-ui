@@ -471,18 +471,26 @@ mod tests {
     }
 
     #[test]
-    fn changing_run_paint_preserves_metrics_and_other_runs() {
-        let mut text = shaped("ab");
-        let original = *text.style(0);
-        let second = *text.style(1);
+    fn changing_run_paint_preserves_indexed_geometry_and_other_runs() {
+        use crate::text::{Affinity, Lines};
+        use std::sync::Arc;
+
+        let original = Arc::new(shaped(&"a".repeat(1024)));
+        let mut lines = Lines::default();
+        original.wrap(None, &mut lines);
+        assert!(original.index_positions());
+        let byte = original.len() - 2;
+        let caret = lines.caret(&original, byte, Affinity::Downstream);
+        let mut copy = Arc::clone(&original);
+        let first = *original.style(0);
         let ink = TextStyle {
             paint: Paint::indexed(2),
             underline: true,
             strike: true,
             background: Some(Paint::indexed(3)),
-            ..original
+            ..first
         };
-        text.set_run_paint(
+        Arc::make_mut(&mut copy).set_run_paint(
             0,
             &TextStyle {
                 font: FontId(9),
@@ -491,8 +499,12 @@ mod tests {
                 ..ink
             },
         );
-        assert_eq!(text.style(0), &ink);
-        assert_eq!(text.style(1), &second);
+        assert_eq!(original.style(0), &first);
+        assert_eq!(copy.style(0), &ink);
+        assert_eq!(copy.style(1), original.style(1));
+        assert!(copy.positions.get().is_some());
+        assert_eq!(lines.caret(&copy, byte, Affinity::Downstream), caret);
+        assert_eq!(lines.index_at(&copy, caret.min()).0, byte);
     }
 
     #[test]
