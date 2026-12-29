@@ -93,6 +93,28 @@ fn end_cut(points: &[Cut], indexed: &mut Option<bool>, budget: f32) -> usize {
     }
 }
 
+/// Grow both ends in turn, head first. Once one side stops fitting,
+/// only the other can grow, even if later glyphs have negative advances.
+fn middle_cut(points: &[Cut], budget: f32) -> (usize, usize) {
+    let (mut head, mut tail) = (0, points.len() - 1);
+    let total = points[tail].x;
+    let fits = |h: usize, t: usize| h < t && points[h].x + (total - points[t].x) <= budget;
+    while fits(head + 1, tail) {
+        head += 1;
+        if !fits(head, tail - 1) {
+            while fits(head + 1, tail) {
+                head += 1;
+            }
+            return (head, tail);
+        }
+        tail -= 1;
+    }
+    while fits(head, tail - 1) {
+        tail -= 1;
+    }
+    (head, tail)
+}
+
 struct Entry {
     id: Id,
     text: String,
@@ -701,77 +723,52 @@ impl TextCache {
             return;
         };
         let glyphs = e.shaped.glyphs();
-        let total = c.points.last().map_or(0.0, |cut| cut.x);
-        let end = glyphs.len() as u32;
-        // (first glyph, glyph after the last) of each piece in order: at
-        // most three, kept on the stack beside the lines that are kept
-        let mut pieces = Pieces::default();
-        match width {
-            None => pieces.push((0, c.text_glyphs)),
+        let last = c.points.len() - 1;
+        let (head, tail) = match width {
+            None => (last, last),
             Some(width) => {
                 let budget = width - c.ellipsis + EPSILON;
-                let last = c.points.len() - 1;
                 if e.truncate == Truncate::Middle {
-                    // grow the head and the tail in turn, head first,
-                    // while both and the ellipsis fit
-                    let (mut head, mut tail) = (0, last);
-                    let (mut head_open, mut tail_open) = (true, true);
-                    while (head_open || tail_open) && head + 1 < tail {
-                        if head_open {
-                            let span = c.points[head + 1].x + (total - c.points[tail].x);
-                            if span <= budget && head + 1 < tail {
-                                head += 1;
-                            } else {
-                                head_open = false;
-                            }
-                        }
-                        if tail_open && head + 1 < tail {
-                            let span = c.points[head].x + (total - c.points[tail - 1].x);
-                            if span <= budget {
-                                tail -= 1;
-                            } else {
-                                tail_open = false;
-                            }
-                        }
-                    }
-                    if head > 0 {
-                        pieces.push((0, c.points[head].glyph));
-                    }
-                    pieces.push((c.text_glyphs, end));
-                    if tail < last {
-                        pieces.push((c.points[tail].glyph, c.text_glyphs));
-                    }
+                    middle_cut(&c.points, budget)
                 } else {
-                    let keep = end_cut(&c.points, &mut c.end_indexed, budget);
-                    if keep > 0 {
-                        pieces.push((0, c.points[keep].glyph));
-                    }
-                    pieces.push((c.text_glyphs, end));
+                    (end_cut(&c.points, &mut c.end_indexed, budget), last)
                 }
             }
-        }
-        let advance = |range: (u32, u32)| -> f32 {
-            glyphs[range.0 as usize..range.1 as usize]
-                .iter()
-                .map(|g| g.advance)
-                .sum()
         };
+
         let at = |glyph: u32| glyphs.get(glyph as usize).map_or(u32::MAX, |g| g.cluster);
         Self::write_lines(&mut e.lines, |lines| {
+            let count =
+                usize::from(head > 0) + usize::from(width.is_some()) + usize::from(tail < last);
             lines.lines.clear();
-            lines.lines.reserve_exact(pieces.len);
+            lines.lines.reserve_exact(count);
             let mut left = 0.0f32;
-            for &(from, to) in pieces.as_slice() {
-                let w = advance((from, to));
+            let mut push = |from: u32, to: u32, width: f32| {
                 let bytes_end = at(to).min(e.shown.len() as u32);
                 lines.lines.push(Line {
                     glyphs: from..to,
                     bytes: at(from).min(bytes_end)..bytes_end,
-                    width: w,
+                    width,
                     left,
                     ..c.proto.clone()
                 });
-                left += w;
+                left += width;
+            };
+            // shaping accumulated each prefix and the ellipsis in glyph order.
+            if head > 0 {
+                push(0, c.points[head].glyph, c.points[head].x);
+            }
+            if width.is_some() {
+                push(c.text_glyphs, glyphs.len() as u32, c.ellipsis);
+            }
+            if tail < last {
+                // subtracting two rounded prefixes would change the tail's width.
+                let start = c.points[tail].glyph;
+                let advance = glyphs[start as usize..c.text_glyphs as usize]
+                    .iter()
+                    .map(|g| g.advance)
+                    .sum();
+                push(start, c.text_glyphs, advance);
             }
             lines.size = Size::new(left, c.proto.height);
         });
@@ -949,25 +946,6 @@ impl Shaper for NoShaper {
     fn rasterize(&self, _key: ev_draw::atlas::GlyphKey, _out: &mut ev_draw::atlas::Bitmap) {}
 }
 
-/// The pieces of a cut label, in order: at most a head, the ellipsis and
-/// a tail.
-#[derive(Default)]
-struct Pieces {
-    at: [(u32, u32); 3],
-    len: usize,
-}
-
-impl Pieces {
-    fn push(&mut self, piece: (u32, u32)) {
-        self.at[self.len] = piece;
-        self.len += 1;
-    }
-
-    fn as_slice(&self) -> &[(u32, u32)] {
-        &self.at[..self.len]
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use ev_draw::color::Paint;
@@ -1098,6 +1076,50 @@ mod tests {
                     expected,
                     "{line:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn middle_truncation_never_reopens_a_side() {
+        // negative advances on the other side can make an earlier cut fit again.
+        let cuts = |xs: [f32; 5]| xs.map(|x| Cut { glyph: 0, x });
+        assert_eq!(middle_cut(&cuts([0.0, 3.0, 1.0, 6.0, 4.0]), 2.0), (0, 3));
+        assert_eq!(middle_cut(&cuts([0.0, 1.0, -1.0, 3.0, 5.0]), 2.0), (2, 4));
+    }
+
+    #[test]
+    fn each_ellipsis_piece_uses_its_own_glyph_advances() {
+        let text = "ae\u{301}日本".repeat(96);
+        let style = TextStyle {
+            size: 12.0,
+            ..style()
+        };
+        for mode in [Truncate::End, Truncate::Middle] {
+            let mut cache = TextCache::new();
+            cache.begin();
+            let sizes = cache.label_truncating(
+                &FixedShaper,
+                Id::new("title"),
+                None,
+                &text,
+                &style,
+                false,
+                mode,
+            );
+            for width in [0.0, 65.0, 739.0, sizes.natural - 1.0, sizes.natural] {
+                cache.wrap_to(sizes.slot, width);
+                let (shaped, lines) = cache.parts(sizes.slot);
+                let mut left = 0.0_f32;
+                for piece in &lines.lines {
+                    let glyphs =
+                        &shaped.glyphs()[piece.glyphs.start as usize..piece.glyphs.end as usize];
+                    let advance: f32 = glyphs.iter().map(|g| g.advance).sum();
+                    assert_eq!(piece.left.to_bits(), left.to_bits());
+                    assert_eq!(piece.width.to_bits(), advance.to_bits());
+                    left += advance;
+                }
+                assert_eq!(lines.size.w.to_bits(), left.to_bits());
             }
         }
     }
