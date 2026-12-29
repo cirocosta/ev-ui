@@ -1254,6 +1254,52 @@ mod tests {
     }
 
     #[test]
+    fn changing_width_preserves_retained_lines_and_replaces_observed_ones() {
+        for mode in [Truncate::None, Truncate::End, Truncate::Middle] {
+            let mut cache = TextCache::new();
+            cache.begin();
+            let slot = cache
+                .label_truncating(
+                    &FixedShaper,
+                    Id::new("title"),
+                    None,
+                    "aaaa bbbb cccc",
+                    &style(),
+                    mode == Truncate::None,
+                    mode,
+                )
+                .slot;
+            cache.wrap_to(slot, 36.0);
+            let held = Arc::clone(cache.parts(slot).1);
+            let saved = (*held).clone();
+            assert_eq!(held.lines.len(), if mode == Truncate::End { 2 } else { 3 });
+            let rev = cache.glyph_rev(slot);
+
+            cache.wrap_to(slot, 200.0);
+            let full = cache.parts(slot).1;
+            assert_eq!(full.lines.len(), 1);
+            assert!(!Arc::ptr_eq(&held, full));
+            assert_ne!(cache.glyph_rev(slot), rev);
+            assert_eq!(held.lines, saved.lines);
+            assert_eq!(held.size, saved.size);
+
+            // a weak observer of a previous layout must not see later lines.
+            let observed = Arc::downgrade(full);
+            cache.wrap_to(slot, 0.0);
+            assert!(observed.upgrade().is_none());
+            if mode != Truncate::None {
+                assert_eq!(cache.parts(slot).1.lines.len(), 1, "ellipsis only");
+            }
+            cache.wrap_to(slot, 36.0);
+            let current = cache.parts(slot).1;
+            assert_eq!(current.lines, saved.lines);
+            assert_eq!(current.size, saved.size);
+            assert_eq!(cache.wrapped, 4);
+            assert_eq!(cache.shaped, 1);
+        }
+    }
+
+    #[test]
     fn an_idle_label_can_return_then_expire_without_a_table_sweep() {
         let mut cache = TextCache::new();
         let id = Id::new("return");
