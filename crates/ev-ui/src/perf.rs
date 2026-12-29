@@ -39,7 +39,8 @@ pub const CASES: &[Case] = &[
     Case::new("ui.frame.resize", 150, frame_resize).zero_alloc(),
     Case::new("ui.frame.big", 300, frame_big).zero_alloc(),
     Case::new("ui.frame.big_cached", 30, frame_big_cached).zero_alloc(),
-    Case::new("ui.frame.stateful_list", 60, frame_stateful_list).zero_alloc(),
+    Case::new("ui.frame.stateful_list", 60, frame_stateful::<600>).zero_alloc(),
+    Case::new("ui.frame.stateful_rows", 60, frame_stateful::<1>).zero_alloc(),
     Case::new("ui.frame.rows_cached", 60, frame_rows_cached).zero_alloc(),
     Case::new("ui.frame.rows_scroll", 2_000, frame_rows_scroll).zero_alloc(),
     Case::new("ui.frame.rows_reorder", 2_000, frame_rows_reorder).zero_alloc(),
@@ -83,7 +84,7 @@ fn text(size: f32) -> TextStyle {
 enum Cache {
     Off,
     Panels,
-    StatefulList(u64),
+    Stateful { rows: usize, revision: u64 },
     Rows,
 }
 
@@ -168,17 +169,19 @@ impl Chrome {
             .size(Sizing::Fixed(240.0), Sizing::GROW)
             .fill(Paint::indexed(1));
         ui.scroll(Id::new("sidebar"), &sidebar, |ui| {
-            if let Cache::StatefulList(revision) = self.cache {
-                // one cached list with a state read before each row opens.
-                // these values sit outside the rows and need explicit claims.
-                ui.cached(Id::new("list"), revision, |ui| {
-                    for &i in &self.row_order {
-                        let builds = ui.state::<u64>(Id::new("builds").with(i as u64));
-                        assert_eq!(*builds, revision);
-                        *builds += 1;
-                        self.item(ui, i);
-                    }
-                });
+            if let Cache::Stateful { rows, revision } = self.cache {
+                // keep the same contents for a single list or one cache per row.
+                // state read before a row opens needs an explicit claim.
+                for group in self.row_order.chunks(rows) {
+                    ui.cached(Id::new("list").with(group[0] as u64), revision, |ui| {
+                        for &i in group {
+                            let builds = ui.state::<u64>(Id::new("builds").with(i as u64));
+                            assert_eq!(*builds, revision);
+                            *builds += 1;
+                            self.item(ui, i);
+                        }
+                    });
+                }
                 return;
             }
             for &i in &self.row_order {
@@ -397,8 +400,15 @@ fn frame_big_cached(run: &mut Run) {
     cached_frame(run, 600, Cache::Panels);
 }
 
-fn frame_stateful_list(run: &mut Run) {
-    cached_frame(run, 600, Cache::StatefulList(0));
+fn frame_stateful<const ROWS: usize>(run: &mut Run) {
+    cached_frame(
+        run,
+        600,
+        Cache::Stateful {
+            rows: ROWS,
+            revision: 0,
+        },
+    );
 }
 
 fn frame_rows_cached(run: &mut Run) {
@@ -651,10 +661,13 @@ fn sample_frames(
         f64::from(script.handler().stats().instances_emitted),
     );
 
-    if let Cache::StatefulList(revision) = cache {
+    if let Cache::Stateful { rows, revision } = cache {
         // rebuild outside the samples to check that all row values survived.
         let copied = script.handler().stats().nodes_cached;
-        script.handler_mut().app_mut().cache = Cache::StatefulList(revision + 1);
+        script.handler_mut().app_mut().cache = Cache::Stateful {
+            rows,
+            revision: revision + 1,
+        };
         nudge(&mut script, window);
         assert!(script.handler().stats().nodes_cached < copied);
     }
