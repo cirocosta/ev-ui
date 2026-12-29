@@ -341,6 +341,31 @@ fn is_no_break_space(c: char) -> bool {
     matches!(c, '\u{a0}' | '\u{2007}' | '\u{202f}')
 }
 
+/// The flags of a unit from its first and last character.
+fn breaks(first: char, last: char) -> u8 {
+    if first.is_whitespace() && !is_no_break_space(first) {
+        SPACE | BREAK_AFTER
+    } else if last == '-' || first == '\u{200b}' || is_cjk(first) {
+        BREAK_AFTER
+    } else {
+        0
+    }
+}
+
+/// Whether a grapheme cluster starts before and after `c` when its neighbors
+/// stand alone too. No mark, joiner or half of a pair does. These are
+/// Latin, Greek and Cyrillic letters, and blocks of punctuation and symbols.
+fn stands_alone(c: char) -> bool {
+    matches!(c,
+        '\0'..='\u{2ff}'
+        | '\u{370}'..='\u{482}'
+        | '\u{48a}'..='\u{52f}'
+        | '\u{1e00}'..='\u{200b}'
+        | '\u{2010}'..='\u{205f}'
+        | '\u{20a0}'..='\u{20bf}'
+        | '\u{2100}'..='\u{2bff}')
+}
+
 /// Appends the flags of a paragraph's glyphs, and its splits.
 ///
 /// A unit is a glyph followed by the glyphs joined to it. Its text runs
@@ -378,6 +403,20 @@ fn classify(
             return;
         }
     } else {
+        // with one glyph at every character that stands alone, each unit
+        // is that character. a ligature or a mark needs the full rules.
+        let from = flags.len();
+        let mut chars = body.char_indices();
+        let single = mine.iter().all(|g| {
+            chars.next().is_some_and(|(at, c)| {
+                flags.push(breaks(c, c));
+                stands_alone(c) && g.cluster == p.bytes.start + at as u32
+            })
+        });
+        if single && chars.next().is_none() {
+            return;
+        }
+        flags.truncate(from);
         // normalized clusters are character offsets, but may repeat or
         // run backwards. mark each boundary once for direct lookup.
         starts.resize(body.len(), 0);
@@ -407,12 +446,7 @@ fn classify(
             };
             let unit = text.get(start..end).unwrap_or("");
             let last = unit.chars().next_back().unwrap_or(first);
-            let mut f = 0;
-            if first.is_whitespace() && !is_no_break_space(first) {
-                f = SPACE | BREAK_AFTER;
-            } else if last == '-' || first == '\u{200b}' || is_cjk(first) {
-                f = BREAK_AFTER;
-            }
+            let f = breaks(first, last);
             for flag in &mut flags[base + k..base + j] {
                 *flag |= f & SPACE;
             }
@@ -566,6 +600,23 @@ mod tests {
                 &mixed.flags[q.glyphs.start as usize + 1..q.glyphs.end as usize]
             );
         }
+    }
+
+    #[test]
+    fn a_character_that_stands_alone_is_its_own_grapheme() {
+        let alone = ('\0'..='\u{ffff}').filter(|&c| stands_alone(c) && c != '\n');
+        // the rules look at two characters, or at what a joiner or a run of
+        // flags is between, and none of these is either.
+        for c in alone.clone() {
+            let text = String::from_iter(['a', c, c, 'é']);
+            assert_eq!(text.graphemes(true).count(), 4, "{c:?}");
+        }
+        // a combining mark in the paragraph takes the full rules.
+        let text: String = alone.flat_map(|c| ['x', c]).collect();
+        let marked = shaped(&(text.clone() + "e\u{301}"));
+        let flags = shaped(&text).flags;
+        assert_eq!(flags.len(), text.chars().count());
+        assert_eq!(flags, marked.flags[..flags.len()]);
     }
 
     #[test]
