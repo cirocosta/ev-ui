@@ -280,18 +280,20 @@ impl ReadySpan {
     }
 
     fn extend(&mut self, from: usize, index: usize) {
-        if self.rows.is_empty() {
-            return;
-        }
-        // next_positive and previous_positive cross only hidden or
-        // zero-height rows. stop extending at the first missing entry.
-        if from == self.rows.start && index < from {
+        // only extend from a known edge. next_positive and previous_positive
+        // cross only hidden or zero-height rows.
+        if index < from {
+            if from != self.rows.start {
+                return;
+            }
             self.rows.start = index;
-            self.gaps |= index + 1 != from;
-        } else if from + 1 == self.rows.end && index > from {
+        } else {
+            if from + 1 != self.rows.end {
+                return;
+            }
             self.rows.end = index + 1;
-            self.gaps |= index != from + 1;
         }
+        self.gaps |= index.abs_diff(from) != 1;
     }
 }
 
@@ -384,9 +386,10 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
             if self.wanted >= JOBS && self.failed.is_empty() {
                 break;
             }
-            if !self.ready(&pick.cursor) {
+            let row = self.index.row(&pick.cursor);
+            if !row.data.ready(self.width, self.scale, self.epoch) {
                 complete = false;
-                self.plan_missing(&pick.cursor, base);
+                self.plan_missing(&pick.cursor, base, row.id, row.data.rev);
             }
         }
         let span = view.range();
@@ -396,21 +399,12 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
         ready.rows = if complete { span } else { 0..0 };
     }
 
-    fn ready(&self, at: &Cursor) -> bool {
-        self.index
-            .row(at)
-            .data
-            .ready(self.width, self.scale, self.epoch)
-    }
-
     /// return each admitted key once, even if a worker already owns it.
-    fn plan_missing(&mut self, at: &Cursor, prio: u32) -> Option<JobKey> {
+    fn plan_missing(&mut self, at: &Cursor, prio: u32, id: u64, rev: u32) -> Option<JobKey> {
         let index = at.index();
-        let row = self.index.row(at);
-        let (id, entry) = (row.id, row.data);
         let key = JobKey {
             id,
-            rev: entry.rev,
+            rev,
             width: self.width,
             scale: self.scale,
         };
@@ -500,19 +494,20 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
         for _ in 0..MEASURE_ROWS {
             // a skipped estimate can grow even when no row has a rectangle.
             // the visible survey already watches any duplicate keys.
-            if self.ready(&at) {
+            let row = self.index.row(&at);
+            let (id, rev) = (row.id, row.data.rev);
+            if row.data.ready(self.width, self.scale, self.epoch) {
                 // a failed resize can leave a ready chunk at the restored width.
                 self.index.edit_measured(&at, None, None, key);
                 repaired = true;
-            } else if let Some(key) = self.plan_missing(&at, base + 1) {
+            } else if let Some(key) = self.plan_missing(&at, base + 1, id, rev) {
                 waiting.push(key);
             } else {
                 // a revision flip can restore a failed key. repair the
                 // summary in the same bounded walk.
-                let row = self.index.row(&at);
                 let current = JobKey {
-                    id: row.id,
-                    rev: row.data.rev,
+                    id,
+                    rev,
                     width: self.width,
                     scale: self.scale,
                 };
@@ -602,7 +597,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
                 && (!above_open
                     || below_count < above_count
                     || (below_count == above_count && down));
-            let (from, at, entry, distance) = if take_below {
+            let (from, at, row, distance) = if take_below {
                 let from = below.index();
                 if !self.index.next_positive(&mut below) || below.index() >= retained.end {
                     below_open = false;
@@ -612,7 +607,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
                 bottom += f64::from(row.height);
                 below_count += 1;
                 below_open = bottom < reach.end;
-                (from, &below, row.data, below_count)
+                (from, &below, row, below_count)
             } else {
                 let from = above.index();
                 if !self.index.previous_positive(&mut above) || above.index() < retained.start {
@@ -623,12 +618,17 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
                 top -= f64::from(row.height);
                 above_count += 1;
                 above_open = top > reach.start;
-                (from, &above, row.data, above_count)
+                (from, &above, row, above_count)
             };
-            if entry.ready(self.width, self.scale, self.epoch) {
+            if row.data.ready(self.width, self.scale, self.epoch) {
                 ready.extend(from, at.index());
             } else {
-                self.plan_missing(at, base + 1 + ring(distance, take_below == down));
+                self.plan_missing(
+                    at,
+                    base + 1 + ring(distance, take_below == down),
+                    row.id,
+                    row.data.rev,
+                );
             }
         }
     }
