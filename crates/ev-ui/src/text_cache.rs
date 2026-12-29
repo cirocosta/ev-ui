@@ -787,6 +787,7 @@ impl TextCache {
                 push(start, c.text_glyphs, advance);
             }
             lines.size = Size::new(left, c.proto.height);
+            trim_excess(&mut lines.lines);
         });
     }
 
@@ -795,7 +796,6 @@ impl TextCache {
     fn write_lines(slot: &mut Arc<Lines>, write: impl FnOnce(&mut Lines)) {
         if let Some(lines) = Arc::get_mut(slot) {
             write(lines);
-            trim_excess(&mut lines.lines);
         } else {
             let mut lines = Lines::default();
             write(&mut lines);
@@ -804,7 +804,15 @@ impl TextCache {
     }
 
     fn break_lines(e: &mut Entry, width: Option<f32>, rev: u64) {
-        Self::write_lines(&mut e.lines, |lines| e.shaped.wrap(width, lines));
+        Self::write_lines(&mut e.lines, |lines| {
+            let previous = lines.lines.len();
+            e.shaped.wrap(width, lines);
+            // hanging spaces count toward the reservation, but need no lines.
+            // don't repeatedly trim the same estimate at nearby widths.
+            if width.is_none() || lines.lines.len() < previous {
+                trim_excess(&mut lines.lines);
+            }
+        });
         e.rev = rev;
         e.glyph_rev = rev;
     }

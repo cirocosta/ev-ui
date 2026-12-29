@@ -695,7 +695,7 @@ fn frame_text(run: &mut Run) {
 
 fn resize_step(script: &mut Bench, window: WindowId, n: usize) {
     script.send(window, resize(WIDTH - (n % 2) as f32 * 40.0));
-    script.frame(window);
+    assert!(script.frame(window));
 }
 
 fn frame_resize(run: &mut Run) {
@@ -704,6 +704,8 @@ fn frame_resize(run: &mut Run) {
     let mut phases = Phases::default();
     for n in 0..SAMPLES {
         run.sample(|| resize_step(&mut script, window, n));
+        let stats = script.handler().stats();
+        assert_eq!((stats.texts_shaped, stats.texts_wrapped), (0, 1));
         phases.add(&script);
     }
     phases.note(run);
