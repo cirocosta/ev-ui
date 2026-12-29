@@ -6,7 +6,7 @@
 //! every face. So a run whose pairs were all seen needs no font lookups.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use rustybuzz::GlyphBuffer;
 
@@ -39,6 +39,8 @@ pub(super) struct Pairs {
     /// is written at once.
     others: OnceLock<Box<[AtomicU64]>>,
     slots: usize,
+    // Counts only vacant slots successfully claimed; never touches warm lookups.
+    remaining: AtomicUsize,
 }
 
 impl Default for Pairs {
@@ -121,6 +123,7 @@ impl Pairs {
             ascii: (0..SIDE * SIDE).map(|_| AtomicU32::new(0)).collect(),
             others: OnceLock::new(),
             slots,
+            remaining: AtomicUsize::new(slots),
         }
     }
 
@@ -165,6 +168,11 @@ impl Pairs {
             self.ascii[at].store(packed, Ordering::Relaxed);
             return;
         }
+        // Once every slot is occupied, new non-ASCII pairs always fall back.
+        // ASCII admission above stays independent of the bounded table.
+        if self.remaining.load(Ordering::Relaxed) == 0 {
+            return;
+        }
         let key = pair.key();
         let full = u64::from(key) << 32 | u64::from(packed);
         let slots = self
@@ -175,9 +183,13 @@ impl Pairs {
             // of its pairs, every time.
             let mut old = slots[slot].load(Ordering::Relaxed);
             if old == 0 {
-                old = slots[slot]
-                    .compare_exchange(0, full, Ordering::Relaxed, Ordering::Relaxed)
-                    .map_or_else(|old| old, |_| full);
+                match slots[slot].compare_exchange(0, full, Ordering::Relaxed, Ordering::Relaxed) {
+                    Ok(_) => {
+                        self.remaining.fetch_sub(1, Ordering::Relaxed);
+                        return;
+                    }
+                    Err(found) => old = found,
+                }
             }
             if old == full {
                 return;
@@ -411,6 +423,28 @@ mod tests {
         assert!(known > 0);
         let slots = table.others.get().unwrap().iter();
         assert!(slots.clone().all(|slot| slot.load(Ordering::Relaxed) != 0));
+        assert_eq!(table.remaining.load(Ordering::Relaxed), 0);
+        // Saturation must not disable learning ASCII pairs.
+        let pair = Pair(u16::from(b'A'), u16::from(b'V'));
+        table.set(pair, (1, 2));
+        assert_eq!(table.get(pair), Some((1, 2)));
+    }
+
+    #[test]
+    fn concurrent_insertions_count_only_vacant_slots() {
+        let table = Pairs::new(32);
+        let pair = Pair(0xe9, 0xf1);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..100 {
+                        table.set(pair, (1, 2));
+                    }
+                });
+            }
+        });
+        assert_eq!(table.get(pair), Some((1, 2)));
+        assert_eq!(table.remaining.load(Ordering::Relaxed), 31);
     }
 
     // run it in release after a change to the fonts or to Rustybuzz.
