@@ -36,6 +36,7 @@ use crate::surface::{Anchor, Change, Pool, Prepare, PrepareCx, Prepared, Row, Ro
 pub const CASES: &[Case] = &[
     Case::new("surface.steady", 15, steady),
     Case::new("surface.scroll", 30, scroll),
+    Case::new("surface.warm_budget", 30, warm_budget),
     Case::new("surface.scroll_cold", 2500, scroll_cold),
     Case::new("surface.cold_submit_only", 2500, cold_submit_only),
     Case::new("surface.append", 40, append),
@@ -291,6 +292,15 @@ fn steady(run: &mut Run) {
 }
 
 fn scroll(run: &mut Run) {
+    warm_scroll(run, Duration::ZERO);
+}
+
+// a live frame can have time to prepare rows even when all are ready.
+fn warm_budget(run: &mut Run) {
+    warm_scroll(run, BUDGET);
+}
+
+fn warm_scroll(run: &mut Run, budget: Duration) {
     let mut env = Env::new(base_list(), 0);
     env.anchor_at(150_000, 0.0);
     // walk the path once, so every row on it is prepared and retained
@@ -302,13 +312,15 @@ fn scroll(run: &mut Run) {
     env.settle();
     for _ in 0..10 {
         env.surface.scroll_by(40.0);
-        env.frame(Duration::ZERO);
+        env.frame(budget);
     }
     env.anchor_at(150_000, 0.0);
+    let before = env.surface.stats().prepares_inline;
     for _ in 0..300 {
         env.surface.scroll_by(40.0);
-        run.sample(|| env.frame(Duration::ZERO));
+        assert_eq!(run.sample(|| env.frame(budget)), 0);
     }
+    assert_eq!(env.surface.stats().prepares_inline, before);
 }
 
 fn scroll_cold(run: &mut Run) {
