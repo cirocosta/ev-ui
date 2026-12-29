@@ -48,11 +48,9 @@ impl Frames {
             });
             core.finish_build();
             let mut fresh = Laid::default();
-            if full {
-                for range in &mut core.table.cached.records {
-                    range.copied = false;
-                }
-            }
+            // disable reuse for layout only. commit needs the original ranges
+            // to retain state under copied nodes in both frames.
+            let records = full.then(|| std::mem::take(&mut core.table.cached.records));
             // every full measurement sizes the grow scratch to the node count
             let mut frozen = Vec::new();
             let same = layout::layout(
@@ -63,6 +61,9 @@ impl Frames {
                 env,
                 if full { &mut fresh } else { &mut self.laid },
             );
+            if let Some(records) = records {
+                core.table.cached.records = records;
+            }
             assert_eq!(!frozen.is_empty(), full || measure);
             let paint = PaintEnv {
                 frame_wake: &wake,
@@ -128,6 +129,23 @@ impl Frames {
 
 const LIST: Id = Id::new("list");
 const ROW: Id = Id::new("row");
+
+#[test]
+fn a_copied_row_keeps_its_state_with_or_without_layout_reuse() {
+    let mut frames = Frames::new();
+    for (revision, measure) in [(0, true), (0, false), (1, false)] {
+        frames.frame(2.0, measure, |ui| {
+            ui.set_state_grace(1);
+            ui.cached(LIST, revision, |ui| {
+                ui.container(ROW, &Style::column().grow(), |ui| {
+                    let count = ui.state::<u64>(Id::new("count"));
+                    assert_eq!(*count, revision);
+                    *count += 1;
+                });
+            });
+        });
+    }
+}
 
 #[test]
 fn switching_a_clip_to_scrolling_invalidates_its_local_geometry() {
