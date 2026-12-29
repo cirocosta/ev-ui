@@ -64,7 +64,12 @@ pub(crate) mod flag {
 
     /// Whether a node with these flags takes pointer input or blocks it.
     pub fn takes_pointer(bits: u16) -> bool {
-        bits & HIT != 0 || (bits & FLOAT != 0 && bits & PASS_POINTER == 0)
+        takes_input(bits, HIT, PASS_POINTER)
+    }
+
+    /// Explicit targets always win. A float also blocks input unless it opts out.
+    pub fn takes_input(bits: u16, targets: u16, pass: u16) -> bool {
+        bits & targets != 0 || (bits & FLOAT != 0 && bits & pass == 0)
     }
 }
 
@@ -691,11 +696,23 @@ impl Table {
         Some(&mut self.scrolls[k])
     }
 
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a call per candidate dominates ui.frame.rows_pointer
+    fn target_at(&self, i: usize, p: Point, targets: u16, pass: u16) -> bool {
+        // reject rows below the pointer before loading size or clip.
+        let bits = self.hot[i].flags;
+        bits & (targets | flag::FLOAT) != 0
+            && p.y >= self.pos[i][1]
+            && self.rect(i).contains(p)
+            && self.clip[i].contains(p)
+            && flag::takes_input(bits, targets, pass)
+    }
+
     /// The topmost matching node under `p`, in the order
     /// the frame paints: floating units over the tree's, later units over
     /// earlier ones, later nodes over earlier ones within a unit. A node
     /// only counts where it is visible.
-    fn topmost(&self, p: Point, takes_input: impl Fn(u16) -> bool) -> Option<usize> {
+    fn topmost(&self, p: Point, targets: u16, pass: u16) -> Option<usize> {
         // below a modal float nothing takes input
         let floor = self
             .modal_root()
@@ -704,20 +721,43 @@ impl Table {
             if in_float && self.floats.is_empty() {
                 continue;
             }
-            for (u, unit) in self.units.iter().enumerate().rev() {
-                if unit.in_float != in_float || u < floor {
+            for u in (floor..self.units.len()).rev() {
+                let unit = &self.units[u];
+                if unit.in_float != in_float {
                     continue;
                 }
                 let root = unit.root as usize;
-                let u = u32::try_from(u).unwrap_or(NONE);
-                for i in (root..self.end(root)).rev() {
-                    if takes_input(self.hot[i].flags)
-                        && self.decl[i].unit == u
-                        && self.clip[i].contains(p)
-                        && self.rect(i).contains(p)
-                    {
-                        return Some(i);
+                let end = self.end(root);
+                if end == root + 1 {
+                    if self.target_at(root, p, targets, pass) {
+                        return Some(root);
                     }
+                    continue;
+                }
+                // the unit clip bounds every member. the root rect
+                // can be smaller than an overflowing child.
+                if !unit.clip.contains(p) {
+                    continue;
+                }
+
+                // units follow declaration order. before the first child
+                // unit, every node belongs to us. skip that child's whole
+                // subtree. only the suffix can mix owners, so check it
+                // first and read the declaration only on a geometric hit.
+                let stop = self
+                    .units
+                    .get(u + 1)
+                    .map_or(end, |next| end.min(next.root as usize));
+                if stop < end {
+                    let after = self.end(stop);
+                    for i in (after..end).rev() {
+                        if self.target_at(i, p, targets, pass) && self.decl[i].unit as usize == u {
+                            return Some(i);
+                        }
+                    }
+                }
+                if let Some(i) = (root..stop).rfind(|&i| self.target_at(i, p, targets, pass)) {
+                    return Some(i);
                 }
             }
         }
@@ -726,17 +766,14 @@ impl Table {
 
     /// The topmost node under `p` that takes pointer input or blocks it.
     pub fn hit(&self, p: Point) -> Option<usize> {
-        self.topmost(p, flag::takes_pointer)
+        self.topmost(p, flag::HIT, flag::PASS_POINTER)
     }
 
     /// The first node under `p` that consumes the wheel, searching from
     /// the top: a scroll container, a reserved surface that wants the
     /// wheel, or a floating layer's root, which blocks what lies below.
     pub fn wheel_target(&self, p: Point) -> Option<usize> {
-        self.topmost(p, |bits| {
-            bits & (flag::SCROLL | flag::WHEEL) != 0
-                || (bits & flag::FLOAT != 0 && bits & flag::PASS_WHEEL == 0)
-        })
+        self.topmost(p, flag::SCROLL | flag::WHEEL, flag::PASS_WHEEL)
     }
 
     /// The root of the topmost modal float, if the frame has one.
