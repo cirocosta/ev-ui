@@ -1,5 +1,6 @@
 //! A checklist with interruptible, display-paced motion.
 #[cfg(any(
+    test,
     target_os = "macos",
     all(target_os = "linux", feature = "linux-preview")
 ))]

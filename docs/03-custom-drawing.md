@@ -62,23 +62,23 @@ Custom drawing inside a floating layer belongs in `App::paint_float`: it runs af
 
 The [checklist](../crates/ev-ui/examples/spring_list/checklist.rs) precomputes
 the direction, speed, delay and size of 4,096 sparks once per window. On the CPU,
-[`Burst::sparks`](../crates/ev-ui/examples/spring_list/checklist/particles.rs)
+[`Seed::sample`](../crates/ev-ui/examples/spring_list/checklist/particles.rs)
 solves for position under gravity and linear drag at the particle's age and
 10 ms earlier in simulation time. The burst clock runs at 1.18× real time.
 That shortens the burst to 606 ms while preserving each trajectory and
-keeping trail length independent of the display refresh rate.
+keeping trail length independent of the display refresh rate. Undo samples
+the path in reverse around the moving checkbox.
 
 `App::paint_float` submits each trail as an `Instance::segment` in a
-`floating_decoration` above the rows. Soft shadows give the brightest
-sparks a glow. The layer accepts no input, so a second click can reverse
-the row mid-flight.
+`floating_decoration` above the rows. A zero-length trail becomes a disk.
+The layer accepts no input, so a second click can reverse the row mid-flight.
 
-The dial draws two soft shadows under each lit tick. The narrow one
-adds a tight halo and the wider one approximates scattered light.
-The highlight at the end of the arc scales with the dial's squared velocity.
-Each toggle also gives a second spring a velocity impulse. Its absolute
-displacement drives the halo's width and brightness across the lit arc,
-with a peak at 55 ms and a smaller rebound at 212 ms.
+The [dial](../crates/ev-ui/examples/spring_list/checklist/dial.rs) spring
+sets the length of the lit arc. Comet travels a fraction
+`1 - exp(-10t)` of that arc in `t` seconds, starting at the opposite end
+on undo. A Gaussian centered on the head brightens nearby ticks. The tail
+tapers over 36 segments and fades out within 550 ms. Within each layer,
+`frame.mid` puts the glow below the strokes submitted with `frame.over`.
 
 The GPU computes stroke coverage and shadow falloff in the built-in
 [Metal](../crates/ev-draw/src/metal/shader.metal) or

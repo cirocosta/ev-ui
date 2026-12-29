@@ -1,3 +1,6 @@
+//! `List::build` advances the springs, reads input by stable task ID and
+//! declares rows at their new positions. After layout, the paint callbacks
+//! use the resolved rectangles for the dial, checkmarks and sparks.
 use ev_ui::draw::{
     color::Rgba,
     frame::{Frame, Slot, SlotId},
@@ -10,30 +13,20 @@ use ev_ui::{
     Align, Anchor, App, Edges, FocusRing, Id, PaintCx, Role, Shadow, Sizing, Sizing::Fixed, Style,
     Theme, Ui,
 };
-use std::f32::consts::TAU;
 
+mod dial;
 mod particles;
+#[cfg(test)]
+mod tests;
+
 use particles::{Burst, Seeds};
 
 const WIDTH: f32 = 600.;
 const HEIGHT: f32 = 408.;
-const OVERLAY: Id = Id::new("particles");
-
-pub fn theme(shaper: &dyn ev_ui::draw::text::Shaper) -> Theme {
-    Theme {
-        focus_ring: FocusRing::Keyboard,
-        ..Theme::dark(shaper)
-    }
-}
-
-pub fn options() -> WindowOptions {
-    WindowOptions {
-        title: "Release checklist".into(),
-        size: (WIDTH, HEIGHT),
-        resizable: false,
-        ..WindowOptions::default()
-    }
-}
+const HEADER_HEIGHT: f32 = 114.;
+const ROW_WIDTH: f32 = 532.;
+const ROW_HEIGHT: f32 = 56.;
+const ROW_PITCH: f32 = ROW_HEIGHT + 10.;
 
 const TASKS: [(&str, &str, u32); 4] = [
     ("Profile the frame loop", "Performance", 0xB9A3_FFFF),
@@ -42,22 +35,18 @@ const TASKS: [(&str, &str, u32); 4] = [
     ("Write release notes", "Docs", 0xFF95_BFFF),
 ];
 
+const MINT: Rgba = Rgba::hex(0x8DFB_D9FF);
 const LIME: Rgba = Rgba::hex(0xC0F9_78FF);
 const PAPER: Rgba = Rgba::hex(0xF4F6_FAFF);
 const MUTED: Rgba = Rgba::hex(0x9396_A3FF);
 const INK: Rgba = Rgba::hex(0x1011_15FF);
+
+const OVERLAY: Id = Id::new("particles");
 const PAGE: Id = Id::new("page");
+const HEADER: Id = Id::new("header");
 const DIAL: Id = Id::new("dial");
 const BUTTON: Id = Id::new("button");
 const TITLE: Id = Id::new("title");
-
-fn row(i: usize) -> Id {
-    Id::new("row").with(i as u64)
-}
-
-pub fn button(i: usize) -> Id {
-    Id::within(row(i), BUTTON)
-}
 
 #[derive(Default)]
 pub struct List {
@@ -69,9 +58,11 @@ pub struct List {
 impl App for List {
     fn build(&mut self, ui: &mut Ui) {
         let now = ui.frame_time().now;
-        // integrate the old targets first, including any time spent idle.
+        // advance before toggling so a new target never inherits idle time.
         let moving = self.rows.advance(now);
+
         for (i, burst) in self.bursts.iter_mut().enumerate() {
+            // multiple clicks can arrive between frames. pairs cancel out.
             if ui.response_full(button(i)).clicks() % 2 == 1 {
                 self.rows.toggle(i);
                 *burst = Some(Burst::new(now, self.rows.tasks[i].done));
@@ -79,7 +70,12 @@ impl App for List {
                 *burst = None;
             }
         }
-        self.rows.content(ui);
+
+        self.rows.header(ui);
+        for i in self.rows.paint_order() {
+            self.rows.card(ui, i);
+        }
+
         let emitting = self.bursts.iter().any(Option::is_some);
         if emitting {
             // paint above moving cards without intercepting input.
@@ -93,7 +89,7 @@ impl App for List {
     }
 
     fn paint(&mut self, cx: &mut PaintCx) {
-        self.rows.paint_header(cx);
+        self.rows.paint_dial(cx);
     }
 
     fn paint_float(&mut self, cx: &mut PaintCx, id: Id) {
@@ -111,9 +107,38 @@ impl App for List {
             let Some(card) = cx.rect(row(i)) else {
                 continue;
             };
-            let check = Point::new(card.x + 29., card.y + 28.);
+            let check = checkbox_center(card);
             burst.draw(cx.frame(), slot, &self.seeds, now, check);
         }
+    }
+}
+
+// key by task index so the button keeps its identity when the row moves.
+fn row(i: usize) -> Id {
+    Id::new("row").with(i as u64)
+}
+
+pub fn button(i: usize) -> Id {
+    Id::within(row(i), BUTTON)
+}
+
+pub fn checkbox_center(card: Rect) -> Point {
+    Point::new(card.x + 29., card.y + card.h * 0.5)
+}
+
+pub fn theme(shaper: &dyn ev_ui::draw::text::Shaper) -> Theme {
+    Theme {
+        focus_ring: FocusRing::Keyboard,
+        ..Theme::dark(shaper)
+    }
+}
+
+pub fn options() -> WindowOptions {
+    WindowOptions {
+        title: "Release checklist".into(),
+        size: (WIDTH, HEIGHT),
+        resizable: false,
+        ..WindowOptions::default()
     }
 }
 
@@ -124,13 +149,10 @@ struct Spring {
 }
 
 impl Spring {
-    fn step(&mut self, target: f32, dt: f32) -> bool {
-        self.step_damped(target, dt, 12., 15.)
-    }
-
     // exact solution of x'' + 2a x' + (a² + b²)(x - target) = 0.
-    // retargeting changes neither position nor velocity at the click.
-    fn step_damped(&mut self, target: f32, dt: f32, a: f32, b: f32) -> bool {
+    // changing the target preserves position and velocity, even mid-flight.
+    fn step(&mut self, target: f32, dt: f32) -> bool {
+        let (a, b) = (12., 15.);
         let d = self.x - target;
         let (sin, cos) = (b * dt).sin_cos();
         let decay = (-a * dt).exp();
@@ -150,26 +172,25 @@ impl Spring {
 struct Task {
     done: bool,
     lifted: bool,
-    position: Spring,
-    check: Spring,
+    position: Spring, // row index, converted to logical pixels during layout
+    check: Spring,    // 0 = open, 1 = checked
 }
 
 #[derive(Default)]
 struct Rows {
     tasks: [Task; TASKS.len()],
     dial: Spring,
-    pulse: Spring,
-    last: Option<Time>,
-    front: usize,
+    last_toggle: Option<Time>,
+    last_frame: Option<Time>,
+    active_task: usize,
 }
 
 impl Rows {
     fn toggle(&mut self, i: usize) {
         self.tasks[i].done = !self.tasks[i].done;
         self.tasks[i].lifted = true;
-        self.front = i;
-        // add an impulse without resetting the light level on rapid clicks.
-        self.pulse.v = (self.pulse.v + 38.).min(38.);
+        self.active_task = i;
+        self.last_toggle = self.last_frame;
     }
 
     fn completed(&self) -> usize {
@@ -177,12 +198,10 @@ impl Rows {
     }
 
     fn advance(&mut self, now: Time) -> bool {
-        let previous = self.last.replace(now);
+        let previous = self.last_frame.replace(now);
         let dt = previous.map_or(0.0, |t| now.since(t).as_secs_f32());
         let progress = [0., 0.25, 0.5, 0.75, 1.][self.completed()];
         let mut moving = self.dial.step(progress, dt * 0.75);
-        // peak at 55 ms, then a fifth as bright on the first rebound.
-        moving |= self.pulse.step_damped(0., dt, 10., 20.);
         // fill from both ends without reordering the tasks or their IDs.
         let mut slots = [0., 1., 2., 3.].into_iter();
         for task in &mut self.tasks {
@@ -203,17 +222,17 @@ impl Rows {
         moving
     }
 
-    fn content(&self, ui: &mut Ui) {
+    fn header(&self, ui: &mut Ui) {
         let count = self.completed();
         let page = Style::column()
             .grow()
             .fill(INK)
             .align(Align::Start, Align::Center);
         let header = Style::row()
-            .size(Fixed(532.), Fixed(114.))
+            .size(Fixed(ROW_WIDTH), Fixed(HEADER_HEIGHT))
             .align(Align::Start, Align::Center);
         ui.container(PAGE, &page, |ui| {
-            ui.container(Id::new("header"), &header, |ui| {
+            ui.container(HEADER, &header, |ui| {
                 ui.container(Id::new("copy"), &Style::column().gap(4.), |ui| {
                     let title = TextStyle {
                         size: 26.,
@@ -248,7 +267,7 @@ impl Rows {
                 ui.container(DIAL, &dial, |ui| {
                     let percent = TextStyle {
                         size: 15.,
-                        paint: LIME.into(),
+                        paint: MINT.into(),
                         ..ui.theme().heading
                     };
                     ui.label(
@@ -260,17 +279,14 @@ impl Rows {
                 });
             });
         });
-        for i in self.order() {
-            self.card(ui, i);
-        }
     }
 
-    fn order(&self) -> [usize; TASKS.len()] {
+    fn paint_order(&self) -> [usize; TASKS.len()] {
         // declaration order is also Tab order. raise the active card only
         // while it crosses other rows, then restore visual order.
         let mut order = [0, 1, 2, 3];
         let depth = |i: usize| {
-            if i == self.front && self.tasks[i].lifted {
+            if i == self.active_task && self.tasks[i].lifted {
                 f32::INFINITY
             } else {
                 self.tasks[i].position.x
@@ -297,9 +313,9 @@ impl Rows {
         let at = Anchor::window(
             Align::Center,
             Align::Start,
-            Point::new(12. * lift, 114. + 66. * task.position.x),
+            Point::new(12. * lift, HEADER_HEIGHT + ROW_PITCH * task.position.x),
         );
-        let layer = Style::row().size(Fixed(532.), Fixed(56.));
+        let layer = Style::row().size(Fixed(ROW_WIDTH), Fixed(ROW_HEIGHT));
         ui.floating(row(i), at, &layer, |ui| {
             let style = Style::row()
                 .grow()
@@ -358,58 +374,39 @@ fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
 
 fn glow(frame: &mut Frame, slot: SlotId, p: Point, r: f32, color: Rgba, strength: f32) {
     let rect = Rect::new(p.x - r, p.y - r, 2. * r, 2. * r);
-    let tint = mix(color.with_alpha(0), color, strength);
+    let tint = fade(color, strength);
     frame.mid(Instance::shadow(rect, tint.into(), r, r), slot);
 }
 
-// approximate light scatter with two soft kernels. a radius of half the
-// blur makes the shader's smoothstep fall off from the center of each tick.
-fn bloom(frame: &mut Frame, slot: SlotId, center: Point, power: f32, pulse: f32) {
-    for (blur, weight) in [(11. + 5. * pulse, 0.075), (4. + pulse, 0.38)] {
-        let r = blur * 0.5;
-        let rect = Rect::new(center.x - r, center.y - r, blur, blur);
-        let tint = mix(LIME.with_alpha(0), LIME, power * weight);
-        frame.mid(Instance::shadow(rect, tint.into(), r, blur), slot);
-    }
+// straight-alpha colors keep their RGB channels as opacity changes.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn fade(color: Rgba, opacity: f32) -> Rgba {
+    color.with_alpha((f32::from(color.a) * opacity).round() as u8)
 }
 
 impl Rows {
-    // spring kinetic energy drives the highlight near the moving end.
-    fn dial_highlight(&self, delta: f32) -> f32 {
-        let energy = (self.dial.v / 2.4).powi(2).min(1.);
-        energy * (-0.5 * (delta / 0.05).powi(2)).exp()
-    }
-
-    fn paint_header(&self, cx: &mut PaintCx) {
-        let header = Id::within(PAGE, Id::new("header"));
+    fn paint_dial(&self, cx: &mut PaintCx) {
+        let header = Id::within(PAGE, HEADER);
         let Some(rect) = cx.rect(Id::within(header, DIAL)) else {
             return;
         };
         let Some(clip) = cx.visible_rect(PAGE) else {
             return;
         };
+        let center = Point::new(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+        let age = self
+            .last_toggle
+            .map(|start| cx.now().since(start).as_secs_f32());
         let frame = cx.frame();
         let slot = frame.slot(Slot::new(Point::default(), clip, 1.));
-        let pulse = self.pulse.x.abs().min(1.);
-        for tick in 0..48_u16 {
-            let phase = (f32::from(tick) + 0.5) / 48.;
-            let (x, y) = (TAU * phase).sin_cos();
-            let point = |r: f32| Point::new(rect.x + 38. + x * r, rect.y + 38. - y * r);
-            let delta = self.dial.x - phase;
-            let lit = (delta * 48. + 0.5).clamp(0., 1.);
-            let highlight = lit * self.dial_highlight(delta);
-            let outer = 32. + 4. * highlight;
-            if lit > 0. {
-                let power = (0.32 + 0.64 * pulse) * lit + 0.68 * highlight;
-                bloom(frame, slot, point(f32::midpoint(25., outer)), power, pulse);
-            }
-            let core = mix(LIME, PAPER, 0.65 * highlight + 0.16 * pulse);
-            let color = mix(Rgba::hex(0x393C_45FF), core, lit);
-            frame.over(
-                Instance::segment(point(25.), point(outer), 2.2, color.into()),
-                slot,
-            );
-        }
+        dial::draw(
+            frame,
+            slot,
+            center,
+            self.dial.x,
+            self.tasks[self.active_task].done,
+            age,
+        );
     }
 
     fn paint_row(&self, cx: &mut PaintCx, id: Id) {
@@ -424,7 +421,7 @@ impl Rows {
         let t = check.clamp(0., 1.);
         let frame = cx.frame();
         let slot = frame.slot(Slot::new(Point::default(), rect, 1.));
-        let (x, y) = (rect.x + 29., rect.y + 28.);
+        let Point { x, y } = checkbox_center(rect);
         let energy = (self.tasks[i].check.v.abs() * 0.12).min(1.);
         if energy > 0. {
             glow(frame, slot, Point::new(x, y), 13., LIME, 0.32 * energy);
@@ -462,175 +459,5 @@ impl Rows {
             1.6,
             MUTED,
         );
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use ev_ui::draw::{
-        arena::{Arena, HeapBlocks},
-        atlas::Atlas,
-        render::NullRenderer,
-        text::FixedShaper,
-    };
-    use ev_ui::host::{Button, Event, Modifiers, Pointer, PointerKind, Script};
-    use ev_ui::{Driver, NullPresenter};
-    use std::{sync::Arc, time::Duration};
-
-    type Demo = Script<Driver<List, NullPresenter>>;
-
-    fn demo() -> Demo {
-        let blocks = Arc::new(HeapBlocks::new());
-        let arena = Arena::new(blocks.clone(), 1 << 16);
-        let atlas = Atlas::default();
-        let presenter = NullPresenter(NullRenderer::new(arena.clone(), blocks, atlas.clone()));
-        Script::new(Driver::new(
-            List::default(),
-            presenter,
-            Arc::new(FixedShaper),
-            atlas,
-            arena,
-            options(),
-            theme(&FixedShaper),
-        ))
-    }
-
-    fn step(s: &mut Demo, millis: u64) {
-        let window = s.windows()[0];
-        s.advance(Duration::from_millis(millis));
-        s.frame_now(window);
-    }
-
-    fn click(s: &mut Demo, id: Id) {
-        let window = s.windows()[0];
-        let rect = s.handler().geometry().rect(id).unwrap();
-        for kind in [PointerKind::Down, PointerKind::Up] {
-            s.send(
-                window,
-                Event::Pointer(Pointer {
-                    kind,
-                    position: (rect.x + 25., rect.y + 15.),
-                    button: Some(Button::Left),
-                    clicks: 1,
-                    modifiers: Modifiers::NONE,
-                    time: Time::default(),
-                }),
-            );
-        }
-        step(s, 0);
-    }
-
-    #[test]
-    fn sparks_let_clicks_through_and_stop_requesting_frames() {
-        let mut script = demo();
-        let window = script.windows()[0];
-        step(&mut script, 0);
-        step(&mut script, 2000);
-        assert_eq!(script.handler().app().rows.completed(), 0);
-        assert!(script.handler().geometry().rect(OVERLAY).is_none());
-        assert!(!script.window(window).unwrap().frame_requested());
-
-        click(&mut script, button(0));
-        step(&mut script, 100);
-        assert!(script.handler().geometry().rect(OVERLAY).is_some());
-        assert_eq!(script.handler().app().rows.completed(), 1);
-        click(&mut script, button(0));
-        assert_eq!(script.handler().app().rows.completed(), 0);
-        step(&mut script, 2000);
-        assert!(script.handler().geometry().rect(OVERLAY).is_none());
-        assert!(!script.window(window).unwrap().frame_requested());
-    }
-
-    #[test]
-    fn dial_highlight_tracks_the_spring_in_both_directions() {
-        let mut list = Rows::default();
-        let start = Time::default();
-        list.advance(start);
-        list.toggle(0);
-        assert!(list.advance(start + Duration::from_millis(80)));
-        assert!(list.dial_highlight(0.) > list.dial_highlight(0.1));
-        assert!(!list.advance(start + Duration::from_secs(2)));
-        assert_eq!(list.dial_highlight(0.), 0.);
-        list.toggle(0);
-        assert!(list.advance(start + Duration::from_millis(2080)));
-        assert!(list.dial.v < 0. && list.dial_highlight(0.) > 0.);
-    }
-
-    #[test]
-    fn glow_peaks_rebounds_and_retriggers_without_a_jump() {
-        let mut list = Rows::default();
-        let at = |ms| Time::default() + Duration::from_millis(ms);
-        list.advance(at(0));
-        list.toggle(0);
-        list.advance(at(55));
-        assert!((0.95..1.).contains(&list.pulse.x));
-        list.advance(at(157));
-        assert!(list.pulse.x.abs() < 0.01);
-        list.advance(at(212));
-        assert!((-0.23..-0.18).contains(&list.pulse.x));
-        let before = list.pulse.x;
-        list.toggle(1);
-        list.toggle(0);
-        assert_eq!(list.pulse.x, before);
-        list.advance(at(267));
-        assert!((0.8..1.).contains(&list.pulse.x));
-        assert!(!list.advance(at(2000)));
-        assert_eq!(list.pulse.x, 0.);
-    }
-
-    #[test]
-    fn settled_tab_order_follows_the_rows() {
-        let mut list = Rows::default();
-        list.advance(Time::default());
-        assert_eq!(list.order(), [0, 1, 2, 3]);
-        list.toggle(1);
-        list.advance(Time::from_nanos(2_000_000_000));
-        assert_eq!(list.order(), [0, 2, 3, 1]);
-    }
-
-    #[test]
-    fn switching_rows_does_not_drop_the_previous_card() {
-        let mut list = Rows::default();
-        list.advance(Time::default());
-        list.toggle(0);
-        list.advance(Time::from_nanos(80_000_000));
-        let lift = list.lift(0);
-        assert!(lift > 0.);
-        list.toggle(1);
-        assert!((list.lift(0) - lift).abs() < f32::EPSILON);
-    }
-
-    #[test]
-    fn equal_elapsed_time_at_60_and_120_hz() {
-        let mut slow = Spring::default();
-        let mut fast = Spring::default();
-        for _ in 0..30 {
-            slow.step(1., 1. / 60.);
-            fast.step(1., 1. / 120.);
-            fast.step(1., 1. / 120.);
-            assert!((slow.x - fast.x).abs() < 0.00001);
-            assert!((slow.v - fast.v).abs() < 0.0001);
-        }
-    }
-
-    #[test]
-    fn reversing_in_flight_preserves_velocity_then_stops() {
-        let mut list = Rows::default();
-        assert!(!list.advance(Time::default()));
-        list.toggle(0);
-        let now = Time::from_nanos(80_000_000);
-        assert!(list.advance(now));
-        let before = list.tasks[0].position;
-        assert!(before.v > 0. && before.x > 0.);
-        list.toggle(0);
-        assert!(list.advance(now));
-        let after = list.tasks[0].position;
-        assert!((after.x - before.x).abs() < 0.00001);
-        assert!((after.v - before.v).abs() < 0.0001);
-        assert!(!list.advance(Time::from_nanos(2_000_000_000)));
-        for (task, slot) in list.tasks.iter().zip([0., 1., 2., 3.]) {
-            assert!((task.position.x - slot).abs() < f32::EPSILON);
-        }
     }
 }

@@ -91,6 +91,7 @@ pub fn run() -> Result<(), String> {
                     .geometry()
                     .rect(checklist::button(task))
                     .ok_or("missing task")?;
+                let center = checklist::checkbox_center(rect);
                 let kind = if frame == start {
                     PointerKind::Down
                 } else {
@@ -98,7 +99,7 @@ pub fn run() -> Result<(), String> {
                 };
                 let mut pointer = Pointer {
                     kind,
-                    position: (rect.x + 29., rect.y + 28.),
+                    position: (center.x, center.y),
                     button: Some(Button::Left),
                     clicks: 1,
                     modifiers: Modifiers::NONE,

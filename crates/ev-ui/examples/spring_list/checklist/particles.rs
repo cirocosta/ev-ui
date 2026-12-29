@@ -1,4 +1,6 @@
-use super::{PAPER, glow, mix};
+//! Each burst reuses the same launch data. Sample one trail at a time and
+//! submit it immediately, with no per-frame particle array or integration.
+use super::{PAPER, fade, glow, mix};
 use ev_ui::draw::{
     color::Rgba,
     frame::{Frame, SlotId},
@@ -12,9 +14,19 @@ const COLOR: Rgba = Rgba::hex(0xFFB5_69FF);
 const EDGE: Rgba = Rgba::hex(0xFF55_25FF);
 const ENERGY: f32 = 0.26;
 
+const SPARK_COUNT: usize = 4_096;
+const TIME_SCALE: f32 = 1.18;
+const MAX_DELAY: f32 = 0.055;
+const MIN_LIFE: f32 = 0.27;
+const LIFE_RANGE: f32 = 0.39;
+const TRAIL_SECONDS: f32 = 0.010;
+const DRAG: f32 = 5.;
+const TERMINAL_SPEED: f32 = 175.;
+const UPWARD_BIAS: f32 = 90.;
+
 struct Seed {
     vx: f32,
-    vy: f32,
+    vy_relative: f32,
     delay: f32,
     life: f32,
     size: f32,
@@ -34,26 +46,57 @@ impl Default for Seeds {
             f32::from((state >> 16) as u16) / 65_536.
         };
         Self(
-            (0..4096)
+            (0..SPARK_COUNT)
                 .map(|_| {
                     let (y, x) = (TAU * sample()).sin_cos();
                     let delay = sample();
                     let speed = 95. + sample().powi(2) * 515.;
-                    let size = sample();
-                    let hot = size.powi(8);
+                    let weight = sample();
+                    let hot = weight.powi(8);
                     Seed {
                         vx: speed * x,
-                        vy: speed * y - 265.,
-                        delay: delay * 0.055,
-                        life: 0.27 + size * 0.39,
+                        vy_relative: speed * y - (UPWARD_BIAS + TERMINAL_SPEED),
+                        delay: delay * MAX_DELAY,
+                        life: MIN_LIFE + weight * LIFE_RANGE,
                         size: 0.83 * (0.75 + 1.85 * hot),
                         tint: mix(mix(EDGE, COLOR, delay), PAPER, hot),
                         intensity: ENERGY + (1. - ENERGY) * hot,
-                        glows: size > 0.975,
+                        glows: weight > 0.975,
                     }
                 })
                 .collect(),
         )
+    }
+}
+
+struct Trail {
+    head: Point,
+    tail: Point,
+    opacity: f32,
+}
+
+impl Seed {
+    // with y down, v(t) = v_terminal + (v_initial - v_terminal) exp(-drag * t).
+    // integrate once analytically, then evaluate at both ends of the exposure.
+    fn position(&self, center: Point, t: f32) -> Point {
+        let travel = (1. - (-DRAG * t).exp()) / DRAG;
+        Point::new(
+            center.x + self.vx * travel,
+            center.y + self.vy_relative * travel + TERMINAL_SPEED * t,
+        )
+    }
+
+    fn sample(&self, center: Point, age: f32, checked: bool) -> Option<Trail> {
+        let t = age - self.delay;
+        if !(0. ..self.life).contains(&t) {
+            return None;
+        }
+        let elapsed = if checked { t } else { self.life - t };
+        Some(Trail {
+            head: self.position(center, elapsed),
+            tail: self.position(center, (elapsed - TRAIL_SECONDS).max(0.)),
+            opacity: (1. - t / self.life).min(t * 45.),
+        })
     }
 }
 
@@ -74,33 +117,12 @@ impl Burst {
 
     // advance the burst clock faster without changing the flight paths.
     fn age(&self, now: Time) -> f32 {
-        now.since(self.start).as_secs_f32() * 1.18
+        now.since(self.start).as_secs_f32() * TIME_SCALE
     }
 
     pub fn expired(&self, now: Time) -> bool {
         // last launch plus the longest flight, in simulation seconds.
-        self.age(now) >= 0.055 + 0.66
-    }
-
-    fn sparks(&self, p: &Seed, age: f32, center: Point) -> Option<(Point, Point, f32)> {
-        let t = age - p.delay;
-        if !(0. ..p.life).contains(&t) {
-            return None;
-        }
-        // exact solution for linear air drag and downward gravity.
-        let flight = |time: f32| {
-            let travel = (1. - (-5. * time).exp()) / 5.;
-            Point::new(
-                center.x + p.vx * travel,
-                center.y + p.vy * travel + 175. * time,
-            )
-        };
-        let elapsed = if self.checked { t } else { p.life - t };
-        Some((
-            flight(elapsed),
-            flight((elapsed - 0.01).max(0.)),
-            (1. - t / p.life).min(t * 45.),
-        ))
+        self.age(now) >= MAX_DELAY + MIN_LIFE + LIFE_RANGE
     }
 
     pub fn draw(
@@ -118,23 +140,29 @@ impl Burst {
         } else {
             check
         };
-        for p in &seeds.0 {
-            let Some((point, trail, light)) = self.sparks(p, age, center) else {
+        for seed in &seeds.0 {
+            let Some(trail) = seed.sample(center, age, self.checked) else {
                 continue;
             };
-            let size = p.size;
-            let ink = mix(p.tint.with_alpha(0), p.tint, light * p.intensity);
-            if p.glows {
-                glow(frame, slot, point, size * 2.4, COLOR, light * ENERGY * 0.28);
+            let size = seed.size;
+            let ink = fade(seed.tint, trail.opacity * seed.intensity);
+            if seed.glows {
+                glow(
+                    frame,
+                    slot,
+                    trail.head,
+                    size * 2.4,
+                    COLOR,
+                    trail.opacity * ENERGY * 0.28,
+                );
             }
-            let mark = if point == trail {
-                Instance::quad(
-                    Rect::new(point.x - size * 0.5, point.y - size * 0.5, size, size),
-                    ink.into(),
-                )
-                .radius(size * 0.5)
+            // at launch, the shutter interval can collapse to a single point.
+            let mark = if trail.head == trail.tail {
+                let radius = size * 0.5;
+                let rect = Rect::new(trail.head.x - radius, trail.head.y - radius, size, size);
+                Instance::quad(rect, ink.into()).radius(radius)
             } else {
-                Instance::segment(point, trail, size, ink.into())
+                Instance::segment(trail.head, trail.tail, size, ink.into())
             };
             frame.over(mark, slot);
         }
@@ -157,7 +185,7 @@ mod tests {
             seeds
                 .0
                 .iter()
-                .filter(|p| burst.sparks(p, age, Point::default()).is_some())
+                .filter(|p| p.sample(Point::default(), age, true).is_some())
                 .count()
         };
         assert_eq!(active(at(50)), 4096);
