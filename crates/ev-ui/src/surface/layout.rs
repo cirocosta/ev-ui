@@ -964,7 +964,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
 
     #[allow(clippy::cast_possible_truncation)] // row-local positions
     fn present_rows(&mut self, external: bool) {
-        let old = std::mem::replace(&mut self.shown, std::mem::take(&mut self.shown_spare));
+        let mut old = std::mem::replace(&mut self.shown, std::mem::take(&mut self.shown_spare));
         reserve_presentation(&mut self.shown, old.capacity(), self.view.rows.len());
         // The presentation tables already paid for this density. Let the
         // pick table share their high-water mark, so a later selection
@@ -983,12 +983,19 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             fill_gaps: false,
         });
         let viewport = self.viewport;
+        // both tables are ordered. move matching references across frames
+        // and leave replaced or disappearing chunks for retire_shown.
+        let mut from = 0;
         for pick in &self.view.rows {
             let row = self.index.row(&pick.cursor);
+            let index = pick.cursor.index();
+            while from < old.len() && old[from].index < index {
+                from += 1;
+            }
             let local_y = window_y(0.0, pick.top, self.view.scroll);
             self.shown.push(Shown {
                 id: row.id,
-                index: pick.cursor.index(),
+                index,
                 rect: Rect::new(viewport.x, viewport.y + local_y, viewport.w, row.height),
                 local_y,
                 held: if external
@@ -997,6 +1004,12 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
                         .needs_inline(self.keys().0, self.keys().1, self.atlas_epoch())
                 {
                     None
+                } else if let Some(prior) = old.get_mut(from)
+                    && prior.index == index
+                    && let (Some(before), Some(now)) = (&prior.held, &row.data.held)
+                    && Arc::ptr_eq(before, now)
+                {
+                    prior.held.take()
                 } else {
                     row.data.held.clone()
                 },
