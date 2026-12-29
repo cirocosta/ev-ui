@@ -431,6 +431,9 @@ mod tests {
                     scope.spawn(move || {
                         while let Some(&a) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
                             for &b in all {
+                                // the pair by itself, then in the middle of
+                                // a run and before each other character.
+                                check(table, &face, &String::from_iter([a, b]));
                                 let run: String = all.iter().flat_map(|&c| [a, b, c]).collect();
                                 check(table, &face, &run);
                             }
