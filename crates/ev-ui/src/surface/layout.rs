@@ -733,6 +733,8 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         let (width, scale) = self.keys();
         let epoch = self.atlas_epoch();
         let mut progressed = false;
+        // if every row can draw, the blank pass leaves nothing to revisit.
+        let mut needed = false;
         for blank in [true, false] {
             for i in 0..self.view.rows.len() {
                 let cursor = self.view.rows[i].cursor;
@@ -743,7 +745,11 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
                     continue;
                 }
                 let row = self.index.row(&cursor);
-                if row.data.needs_inline(width, scale, epoch) && row.data.held.is_none() == blank {
+                if !row.data.needs_inline(width, scale, epoch) {
+                    continue;
+                }
+                needed = true;
+                if row.data.held.is_none() == blank {
                     let key = JobKey {
                         id: row.id,
                         rev: row.data.rev,
@@ -762,6 +768,9 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
                     *attempts -= 1;
                     progressed |= self.prepare_inline(&cursor, key, started);
                 }
+            }
+            if !needed {
+                break;
             }
         }
         progressed
