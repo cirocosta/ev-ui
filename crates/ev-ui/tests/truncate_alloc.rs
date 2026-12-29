@@ -36,11 +36,12 @@ fn style() -> TextStyle {
 #[test]
 fn reflowing_a_warm_label_allocates_nothing() {
     let words = "abc def ghi jkl mno";
-    // hanging spaces inflate the line count estimate, but occupy one line.
-    let spaces = format!("x{}", " ".repeat(1024));
+    // hanging spaces inflate the estimate even with just one or two lines.
+    let spaces = " ".repeat(1024);
     for (mode, text) in [
         (Truncate::None, words.to_owned()),
-        (Truncate::None, spaces),
+        (Truncate::None, format!("x{spaces}")),
+        (Truncate::None, format!("abc de{spaces}")),
         (Truncate::End, words.to_owned()),
         (Truncate::Middle, words.to_owned()),
     ] {
