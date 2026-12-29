@@ -1,52 +1,125 @@
 # EV UI
 
-EV UI is a Rust toolkit for building native desktop interfaces with custom GPU drawing. Applications own their state and describe the interface each time a frame is needed. The toolkit handles layout, input, text, retained drawing and presentation. A window at rest does not need to render continuously.
+EV UI is a Rust toolkit for building native desktop apps with GPU rendering.
+Your app owns its state and describes the interface whenever a window needs
+a frame. EV UI handles input, layout and text, and reuses drawing work
+across frames. An idle window can stop drawing entirely.
 
-[![Release checklist with spring-loaded rows and a radial progress meter](docs/media/spring-list.webp)](docs/media/spring-list-120.mp4?raw=true)
+[![Release checklist with animated rows and a radial progress meter](docs/media/spring-list.webp)](docs/media/spring-list-120.mp4?raw=true)
 
-[Download the 120 fps MP4](docs/media/spring-list-120.mp4?raw=true) · [Example source](crates/ev-ui/examples/spring_list/checklist.rs)
+[Download the 120 fps MP4](docs/media/spring-list-120.mp4?raw=true) ·
+[Read the checklist source](crates/ev-ui/examples/spring_list/checklist.rs)
 
-The native host on macOS 14 (Sonoma) or newer uses AppKit, Core Text and Metal. An experimental Linux host uses SDL2, X11 and OpenGL 4.3. See [platform support](docs/platforms.md) for prerequisites and differences.
+## Quick start
 
-## Add EV UI
+Run the checklist above from the repository root with Rust 1.99.1 or newer.
+The checkout pins the toolchain through `rustup`.
 
-EV UI requires Rust 1.99.1 or newer.
+On **macOS 14 or newer**, EV UI uses AppKit, Core Text and Metal.
 
 ```sh
-cargo add ev-ui --git https://github.com/cirocosta/ev-ui
+cargo run --locked --release -p ev-ui --example spring_list
 ```
 
-On Linux append `--features linux-preview`. Import `ev_ui::draw` and `ev_ui::host` through the same dependency. After the first crates.io release, use `cargo add ev-ui` for the registry version.
-
-## Try it
-
-Run the checklist from the repository root. The checkout selects its Rust toolchain automatically.
+The **Linux preview** requires X11 or XWayland, SDL2, a thread-enabled
+libX11 and OpenGL 4.3. The preview supports one window. See the
+[platform guide](docs/platforms.md#linux-experimental) for limitations.
 
 ```sh
-# macOS
-cargo run --locked --release -p ev-ui --example spring_list
-
-# Linux (X11 or XWayland; SDL2 and OpenGL 4.3 required)
 cargo run --locked --release -p ev-ui --features linux-preview --example spring_list
 ```
 
-Click a task, then click it again while it moves. The spring keeps its velocity as it reverses. Once the list settles, it stops requesting frames.
+Click **Profile the frame loop**. As the task slides toward the bottom,
+click the moving row again. It glides back to the top.
 
-See the [starter to-do list](docs/01-first-window.md) or [all examples](docs/examples.md).
+## How a frame works
+
+How does the second click reach the right task while the rows are moving?
+Each task has a stable `Id` that stays with it as its position changes.
+The checklist owns each task's completion state, position and velocity.
+
+| Step | What happens |
+| --- | --- |
+| Route input | EV UI looks up the button under the pointer using the row positions from the last frame. |
+| Build | In `App::build`, the checklist reads the click by ID and toggles the task. The spring changes its destination while keeping its position and velocity. |
+| Request another frame | While the rows or dial are moving, the checklist calls `ui.request_frame()`. Once the animation settles, it stops requesting frames. |
+| Draw | EV UI lays out the rows. The checklist uses `App::paint` to draw the progress dial in the space reserved for it. |
+
+See [frames, state and input](docs/02-frame-and-input.md) for input routing
+and [a list row from CPU to GPU](docs/rendering.md) for how the renderer
+reuses work while scrolling.
+
+## Build your first window
+
+Create a project outside the EV UI checkout. On Linux, append
+`--features linux-preview` to the `cargo add` command.
+
+```sh
+cargo new --edition 2024 my-ui
+cd my-ui
+cargo add ev-ui --git https://github.com/cirocosta/ev-ui
+```
+
+Replace `src/main.rs` with the program below. It uses the macOS entry point.
+On Linux, use the [Linux version of `main`](docs/01-first-window.md) instead.
+The Linux launcher is `unsafe` and has
+[startup and ownership requirements](docs/platforms.md#linux-experimental).
+
+```rust
+use ev_ui::{App, Id, Style, Ui};
+
+struct Toggle(bool);
+
+impl App for Toggle {
+    fn build(&mut self, ui: &mut Ui) {
+        let page = Style::column().grow().pad(16.0).fill(ui.theme().background);
+        ui.container(Id::new("page"), &page, |ui| {
+            let label = if self.0 { "On" } else { "Off" };
+            if ui.button(Id::new("switch"), label).clicks() % 2 == 1 {
+                self.0 = !self.0;
+                ui.request_frame();
+            }
+        });
+    }
+}
+
+fn main() -> Result<(), String> {
+    ev_ui::WindowConfig::default().run(|_| Toggle(false), ev_ui::Context::system_theme)
+}
+```
+
+Start the app with `cargo run` and click the button. Its label changes
+from **Off** to **On**, while its ID stays `switch`. Two clicks can arrive
+before the next build, so the app flips the boolean only when the click
+count is odd. It requests another frame to show the new label.
+
+For custom drawing or window integration, use `ev_ui::draw` and
+`ev_ui::host` from the same dependency.
+
+## Examples
+
+From the repository root, substitute an example name for `spring_list`
+in the [quick start](#quick-start).
+
+| Example | What to try |
+| --- | --- |
+| [`toggle`](crates/ev-ui/examples/toggle.rs) | Change a button's label while keeping its identity. |
+| [`todo_list`](crates/ev-ui/examples/todo_list.rs) | Add a task with Enter, then focus the row and press Space to toggle it. |
+| [`spring_list`](crates/ev-ui/examples/spring_list/checklist.rs) | Interrupt a moving row and watch the progress dial respond. |
+| [`field_demo`](crates/ev-ui/examples/field_demo.rs) | Compare Enter and Shift-Enter in a text field. |
+| [`gallery`](crates/ev-ui/examples/gallery/main.rs) | Scroll a virtualized feed, switch tabs and resize the window. |
 
 ## Learn more
 
-- [Build your first window](docs/01-first-window.md)
-- [Understand frames, state and input](docs/02-frame-and-input.md)
-- [Draw custom content](docs/03-custom-drawing.md)
-- [Trace a list row from CPU to GPU](docs/rendering.md)
-- [Build a virtualized list](docs/04-surfaces.md)
-- [Test and measure](docs/05-testing-and-performance.md)
-- [Platforms and integration](docs/platforms.md)
+- [Draw custom content](docs/03-custom-drawing.md) and [build a virtualized list](docs/04-surfaces.md)
+- [Run scripted examples](docs/examples.md) and [test and measure performance](docs/05-testing-and-performance.md)
+- [Platform support and integration](docs/platforms.md)
 - [Contributing](CONTRIBUTING.md)
 
-The API is evolving. The [examples](crates/ev-ui/examples) and documentation describe the current checkout.
+The API is evolving. Use the examples and documentation from the same
+revision as your dependency.
 
 ## License
 
-[MIT](LICENSE). Bundled IBM Plex fonts use the [SIL Open Font License 1.1](crates/ev-fonts/fonts/OFL.txt).
+EV UI is available under the [MIT License](LICENSE). The bundled IBM Plex
+fonts use the [SIL Open Font License 1.1](crates/ev-fonts/fonts/OFL.txt).
