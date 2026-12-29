@@ -332,6 +332,37 @@ fn each_of_two_ranges_keeps_the_value_both_read() {
 }
 
 #[test]
+fn a_moved_copy_keeps_state_under_its_last_root() {
+    let mode = Rc::new(Cell::new((true, 0)));
+    let now = mode.clone();
+    let mut rig = Rig::new(400.0, 300.0, 1.0, move |ui: &mut Ui| {
+        ui.set_state_grace(1);
+        let (prefix, revision) = now.get();
+        if prefix {
+            ui.container(Id::new("prefix"), &size(10.0, 10.0), |_| {});
+        }
+        ui.cached(Id::new("range"), revision, |ui| {
+            ui.container(Id::new("first"), &size(40.0, 20.0), |ui| {
+                ui.spacer(Sizing::Fixed(5.0), Sizing::Fixed(5.0));
+            });
+            ui.container(PANEL, &size(40.0, 20.0), |ui| {
+                let count = ui.state::<u64>(BTN);
+                assert_eq!(*count, revision);
+                *count += 1;
+            });
+        });
+    });
+
+    // the source's last root is exactly at the new exclusive end.
+    mode.set((false, 0));
+    again(&mut rig);
+    assert_eq!(rig.stats().nodes_cached, 3);
+    mode.set((false, 1));
+    again(&mut rig);
+    assert_eq!(rig.stats().nodes_cached, 0);
+}
+
+#[test]
 fn an_inner_copy_keeps_its_claims_for_later_outer_copies() {
     const TAB: Id = Id::new("hidden");
     const VALUE: Id = Id::new("value");

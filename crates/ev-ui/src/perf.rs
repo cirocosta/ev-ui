@@ -83,7 +83,7 @@ fn text(size: f32) -> TextStyle {
 enum Cache {
     Off,
     Panels,
-    StatefulList,
+    StatefulList(u64),
     Rows,
 }
 
@@ -168,14 +168,15 @@ impl Chrome {
             .size(Sizing::Fixed(240.0), Sizing::GROW)
             .fill(Paint::indexed(1));
         ui.scroll(Id::new("sidebar"), &sidebar, |ui| {
-            if self.cache == Cache::StatefulList {
+            if let Cache::StatefulList(revision) = self.cache {
                 // one cached list with a state read before each row opens.
                 // these values sit outside the rows and need explicit claims.
-                ui.cached(Id::new("list"), 0, |ui| {
+                ui.cached(Id::new("list"), revision, |ui| {
                     for &i in &self.row_order {
-                        if !*ui.state::<bool>(Id::new("hidden").with(i as u64)) {
-                            self.item(ui, i);
-                        }
+                        let builds = ui.state::<u64>(Id::new("builds").with(i as u64));
+                        assert_eq!(*builds, revision);
+                        *builds += 1;
+                        self.item(ui, i);
                     }
                 });
                 return;
@@ -333,7 +334,7 @@ fn pointer_move(x: f32, y: f32) -> Event {
 /// Any frame that changes nothing: the window becomes visible again.
 fn nudge(script: &mut Bench, window: WindowId) {
     script.send(window, Event::Visibility(true));
-    script.frame(window);
+    assert!(script.frame(window));
 }
 
 /// Draws a few frames of the kind the case will sample, outside the
@@ -397,7 +398,7 @@ fn frame_big_cached(run: &mut Run) {
 }
 
 fn frame_stateful_list(run: &mut Run) {
-    cached_frame(run, 600, Cache::StatefulList);
+    cached_frame(run, 600, Cache::StatefulList(0));
 }
 
 fn frame_rows_cached(run: &mut Run) {
@@ -649,6 +650,14 @@ fn sample_frames(
         "emitted",
         f64::from(script.handler().stats().instances_emitted),
     );
+
+    if let Cache::StatefulList(revision) = cache {
+        // rebuild outside the samples to check that all row values survived.
+        let copied = script.handler().stats().nodes_cached;
+        script.handler_mut().app_mut().cache = Cache::StatefulList(revision + 1);
+        nudge(&mut script, window);
+        assert!(script.handler().stats().nodes_cached < copied);
+    }
 }
 
 fn hover_step(script: &mut Bench, window: WindowId, n: usize) {
