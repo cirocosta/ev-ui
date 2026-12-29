@@ -328,6 +328,21 @@ impl Chunk {
     }
 }
 
+// in overscan, a single axis can rule out a glyph. only nonempty
+// intersections need their position and size for the edge test.
+#[inline]
+fn broad_intersection(bounds: Rect, clip: Rect) -> Rect {
+    if bounds.x >= clip.max().x
+        || bounds.y >= clip.max().y
+        || bounds.max().x <= clip.x
+        || bounds.max().y <= clip.y
+    {
+        Rect::default()
+    } else {
+        bounds.intersect(clip)
+    }
+}
+
 /// Where one line of text sits in the chunk, in chunk-local logical pixels.
 struct LinePlace {
     top: f32,
@@ -808,22 +823,34 @@ impl ChunkBuilder {
         let mut pass = |builder: &mut Self| {
             let mut omitted = None;
             for group in lines.clone() {
+                // the size-wide bound covers every face in this shaped group.
+                // ask again in the next group, after any new font discovery.
+                let mut bounds_at_size = None;
                 builder.place_ink(origin, shaped, group, backend, scale, |key, pen| {
                     if let Some((clip, broad, resnap)) = clip {
-                        let ready = || {
-                            atlas.glyph_if_ready(key).map(|r| match r {
-                                ReadyGlyph::Slot(slot, entry) => Some((slot, entry)),
-                                ReadyGlyph::Unplaceable => None,
-                            })
+                        // share only the conversion. wrapping the atlas probe too
+                        // added one call per glyph in draw.chunk.clipped on M4.
+                        let ready_slot = |ready| match ready {
+                            ReadyGlyph::Slot(slot, entry) => Some((slot, entry)),
+                            ReadyGlyph::Unplaceable => None,
                         };
                         // a warm block needs no ink bounds or clip tests.
                         if omitted.is_none()
-                            && let Some(slot) = ready()
+                            && let Some(ready) = atlas.glyph_if_ready(key)
                         {
-                            return Ok(slot);
+                            return Ok(ready_slot(ready));
                         }
-                        let bounds = backend.glyph_bounds(key.size_q).translate(pen.x, pen.y);
-                        let visible = bounds.intersect(broad);
+                        std::hint::cold_path();
+                        let bounds = match bounds_at_size {
+                            Some((size, bounds)) if size == key.size_q => bounds,
+                            _ => {
+                                let bounds = backend.glyph_bounds(key.size_q);
+                                bounds_at_size = Some((key.size_q, bounds));
+                                bounds
+                            }
+                        };
+                        let bounds = bounds.translate(pen.x, pen.y);
+                        let visible = broad_intersection(bounds, broad);
                         if visible.is_empty() {
                             skipped(bounds);
                             omitted.get_or_insert(key);
@@ -833,9 +860,9 @@ impl ChunkBuilder {
                             // a narrow glyph at the edge can evict visible
                             // ink. only query its placement on a miss.
                             if omitted.is_some()
-                                && let Some(slot) = ready()
+                                && let Some(ready) = atlas.glyph_if_ready(key)
                             {
-                                return Ok(slot);
+                                return Ok(ready_slot(ready));
                             }
                             let ink = backend.glyph_ink_bounds(key);
                             let mut placed = ink.translate(pen.x, pen.y);
@@ -856,17 +883,20 @@ impl ChunkBuilder {
                             }
                         }
                     }
-                    match atlas.try_glyph_entry(key, remaining, &mut |bitmap| {
+                    let miss = match atlas.try_glyph_entry(key, remaining, &mut |bitmap| {
                         backend.rasterize(key, bitmap);
                     }) {
-                        Ok(slot) => Ok(Some(slot)),
-                        // a worker cannot change the layout or add pixels
-                        // for a glyph the shaper knows is empty.
-                        Err(GlyphMiss::Pending(_)) if backend.glyph_ink_bounds(key).is_empty() => {
-                            Ok(None)
-                        }
-                        Err(miss) => Err(miss),
+                        Ok(slot) => return Ok(Some(slot)),
+                        Err(miss) => miss,
+                    };
+                    // a worker cannot change the layout or add pixels
+                    // for a glyph the shaper knows is empty.
+                    if matches!(miss, GlyphMiss::Pending(_))
+                        && backend.glyph_ink_bounds(key).is_empty()
+                    {
+                        return Ok(None);
                     }
+                    Err(miss)
                 })?;
             }
             Ok(omitted)
@@ -936,7 +966,10 @@ impl ChunkBuilder {
                 let mut start = part.run_start;
                 for g in &shaped.glyphs()[range] {
                     if g.run != run {
-                        self.decorate(shaped, backend, run, (run_start, x), &place);
+                        // avoid a call for the first glyph of every line.
+                        if run != u16::MAX {
+                            self.decorate(shaped, backend, run, (run_start, x), &place);
+                        }
                         run_start = start;
                         run = g.run;
                         let style = shaped.style(run);
