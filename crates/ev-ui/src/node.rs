@@ -174,27 +174,37 @@ impl ScrollNode {
     }
 }
 
-/// An open-addressing map from id to node index. Clearing is one
-/// increment, so a steady frame neither allocates nor sweeps memory.
+#[derive(Clone, Copy, Default)]
+struct IdSlot {
+    key: u64,
+    index: u32,
+    generation: u32,
+}
+
+/// An open-addressing map from id to node index. Clearing increments the
+/// generation, so only wraparound needs to sweep the slots.
 pub(crate) struct IdMap {
-    /// `(id, generation << 32 | index)`; an entry of an older generation
-    /// is empty.
-    slots: Vec<(u64, u64)>,
-    generation: u64,
+    // a slot from an older generation is empty.
+    slots: Vec<IdSlot>,
+    generation: u32,
     len: usize,
 }
 
 impl IdMap {
     fn new() -> Self {
         Self {
-            slots: vec![(0, 0); 64],
+            slots: vec![IdSlot::default(); 64],
             generation: 1,
             len: 0,
         }
     }
 
     fn clear(&mut self) {
-        self.generation += 1;
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.slots.fill(IdSlot::default());
+            self.generation = 1;
+        }
         self.len = 0;
     }
 
@@ -204,16 +214,19 @@ impl IdMap {
     }
 
     pub fn get(&self, key: u64) -> Option<u32> {
+        self.slot(key).map(|at| self.slots[at].index)
+    }
+
+    fn slot(&self, key: u64) -> Option<usize> {
         let mask = self.slots.len() - 1;
         let mut at = self.home(key);
         loop {
-            let (k, v) = self.slots[at];
-            if v >> 32 != self.generation {
+            let slot = self.slots[at];
+            if slot.generation != self.generation {
                 return None;
             }
-            if k == key {
-                #[allow(clippy::cast_possible_truncation)] // the low half is the index
-                return Some(v as u32);
+            if slot.key == key {
+                return Some(at);
             }
             at = (at + 1) & mask;
         }
@@ -233,15 +246,18 @@ impl IdMap {
         let mask = self.slots.len() - 1;
         let mut at = self.home(key);
         loop {
-            let (k, v) = self.slots[at];
-            if v >> 32 != self.generation {
-                self.slots[at] = (key, self.generation << 32 | u64::from(index));
+            let slot = self.slots[at];
+            if slot.generation != self.generation {
+                self.slots[at] = IdSlot {
+                    key,
+                    index,
+                    generation: self.generation,
+                };
                 self.len += 1;
                 return None;
             }
-            if k == key {
-                #[allow(clippy::cast_possible_truncation)] // the low half is the index
-                return Some(v as u32);
+            if slot.key == key {
+                return Some(slot.index);
             }
             at = (at + 1) & mask;
         }
@@ -300,17 +316,17 @@ impl IdMap {
     }
 
     fn grow(&mut self) {
-        let bigger = vec![(0, 0); self.slots.len() * 2];
+        let bigger = vec![IdSlot::default(); self.slots.len() * 2];
         let old = std::mem::replace(&mut self.slots, bigger);
         let generation = self.generation;
         self.len = 0;
         let mask = self.slots.len() - 1;
-        for (k, v) in old.into_iter().filter(|e| e.1 >> 32 == generation) {
-            let mut at = self.home(k);
-            while self.slots[at].1 >> 32 == generation {
+        for slot in old.into_iter().filter(|e| e.generation == generation) {
+            let mut at = self.home(slot.key);
+            while self.slots[at].generation == generation {
                 at = (at + 1) & mask;
             }
-            self.slots[at] = (k, v);
+            self.slots[at] = slot;
             self.len += 1;
         }
     }
@@ -1034,6 +1050,17 @@ mod tests {
             "a wrong hint is fine"
         );
         assert_eq!(t.find(Id::new("zz")), None);
+    }
+
+    #[test]
+    fn clearing_at_generation_wrap_drops_old_slots_and_accepts_new_ids() {
+        let mut map = IdMap::new();
+        assert_eq!(map.insert(1, 0), None);
+        map.generation = u32::MAX;
+        map.clear();
+        assert_eq!(map.get(1), None);
+        assert_eq!(map.insert(2, 1), None);
+        assert_eq!(map.get(2), Some(1));
     }
 
     #[test]
