@@ -18,6 +18,43 @@ use ev_ui::{Anchor, Id, Role, Sizing, Style, Ui};
 const BOX: Id = Id::new("box");
 const RED: Rgba = Rgba::new(255, 0, 0, 255);
 
+/// A spilled style must remain exact through layout and the retained painter,
+/// even when the packed style index itself stays unchanged across frames.
+#[test]
+fn overflowing_style_slots_keep_geometry_and_paint_exact() {
+    use std::{cell::Cell, rc::Rc};
+    let width = Rc::new(Cell::new(50.));
+    let prefix_count = Rc::new(Cell::new(65_534));
+    let (w, n) = (width.clone(), prefix_count.clone());
+    let mut rig = Rig::new(400., 300., 1., move |ui| {
+        for i in 0..n.get() {
+            let style = Style::row()
+                .size(Sizing::Fixed(0.), Sizing::Fixed(0.))
+                .radius([0., 1., 2., 3., 4.][usize::try_from(i % 5).unwrap()]);
+            ui.container(Id::new("prefix").with(i), &style, |_| {});
+        }
+        let style = Style::row()
+            .size(Sizing::Fixed(w.get()), Sizing::Fixed(20.))
+            .fill(RED);
+        ui.container(BOX, &style, |_| {});
+    });
+    for (expected_width, count, spills) in [(50., 65_534, 1), (70., 65_534, 1), (70., 0, 0)] {
+        width.set(expected_width);
+        prefix_count.set(count);
+        rig.send(ev_host::Event::Visibility(true));
+        rig.settle();
+        common::assert_rect(&rig, BOX, [0., 0., expected_width, 20.]);
+        let instances = drawn(&rig);
+        assert_eq!(instances.len(), 1);
+        assert_eq!(
+            window_rect(&instances[0].0, &instances[0].1),
+            [0., 0., expected_width, 20.]
+        );
+        assert_eq!(instances[0].0.fill_paint(), Paint::Literal(RED));
+        assert_eq!(rig.stats().spilled_styles, spills);
+    }
+}
+
 fn text() -> TextStyle {
     TextStyle {
         font: FontId(0),
