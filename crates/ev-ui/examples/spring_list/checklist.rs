@@ -12,7 +12,6 @@ use ev_ui::{
 };
 use std::f32::consts::TAU;
 
-pub mod gallery;
 mod particles;
 use particles::{Burst, Seeds};
 
@@ -62,122 +61,32 @@ pub fn button(i: usize) -> Id {
     Id::within(row(i), BUTTON)
 }
 
-const COUNTS: [usize; 3] = [256, 1024, 4096];
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Effect {
-    Magnet,
-    Sparks,
-    Dust,
-    Orbit,
-}
-
-impl Effect {
-    const ALL: [Self; 4] = [Self::Magnet, Self::Sparks, Self::Dust, Self::Orbit];
-
-    fn id(self) -> Id {
-        Id::new("effect").with(self as u64)
-    }
-
-    fn details(self) -> (&'static str, &'static str, Rgba) {
-        match self {
-            Self::Magnet => (
-                "Magnet",
-                "Carry each check to the dial",
-                Rgba::hex(0x63EC_C3FF),
-            ),
-            Self::Sparks => (
-                "Sparks",
-                "Scatter from the checkbox",
-                Rgba::hex(0xFFB5_69FF),
-            ),
-            Self::Dust => ("Dust", "Lift off the struck text", Rgba::hex(0x78CA_FFFF)),
-            Self::Orbit => (
-                "Orbit",
-                "Spiral into the progress ring",
-                Rgba::hex(0xC6A1_FFFF),
-            ),
-        }
-    }
-}
-
+#[derive(Default)]
 pub struct List {
     rows: Rows,
-    selected: Effect,
-    density: usize,
     seeds: Seeds,
     bursts: [Option<Burst>; TASKS.len()],
-    gallery: bool,
-    replay: Option<(Time, usize)>,
-}
-
-impl Default for List {
-    fn default() -> Self {
-        Self {
-            rows: Rows::default(),
-            selected: Effect::Sparks,
-            density: COUNTS.len() - 1,
-            seeds: Seeds::default(),
-            bursts: [None; TASKS.len()],
-            gallery: false,
-            replay: None,
-        }
-    }
-}
-
-impl List {
-    pub fn with_gallery() -> Self {
-        Self {
-            gallery: true,
-            ..Self::default()
-        }
-    }
-
-    fn trigger(&mut self, i: usize, now: Time) {
-        let before = self.rows.completed();
-        self.rows.toggle(i);
-        self.bursts[i] = Some(Burst::new(
-            now,
-            self.rows.tasks[i].done,
-            before.min(self.rows.completed()),
-        ));
-    }
 }
 
 impl App for List {
     fn build(&mut self, ui: &mut Ui) {
         let now = ui.frame_time().now;
-        if self.gallery {
-            self.input(ui, now);
-        }
         // integrate the old targets first, including any time spent idle.
         let moving = self.rows.advance(now);
-        for i in 0..TASKS.len() {
-            if self.bursts[i].is_some_and(|b| b.expired(now, self.selected)) {
-                self.bursts[i] = None;
-            }
-            let response = ui.response_full(button(i));
-            if response.pressed() || response.clicked() {
-                self.replay = None;
-            }
-            if response.clicks() % 2 == 1 {
-                self.trigger(i, now);
+        for (i, burst) in self.bursts.iter_mut().enumerate() {
+            if ui.response_full(button(i)).clicks() % 2 == 1 {
+                self.rows.toggle(i);
+                *burst = Some(Burst::new(now, self.rows.tasks[i].done));
+            } else if burst.as_ref().is_some_and(|b| b.expired(now)) {
+                *burst = None;
             }
         }
-        let sidebar = if self.gallery {
-            self.play(ui, now);
-            self.controls(ui);
-            gallery::WIDTH
-        } else {
-            0.
-        };
-        self.rows.content(ui, sidebar);
+        self.rows.content(ui);
         let emitting = self.bursts.iter().any(Option::is_some);
         if emitting {
             // paint above moving cards without intercepting input.
-            let height = if self.gallery { 396. } else { HEIGHT };
-            let overlay = Style::row().size(Fixed(WIDTH), Fixed(height));
-            let anchor = Anchor::window(Align::Start, Align::Start, Point::new(sidebar, 0.));
+            let overlay = Style::row().size(Fixed(WIDTH), Fixed(HEIGHT));
+            let anchor = Anchor::window(Align::Start, Align::Start, Point::default());
             ui.floating_decoration(OVERLAY, anchor, &overlay, |_| {});
         }
         if moving || emitting {
@@ -190,39 +99,22 @@ impl App for List {
     }
 
     fn paint_float(&mut self, cx: &mut PaintCx, id: Id) {
-        if id == gallery::PANEL {
-            gallery::icons(cx);
-        } else if id == OVERLAY {
-            let header = Id::within(PAGE, Id::new("header"));
-            let (Some(clip), Some(dial)) = (cx.visible_rect(id), cx.rect(Id::within(header, DIAL)))
-            else {
-                return;
-            };
-            let slot = cx.frame().slot(Slot::new(Point::default(), clip, 1.));
-            let ring = Point::new(dial.x + dial.w * 0.5, dial.y + dial.h * 0.5);
-            for (i, burst) in self.bursts.iter_mut().enumerate() {
-                let Some(burst) = burst else { continue };
-                let Some(title) = cx.rect(Id::within(button(i), TITLE)) else {
-                    continue;
-                };
-                let Some(card) = cx.rect(row(i)) else {
-                    continue;
-                };
-                let check = Point::new(card.x + 29., card.y + 28.);
-                let now = cx.now();
-                let mut scene = particles::Scene {
-                    frame: cx.frame(),
-                    slot,
-                    ring,
-                    now,
-                    density: self.density,
-                    seeds: &self.seeds,
-                    effect: self.selected,
-                };
-                burst.draw(&mut scene, check, title);
-            }
-        } else {
+        if id != OVERLAY {
             self.rows.paint_row(cx, id);
+            return;
+        }
+        let Some(clip) = cx.visible_rect(id) else {
+            return;
+        };
+        let slot = cx.frame().slot(Slot::new(Point::default(), clip, 1.));
+        let now = cx.now();
+        for (i, burst) in self.bursts.iter_mut().enumerate() {
+            let Some(burst) = burst else { continue };
+            let Some(card) = cx.rect(row(i)) else {
+                continue;
+            };
+            let check = Point::new(card.x + 29., card.y + 28.);
+            burst.draw(cx.frame(), slot, &self.seeds, now, check);
         }
     }
 }
@@ -311,14 +203,10 @@ impl Rows {
         moving || self.since_toggle.is_some()
     }
 
-    fn content(&self, ui: &mut Ui, sidebar: f32) {
+    fn content(&self, ui: &mut Ui) {
         let count = self.completed();
         let page = Style::column()
             .grow()
-            .padding(Edges {
-                left: sidebar,
-                ..Edges::default()
-            })
             .fill(INK)
             .align(Align::Start, Align::Center);
         let header = Style::row()
@@ -373,7 +261,7 @@ impl Rows {
             });
         });
         for i in self.order() {
-            self.card(ui, i, sidebar);
+            self.card(ui, i);
         }
     }
 
@@ -401,7 +289,7 @@ impl Rows {
         }
     }
 
-    fn card(&self, ui: &mut Ui, i: usize, sidebar: f32) {
+    fn card(&self, ui: &mut Ui, i: usize) {
         let task = &self.tasks[i];
         let (name, category, color) = TASKS[i];
         let t = task.check.x.clamp(0., 1.);
@@ -409,7 +297,7 @@ impl Rows {
         let at = Anchor::window(
             Align::Center,
             Align::Start,
-            Point::new(sidebar * 0.5 + 12. * lift, 114. + 66. * task.position.x),
+            Point::new(12. * lift, 114. + 66. * task.position.x),
         );
         let layer = Style::row().size(Fixed(532.), Fixed(56.));
         ui.floating(row(i), at, &layer, |ui| {
@@ -575,6 +463,79 @@ impl Rows {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ev_ui::draw::{
+        arena::{Arena, HeapBlocks},
+        atlas::Atlas,
+        render::NullRenderer,
+        text::FixedShaper,
+    };
+    use ev_ui::host::{Button, Event, Modifiers, Pointer, PointerKind, Script};
+    use ev_ui::{Driver, NullPresenter};
+    use std::{sync::Arc, time::Duration};
+
+    type Demo = Script<Driver<List, NullPresenter>>;
+
+    fn demo() -> Demo {
+        let blocks = Arc::new(HeapBlocks::new());
+        let arena = Arena::new(blocks.clone(), 1 << 16);
+        let atlas = Atlas::default();
+        let presenter = NullPresenter(NullRenderer::new(arena.clone(), blocks, atlas.clone()));
+        Script::new(Driver::new(
+            List::default(),
+            presenter,
+            Arc::new(FixedShaper),
+            atlas,
+            arena,
+            options(),
+            theme(&FixedShaper),
+        ))
+    }
+
+    fn step(s: &mut Demo, millis: u64) {
+        let window = s.windows()[0];
+        s.advance(Duration::from_millis(millis));
+        s.frame_now(window);
+    }
+
+    fn click(s: &mut Demo, id: Id) {
+        let window = s.windows()[0];
+        let rect = s.handler().geometry().rect(id).unwrap();
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            s.send(
+                window,
+                Event::Pointer(Pointer {
+                    kind,
+                    position: (rect.x + 25., rect.y + 15.),
+                    button: Some(Button::Left),
+                    clicks: 1,
+                    modifiers: Modifiers::NONE,
+                    time: Time::default(),
+                }),
+            );
+        }
+        step(s, 0);
+    }
+
+    #[test]
+    fn sparks_let_clicks_through_and_stop_requesting_frames() {
+        let mut script = demo();
+        let window = script.windows()[0];
+        step(&mut script, 0);
+        step(&mut script, 2000);
+        assert_eq!(script.handler().app().rows.completed(), 0);
+        assert!(script.handler().geometry().rect(OVERLAY).is_none());
+        assert!(!script.window(window).unwrap().frame_requested());
+
+        click(&mut script, button(0));
+        step(&mut script, 100);
+        assert!(script.handler().geometry().rect(OVERLAY).is_some());
+        assert_eq!(script.handler().app().rows.completed(), 1);
+        click(&mut script, button(0));
+        assert_eq!(script.handler().app().rows.completed(), 0);
+        step(&mut script, 2000);
+        assert!(script.handler().geometry().rect(OVERLAY).is_none());
+        assert!(!script.window(window).unwrap().frame_requested());
+    }
 
     #[test]
     fn dial_flash_ends_and_undo_restarts_it() {

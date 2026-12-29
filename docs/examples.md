@@ -14,20 +14,9 @@ cargo run --locked --release -p ev-ui --example gallery
 | --- | --- |
 | [toggle](../crates/ev-ui/examples/toggle.rs) | Click the button twice. The state returns to Off. |
 | [todo_list](../crates/ev-ui/examples/todo_list.rs) | Focus the input, add tasks with Enter, toggle a row and scroll. [Trace the draw](rendering.md). |
-| [spring_list](../crates/ev-ui/examples/spring_list/checklist.rs) | Toggle a task mid-flight. Stable IDs keep the hit targets on the moving rows. |
+| [spring_list](../crates/ev-ui/examples/spring_list/checklist.rs) | Click a checkbox to launch [4,096 sparks](03-custom-drawing.md#animate-geometry). Click the moving row to reverse it. |
 | [field_demo](../crates/ev-ui/examples/field_demo.rs) | Compare Shift-Enter with Enter. Watch the selection range and submit counter. |
 | [gallery](../crates/ev-ui/examples/gallery/main.rs) | Scroll the virtualized feed, change tabs and resize. Watch the placeholder and frame counters. |
-
-### Compare particle effects
-
-```sh
-cargo run --locked --release -p ev-ui --example spring_list -- --gallery
-```
-
-The checklist defaults to [Sparks](03-custom-drawing.md#animate-geometry)
-with 4,096 particles per toggle. In the gallery, pick Magnet, Sparks, Dust
-or Orbit and a particle count to replay the same sequence. Click any task
-to interrupt playback. Reset clears the list and stops the replay.
 
 ## Scripted runs
 
