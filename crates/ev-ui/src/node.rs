@@ -1376,11 +1376,14 @@ mod tests {
                     (t.units[unit as usize].in_float, unit, i)
                 })
         };
+        let pointer = top(|flags| {
+            flags & flag::HIT != 0 || flags & (flag::FLOAT | flag::PASS_POINTER) == flag::FLOAT
+        });
         let wheel = top(|flags| {
             flags & (flag::SCROLL | flag::WHEEL) != 0
                 || flags & (flag::FLOAT | flag::PASS_WHEEL) == flag::FLOAT
         });
-        assert_eq!(t.hit(p), top(flag::takes_pointer), "pointer at {p:?}");
+        assert_eq!(t.hit(p), pointer, "pointer at {p:?}");
         assert_eq!(t.wheel_target(p), wheel, "wheel at {p:?}");
     }
 
@@ -1411,6 +1414,7 @@ mod tests {
             };
             let panel = Style::column().size(Sizing::Fixed(64.0), Sizing::Fixed(36.0));
             ui.set_scroll_offset(list, [0.0, 5.5, 0.0, 12.0, 0.0][pass]);
+            let mut overflow = None;
             ui.scroll(list, &panel, |ui| {
                 if pass % 2 == 1 {
                     ui.container(Id::new("prefix"), &row.layer(), |_| {});
@@ -1420,7 +1424,12 @@ mod tests {
                         ui.clickable(Id::new(id), Role::Button, "", style, |_, _| {});
                     };
                     button(ui, "before", &row);
-                    button(ui, "nested", &row.layer());
+                    // this layer does not clip its wider button.
+                    let narrow = row.width(Sizing::Fixed(16.0)).layer();
+                    ui.container(Id::new("nested"), &narrow, |ui| {
+                        overflow = Some(ui.scoped(Id::new("wide")));
+                        button(ui, "wide", &row);
+                    });
                     // the float escapes the scroll clip and overlaps a later layer.
                     ui.floating(Id::new("menu"), popup, &row, |ui| {
                         button(ui, "item", &row.layer());
@@ -1444,7 +1453,7 @@ mod tests {
                 ui.modal(Id::new("modal"), popup, &row, |_| {});
             }
             core.finish_build();
-            assert_eq!(core.nodes_cached, if pass == 0 { 0 } else { 5 });
+            assert_eq!(core.nodes_cached, if pass == 0 { 0 } else { 6 });
             layout::layout(
                 &mut core.table,
                 &mut core.prev,
@@ -1456,6 +1465,12 @@ mod tests {
             core.commit();
 
             let t = &core.prev;
+            if let Some(id) = overflow {
+                let wide = t.find(id).unwrap();
+                let p = Point::new(40.0, 20.0);
+                assert!(!t.rect(t.decl[wide].parent as usize).contains(p));
+                assert_eq!(t.hit(p), Some(wide));
+            }
             check_targets(t, Point::new(-1.0, 6.0));
             for i in 0..t.len() {
                 for r in [t.rect(i), t.clip[i]] {
