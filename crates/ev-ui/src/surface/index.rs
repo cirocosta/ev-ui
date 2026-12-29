@@ -689,7 +689,10 @@ impl<T> HeightIndex<T> {
 
     // a frame walks every row in view and past it, and the adjacent row
     // is nearly always the one it wants: ask that before the search.
-    #[inline]
+    // specialize the adjacent check for each walk, keeping the search
+    // out of line in next_apart.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // 4% fewer instructions in surface.warm_budget on M4
     fn next_with_prefix(&self, cursor: &mut Cursor, walk: Walk, enter: impl FnOnce(f64)) -> bool {
         let chunk = &self.chunks[cursor.chunk];
         if chunk.tag == 0
