@@ -347,19 +347,23 @@ fn overscan_reversal(run: &mut Run) {
     let mut queued = 0;
     for _ in 0..10 {
         for delta in [28.0, -28.0] {
-            for _ in 0..16 {
+            for step in 1..=16 {
                 env.surface.scroll_by(delta);
                 assert_eq!(run.sample(|| env.frame(Duration::ZERO)), 0);
+                let first = 150_000 + if delta > 0.0 { step } else { 16 - step };
+                assert!(
+                    env.surface
+                        .shown_rows()
+                        .map(|row| row.id)
+                        .eq(first..first + 40)
+                );
                 queued += env.pool.queued();
             }
-            let first = if delta > 0.0 { 150_016 } else { 150_000 };
-            let mut shown = env.surface.shown_rows();
-            assert_eq!(shown.next().unwrap().id, first);
-            assert_eq!(shown.last().unwrap().id, first + 39);
         }
     }
     let dropped = env.surface.stats().jobs_dropped - before;
-    assert!(queued > 0 && dropped > 0);
+    // the parked pool cancels 48 jobs at the bottom and 30 at the top.
+    assert_eq!((queued, dropped), (9_800, 780));
     run.note("queued_sum", queued as f64);
     run.note("jobs_dropped", dropped as f64);
 }
