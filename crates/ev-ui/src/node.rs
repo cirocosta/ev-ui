@@ -1358,4 +1358,115 @@ mod tests {
         assert_eq!(t.hit(p), Some(1));
         assert_eq!(t.hit(Point::new(500.0, 5.0)), None);
     }
+
+    // score every node independently of the unit walk. a later node
+    // wins a tie within its unit. a float wins over any tree layer.
+    fn check_targets(t: &Table, p: Point) {
+        let floor = t.modal_root().map_or(0, |i| t.decl[i].unit);
+        let top = |accept: fn(u16) -> bool| {
+            (0..t.len())
+                .filter(|&i| {
+                    t.decl[i].unit >= floor
+                        && accept(t.hot[i].flags)
+                        && t.rect(i).contains(p)
+                        && t.clip[i].contains(p)
+                })
+                .max_by_key(|&i| {
+                    let unit = t.decl[i].unit;
+                    (t.units[unit as usize].in_float, unit, i)
+                })
+        };
+        let wheel = top(|flags| {
+            flags & (flag::SCROLL | flag::WHEEL) != 0
+                || flags & (flag::FLOAT | flag::PASS_WHEEL) == flag::FLOAT
+        });
+        assert_eq!(t.hit(p), top(flag::takes_pointer), "pointer at {p:?}");
+        assert_eq!(t.wheel_target(p), wheel, "wheel at {p:?}");
+    }
+
+    #[test]
+    fn targets_follow_paint_order_across_relocated_layers_and_modals() {
+        use crate::core::Core;
+        use crate::layout::{self, Env, Laid};
+        use crate::{Sizing, Theme, Ui};
+        use ev_draw::geom::{Scale, Size};
+        use ev_draw::text::FixedShaper;
+        use ev_host::{Time, WindowId};
+
+        let mut core = Core::new(Theme::dark(&FixedShaper));
+        let mut laid = Laid::default();
+        let env = Env {
+            window: Size::new(144.0, 88.0),
+            scale: 1.5,
+        };
+        let row = Style::row().size(Sizing::Fixed(56.0), Sizing::Fixed(12.0));
+        let list = Id::new("list");
+        let popup = Anchor::Point(Point::new(72.0, 40.0));
+        for pass in 0..5 {
+            core.begin(env.window, Scale(env.scale), Time::default(), WindowId(1));
+            let mut ui = Ui {
+                core: &mut core,
+                shaper: &FixedShaper,
+                draft_pool: None,
+            };
+            let panel = Style::column().size(Sizing::Fixed(64.0), Sizing::Fixed(36.0));
+            ui.set_scroll_offset(list, [0.0, 5.5, 0.0, 12.0, 0.0][pass]);
+            ui.scroll(list, &panel, |ui| {
+                if pass % 2 == 1 {
+                    ui.container(Id::new("prefix"), &row.layer(), |_| {});
+                }
+                ui.cached(Id::new("group"), 0, |ui| {
+                    let button = |ui: &mut Ui, id, style: &Style| {
+                        ui.clickable(Id::new(id), Role::Button, "", style, |_, _| {});
+                    };
+                    button(ui, "before", &row);
+                    button(ui, "nested", &row.layer());
+                    // the float escapes the scroll clip and overlaps a later layer.
+                    ui.floating(Id::new("menu"), popup, &row, |ui| {
+                        button(ui, "item", &row.layer());
+                    });
+                    button(ui, "after", &row);
+                });
+            });
+            ui.clickable(
+                Id::new("under"),
+                Role::Button,
+                "",
+                &Style::row().grow().layer(),
+                |ui, _| {
+                    ui.reserve(Id::new("surface"), Role::List, Sizing::GROW, Sizing::GROW);
+                },
+            );
+            let top = Anchor::Point(Point::new(4.0, 4.0));
+            ui.floating_control(Id::new("control"), top, list, &row, |_| {});
+            ui.floating_decoration(Id::new("tint"), top, &row, |_| {});
+            if pass >= 3 {
+                ui.modal(Id::new("modal"), popup, &row, |_| {});
+            }
+            core.finish_build();
+            assert_eq!(core.nodes_cached, if pass == 0 { 0 } else { 5 });
+            layout::layout(
+                &mut core.table,
+                &mut core.prev,
+                &mut Vec::new(),
+                &mut core.texts,
+                env,
+                &mut laid,
+            );
+            core.commit();
+
+            let t = &core.prev;
+            check_targets(t, Point::new(-1.0, 6.0));
+            for i in 0..t.len() {
+                for r in [t.rect(i), t.clip[i]] {
+                    let far = r.max();
+                    for x in [r.x, r.x + r.w / 2.0, far.x] {
+                        for y in [r.y, r.y + r.h / 2.0, far.y] {
+                            check_targets(t, Point::new(x, y));
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

@@ -110,6 +110,8 @@ struct Chrome {
     nested: bool,
     #[cfg(test)]
     targets: Vec<Option<Id>>,
+    #[cfg(test)]
+    wheel_owners: Vec<Option<Id>>,
 }
 
 impl Chrome {
@@ -124,6 +126,8 @@ impl Chrome {
             nested: false,
             #[cfg(test)]
             targets: Vec::new(),
+            #[cfg(test)]
+            wheel_owners: Vec::new(),
             tabs: (0..12).map(|i| format!("Session {i}")).collect(),
             titles: (0..items).map(|i| format!("Refactor module {i}")).collect(),
             subtitles: (0..items).map(|i| format!("claude  {i}m ago")).collect(),
@@ -241,9 +245,14 @@ impl Chrome {
 
 impl App for Chrome {
     #[cfg(test)]
-    fn pre_input(&mut self, _: &mut crate::EventCx, target: Option<Id>, event: &Event) {
+    fn pre_input(&mut self, cx: &mut crate::EventCx, target: Option<Id>, event: &Event) {
         if matches!(event, Event::Pointer(_) | Event::Scroll(_)) {
             self.targets.push(target);
+        }
+        if let Event::Scroll(wheel) = event {
+            let p = crate::interact::point(wheel.position);
+            self.wheel_owners
+                .push(cx.geometry().wheel_target(p).map(|n| n.id()));
         }
     }
 
@@ -721,29 +730,70 @@ fn frame_rows_wheel(run: &mut Run) {
     sample_frames(run, 600, Cache::Rows, wheel_burst);
 }
 
+#[cfg(test)]
+const SIDEBAR: Id = Id::within(Id::new("middle"), Id::new("sidebar"));
+
+#[cfg(test)]
+fn row_id(index: u64) -> Id {
+    Id::within(SIDEBAR, Id::new("item").with(index))
+}
+
 #[test]
 fn row_bursts_route_every_event_before_the_frame() {
     let (mut script, window) = bench(600, Cache::Rows);
-    let rows: Vec<_> = script
-        .handler()
-        .geometry()
-        .iter()
-        .filter(|node| node.role() == Role::ListItem)
-        .take(16)
-        .map(|node| Some(node.id()))
-        .collect();
-    assert_eq!(rows.len(), 16);
+    let rows: Vec<_> = (0..16).map(|i| Some(row_id(i))).collect();
     let check = |script: &mut Bench, step: fn(&mut Bench, WindowId, usize), top: f32| {
         script.handler_mut().app_mut().targets.clear();
         step(script, window, 0);
         let driver = script.handler();
         assert_eq!(driver.app().targets, rows);
         assert_eq!(driver.stats().nodes_cached, 3039);
-        let first = driver.geometry().rect(rows[0].unwrap()).unwrap();
+        let first = driver.geometry().rect(row_id(0)).unwrap();
         assert!((first.y - top).abs() < f32::EPSILON);
     };
     check(&mut script, pointer_burst, 32.0);
     check(&mut script, wheel_burst, 16.0);
+    assert_eq!(script.handler().app().wheel_owners, [Some(SIDEBAR); 16]);
+}
+
+#[test]
+fn input_uses_presented_rows_while_a_press_spans_a_reorder() {
+    let (mut script, window) = bench(600, Cache::Rows);
+    let [first, second, third] = [0, 1, 2].map(row_id);
+    let pointer = |kind| {
+        Event::Pointer(
+            Pointer::new(kind, (120.0, row_y(0)))
+                .with_button(ev_host::Button::Left)
+                .with_clicks(1),
+        )
+    };
+    script.send(window, pointer(PointerKind::Down));
+    assert_eq!(script.handler().focused_node_id(), Some(first));
+
+    // the app has changed, but the user still sees the old order.
+    script.handler_mut().app_mut().row_order.swap(0, 1);
+    for i in [1, 2] {
+        let wheel = Scroll::new((0.0, -6.0), ScrollUnit::Pixels).with_position((120.0, row_y(i)));
+        script.send(window, Event::Scroll(wheel));
+    }
+    assert!(script.frame(window));
+    let driver = script.handler();
+    assert_eq!(driver.app().targets, [first, second, third].map(Some));
+    assert_eq!(driver.app().wheel_owners, [Some(SIDEBAR); 2]);
+    assert_eq!(driver.stats().nodes_cached, 3039);
+    let y = driver.geometry().rect(second).unwrap().y;
+    assert!((y - 20.0).abs() < f32::EPSILON);
+
+    // release sees the new first row. the press must not transfer to it.
+    script.send(window, pointer(PointerKind::Up));
+    assert!(script.frame(window));
+    let driver = script.handler();
+    assert_eq!(
+        driver.app().targets,
+        [first, second, third, second].map(Some)
+    );
+    assert_eq!(driver.focused_node_id(), Some(first));
+    assert_eq!(driver.app().activated, None);
 }
 
 fn frame_hover(run: &mut Run) {
