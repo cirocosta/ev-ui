@@ -240,8 +240,7 @@ impl Ui<'_> {
             0
         };
         self.core
-            .open(&Self::spec(id, Role::Group, flags, style, "Browser page"));
-        self.core.close();
+            .leaf(&Self::spec(id, Role::Group, flags, style, "Browser page"));
     }
 
     /// Empty space of the given sizes.
@@ -250,8 +249,7 @@ impl Ui<'_> {
         // the declaration order is
         let id = self.core.spacers.with(self.core.table.len() as u64);
         let style = Style::default().size(width, height);
-        self.core.open(&Self::spec(id, Role::None, 0, &style, ""));
-        self.core.close();
+        self.core.leaf(&Self::spec(id, Role::None, 0, &style, ""));
     }
 
     /// Text. It is shaped when `text` or `style` differs from last frame's,
@@ -345,7 +343,7 @@ impl Ui<'_> {
     ) {
         let at = self
             .core
-            .open(&Self::spec(id, Role::Label, 0, &Style::default(), text));
+            .leaf(&Self::spec(id, Role::Label, 0, &Style::default(), text));
         let c = &mut *self.core;
         // the node's own id: a repaired duplicate has a derived one
         let full = c.table.decl[at].id;
@@ -384,7 +382,6 @@ impl Ui<'_> {
             },
             h: sizes.height,
         });
-        self.core.close();
     }
 
     /// A button: a clickable row with the theme's look and a label.
@@ -449,16 +446,14 @@ impl Ui<'_> {
     /// the first nonzero motion, including motion reported only on release.
     /// An unmoved press still clicks and can double click.
     pub fn drag_handle(&mut self, id: Id, style: &Style) -> Response {
-        let at = self.core.open(&Self::spec(
+        let at = self.core.leaf(&Self::spec(
             id,
             Role::None,
             flag::HIT | flag::DRAG_HANDLE,
             style,
             "",
         ));
-        let response = self.core.response(at);
-        self.core.close();
-        response
+        self.core.response(at)
     }
 
     /// A clipped container that scrolls along its main axis, for short
@@ -605,16 +600,14 @@ impl Ui<'_> {
         let mut spec = Self::spec(id, Role::Button, flags, style, label);
         spec.anchor = Some(anchor);
         spec.clip_to = Some(surface.0);
-        let at = self.core.open(&spec);
+        let at = self.core.leaf(&spec);
         self.core
             .table
             .floats
             .last_mut()
             .expect("button float")
             .painted_width = surface.1.into();
-        let response = self.core.response(at);
-        self.core.close();
-        response
+        self.core.response(at)
     }
 
     /// A button that draws its own states: a pointer target that Tab
@@ -676,10 +669,8 @@ impl Ui<'_> {
             flags |= flag::FOCUS;
         }
         let style = Style::default().size(width, height);
-        let at = self.core.open(&Self::spec(id, role, flags, &style, label));
-        let response = self.core.response(at);
-        self.core.close();
-        response
+        let at = self.core.leaf(&Self::spec(id, role, flags, &style, label));
+        self.core.response(at)
     }
 
     /// Reuses the first nonempty range from the previous frame matching

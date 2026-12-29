@@ -1505,7 +1505,7 @@ impl Ui<'_> {
             return;
         }
         let style = Style::default().size(Sizing::Fixed(0.0), Sizing::Fixed(height));
-        self.core.open(&Spec {
+        self.core.leaf(&Spec {
             id,
             role: Role::None,
             flags: 0,
@@ -1515,7 +1515,6 @@ impl Ui<'_> {
             modal: false,
             clip_to: None,
         });
-        self.core.close();
     }
 
     /// declare paragraph `k` with its existing layout and return its row count.
@@ -1532,7 +1531,7 @@ impl Ui<'_> {
             modal: false,
             clip_to: None,
         };
-        let at = self.core.open(&spec);
+        let at = self.core.leaf(&spec);
         let c = &mut *self.core;
         let full = c.table.decl[at].id;
         let hint = c
@@ -1559,7 +1558,6 @@ impl Ui<'_> {
             min: sizes.min_content,
             h: sizes.height,
         });
-        self.core.close();
         lines.len()
     }
 
