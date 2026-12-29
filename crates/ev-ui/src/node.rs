@@ -1095,12 +1095,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn cached_ranges_retain_only_live_ids_and_the_first_variant() {
+    fn records() -> impl Fn(Id, u64, u32) -> CachedRec {
         let position = Table::new().cache_position();
-        let mut ranges = CachedRanges::new();
-        let (a, b) = (Id::new("a"), Id::new("b"));
-        let record = |id, key, from| CachedRec {
+        move |id, key, from| CachedRec {
             key: CacheKey {
                 id,
                 key,
@@ -1114,8 +1111,14 @@ mod tests {
             pending: false,
             copied: true,
             from,
-        };
+        }
+    }
 
+    #[test]
+    fn cached_ranges_retain_only_live_ids_and_the_first_variant() {
+        let record = records();
+        let mut ranges = CachedRanges::new();
+        let (a, b) = (Id::new("a"), Id::new("b"));
         ranges.push(record(a, 1, 0));
         ranges.push(record(b, 1, 1));
         ranges.clear();
@@ -1137,6 +1140,105 @@ mod tests {
         ranges.push(record(a, 1, 1));
         assert_eq!(ranges.first(a).unwrap().from, 1);
         assert_eq!(ranges.first(b).unwrap().from, 0);
+    }
+
+    #[test]
+    fn both_indexes_match_a_fresh_map_at_every_frame_prefix() {
+        let sample = table(&[("row", 0)]);
+        let record = records();
+        let mut tables = [Table::new(), Table::new()];
+        let mut ids: Vec<_> = (0..160).map(|i| Id::new("row").with(i)).collect();
+        for frame in 0..14 {
+            let t = &mut tables[frame % 2];
+            t.clear();
+            let mut order = ids[..80].to_vec();
+            match frame {
+                0 | 1 => {} // seed both buffers and grow both indexes
+                2..=5 => order.swap(frame * 2, frame * 2 + 1),
+                6 => {
+                    order.swap(0, 79);
+                    order.truncate(1);
+                }
+                7 => order[..3].fill(ids[20]), // moved duplicate, two variants
+                8 => {
+                    // collide with a key still hidden after the short frame.
+                    let slot = t.map.home(ids[78].raw());
+                    let new = (0..10_000)
+                        .map(|i| Id::new("new").with(i))
+                        .find(|id| t.map.home(id.raw()) == slot)
+                        .unwrap();
+                    assert_eq!(
+                        t.cached.first.home(new.raw()),
+                        t.cached.first.home(ids[78].raw())
+                    );
+                    ids.push(new);
+                    order[0] = new;
+                }
+                9 | 10 => order.reverse(),
+                11 => order.rotate_left(1),
+                _ => order.copy_from_slice(&ids[80..160]),
+            }
+
+            let mut first = FxHashMap::default();
+            let mut variants = FxHashMap::default();
+            t.reserve(order.len());
+            for &id in &ids {
+                assert_eq!(t.find(id), None);
+                assert!(t.cached.first(id).is_none());
+            }
+            for (i, &id) in order.iter().enumerate() {
+                let decl = Decl {
+                    id,
+                    ..sample.decl[0]
+                };
+                let (_, duplicate) = t.push_reserved(sample.hot[0], decl);
+                assert_eq!(duplicate, first.get(&id).copied());
+                first.entry(id).or_insert(i);
+                let at = u32::try_from(i).unwrap();
+                let rec = record(id, u64::from(i > 0), at);
+                t.cached.push(rec);
+                variants.entry(rec.key).or_insert(at);
+
+                for &query in &ids {
+                    let expected = first.get(&query).copied();
+                    assert_eq!(t.find(query), expected, "frame {frame} at {i}");
+                    assert_eq!(t.cached.first(query).map(|r| r.from as usize), expected);
+                    for variant in [0, 1] {
+                        let key = record(query, variant, 0).key;
+                        let found = t.cached.find(key, i).map(|r| r.from);
+                        assert_eq!(found, variants.get(&key).copied(), "frame {frame} at {i}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_duplicate_after_a_swap_only_conflicts_with_live_ids() {
+        let mut t = table(&[("a", 0), ("b", 0)]);
+        let (hot, a, b) = (t.hot[0], t.decl[0], t.decl[1]);
+        let derived = Decl {
+            id: b.id.with(1),
+            ..b
+        };
+        t.push(hot, derived);
+        t.clear();
+        t.push(hot, b);
+        assert_eq!(t.push(hot, b).1, Some(0));
+        assert!(t.repair_duplicate(derived.id, 1));
+        t.push(hot, a);
+
+        // a relocated range repairs duplicates after pushing all nodes.
+        t.clear();
+        t.reserve(3);
+        t.push_reserved(hot, b);
+        assert_eq!(t.push_reserved(hot, b).1, Some(0));
+        assert_eq!(t.push_reserved(hot, derived).1, None);
+        assert!(!t.repair_duplicate(derived.id, 1));
+        assert!(t.repair_duplicate(b.id.with(2), 1));
+        assert_eq!(t.find(b.id), Some(0));
+        assert_eq!(t.find(derived.id), Some(2));
+        assert_eq!(t.find(b.id.with(2)), Some(1));
     }
 
     #[test]
