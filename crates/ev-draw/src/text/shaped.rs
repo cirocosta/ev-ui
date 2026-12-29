@@ -374,8 +374,59 @@ fn stands_alone(c: char) -> bool {
 /// character, so a ligature or a base with marks is never cut. When
 /// clusters do not increase (right-to-left runs) a unit's text is its
 /// first character only.
-#[allow(clippy::cast_possible_truncation)] // text offsets fit u32
 fn classify(
+    text: &str,
+    p: &Paragraph,
+    glyphs: &[ShapedGlyph],
+    flags: &mut Vec<u8>,
+    splits: &mut Vec<Split>,
+    starts: &mut Vec<u8>,
+) {
+    let base = p.glyphs.start as usize;
+    let mine = &glyphs[base..p.glyphs.end as usize];
+    let body = text
+        .get(p.bytes.start as usize..p.bytes.end as usize)
+        .unwrap_or("");
+    if !flag_characters(body, p.bytes.start, mine, flags) {
+        classify_units(text, p, glyphs, flags, splits, starts);
+    }
+}
+
+/// Appends the flags of a paragraph where each unit is one character, or
+/// appends nothing and returns false.
+#[allow(clippy::cast_possible_truncation)] // text offsets fit u32
+fn flag_characters(body: &str, start: u32, glyphs: &[ShapedGlyph], flags: &mut Vec<u8>) -> bool {
+    // matching counts alone would miss ligatures and repeated clusters.
+    if body.is_ascii() {
+        let end = start + body.len() as u32;
+        let single = glyphs.iter().map(|g| g.cluster).eq(start..end);
+        if single {
+            flags.extend(body.bytes().map(|byte| match byte {
+                // char::is_whitespace includes vertical tab
+                b' ' | b'\t'..=b'\r' => SPACE | BREAK_AFTER,
+                b'-' => BREAK_AFTER,
+                _ => 0,
+            }));
+        }
+        return single;
+    }
+    let from = flags.len();
+    let mut chars = body.char_indices();
+    let single = glyphs.iter().all(|g| {
+        chars.next().is_some_and(|(at, c)| {
+            flags.push(breaks(c, c));
+            stands_alone(c) && g.cluster == start + at as u32
+        })
+    }) && chars.next().is_none();
+    if !single {
+        flags.truncate(from);
+    }
+    single
+}
+
+/// `classify` for units of any number of characters and glyphs.
+#[allow(clippy::cast_possible_truncation)] // text offsets fit u32
+fn classify_units(
     text: &str,
     p: &Paragraph,
     glyphs: &[ShapedGlyph],
@@ -390,33 +441,7 @@ fn classify(
         .unwrap_or("");
     // grapheme starts matter only where a mark can start its own cluster
     starts.clear();
-    if body.is_ascii() {
-        // with one glyph at every byte, each unit is exactly one byte.
-        // matching counts alone would miss ligatures and repeated clusters.
-        if mine.iter().map(|g| g.cluster).eq(p.bytes.clone()) {
-            flags.extend(body.bytes().map(|byte| match byte {
-                // char::is_whitespace includes vertical tab
-                b' ' | b'\t'..=b'\r' => SPACE | BREAK_AFTER,
-                b'-' => BREAK_AFTER,
-                _ => 0,
-            }));
-            return;
-        }
-    } else {
-        // with one glyph at every character that stands alone, each unit
-        // is that character. a ligature or a mark needs the full rules.
-        let from = flags.len();
-        let mut chars = body.char_indices();
-        let single = mine.iter().all(|g| {
-            chars.next().is_some_and(|(at, c)| {
-                flags.push(breaks(c, c));
-                stands_alone(c) && g.cluster == p.bytes.start + at as u32
-            })
-        });
-        if single && chars.next().is_none() {
-            return;
-        }
-        flags.truncate(from);
+    if !body.is_ascii() {
         // normalized clusters are character offsets, but may repeat or
         // run backwards. mark each boundary once for direct lookup.
         starts.resize(body.len(), 0);
@@ -603,20 +628,62 @@ mod tests {
     }
 
     #[test]
-    fn a_character_that_stands_alone_is_its_own_grapheme() {
-        let alone = ('\0'..='\u{ffff}').filter(|&c| stands_alone(c) && c != '\n');
-        // the rules look at two characters, or at what a joiner or a run of
-        // flags is between, and none of these is either.
-        for c in alone.clone() {
-            let text = String::from_iter(['a', c, c, 'é']);
-            assert_eq!(text.graphemes(true).count(), 4, "{c:?}");
+    fn characters_that_stand_alone_never_join() {
+        // a paragraph never holds a newline.
+        let alone = || ('\0'..='\u{ffff}').filter(|&c| stands_alone(c) && c != '\n');
+        // the rules join two characters by the class of each, or look at
+        // what is around a joiner or a flag, which none of these is.
+        let near: Vec<char> = alone().step_by(97).chain("\r-é©™ї".chars()).collect();
+        let mut text = String::new();
+        for c in alone() {
+            text.clear();
+            text.push(c);
+            text.extend(near.iter().flat_map(|&d| [c, d]));
+            assert_eq!(text.graphemes(true).count(), text.chars().count(), "{c:?}");
         }
-        // a combining mark in the paragraph takes the full rules.
-        let text: String = alone.flat_map(|c| ['x', c]).collect();
-        let marked = shaped(&(text.clone() + "e\u{301}"));
-        let flags = shaped(&text).flags;
-        assert_eq!(flags.len(), text.chars().count());
-        assert_eq!(flags, marked.flags[..flags.len()]);
+    }
+
+    #[test]
+    fn one_unit_a_character_matches_the_full_rules() {
+        let mut state = 11_u32;
+        let mut random = |below: usize| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 16) as usize % below
+        };
+        let alone = "aé ñ-\u{a0}\r\t\u{b}\u{85}\u{2007}\u{2009}\u{200b}œЖβї—…“”€™©↔⚠─█";
+        let joining = "e\u{301}\u{200d}\u{fe0f}👩💻🏽🇨🇦漢字가ᄀ\u{1161}नि\u{94d}ع";
+        let alphabets = [
+            alone.to_owned(),
+            alone.repeat(4) + joining,
+            alone.to_owned() + joining,
+        ];
+        let mut single = [0; 3];
+        for i in 0..6000 {
+            let alphabet: Vec<char> = alphabets[i % 3].chars().collect();
+            let rest = (0..random(24)).map(|_| alphabet[random(alphabet.len())]);
+            let text: String = std::iter::once('x').chain(rest).collect();
+            let s = shaped(&text);
+            let p = &s.paragraphs[0];
+            let mut full = (Vec::new(), Vec::new());
+            classify_units(
+                &text,
+                p,
+                &s.glyphs,
+                &mut full.0,
+                &mut full.1,
+                &mut Vec::new(),
+            );
+            let bounds = |splits: &[Split]| {
+                let all = splits.iter().map(|s| (s.glyph, s.bounds.clone()));
+                all.collect::<Vec<_>>()
+            };
+            assert_eq!(s.flags, full.0, "{text:?}");
+            assert_eq!(bounds(&s.splits), bounds(&full.1), "{text:?}");
+            single[i % 3] += usize::from(flag_characters(&text, 0, &s.glyphs, &mut Vec::new()));
+        }
+        // the alphabets take the short way always, sometimes and rarely.
+        assert_eq!(single[0], 2000);
+        assert!(single[1] > single[2] && single[2] > 0, "{single:?}");
     }
 
     #[test]

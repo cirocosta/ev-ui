@@ -511,6 +511,40 @@ mod tests {
     }
 
     #[test]
+    fn mixed_runs_match_fresh_plans_while_pairs_are_learned() {
+        let mut state = 5_u32;
+        let mut random = |below: usize| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 16) as usize % below
+        };
+        // what the table holds, then what always goes to the shaper.
+        let known: Vec<char> = "fi AVTo.é œł\u{a0}«’…—•✓─█".chars().collect();
+        let other: Vec<char> = "\u{301}\u{200d}\u{ad}\u{2044}👩💻🏽漢Жβع".chars().collect();
+        let paragraphs: Vec<Vec<String>> = (0..150)
+            .map(|i| {
+                // one paragraph in three has no character of the second kind.
+                let mut run = || {
+                    let pick = |random: &mut dyn FnMut(usize) -> usize| match random(8) {
+                        0 if i % 3 != 0 => other[random(other.len())],
+                        _ => known[random(known.len())],
+                    };
+                    (0..random(40)).map(|_| pick(&mut random)).collect()
+                };
+                (0..4).map(|_| run()).collect()
+            })
+            .collect();
+        let shaper = LinuxShaper::new();
+        // the first pass learns pairs from some runs and uses them in the
+        // next. the second finds them all.
+        for _ in 0..2 {
+            for (i, spans) in paragraphs.iter().enumerate() {
+                let spans: Vec<&str> = spans.iter().map(String::as_str).collect();
+                check_runs(&shaper, &spans, i);
+            }
+        }
+    }
+
+    #[test]
     fn only_a_face_that_shapes_ascii_keeps_pairs() {
         let shaper = LinuxShaper::new();
         let kept = || shaper.faces.iter().filter(|f| f.pairs.get().is_some());
