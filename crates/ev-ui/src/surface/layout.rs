@@ -733,6 +733,13 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         }
         let (width, scale) = self.keys();
         let epoch = self.atlas_epoch();
+        if self.ready_span.covers(
+            &self.view,
+            self.external.index_revision(),
+            (width, scale, epoch),
+        ) {
+            return false;
+        }
         let mut progressed = false;
         // if every row can draw, the blank pass leaves nothing to revisit.
         let mut needed = false;
@@ -886,6 +893,16 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     fn survey(&self, mut missing: impl FnMut(JobKey, bool)) -> (u32, u32) {
         let (width, scale) = self.keys();
         let epoch = self.atlas_epoch();
+        if self.ready_span.covers(
+            &self.view,
+            self.external.index_revision(),
+            (width, scale, epoch),
+        ) {
+            return (
+                u32::try_from(self.view.rows.len()).expect("visible row count"),
+                0,
+            );
+        }
         let (mut visible, mut placeholders) = (0, 0);
         for pick in &self.view.rows {
             let row = self.index.row(&pick.cursor);
