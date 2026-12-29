@@ -59,6 +59,11 @@ name = "perf_window"
 required-features = ["perf"]
 
 [[example]]
+name = "perf_spring_list"
+path = "examples/spring_list/perf.rs"
+required-features = ["perf"]
+
+[[example]]
 name = "frame_pacing"
 required-features = ["perf"]
 
