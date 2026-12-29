@@ -545,27 +545,31 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Planner<'_, L, P> {
         let mut above_open = top > reach.start;
         let mut below_open = bottom < reach.end;
         if !ready.rows.is_empty() {
-            // up to half the budget on either side is always safe. once
-            // the top is exhausted, the bottom can use all remaining rows.
-            let ready = &ready.rows;
-            let high = ready.end.min(retained.end);
-            let low = ready.start.max(retained.start);
-            while above_open && above_count < OVERSCAN_ROWS / 2 && above.index() > low {
-                self.index.step_back(&mut above);
-                top -= f64::from(self.index.row(&above).height);
-                above_count += 1;
-                above_open = top > reach.start;
-            }
-            let limit = if above_open {
-                OVERSCAN_ROWS / 2
-            } else {
-                OVERSCAN_ROWS - above_count
-            };
-            while below_open && below_count < limit && below.index() + 1 < high {
-                self.index.step(&mut below);
-                bottom += f64::from(self.index.row(&below).height);
-                below_count += 1;
-                below_open = bottom < reach.end;
+            // either side can spend half the budget. start with the
+            // shorter reach so the second can usually use the remainder.
+            let low = ready.rows.start.max(retained.start);
+            let high = ready.rows.end.min(retained.end) - 1;
+            let top_first = top - reach.start <= reach.end - bottom;
+            let mut limit = OVERSCAN_ROWS / 2;
+            for up in [top_first, !top_first] {
+                if up {
+                    let to = low.max(above.index().saturating_sub(limit as usize));
+                    self.index.walk_dense(&mut above, to, &mut top, reach.start);
+                    above_count = u32::try_from(first.cursor.index() - above.index()).unwrap();
+                    above_open = top > reach.start && above.index() > retained.start;
+                    if !above_open {
+                        limit = OVERSCAN_ROWS - above_count;
+                    }
+                } else {
+                    let to = high.min(below.index() + limit as usize);
+                    self.index
+                        .walk_dense(&mut below, to, &mut bottom, reach.end);
+                    below_count = u32::try_from(below.index() - last.cursor.index()).unwrap();
+                    below_open = bottom < reach.end && below.index() < retained.end - 1;
+                    if !below_open {
+                        limit = OVERSCAN_ROWS - below_count;
+                    }
+                }
             }
         }
         while above_count + below_count < OVERSCAN_ROWS

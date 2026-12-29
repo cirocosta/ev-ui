@@ -258,6 +258,56 @@ fn large_positions_keep_subpixel_precision() {
 }
 
 #[test]
+fn dense_walk_matches_individual_steps_at_chunk_edges() {
+    // the large prefix puts a single row below one ulp. adding a
+    // whole chunk would move the edge even if no single step can.
+    for prefix in [0.75, 2.0_f32.powi(55)] {
+        let mut index = HeightIndex::new();
+        let rows = (0..6 * TARGET).map(|i| NewRow {
+            id: i as u64,
+            height: if i == 0 {
+                prefix
+            } else {
+                0.5 + (i % 5) as f32 * 0.125
+            },
+            depth: 0,
+            data: (),
+        });
+        index.splice(0..0, rows, &mut Vec::new());
+
+        let boundary = index.top(3 * TARGET);
+        for (from, to) in [(3, 5 * TARGET + 1), (5 * TARGET, 1)] {
+            let up = to < from;
+            for cutoff in [
+                boundary.next_down(),
+                boundary,
+                boundary.next_up(),
+                if up { 0.0 } else { f64::INFINITY },
+            ] {
+                let mut edge = index.top(if up { from } else { from + 1 });
+                let mut expected = edge;
+                let mut at = index.cursor(from);
+                let mut row = at;
+                if up {
+                    while row.index() > to && expected > cutoff {
+                        assert!(index.step_back(&mut row));
+                        expected -= f64::from(index.row(&row).height);
+                    }
+                } else {
+                    while row.index() < to && expected < cutoff {
+                        assert!(index.step(&mut row));
+                        expected += f64::from(index.row(&row).height);
+                    }
+                }
+                index.walk_dense(&mut at, to, &mut edge, cutoff);
+                assert_eq!(at, row);
+                assert_eq!(edge.to_bits(), expected.to_bits());
+            }
+        }
+    }
+}
+
+#[test]
 fn a_folded_region_is_skipped_in_logarithmic_steps() {
     let mut index = HeightIndex::new();
     // row 0 is a parent, 100,000 children, then 1,000 siblings
