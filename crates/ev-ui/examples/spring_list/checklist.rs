@@ -124,10 +124,13 @@ struct Spring {
 }
 
 impl Spring {
+    fn step(&mut self, target: f32, dt: f32) -> bool {
+        self.step_damped(target, dt, 12., 15.)
+    }
+
     // exact solution of x'' + 2a x' + (a² + b²)(x - target) = 0.
     // retargeting changes neither position nor velocity at the click.
-    fn step(&mut self, target: f32, dt: f32) -> bool {
-        let (a, b) = (12.0, 15.0);
+    fn step_damped(&mut self, target: f32, dt: f32, a: f32, b: f32) -> bool {
         let d = self.x - target;
         let (sin, cos) = (b * dt).sin_cos();
         let decay = (-a * dt).exp();
@@ -155,6 +158,7 @@ struct Task {
 struct Rows {
     tasks: [Task; TASKS.len()],
     dial: Spring,
+    pulse: Spring,
     last: Option<Time>,
     front: usize,
 }
@@ -164,6 +168,8 @@ impl Rows {
         self.tasks[i].done = !self.tasks[i].done;
         self.tasks[i].lifted = true;
         self.front = i;
+        // add an impulse without resetting the light level on rapid clicks.
+        self.pulse.v = (self.pulse.v + 38.).min(38.);
     }
 
     fn completed(&self) -> usize {
@@ -175,6 +181,8 @@ impl Rows {
         let dt = previous.map_or(0.0, |t| now.since(t).as_secs_f32());
         let progress = [0., 0.25, 0.5, 0.75, 1.][self.completed()];
         let mut moving = self.dial.step(progress, dt * 0.75);
+        // peak at 55 ms, then a fifth as bright on the first rebound.
+        moving |= self.pulse.step_damped(0., dt, 10., 20.);
         // fill from both ends without reordering the tasks or their IDs.
         let mut slots = [0., 1., 2., 3.].into_iter();
         for task in &mut self.tasks {
@@ -356,8 +364,8 @@ fn glow(frame: &mut Frame, slot: SlotId, p: Point, r: f32, color: Rgba, strength
 
 // approximate light scatter with two soft kernels. a radius of half the
 // blur makes the shader's smoothstep fall off from the center of each tick.
-fn bloom(frame: &mut Frame, slot: SlotId, center: Point, power: f32) {
-    for (blur, weight) in [(11., 0.075), (4., 0.38)] {
+fn bloom(frame: &mut Frame, slot: SlotId, center: Point, power: f32, pulse: f32) {
+    for (blur, weight) in [(11. + 5. * pulse, 0.075), (4. + pulse, 0.38)] {
         let r = blur * 0.5;
         let rect = Rect::new(center.x - r, center.y - r, blur, blur);
         let tint = mix(LIME.with_alpha(0), LIME, power * weight);
@@ -367,7 +375,7 @@ fn bloom(frame: &mut Frame, slot: SlotId, center: Point, power: f32) {
 
 impl Rows {
     // spring kinetic energy drives the highlight near the moving end.
-    fn dial_pulse(&self, delta: f32) -> f32 {
+    fn dial_highlight(&self, delta: f32) -> f32 {
         let energy = (self.dial.v / 2.4).powi(2).min(1.);
         energy * (-0.5 * (delta / 0.05).powi(2)).exp()
     }
@@ -382,19 +390,20 @@ impl Rows {
         };
         let frame = cx.frame();
         let slot = frame.slot(Slot::new(Point::default(), clip, 1.));
+        let pulse = self.pulse.x.abs().min(1.);
         for tick in 0..48_u16 {
             let phase = (f32::from(tick) + 0.5) / 48.;
             let (x, y) = (TAU * phase).sin_cos();
             let point = |r: f32| Point::new(rect.x + 38. + x * r, rect.y + 38. - y * r);
             let delta = self.dial.x - phase;
             let lit = (delta * 48. + 0.5).clamp(0., 1.);
-            let pulse = lit * self.dial_pulse(delta);
-            let outer = 32. + 4. * pulse;
+            let highlight = lit * self.dial_highlight(delta);
+            let outer = 32. + 4. * highlight;
             if lit > 0. {
-                let power = 0.32 * lit + 0.68 * pulse;
-                bloom(frame, slot, point(f32::midpoint(25., outer)), power);
+                let power = (0.32 + 0.64 * pulse) * lit + 0.68 * highlight;
+                bloom(frame, slot, point(f32::midpoint(25., outer)), power, pulse);
             }
-            let core = mix(LIME, PAPER, 0.65 * pulse);
+            let core = mix(LIME, PAPER, 0.65 * highlight + 0.16 * pulse);
             let color = mix(Rgba::hex(0x393C_45FF), core, lit);
             frame.over(
                 Instance::segment(point(25.), point(outer), 2.2, color.into()),
@@ -540,12 +549,34 @@ mod tests {
         list.advance(start);
         list.toggle(0);
         assert!(list.advance(start + Duration::from_millis(80)));
-        assert!(list.dial_pulse(0.) > list.dial_pulse(0.1));
+        assert!(list.dial_highlight(0.) > list.dial_highlight(0.1));
         assert!(!list.advance(start + Duration::from_secs(2)));
-        assert_eq!(list.dial_pulse(0.), 0.);
+        assert_eq!(list.dial_highlight(0.), 0.);
         list.toggle(0);
         assert!(list.advance(start + Duration::from_millis(2080)));
-        assert!(list.dial.v < 0. && list.dial_pulse(0.) > 0.);
+        assert!(list.dial.v < 0. && list.dial_highlight(0.) > 0.);
+    }
+
+    #[test]
+    fn glow_peaks_rebounds_and_retriggers_without_a_jump() {
+        let mut list = Rows::default();
+        let at = |ms| Time::default() + Duration::from_millis(ms);
+        list.advance(at(0));
+        list.toggle(0);
+        list.advance(at(55));
+        assert!((0.95..1.).contains(&list.pulse.x));
+        list.advance(at(157));
+        assert!(list.pulse.x.abs() < 0.01);
+        list.advance(at(212));
+        assert!((-0.23..-0.18).contains(&list.pulse.x));
+        let before = list.pulse.x;
+        list.toggle(1);
+        list.toggle(0);
+        assert_eq!(list.pulse.x, before);
+        list.advance(at(267));
+        assert!((0.8..1.).contains(&list.pulse.x));
+        assert!(!list.advance(at(2000)));
+        assert_eq!(list.pulse.x, 0.);
     }
 
     #[test]

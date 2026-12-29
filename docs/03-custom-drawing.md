@@ -64,8 +64,9 @@ The [checklist](../crates/ev-ui/examples/spring_list/checklist.rs) precomputes
 the direction, speed, delay and size of 4,096 sparks once per window. On the CPU,
 [`Burst::sparks`](../crates/ev-ui/examples/spring_list/checklist/particles.rs)
 solves for position under gravity and linear drag at the particle's age and
-10 ms earlier. Sampling by elapsed time keeps the trail length independent
-of the display refresh rate.
+10 ms earlier in simulation time. The burst clock runs at 1.18× real time.
+That shortens the burst to 606 ms while preserving each trajectory and
+keeping trail length independent of the display refresh rate.
 
 `App::paint_float` submits each trail as an `Instance::segment` in a
 `floating_decoration` above the rows. Soft shadows give the brightest
@@ -74,8 +75,10 @@ the row mid-flight.
 
 The dial draws two soft shadows under each lit tick. The narrow one
 adds a tight halo and the wider one approximates scattered light.
-The highlight follows the end of the arc. Its intensity scales with
-the spring's squared velocity, so it fades as the dial settles.
+The highlight at the end of the arc scales with the dial's squared velocity.
+Each toggle also gives a second spring a velocity impulse. Its absolute
+displacement drives the halo's width and brightness across the lit arc,
+with a peak at 55 ms and a smaller rebound at 212 ms.
 
 The GPU computes stroke coverage and shadow falloff in the built-in
 [Metal](../crates/ev-draw/src/metal/shader.metal) or

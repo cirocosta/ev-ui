@@ -6,7 +6,7 @@ use ev_ui::draw::{
     instance::Instance,
 };
 use ev_ui::host::Time;
-use std::{f32::consts::TAU, time::Duration};
+use std::f32::consts::TAU;
 
 const COLOR: Rgba = Rgba::hex(0xFFB5_69FF);
 const EDGE: Rgba = Rgba::hex(0xFF55_25FF);
@@ -72,9 +72,14 @@ impl Burst {
         }
     }
 
+    // advance the burst clock faster without changing the flight paths.
+    fn age(&self, now: Time) -> f32 {
+        now.since(self.start).as_secs_f32() * 1.18
+    }
+
     pub fn expired(&self, now: Time) -> bool {
-        // last launch at 55 ms plus a maximum flight of 660 ms.
-        now.since(self.start) >= Duration::from_millis(715)
+        // last launch plus the longest flight, in simulation seconds.
+        self.age(now) >= 0.055 + 0.66
     }
 
     fn sparks(&self, p: &Seed, age: f32, center: Point) -> Option<(Point, Point, f32)> {
@@ -106,7 +111,7 @@ impl Burst {
         now: Time,
         check: Point,
     ) {
-        let age = now.since(self.start).as_secs_f32();
+        let age = self.age(now);
         // launch from the original position. on undo, converge on the moving check.
         let center = if self.checked {
             *self.origin.get_or_insert(check)
@@ -139,21 +144,25 @@ impl Burst {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn all_sparks_launch_and_expire_within_the_burst() {
         let seeds = Seeds::default();
         let start = Time::default();
         let burst = Burst::new(start, true);
-        let active = |age| {
+        let at = |ms| start + Duration::from_millis(ms);
+        let active = |now| {
+            let age = burst.age(now);
             seeds
                 .0
                 .iter()
                 .filter(|p| burst.sparks(p, age, Point::default()).is_some())
                 .count()
         };
-        assert_eq!(active(0.1), 4096);
-        assert_eq!(active(0.715), 0);
-        assert!(burst.expired(start + Duration::from_millis(715)));
+        assert_eq!(active(at(50)), 4096);
+        assert!(!burst.expired(at(605)));
+        assert_eq!(active(at(606)), 0);
+        assert!(burst.expired(at(606)));
     }
 }
