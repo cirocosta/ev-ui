@@ -741,7 +741,7 @@ impl Ui<'_> {
         let style = Style::column()
             .size(crate::Sizing::GROW, crate::Sizing::Fixed(0.0))
             .clip();
-        let at = self.core.open(&Self::spec(id, role, flags, &style, ""));
+        let at = self.core.leaf(&Self::spec(id, role, flags, &style, ""));
         self.core
             .table
             .flows
@@ -755,8 +755,6 @@ impl Ui<'_> {
                 virtual_extent: Some(extent),
                 top: 0.0,
             });
-        let response = self.core.response(at);
-        self.core.close();
-        response
+        self.core.response(at)
     }
 }

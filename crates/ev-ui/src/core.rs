@@ -56,11 +56,10 @@ pub(crate) struct Spec<'a> {
     pub clip_to: Option<Id>,
 }
 
-/// An open node: its index, whether it started a unit, and the id scope
-/// to go back to when it closes.
+/// An open node, its paint unit and the scope to restore when it closes.
 struct Open {
     index: u32,
-    owns_unit: bool,
+    unit: u32,
     scope: Id,
 }
 
@@ -206,7 +205,6 @@ pub(crate) struct Core {
     pub press_epoch: u64,
     pub theme: Theme,
     open: Vec<Open>,
-    unit_stack: Vec<u32>,
     scope: Id,
     /// The ids of the open nodes and explicit scopes, outermost first.
     pub chain: Vec<Id>,
@@ -299,7 +297,6 @@ impl Core {
             press_epoch: 0,
             theme,
             open: Vec::new(),
-            unit_stack: Vec::new(),
             scope: ROOT,
             chain: Vec::new(),
             chain_start: 0,
@@ -344,7 +341,6 @@ impl Core {
         self.table.clear();
         self.style_map.clear();
         self.open.clear();
-        self.unit_stack.clear();
         self.chain.clear();
         self.chain_start = 0;
         self.range = None;
@@ -503,6 +499,16 @@ impl Core {
     /// scope is applied to `spec.id`, and the node's id becomes the scope
     /// of its children until it closes.
     pub fn open(&mut self, spec: &Spec) -> usize {
+        self.push_node(spec, true)
+    }
+
+    /// Declare a node without entering its scope. A leaf's subtree already
+    /// ends at the next node, so it needs no matching `close`.
+    pub fn leaf(&mut self, spec: &Spec) -> usize {
+        self.push_node(spec, false)
+    }
+
+    fn push_node(&mut self, spec: &Spec, enter: bool) -> usize {
         if self.in_flow() {
             crate::logical_flow::check_style(spec.style);
         }
@@ -568,11 +574,9 @@ impl Core {
                 clip: Rect::default(),
                 reuse: NONE,
             });
-            let u = u32::try_from(self.table.units.len() - 1).unwrap_or(0);
-            self.unit_stack.push(u);
-            u
+            u32::try_from(self.table.units.len() - 1).unwrap_or(0)
         } else {
-            self.unit_stack.last().copied().unwrap_or(0)
+            self.open.last().map_or(0, |o| o.unit)
         };
         self.table.decl[at].unit = unit;
         if let Some(anchor) = spec.anchor {
@@ -584,13 +588,15 @@ impl Core {
                 ..ScrollNode::default()
             });
         }
-        self.open.push(Open {
-            index,
-            owns_unit: kind.is_some(),
-            scope: self.scope,
-        });
-        self.scope = id;
-        self.chain.push(id);
+        if enter {
+            self.open.push(Open {
+                index,
+                unit,
+                scope: self.scope,
+            });
+            self.scope = id;
+            self.chain.push(id);
+        }
         at
     }
 
@@ -667,7 +673,7 @@ impl Core {
         let shift = |i: u32| i - rec.start.node + base.node;
         let prev = &self.prev;
         let (u0, u1) = (rec.start.unit as usize, rec.end.unit as usize);
-        let outer = self.unit_stack.last().copied().unwrap_or(0);
+        let outer = self.open.last().map_or(0, |o| o.unit);
         for (k, u) in prev.units[u0..u1].iter().enumerate() {
             self.table.units.push(Unit {
                 root: shift(u.root),
@@ -1048,9 +1054,6 @@ impl Core {
             u32::try_from(self.table.len()).unwrap_or(u32::MAX);
         self.scope = open.scope;
         self.chain.pop();
-        if open.owns_unit {
-            self.unit_stack.pop();
-        }
     }
 
     /// Finishes the build: closes the root (and anything a panic-free
