@@ -728,6 +728,61 @@ fn a_row_without_a_chunk_is_prepared_inline_but_a_new_revision_of_one_with_a_chu
 }
 
 #[test]
+fn a_late_install_during_collapse_expires_the_old_width() {
+    use std::sync::mpsc::{Sender, channel};
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    struct Gated(Sender<Sender<()>>);
+    impl Prepare for Gated {
+        type Row = R;
+
+        fn estimate(&self, _: &R, _: f32) -> f32 {
+            28.0
+        }
+
+        fn prepare(&self, _: &R, cx: &mut PrepareCx<'_>) -> Prepared {
+            if cx.width > VIEW.w {
+                let (release, wait) = channel();
+                self.0.send(release).unwrap();
+                wait.recv_timeout(TIMEOUT).unwrap();
+            }
+            Prepared {
+                height: 28.0,
+                chunk: cx
+                    .builder
+                    .finish(ev_draw::geom::Size::new(cx.width, 28.0), cx.arena),
+            }
+        }
+    }
+
+    let pool = Rig::new().inline_pool();
+    let (started, gate) = channel();
+    let mut surface = Surface::new(Arc::new(Gated(started)), &pool);
+    surface.fill(rows(1), [], VIEW.w);
+    let scale = Scale(2.0);
+    let wide = Rect {
+        w: VIEW.w + 10.,
+        ..VIEW
+    };
+    surface.layout(VIEW, scale, BIG);
+    surface.layout(wide, scale, Duration::ZERO);
+    // return to the ready width while the other width is in flight.
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| pool.run_pending(1));
+        let resume = gate.recv_timeout(TIMEOUT).unwrap();
+        let back = surface.layout(VIEW, scale, Duration::ZERO);
+        resume.send(()).unwrap();
+        assert_eq!(worker.join().unwrap(), 1);
+        assert_eq!(back.placeholders, 0);
+    });
+    // collapse absorbs the wide chunk but runs no scheduling pass.
+    surface.layout(Rect { h: 0., ..wide }, scale, Duration::ZERO);
+    assert_eq!(surface.stats().prepares_pool, 1);
+    surface.layout(VIEW, scale, Duration::ZERO);
+    assert_eq!(pool.queued(), 1);
+}
+
+#[test]
 fn a_resize_flood_leaves_at_most_one_generation_of_jobs() {
     let mut rig = Rig::new();
     let list = rows(2000);
@@ -832,23 +887,32 @@ fn real_threads_prepare_a_cold_scroll_without_blocking_the_ui_thread() {
 }
 
 #[test]
-fn an_atlas_reset_requeues_the_view_and_its_ready_neighbors() {
-    let atlas = ev_draw::atlas::Atlas::with_page_limit(512, 1);
-    let mut rig = Rig::with_atlas(TextPrepare::new(), atlas.clone());
-    let (pool, mut surface) = at_middle(&mut rig, &rows(500));
+fn width_scale_and_atlas_changes_requeue_ready_neighbors() {
     let view = Rect::new(0.0, 0.0, 2000.0, LINE + 2.0 * PAD);
-    surface.set_reach(2., 2., 2.);
-    settle(&mut rig, &mut surface, &pool, view);
-    rig.prepare.log.lock().unwrap().clear();
+    for (width, scale, reset) in [
+        (1900.0, 2.0, false),
+        (view.w, 1.5, false),
+        (view.w, 2.0, true),
+    ] {
+        let atlas = ev_draw::atlas::Atlas::with_page_limit(512, 1);
+        let mut rig = Rig::with_atlas(TextPrepare::new(), atlas.clone());
+        let (pool, mut surface) = at_middle(&mut rig, &rows(500));
+        surface.set_reach(2., 2., 2.);
+        settle(&mut rig, &mut surface, &pool, view);
+        rig.prepare.log.lock().unwrap().clear();
 
-    // zero budget keeps inline installs from invalidating the ready span.
-    bump_epoch(&atlas);
-    rig.frame(&mut surface, view, Duration::ZERO);
-    pool.run_pending(usize::MAX);
-    assert_eq!(
-        rig.prepare.prepared(),
-        [MID, MID + 1, MID - 1, MID + 2, MID - 2]
-    );
+        // zero budget keeps inline installs from invalidating the ready span.
+        if reset {
+            bump_epoch(&atlas);
+        }
+        surface.layout(Rect { w: width, ..view }, Scale(scale), Duration::ZERO);
+        pool.run_pending(usize::MAX);
+        assert_eq!(
+            rig.prepare.prepared(),
+            [MID, MID + 1, MID - 1, MID + 2, MID - 2],
+            "width {width}, scale {scale}, atlas reset {reset}"
+        );
+    }
 }
 
 #[test]
