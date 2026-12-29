@@ -42,7 +42,7 @@ EV_UI_BASELINE=target/ui-baseline.json target/release/examples/perf \
   ui.frame.rows_scroll ui.frame.rows_reorder ui.frame.rows_swap_front --rounds=5
 ```
 
-These cases exercise 600 cached rows. Scrolling moves six logical pixels per frame and reverses every 20 frames. `rows_reorder` swaps adjacent rows near the end, outside the viewport. `rows_swap_front` swaps visible rows near the top, leaving a long unchanged suffix. Both swaps alternate between two pairs so each frame buffer sees a change.
+The four `rows_*` cases each use 600 cached rows. `rows_cached` leaves their order and position unchanged. `rows_scroll` moves six logical pixels per frame and reverses every 20 frames. `rows_reorder` swaps adjacent rows near the end, outside the viewport. `rows_swap_front` swaps visible rows near the top, leaving a long unchanged suffix. Both swaps alternate between two pairs so each frame buffer sees a change.
 
 `cached` counts copied nodes, `emitted` counts instances in rebuilt chunks, and `submitted` counts instances sent to the renderer, including retained instances. Scrolling may submit many instances without emitting any new ones. These workloads use a null renderer. The gauge reports p50/p95 from its best round. The p99, maximum and threshold counts pool all timed rounds.
 
