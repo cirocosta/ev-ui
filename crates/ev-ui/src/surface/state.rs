@@ -791,14 +791,14 @@ mod tests {
     use crate::surface::{PrepareCx, Prepared};
 
     #[derive(Clone)]
-    struct R(u64);
+    struct R(u64, u32);
 
     impl Row for R {
         fn id(&self) -> u64 {
             self.0
         }
         fn rev(&self) -> u32 {
-            0
+            self.1
         }
         fn depth(&self) -> u8 {
             0
@@ -843,7 +843,7 @@ mod tests {
         let ids: Vec<u64> = (0..500u64)
             .map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15))
             .collect();
-        let list = List(Arc::new(ids.iter().map(|&i| R(i)).collect()));
+        let list = List(Arc::new(ids.iter().map(|&i| R(i, 0)).collect()));
         surface.set_rows(
             list,
             &[Change {
@@ -858,6 +858,65 @@ mod tests {
     }
 
     #[test]
+    fn consecutive_revisions_reuse_the_cursor_after_crossing_a_chunk() {
+        let pool = Pool::inline(
+            Arc::new(FixedShaper),
+            Atlas::default(),
+            Arena::new(Arc::new(HeapBlocks::new()), 64),
+        );
+        let mut surface = Surface::new(Arc::new(Never), &pool);
+        let original = List(Arc::new((0..256).map(|id| R(id, 0)).collect()));
+        surface.set_rows(
+            original.clone(),
+            &[Change {
+                old: 0..0,
+                new: 0..256,
+            }],
+        );
+        let boundary = surface.index.chunk_start(1);
+        let mut revised = (*original.0).clone();
+        for row in &mut revised[boundary - 2..boundary + 4] {
+            row.1 = 1;
+        }
+        let revised = List(Arc::new(revised));
+        let mut removed = Vec::new();
+        let mut hint = None;
+        let first = boundary - 2..boundary + 2;
+        assert!(!surface.apply_change(
+            &revised,
+            &Change {
+                old: first.clone(),
+                new: first
+            },
+            &mut removed,
+            &mut hint
+        ));
+        assert_eq!(hint, Some(surface.index.cursor(boundary + 1)));
+        let second = boundary + 2..boundary + 4;
+        surface.index.reset_steps();
+        assert!(!surface.apply_change(
+            &revised,
+            &Change {
+                old: second.clone(),
+                new: second
+            },
+            &mut removed,
+            &mut hint
+        ));
+        assert_eq!(
+            surface.index.steps(),
+            0,
+            "the next revision consumes the stepped cursor"
+        );
+        assert_eq!(hint, Some(surface.index.cursor(boundary + 3)));
+        for at in boundary - 2..boundary + 4 {
+            let row = surface.index.get(at).unwrap();
+            assert_eq!(row.id, revised.0[at].id());
+            assert_eq!(row.data.rev, 1);
+        }
+    }
+
+    #[test]
     fn revision_cursor_is_cleared_before_a_chunk_merge_or_partial_splice() {
         let pool = Pool::inline(
             Arc::new(FixedShaper),
@@ -865,7 +924,7 @@ mod tests {
             Arena::new(Arc::new(HeapBlocks::new()), 64),
         );
         let mut surface = Surface::new(Arc::new(Never), &pool);
-        let list = List(Arc::new((0..256).map(R).collect()));
+        let list = List(Arc::new((0..256).map(|id| R(id, 0)).collect()));
         surface.set_rows(
             list.clone(),
             &[Change {
@@ -915,7 +974,7 @@ mod tests {
         assert_eq!(hint, Some(surface.index.cursor(66)));
 
         let mut replaced = (*next.0).clone();
-        replaced[68] = R(1000);
+        replaced[68] = R(1000, 0);
         let replaced = List(Arc::new(replaced));
         assert!(surface.apply_change(
             &replaced,
@@ -941,7 +1000,7 @@ mod tests {
         );
         let mut surface = Surface::new(Arc::new(Never), &pool);
         surface.set_rows(
-            List(Arc::new((1..=100).map(R).collect())),
+            List(Arc::new((1..=100).map(|id| R(id, 0)).collect())),
             &[Change {
                 old: 0..0,
                 new: 0..100,
