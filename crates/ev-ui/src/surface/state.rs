@@ -858,6 +858,81 @@ mod tests {
     }
 
     #[test]
+    fn revision_cursor_is_cleared_before_a_chunk_merge_or_partial_splice() {
+        let pool = Pool::inline(
+            Arc::new(FixedShaper),
+            Atlas::default(),
+            Arena::new(Arc::new(HeapBlocks::new()), 64),
+        );
+        let mut surface = Surface::new(Arc::new(Never), &pool);
+        let list = List(Arc::new((0..256).map(R).collect()));
+        surface.set_rows(
+            list.clone(),
+            &[Change {
+                old: 0..0,
+                new: 0..256,
+            }],
+        );
+        let mut removed = Vec::new();
+        let mut hint = None;
+        let mut next = (*list.0).clone();
+        next.drain(66..128);
+        let next = List(Arc::new(next));
+        assert!(!surface.apply_change(
+            &next,
+            &Change {
+                old: 65..66,
+                new: 65..66
+            },
+            &mut removed,
+            &mut hint
+        ));
+        assert_eq!(hint, Some(surface.index.cursor(65)));
+        let chunks = surface.index.chunk_count();
+        assert!(surface.apply_change(
+            &next,
+            &Change {
+                old: 66..128,
+                new: 66..66
+            },
+            &mut removed,
+            &mut hint
+        ));
+        assert!(
+            surface.index.chunk_count() < chunks,
+            "the deletion merges chunks"
+        );
+        assert_eq!(hint, None, "a structural edit retires its cursor");
+        assert!(!surface.apply_change(
+            &next,
+            &Change {
+                old: 128..129,
+                new: 66..67
+            },
+            &mut removed,
+            &mut hint
+        ));
+        assert_eq!(hint, Some(surface.index.cursor(66)));
+
+        let mut replaced = (*next.0).clone();
+        replaced[68] = R(1000);
+        let replaced = List(Arc::new(replaced));
+        assert!(surface.apply_change(
+            &replaced,
+            &Change {
+                old: 67..69,
+                new: 67..69
+            },
+            &mut removed,
+            &mut hint
+        ));
+        assert_eq!(hint, None, "a partial matching prefix still splices");
+        for (at, row) in replaced.0.iter().enumerate() {
+            assert_eq!(surface.row_index(row.id()), Some(at));
+        }
+    }
+
+    #[test]
     fn picks_share_the_presentation_high_water_before_they_need_it() {
         let pool = Pool::inline(
             Arc::new(FixedShaper),

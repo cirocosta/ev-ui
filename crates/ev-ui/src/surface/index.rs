@@ -348,6 +348,7 @@ impl<T> HeightIndex<T> {
     /// Reuses a cursor from the same index shape for nearby forward
     /// lookups. A sparse jump or backwards lookup takes the ordinary tree
     /// path, after at most seven chunk lengths.
+    #[inline]
     pub(super) fn cursor_near(&self, index: usize, hint: Option<Cursor>) -> Cursor {
         debug_assert!(index < self.len);
         if let Some(hint) = hint.filter(|hint| index >= hint.index && index - hint.index <= 7 * MAX)

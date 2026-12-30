@@ -606,4 +606,15 @@ fn nearby_cursor_matches_exact_descent_with_uneven_and_hidden_chunks() {
         }
     }
     assert_eq!(index.cursor_near(0, None), index.cursor(0));
+    assert!(index.chunks.iter().any(|chunk| chunk.tag > 0));
+    let mut hint = index.cursor(100);
+    assert!(index.step(&mut hint));
+    let target = 102;
+    let expected = index.cursor(target);
+    index.reset_steps();
+    assert_eq!(index.cursor_near(target, Some(hint)), expected);
+    assert_eq!(index.steps(), 0, "a near hit must skip tree descent");
+    index.reset_steps();
+    assert_eq!(index.cursor_near(0, Some(hint)).index, 0);
+    assert!(index.steps() > 0, "a backward lookup must descend");
 }
