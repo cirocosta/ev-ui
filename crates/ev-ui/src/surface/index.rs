@@ -345,6 +345,30 @@ impl<T> HeightIndex<T> {
         }
     }
 
+    /// Reuses a cursor from the same index shape for nearby forward
+    /// lookups. A sparse jump or backwards lookup takes the ordinary tree
+    /// path, after at most seven chunk lengths.
+    pub(super) fn cursor_near(&self, index: usize, hint: Option<Cursor>) -> Cursor {
+        debug_assert!(index < self.len);
+        if let Some(hint) = hint.filter(|hint| index >= hint.index && index - hint.index <= 7 * MAX)
+        {
+            let mut start = hint.start;
+            for (chunk, rows) in self.chunks.iter().enumerate().skip(hint.chunk).take(7) {
+                let end = start + rows.core.len();
+                if index < end {
+                    return Cursor {
+                        index,
+                        chunk,
+                        at: index - start,
+                        start,
+                    };
+                }
+                start = end;
+            }
+        }
+        self.cursor(index)
+    }
+
     /// The top of the row at `cursor`: the height of the visible rows
     /// before it.
     pub fn top_of(&self, cursor: &Cursor) -> f64 {

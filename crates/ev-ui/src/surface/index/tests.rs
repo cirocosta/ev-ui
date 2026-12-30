@@ -570,3 +570,40 @@ fn the_row_above_after_a_folded_block_costs_no_walk_of_the_block() {
     let open = index.steps();
     assert!(closed < 200 && open < 200, "{closed} {open} steps");
 }
+
+#[test]
+fn nearby_cursor_matches_exact_descent_with_uneven_and_hidden_chunks() {
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let mut next_id = 0;
+    let mut index = HeightIndex::new();
+    let first: Vec<_> = (0..2048).map(|_| fresh(&mut rng, &mut next_id)).collect();
+    index.splice(0..0, first, &mut Vec::new());
+    // Split and shrink/merge chunks to invalidate uniform-size assumptions.
+    let extra: Vec<_> = (0..130).map(|_| fresh(&mut rng, &mut next_id)).collect();
+    index.splice(17..17, extra, &mut Vec::new());
+    index.splice(313..430, std::iter::empty(), &mut Vec::new());
+    assert!(
+        index
+            .chunks
+            .windows(2)
+            .any(|c| c[0].core.len() != c[1].core.len())
+    );
+    index.add_cover(35..600, 1);
+    // Keep hints on the current shape; sample every target from each
+    // chunk's start/end, including large forward and backward jumps.
+    for chunk in 0..index.chunk_count() {
+        let start = index.chunk_start(chunk);
+        let end = start + index.chunk_len(chunk) - 1;
+        for previous in [start, end] {
+            let hint = index.cursor(previous);
+            for target in 0..index.len() {
+                assert_eq!(
+                    index.cursor_near(target, Some(hint)),
+                    index.cursor(target),
+                    "hint {previous}, target {target}"
+                );
+            }
+        }
+    }
+    assert_eq!(index.cursor_near(0, None), index.cursor(0));
+}

@@ -523,8 +523,9 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         let sweep_row = self.sweep.row();
         let mut removed = std::mem::take(&mut self.removed);
         let mut spliced = false;
+        let mut hint = None;
         for change in changes {
-            spliced |= self.apply_change(&rows, change, &mut removed);
+            spliced |= self.apply_change(&rows, change, &mut removed, &mut hint);
         }
         if spliced && changes.len() > 1 {
             // a row that moved up was inserted by one change and its old
@@ -599,6 +600,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         rows: &L,
         change: &Change,
         removed: &mut Vec<Removed<Entry>>,
+        hint: &mut Option<Cursor>,
     ) -> bool {
         // after the earlier changes the index matches the new list up to here
         let len = self.index.len();
@@ -606,13 +608,15 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
         let mut at = change.new.start.min(len);
         let mut cut = change.old.len().min(len - at);
         if cut == change.new.len() && cut > 0 && change.new.end <= len {
-            let same = self.update_in_place(rows, change.new.clone());
+            let same = self.update_in_place(rows, change.new.clone(), hint);
             if same == cut {
                 return false;
             }
             at += same;
             cut -= same;
         }
+        // Any structural splice can invalidate every saved cursor.
+        *hint = None;
         removed.clear();
         self.index.splice(at..at + cut, std::iter::empty(), removed);
         let mut min_depth = removed.iter().map(|r| r.depth).min().unwrap_or(u8::MAX);
@@ -679,8 +683,13 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
 
     /// Updates the revision of rows that keep their id and depth. Returns
     /// how many leading rows of `range` it covered.
-    fn update_in_place(&mut self, rows: &L, range: std::ops::Range<usize>) -> usize {
-        let mut cursor = self.index.cursor(range.start);
+    fn update_in_place(
+        &mut self,
+        rows: &L,
+        range: std::ops::Range<usize>,
+        hint: &mut Option<Cursor>,
+    ) -> usize {
+        let mut cursor = self.index.cursor_near(range.start, *hint);
         let mut done = 0;
         while done < range.len() {
             let at = range.start + done;
@@ -696,6 +705,9 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             if done < range.len() {
                 self.index.step(&mut cursor);
             }
+        }
+        if done == range.len() {
+            *hint = Some(cursor);
         }
         done
     }
