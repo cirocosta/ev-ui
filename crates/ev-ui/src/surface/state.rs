@@ -271,6 +271,8 @@ pub struct Surface<L: RowList, P: Prepare<Row = L::Row>> {
     /// jobs that could change the view or free a needed slot
     pub(super) waiting: Vec<JobKey>,
     pub(super) adopted: Option<crate::frame_wake::FrameWait>,
+    /// results `set_rows` took from the allowance of the next pass.
+    pub(super) adopted_early: usize,
     /// a nonzero budget could make an inline pass useful again
     pub(super) reconsider_inline: bool,
     pub(super) dirty: bool,
@@ -350,6 +352,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             },
             waiting: Vec::new(),
             adopted: None,
+            adopted_early: 0,
             reconsider_inline: false,
             dirty: true,
             warm_dirty: true,
@@ -508,8 +511,15 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     ///
     /// heights and chunks of unchanged rows are kept. a changed row whose
     /// id survives keeps showing its previous chunk until the new revision
-    /// is prepared.
+    /// is prepared. results already in for rows a change replaces are
+    /// installed first, within the limit of the next pass: they are for the
+    /// old revision, and a row revised before every frame would otherwise
+    /// never show one.
     pub fn set_rows(&mut self, rows: L, changes: &[Change]) {
+        let revises = |c: &Change| !c.old.is_empty() && !c.new.is_empty();
+        if changes.iter().any(revises) {
+            self.absorb_early();
+        }
         self.reconcile_selection(changes);
         let unchanged = changes.is_empty() && self.rows.is_some() && rows.len() == self.index.len();
         // a splice or a new revision can also change neighboring rows.

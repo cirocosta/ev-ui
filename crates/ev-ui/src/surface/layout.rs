@@ -20,7 +20,7 @@ use ev_draw::geom::{Point, Rect, Scale, Size};
 use ev_draw::instance::Instance;
 
 use super::index::Cursor;
-use super::schedule::{JOBS, WARM_PRIO};
+use super::schedule::{ADOPT_RESULTS, JOBS, WARM_PRIO};
 use super::state::{Held, HeldBox, JobKey, Pick, Sampled, Shown, Surface};
 use super::{Prepare, PrepareCx, RowList, ShownRow, SurfaceHit, SurfaceLayout};
 
@@ -423,8 +423,20 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
     /// Installs the results the pool finished. A result is good only for
     /// the row's current revision and the current width and scale.
     pub(super) fn absorb(&mut self) {
+        let early = std::mem::take(&mut self.adopted_early);
+        self.adopt_results(ADOPT_RESULTS - early);
+    }
+
+    /// installs what is ready before a change replaces its rows. the next
+    /// pass takes that much less, so a frame keeps its limit.
+    pub(super) fn absorb_early(&mut self) {
+        self.adopted_early += self.adopt_results(ADOPT_RESULTS - self.adopted_early);
+    }
+
+    fn adopt_results(&mut self, limit: usize) -> usize {
         let mut done = std::mem::take(&mut self.done);
-        let mut wait = self.exchange.results.take(&mut done);
+        let mut wait = self.exchange.results.take(&mut done, limit);
+        let count = done.len();
         if !done.is_empty() {
             self.touch();
         }
@@ -458,6 +470,7 @@ impl<L: RowList, P: Prepare<Row = L::Row>> Surface<L, P> {
             }
         }
         self.done = done;
+        count
     }
 
     /// Stores a prepared row: its height and its chunk.
