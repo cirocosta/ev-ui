@@ -59,7 +59,7 @@ pub(super) struct Done {
 }
 
 /// a parked surface can return to a burst of completed work.
-const ADOPT_RESULTS: usize = 256;
+pub(super) const ADOPT_RESULTS: usize = 256;
 
 /// The queue of finished prepares of one surface.
 #[derive(Default)]
@@ -148,12 +148,12 @@ impl Results {
 
     /// keep the ready receipt while a burst spans multiple passes. a
     /// producer only wakes on the transition from empty to nonempty.
-    pub fn take(&self, into: &mut Vec<Done>) -> Option<FrameWait> {
-        if !self.pending() {
+    pub fn take(&self, into: &mut Vec<Done>, limit: usize) -> Option<FrameWait> {
+        if limit == 0 || !self.pending() {
             return None;
         }
         let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        let count = q.done.len().min(ADOPT_RESULTS);
+        let count = q.done.len().min(limit);
         into.extend(q.done.drain(..count));
         self.ready.store(!q.done.is_empty(), Ordering::Release);
         // an intermediate layout can drain a stale row before a second
@@ -946,7 +946,7 @@ mod tests {
         assert!(driver.take());
         assert_eq!(wakes.load(Ordering::SeqCst), 1);
         let mut taken = Vec::new();
-        assert!(results.take(&mut taken).is_some());
+        assert!(results.take(&mut taken, ADOPT_RESULTS).is_some());
         assert_eq!(taken.len(), 5);
         assert!(taken[0].watched);
         assert!(taken[1..].iter().all(|result| !result.watched));
@@ -955,21 +955,21 @@ mod tests {
         assert_eq!(wakes.load(Ordering::SeqCst), 2);
         let mut none = Vec::new();
         taken.clear();
-        assert!(results.take(&mut taken).is_none());
-        results.take(&mut none);
+        assert!(results.take(&mut taken, ADOPT_RESULTS).is_none());
+        results.take(&mut none, ADOPT_RESULTS);
         assert_eq!((taken.len(), none.len()), (1, 0));
 
         for id in 0..=ADOPT_RESULTS as u64 {
             results.push(done(id), &wake);
         }
         taken.clear();
-        results.take(&mut taken);
+        results.take(&mut taken, ADOPT_RESULTS);
         assert_eq!(taken.len(), ADOPT_RESULTS);
         assert_eq!(taken[0].key.id, 0);
         assert!(results.pending());
         results.push(done(999), &wake);
         assert_eq!(wakes.load(Ordering::SeqCst), 3);
-        results.take(&mut none);
+        results.take(&mut none, ADOPT_RESULTS);
         assert_eq!(none.len(), 2);
         assert_eq!(none[0].key.id, ADOPT_RESULTS as u64);
         assert!(!results.pending());

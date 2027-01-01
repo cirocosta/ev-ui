@@ -89,6 +89,37 @@ fn a_panicking_prepare_finishes_once_and_the_worker_can_run_the_next_revision() 
 }
 
 #[test]
+fn a_row_revised_before_every_frame_shows_each_finished_revision() {
+    let rig = Rig::new();
+    let mut list = rows(4);
+    let pool = rig.inline_pool();
+    let mut surface = rig.surface(&pool);
+    surface.set_rows(list.clone(), &everything(&list));
+    surface.scroll_to(Anchor::Tail);
+    surface.layout(VIEW, Scale(1.0), BIG);
+    let glyphs = |s: &TestSurface| {
+        let row = s.shown_rows().last().unwrap();
+        row.chunk.unwrap().instance_count()
+    };
+    let mut shown = glyphs(&surface);
+    // an answer that streams: a new revision arrives before each frame,
+    // and the worker finishes the one before it between the frames.
+    for frame in 0..6 {
+        let (next, changes) = grow(&list, 3, 1);
+        list = next;
+        surface.set_rows(list.clone(), &changes);
+        surface.layout(VIEW, Scale(1.0), BIG);
+        let now = glyphs(&surface);
+        assert_eq!(now > shown, frame > 0, "frame {frame}: {shown} then {now}");
+        shown = now;
+        pool.run_pending(usize::MAX);
+    }
+    assert_eq!(surface.stats().stale_results, 0);
+    surface.layout(VIEW, Scale(1.0), BIG);
+    assert!(glyphs(&surface) > shown, "the last revision is shown");
+}
+
+#[test]
 fn a_panicking_inline_prepare_keeps_one_placeholder_and_a_clean_builder() {
     check_failed_first(BIG);
 }
@@ -321,9 +352,9 @@ fn a_result_for_an_older_revision_is_discarded_and_counted() {
     let list = rows(400);
     let (pool, mut surface) = at_middle(&mut rig, &list);
     rig.frame(&mut surface, VIEW, Duration::ZERO);
-    pool.run_pending(usize::MAX); // results wait in the queue
     let (next, changes) = grow(&list, usize::try_from(MID).unwrap() - 1, 5);
     surface.set_rows(next, &changes);
+    pool.run_pending(usize::MAX); // the old revision finishes too late
     rig.frame(&mut surface, VIEW, Duration::ZERO);
     assert_eq!(surface.stats().stale_results, 1);
     assert_eq!(

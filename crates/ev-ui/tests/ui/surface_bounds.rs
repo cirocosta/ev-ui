@@ -285,8 +285,9 @@ fn a_mixed_burst_retains_a_receipt_for_results_beyond_the_pass_limit() {
         pool.run_pending(usize::MAX);
         surface.layout(VIEW, Scale(1.0), BUDGET);
     }
-    assert_eq!(surface.stats().stale_results, 1);
-    assert_eq!(surface.stats().prepares_pool, ran);
+    // the result of the old revision was in before the new one replaced it
+    assert_eq!(surface.stats().stale_results, 0);
+    assert_eq!(surface.stats().prepares_pool, ran + 1);
 }
 
 #[test]
